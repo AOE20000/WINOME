@@ -58,6 +58,13 @@ bool overview_handle_escape(HMONITOR preferred_monitor = nullptr);
 // workspace mode change, or Shell Primary switch).
 void overview_refresh_all_open();
 
+// Activate @target (switching workspace if needed, animating minimized windows
+// smoothly to their restored rect, and deferring SW_RESTORE until hide with DWM
+// transitions suppressed) and close the overview.
+void overview_activate_window_and_close(HWND target,
+                                        int desktop_index,
+                                        const char *reason);
+
 // Live desktop window drag hooks (called on GTK main thread from WinEvent).
 void overview_on_external_window_drag_start(HWND hwnd);
 void overview_on_external_window_drag_move(HWND hwnd);

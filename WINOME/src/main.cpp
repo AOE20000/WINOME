@@ -52,6 +52,7 @@
 #include "workspace-manager.h"
 #include "wifi-networks.h"
 #include "window-theming.h"
+#include "winome-version.h"
 #include "ws-osd.h"
 #include "virtual-desktop.h"
 #include "winrt-bridge.h"
@@ -465,14 +466,27 @@ spawn_watchdog (void)
 // the first call blocks up to the module's 8s timeout before self-disabling
 // — keep that off the startup path) and sweeps every visible window created
 // so far; windows realized later pin themselves in their realize handlers.
+static bool
+is_own_pin_target_hwnd (HWND hwnd)
+{
+  if (hwnd == nullptr || !IsWindow (hwnd))
+    return false;
+  wchar_t cls[64] {};
+  if (GetClassNameW (hwnd, cls, 64) <= 0)
+    return false;
+  return winome::is_winome_shell_window_class (cls);
+}
+
 static BOOL CALLBACK
 pin_enum_proc (HWND hwnd, LPARAM lParam)
 {
   (void)lParam;
   DWORD pid = 0;
   GetWindowThreadProcessId (hwnd, &pid);
-  if (pid == GetCurrentProcessId () && IsWindowVisible (hwnd))
+  if (pid == GetCurrentProcessId () && IsWindowVisible (hwnd) &&
+      is_own_pin_target_hwnd (hwnd)) {
     winome::vd::pin_window_async (hwnd);
+  }
   return TRUE;
 }
 
@@ -509,6 +523,8 @@ pin_show_event_proc (HWINEVENTHOOK hook, DWORD event, HWND hwnd, LONG idObject,
     return;
   if (GetAncestor (hwnd, GA_ROOT) != hwnd)
     return;  // only top-level windows
+  if (!is_own_pin_target_hwnd (hwnd))
+    return;
   g_idle_add_full (G_PRIORITY_LOW, pin_window_idle,
                    (gpointer) (guintptr) hwnd, nullptr);
 }
@@ -634,7 +650,7 @@ position_panel (GtkWidget *panel)
   mm_cbs.on_session_lock_changed = [] (bool locked) {
     winome::set_session_locked (locked);
     if (!locked)
-      winome::NativeTaskbar::hide ();
+      winome::NativeTaskbar::rehide_now ();
   };
   mm_cbs.on_display_changed = [] (const RECT &primary_rect) {
     g_primary_monitor = primary_rect;
@@ -1615,6 +1631,8 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome::background_apps_shutdown ();
   winome::systray_shutdown ();
   winome::stop_volume_monitor ();
+  winome::set_brightness_probe_updated_cb (nullptr);
+  winome::stop_brightness_worker ();
   winome_wifi_shutdown_notifications ();
   winome::notifications_shutdown ();
   winome::winrt_shutdown ();
@@ -1777,6 +1795,15 @@ main (int argc, char **argv)
     if (std::string (argv[i]) == "--crash-ui") {
       return run_watchdog_mode (0, true);
     }
+    if (std::string (argv[i]) == "--version" || std::string (argv[i]) == "-V") {
+      if (GetFileType (GetStdHandle (STD_OUTPUT_HANDLE)) == FILE_TYPE_UNKNOWN &&
+          AttachConsole (ATTACH_PARENT_PROCESS)) {
+        std::freopen ("CONOUT$", "w", stdout);
+      }
+      std::printf ("%s\n", WINOME_VERSION);
+      std::fflush (stdout);
+      return 0;
+    }
     if (std::string (argv[i]) == "--status") {
       if (GetFileType (GetStdHandle (STD_OUTPUT_HANDLE)) == FILE_TYPE_UNKNOWN &&
           AttachConsole (ATTACH_PARENT_PROCESS)) {
@@ -1896,6 +1923,7 @@ main (int argc, char **argv)
   init_crash_paths ();
   setup_log_file ();
   winome::debug_install_log_capture ();
+  std::printf ("[boot] winome version=%s\n", WINOME_VERSION);
   if (auto_elevate_failed) {
     std::printf ("[init] auto-elevate declined/failed (gle=%lu); continuing non-elevated\n",
                  static_cast<unsigned long> (auto_elevate_err));

@@ -38,9 +38,12 @@
 推荐使用根目录的交互式构建程序（环境配置与已知构建问题见 [docs/build-and-env.md](docs/build-and-env.md)）：
 
 ```bash
-./build.sh          # 交互式菜单
-./build.sh release  # 或直接指定方案
+./build.sh                  # 交互式菜单（默认使用当前时间戳 YYYYMMDD-HHMMSS）
+./build.sh release          # 或直接指定方案（自动写入时间戳版本）
+./build.sh release -v 0.4.0 # 也可手动指定版本号（或设 WINOME_VERSION=0.4.0）
 ```
+
+> 本地构建默认不硬编码版本号，而是自动以构建时间戳代替；也可通过 `-v <version>` / `--version <version>` 或 `WINOME_VERSION` 手动覆盖。GitHub Release 工作流在 `v*` 标签或手动传入 `tag` 构建时会自动去除前缀 `v` 并传入标签版本，同步至 `winome.exe` / `winome-ctl.exe`（PE 文件属性、CLI `--version`、IPC、Settings About、排障导出与便携包 `VERSION.txt`）。`./build.sh release` 与 CI 打包后会运行 `WINOME/tools/check-version-sync.sh` 自动校验所有这些位置一致；官网 GitHub Pages 部署时也会用同一版本注入顶栏标签（见 [docs/build-and-env.md](docs/build-and-env.md)）。
 
 | 方案 | 配置 | 构建目录 | 说明 |
 |------|------|----------|------|

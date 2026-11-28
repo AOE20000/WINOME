@@ -6,6 +6,7 @@
 // elevation prompt so developers and scripts can inspect/control the shell.
 
 #include "ctl-protocol.h"
+#include "winome-version.h"
 
 #include <windows.h>
 
@@ -158,6 +159,7 @@ void print_usage() {
       "  dev batch (--ops \"op1; op2\" | --json '[...]') [--logs] [--stop-on-error] [--tag T]\n"
       "                                        [Dev] Execute multi-step universal op pipeline\n"
       "  cmd <json|cmd_name>                   Send raw JSON request to IPC server\n"
+      "  --version / version                   Print winome-ctl build version\n"
       "  quit                                  Gracefully exit WINOME\n");
 }
 
@@ -273,6 +275,10 @@ int main(int argc, char** argv) {
 
   if (args[0] == "-h" || args[0] == "--help" || args[0] == "help") {
     print_usage();
+    return 0;
+  }
+  if (args[0] == "-v" || args[0] == "--version" || args[0] == "version") {
+    std::printf("%s\n", WINOME_VERSION);
     return 0;
   }
   if (args[0] == "logs")

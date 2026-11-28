@@ -76,8 +76,15 @@ resources = gnome.compile_resources('winome-resources',
   dependencies: [gnome_shell_gtk4_css, gnome_shell_dark_css, cantarell_fonts],
 )
 
+winome_rc = configure_file(
+  input: 'winome.rc.in',
+  output: 'winome.rc',
+  configuration: rc_conf,
+)
+winome_ver_res = windows.compile_resources(winome_rc)
+
 executable('winome',
-  [winome_sources, resources],
+  [winome_sources, resources, winome_ver_res],
   dependencies: [gtk4_dep, fontconfig_dep, pangoft2_dep, sqlite3_dep, zlib_dep, shell32_dep, user32_dep, gdi32_dep, psapi_dep, shlwapi_dep, advapi32_dep, ole32_dep, oleaut32_dep, wininet_dep, dwmapi_dep, version_dep, powrprof_dep, bcrypt_dep, stcompat_dep, epoxy_dep],
   include_directories: [winome_src_inc, winome_root_inc, include_directories('.')],
   cpp_args: ['-DUNICODE', '-D_UNICODE'],

@@ -22,13 +22,16 @@
 推荐使用仓库根目录的构建脚本（详见 [docs/build-and-env.md](../docs/build-and-env.md)）：
 
 ```bash
-../build.sh            # 交互式菜单（显示各方案产物状态）
-../build.sh release    # 生产：release + LTO + NDEBUG -> build-release/
-../build.sh test       # 测试：debugoptimized (默认)   -> build/
-../build.sh debug      # 调试：debug -O0 -g            -> build-debug/
-../build.sh run        # 运行最近构建的 winome.exe
-../build.sh clean      # 清理全部构建目录
+../build.sh                  # 交互式菜单（显示各方案产物状态与版本）
+../build.sh release          # 生产：release + LTO + NDEBUG -> build-release/（默认时间戳）
+../build.sh release -v 0.4.0 # 手动指定版本号（同步到 EXE PE 属性、UI、IPC 与便携包）
+../build.sh test             # 测试：debugoptimized (默认)   -> build/
+../build.sh debug            # 调试：debug -O0 -g            -> build-debug/
+../build.sh run              # 运行最近构建的 winome.exe
+../build.sh clean            # 清理全部构建目录
 ```
+
+发布构建（release）结束后会自动运行 `tools/check-version-sync.sh`，校验版本号在 PE 资源、CLI、IPC、便携包等所有位置保持一致；也可手动执行 `bash tools/check-version-sync.sh <version>`。
 
 手工调用 Meson / Ninja 前请注意在 MSYS2 UCRT64 下设置 ASCII 临时目录，并在重编前清理陈旧的 `st-compat/libstcompat.a`（详见 [docs/build-and-env.md](../docs/build-and-env.md)）。
 

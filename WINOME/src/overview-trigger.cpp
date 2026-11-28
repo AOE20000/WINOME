@@ -22,6 +22,7 @@
 #include "app-grid.h"
 #include "config.h"
 #include "debug-runtime.h"
+#include "fullscreen-watcher.h"
 #include "overview-dash.h"
 #include "overview-secondary.h"
 #include "overview.h"
@@ -100,6 +101,7 @@ enum class TriggerActionKind {
   WorkspaceCreate,
   WorkspaceRemoveCurrent,
   NotifyVdHint,
+  ShowDesktopHint,
   ToggleRunDialog,
   UnfocusedEsc,
 };
@@ -699,6 +701,9 @@ void dispatch_worker_main() {
         case TriggerActionKind::NotifyVdHint:
           vd::notify_change_hint_async();
           break;
+        case TriggerActionKind::ShowDesktopHint:
+          notify_show_desktop_hint_async();
+          break;
         case TriggerActionKind::ToggleRunDialog:
           if (debug_get_flags().hotkey_trace)
             debug_append_log("trig", "[trig] Alt+F2 -> toggle RunDialog");
@@ -1098,6 +1103,12 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
         }
 
         case WinKeyComboAction::PassthroughCombo:
+          if (!ctrl_held && !alt_held && !shift_held &&
+              (state->vkCode == 'D' || state->vkCode == 'M')) {
+            TriggerAction act{};
+            act.kind = TriggerActionKind::ShowDesktopHint;
+            enqueue_trigger_action(act);
+          }
           if (!g_win_injected) {
             // Atomically inject [Win down, key down] in strict order and swallow
             // the original keydown so shortcuts like Win+V, Win+E, Win+R reach
@@ -1155,6 +1166,20 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
           }
           return 1;
         }
+      }
+    } else if (down && !g_win_down &&
+               (state->vkCode == 'D' || state->vkCode == 'M')) {
+      const bool win_held =
+          ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
+      const bool ctrl_held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+      const bool alt_held =
+          (wParam == WM_SYSKEYDOWN) ||
+          ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+      const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+      if (win_held && !ctrl_held && !alt_held && !shift_held) {
+        TriggerAction act{};
+        act.kind = TriggerActionKind::ShowDesktopHint;
+        enqueue_trigger_action(act);
       }
     }
   }

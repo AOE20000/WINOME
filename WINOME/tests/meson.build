@@ -77,4 +77,10 @@ python3 = find_program('python3', 'python')
 test('css-converter', python3,
   args: [files('test-css-converter.py'),
          meson.project_source_root() / 'tools' / 'convert-st-css.py'],
+  # Full-theme conversion plus GTK4 parse/icon checks take ~30s on slower hosts.
+  timeout: 120,
+)
+test('version-resolver', python3,
+  args: [meson.project_source_root() / 'tools' / 'resolve-version.py',
+         '--self-test'],
 )

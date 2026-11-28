@@ -35,6 +35,16 @@ jobs:
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
             mingw-w64-ucrt-x86_64-python
 
+      - name: Resolve CI build version
+        run: |
+          raw_ver=""
+          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
+            raw_ver="${GITHUB_REF_NAME:-}"
+          fi
+          resolved="$(python3 WINOME/tools/resolve-version.py --version "$raw_ver" | tr -d '\r')"
+          echo "WINOME_VERSION=$resolved" >> "$GITHUB_ENV"
+          echo "Resolved WINOME_VERSION=$resolved"
+
       - name: Build test configuration and run unit tests
         run: |
           export WINOME_TMP="$(cygpath -w "${RUNNER_TEMP:-/tmp}/winome_tmp")"
@@ -53,13 +63,15 @@ jobs:
           ./build.sh release
           meson test -C WINOME/build-release --print-errorlogs
 
-      - name: Package portable bundle and verify DLL closure
+      - name: Package portable bundle, verify DLL closure and version sync
         run: |
           ./WINOME/package.sh --no-build
           if PATH=/usr/bin ldd WINOME/dist/WINOME-portable/winome.exe | grep -qi "not found"; then
             PATH=/usr/bin ldd WINOME/dist/WINOME-portable/winome.exe | grep -i "not found"
             exit 1
           fi
+          [ -n "$WINOME_VERSION" ] || { echo "WINOME_VERSION is empty" >&2; exit 1; }
+          bash WINOME/tools/check-version-sync.sh "$WINOME_VERSION"
 
       - name: Upload portable release artifact
         uses: actions/upload-artifact@v4

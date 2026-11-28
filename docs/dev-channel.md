@@ -42,7 +42,7 @@ WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、
 
 - **区分壳进程与看门狗进程**：WINOME 运行时会同时存在两个 `winome.exe` 进程——持有窗口与 IPC 管道的主壳进程，以及无窗口、负责崩溃后恢复任务栏的 `--watchdog <pid>` 守护进程。`winome-ctl.exe status` 会在结果中直接返回：
   ```json
-  {"ok":true,"result":{"version":"0.3.1","pid":9576,"watchdog_pid":22880,...}}
+  {"ok":true,"result":{"version":"20261129-040000","pid":9576,"watchdog_pid":22880,...}}
   ```
 - **面板与浮层状态快照**：`winome-ctl.exe inspect panel`（及 `winome-ctl.exe dev op shell.panel action=inspect`）经 GTK 主线程同步调用 `winome_shell_panel_inspect_json()`，返回全部已注册顶栏与当前打开 popover 的句柄及 Win32/DWM 可见性：
   - 顶栏字段：`panels[]`（`index`、`hwnd`、`visible`、`mapped`、`opacity`、`w`、`h`、`win32_visible`、`cloaked`、`topmost`、`exstyle`、`rect`、`overview_progress`）与 `panel_count`；

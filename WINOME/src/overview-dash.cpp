@@ -625,16 +625,7 @@ activate_app (WinomeDash *self, int index)
     return;
   }
 
-  overview_discard_restore_focus ();
-  HMONITOR win_mon = MonitorFromWindow (best, MONITOR_DEFAULTTONEAREST);
-  if (best_ws < 0 && vd::available ())
-    best_ws = ws::window_workspace (best, win_mon);
-  if (best_ws >= 0 && best_ws != ws::active_for_monitor (win_mon))
-    ws::switch_to (win_mon, best_ws);
-  if (IsIconic (best))
-    ShowWindow (best, SW_RESTORE);
-  SetForegroundWindow (best);
-  dismiss_overview_from_dash (self, "dash-activate");
+  overview_activate_window_and_close (best, best_ws, "dash-activate");
 }
 
 void

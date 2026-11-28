@@ -213,5 +213,13 @@ void winome_shell_panel_plugin_remove (const char *key);
 // fullscreen unhide or session unlock so DComp swapchains present fresh frames).
 void winome_shell_panel_queue_redraw_all (void);
 
+// Track a newly-unhidden panel until its next GTK/DComp after-paint completes
+// (with a short fallback timer) so callers like Overview uncloak can wait for
+// the panel frame to commit instead of briefly flashing the fullscreen app.
+typedef void (*WinomePanelUnhidePaintedCb) (void *hmonitor);
+void winome_shell_panel_set_unhide_painted_cb (WinomePanelUnhidePaintedCb cb);
+void winome_shell_panel_mark_unhide_redraw (void *hwnd);
+bool winome_shell_panel_has_pending_unhide_paint (void *hmonitor);
+
 // Inspect registered panel HWNDs, Win32/DWM visibility state, and open popovers.
 std::string winome_shell_panel_inspect_json (void);

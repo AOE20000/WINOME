@@ -128,17 +128,20 @@ void on_window_event(DWORD event, HWND hwnd) {
     case EVENT_OBJECT_CREATE: {
       bool is_taskbar = wcscmp(cls, kTaskbarClass) == 0 ||
                         wcscmp(cls, kSecondaryTaskbarClass) == 0;
+      HWND taskbar_hwnd = is_taskbar ? hwnd : nullptr;
       if (!is_taskbar) {
         if (HWND parent = GetParent(hwnd)) {
           wchar_t pcls[kClassBuffer] = {0};
           if (GetClassNameW(parent, pcls, kClassBuffer) > 0) {
             is_taskbar = wcscmp(pcls, kTaskbarClass) == 0 ||
                          wcscmp(pcls, kSecondaryTaskbarClass) == 0;
+            if (is_taskbar)
+              taskbar_hwnd = parent;
           }
         }
       }
       if (is_taskbar) {
-        NativeTaskbar::hide();
+        NativeTaskbar::rehide_now(taskbar_hwnd);
         break;
       }
 

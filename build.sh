@@ -3,12 +3,13 @@
 # WINOME 交互式自动构建程序 (MSYS2 UCRT64 + meson/ninja)
 #
 # 用法:
-#   ./build.sh            进入交互式菜单
-#   ./build.sh release    直接执行「生产」方案
-#   ./build.sh test       直接执行「测试」方案
-#   ./build.sh debug      直接执行「调试」方案
-#   ./build.sh clean      清理全部构建目录
-#   ./build.sh run        运行最近构建的 winome.exe
+#   ./build.sh                        进入交互式菜单
+#   ./build.sh release                直接执行「生产」方案（默认使用当前时间戳作为版本）
+#   ./build.sh test                   直接执行「测试」方案（默认使用当前时间戳作为版本）
+#   ./build.sh debug                  直接执行「调试」方案（默认使用当前时间戳作为版本）
+#   ./build.sh release -v 0.4.0       手动指定构建版本号（也可设环境变量 WINOME_VERSION=0.4.0）
+#   ./build.sh clean                  清理全部构建目录
+#   ./build.sh run                    运行最近构建的 winome.exe
 #
 # 构建方案 (各自独立构建目录，切换方案互不影响):
 #   生产  release + LTO + NDEBUG  -> build-release/  最小体积、最快指令
@@ -34,6 +35,23 @@ export TMP="$WINOME_TMP" TEMP="$WINOME_TMP" TMPDIR="$WINOME_TMP"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJ="$ROOT/WINOME"
+CLI_VERSION=""
+
+resolve_effective_version() {
+  local raw="${CLI_VERSION:-${WINOME_VERSION:-}}"
+  python3 "$PROJ/tools/resolve-version.py" --version "$raw" | tr -d '\r'
+}
+
+version_mode_label() {
+  local raw="${CLI_VERSION:-${WINOME_VERSION:-}}"
+  if [ -z "$raw" ]; then
+    printf '自动时间戳'
+  elif [[ "$raw" =~ ^[0-9]{8}-[0-9]{6}$ ]]; then
+    printf '环境注入时间戳'
+  else
+    printf '手动/标签指定'
+  fi
+}
 
 # --- 颜色输出 -----------------------------------------------------------------
 if [ -t 1 ]; then
@@ -107,23 +125,31 @@ do_build() {
   local key=$1
   scheme_info "$key" || { fail "未知方案: $key"; exit 1; }
   local dir="$PROJ/$DIR" t0=$SECONDS
+  local build_ver build_mode
+  build_ver="$(resolve_effective_version)"
+  build_mode="$(version_mode_label)"
 
   info "方案: $NAME"
   info "目录: $DIR/"
+  info "版本: $build_ver ($build_mode)"
 
   if [ ! -d "$ROOT" ] || [ ! -f "$PROJ/meson.build" ]; then
     fail "找不到 $PROJ/meson.build"
     exit 1
   fi
 
+  local ver_opts=(-Dwinome_version="$build_ver")
   if [ ! -f "$dir/build.ninja" ]; then
     info "首次配置..."
-    (cd "$PROJ" && meson setup "${MESON_OPTS[@]}" "$DIR")
+    (cd "$PROJ" && meson setup "${MESON_OPTS[@]}" "${ver_opts[@]}" "$DIR")
+  elif ! grep -q '"winome_version"' "$dir/meson-info/intro-buildoptions.json" 2>/dev/null; then
+    info "检测到旧构建配置缺少 winome_version 选项，重建构建配置..."
+    (cd "$PROJ" && meson setup --wipe "${MESON_OPTS[@]}" "${ver_opts[@]}" "$DIR")
   else
     # reconfigure 保证方案选项与目录一致；配置没变时 ninja 增量构建不受影响
     # (必须 cd 到源码目录用相对 builddir：绝对路径形式在 meson 1.12 下
     #  会把 builddir 误判为 sourcedir 而失败)
-    (cd "$PROJ" && meson setup --reconfigure "${MESON_OPTS[@]}" "$DIR")
+    (cd "$PROJ" && meson setup --reconfigure "${MESON_OPTS[@]}" "${ver_opts[@]}" "$DIR")
   fi
 
   clean_stale_static_lib "$dir"
@@ -132,10 +158,10 @@ do_build() {
 
   local exe="$dir/src/winome.exe"
   if [ -f "$exe" ]; then
-    ok "构建成功: $DIR/src/winome.exe ($(du -h "$exe" | cut -f1))，用时 $((SECONDS - t0))s"
+    ok "构建成功: $DIR/src/winome.exe ($build_ver, $(du -h "$exe" | cut -f1))，用时 $((SECONDS - t0))s"
     if [ "$key" = "release" ] && [ -f "$PROJ/package.sh" ]; then
       info "同步更新便携版目录 WINOME/dist/WINOME-portable 与运行时 DLL..."
-      "$PROJ/package.sh" --no-build --skip-zip
+      WINOME_VERSION="$build_ver" "$PROJ/package.sh" --no-build --skip-zip
     elif [ -d "$PROJ/dist/WINOME-portable" ]; then
       cp -lf "$PROJ/dist/WINOME-portable/"*.dll "$dir/src/" 2>/dev/null || cp -f "$PROJ/dist/WINOME-portable/"*.dll "$dir/src/" 2>/dev/null || true
       for sub_asset in lib share etc; do
@@ -191,6 +217,11 @@ menu() {
       "$C_BOLD" "$C_RESET" "$(scheme_status debug)"
     printf '  %s4%s) 运行 winome (最近构建)\n' "$C_BOLD" "$C_RESET"
     printf '  %s5%s) 清理全部构建目录\n' "$C_BOLD" "$C_RESET"
+    if [ -n "${CLI_VERSION:-${WINOME_VERSION:-}}" ]; then
+      printf '  %sv%s) 设置版本号 (当前: %s)\n' "$C_BOLD" "$C_RESET" "${CLI_VERSION:-${WINOME_VERSION:-}}"
+    else
+      printf '  %sv%s) 设置版本号 (当前: 默认自动时间戳)\n' "$C_BOLD" "$C_RESET"
+    fi
     printf '  %sq%s) 退出\n' "$C_BOLD" "$C_RESET"
 
     local choice
@@ -207,6 +238,10 @@ menu() {
           *) warn "已取消" ;;
         esac
         ;;
+      v|V)
+        read -rp "输入手动版本号 (留空恢复默认自动时间戳): " input_ver
+        CLI_VERSION="$input_ver"
+        ;;
       q|Q|"") break ;;
       *) warn "无效选择" ;;
     esac
@@ -214,15 +249,48 @@ menu() {
 }
 
 usage() {
-  sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 # --- 入口 ---------------------------------------------------------------------
-case "${1:-menu}" in
-  release|test|debug) do_build "$1" ;;
+ACTION=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -v|--version)
+      if [ $# -lt 2 ]; then
+        fail "缺少版本号参数: $1 <version>"
+        exit 2
+      fi
+      CLI_VERSION="$2"
+      shift 2
+      ;;
+    --version=*)
+      CLI_VERSION="${1#--version=}"
+      shift
+      ;;
+    -h|--help|help)
+      usage
+      exit 0
+      ;;
+    release|test|debug|clean|run|menu)
+      if [ -n "$ACTION" ]; then
+        fail "重复命令参数: $1"
+        exit 2
+      fi
+      ACTION="$1"
+      shift
+      ;;
+    *)
+      fail "未知参数: $1"
+      usage
+      exit 1
+      ;;
+  esac
+done
+
+case "${ACTION:-menu}" in
+  release|test|debug) do_build "$ACTION" ;;
   clean) do_clean ;;
   run) do_run ;;
-  ""|menu) menu ;;
-  -h|--help|help) usage ;;
-  *) fail "未知命令: $1"; usage; exit 1 ;;
+  menu) menu ;;
 esac

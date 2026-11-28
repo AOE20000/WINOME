@@ -45,6 +45,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <windows.h>
@@ -2029,6 +2030,117 @@ winome_shell_panel_set_workspace_scroll (int count, double position)
   winome_shell_panel_set_workspace_scroll_for_monitor (ov_mon, count, position);
 }
 
+namespace {
+
+struct PanelUnhideSync {
+  GtkWidget *panel = nullptr;
+  HMONITOR monitor = nullptr;
+  GdkFrameClock *clock = nullptr;
+  gulong after_paint_id = 0;
+  guint fallback_timer = 0;
+};
+
+}  // namespace
+
+static std::unordered_map<GtkWidget *, PanelUnhideSync>
+    g_panels_pending_unhide_paint;
+static WinomePanelUnhidePaintedCb g_panel_unhide_painted_cb = nullptr;
+
+static void
+clear_panel_unhide_sync (GtkWidget *panel, bool notify)
+{
+  auto it = g_panels_pending_unhide_paint.find (panel);
+  if (it == g_panels_pending_unhide_paint.end ())
+    return;
+  PanelUnhideSync sync = it->second;
+  g_panels_pending_unhide_paint.erase (it);
+  if (sync.fallback_timer != 0)
+    g_source_remove (sync.fallback_timer);
+  if (sync.clock != nullptr) {
+    if (sync.after_paint_id != 0 &&
+        g_signal_handler_is_connected (sync.clock, sync.after_paint_id)) {
+      g_signal_handler_disconnect (sync.clock, sync.after_paint_id);
+    }
+    g_object_unref (sync.clock);
+  }
+  if (notify && g_panel_unhide_painted_cb != nullptr && sync.monitor != nullptr)
+    g_panel_unhide_painted_cb (sync.monitor);
+}
+
+static void
+on_panel_unhide_after_paint (GdkFrameClock *clock G_GNUC_UNUSED,
+                             gpointer user_data)
+{
+  clear_panel_unhide_sync (static_cast<GtkWidget *> (user_data), true);
+}
+
+static gboolean
+on_panel_unhide_fallback_cb (gpointer user_data)
+{
+  GtkWidget *panel = static_cast<GtkWidget *> (user_data);
+  auto it = g_panels_pending_unhide_paint.find (panel);
+  if (it != g_panels_pending_unhide_paint.end ())
+    it->second.fallback_timer = 0;
+  clear_panel_unhide_sync (panel, true);
+  return G_SOURCE_REMOVE;
+}
+
+void
+winome_shell_panel_set_unhide_painted_cb (WinomePanelUnhidePaintedCb cb)
+{
+  g_panel_unhide_painted_cb = cb;
+}
+
+void
+winome_shell_panel_mark_unhide_redraw (void *hwnd_ptr)
+{
+  HWND hwnd = static_cast<HWND> (hwnd_ptr);
+  if (hwnd == nullptr || !IsWindow (hwnd))
+    return;
+  for (GtkWidget *panel : g_registered_panels) {
+    if (panel == nullptr || !GTK_IS_WIDGET (panel))
+      continue;
+    GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (panel));
+    if (surf == nullptr)
+      continue;
+    HWND phwnd = static_cast<HWND> (gdk_win32_surface_get_handle (surf));
+    if (phwnd != hwnd)
+      continue;
+    HMONITOR mon = MonitorFromWindow (hwnd, MONITOR_DEFAULTTOPRIMARY);
+    clear_panel_unhide_sync (panel, false);
+    gtk_widget_queue_draw (panel);
+    if (GtkWidget *child = gtk_window_get_child (GTK_WINDOW (panel)))
+      gtk_widget_queue_draw (child);
+    InvalidateRect (hwnd, nullptr, FALSE);
+    GdkFrameClock *clock = gdk_surface_get_frame_clock (surf);
+    if (clock == nullptr)
+      return;
+    PanelUnhideSync sync;
+    sync.panel = panel;
+    sync.monitor = mon;
+    sync.clock = GDK_FRAME_CLOCK (g_object_ref (clock));
+    sync.after_paint_id = g_signal_connect (
+        clock, "after-paint", G_CALLBACK (on_panel_unhide_after_paint), panel);
+    sync.fallback_timer =
+        g_timeout_add (60, on_panel_unhide_fallback_cb, panel);
+    g_panels_pending_unhide_paint[panel] = sync;
+    return;
+  }
+}
+
+bool
+winome_shell_panel_has_pending_unhide_paint (void *hmonitor)
+{
+  HMONITOR monitor = static_cast<HMONITOR> (hmonitor);
+  if (monitor == nullptr)
+    return !g_panels_pending_unhide_paint.empty ();
+  for (const auto &kv : g_panels_pending_unhide_paint) {
+    if (kv.second.monitor == monitor)
+      return true;
+  }
+  return false;
+}
+
 void
 winome_shell_panel_queue_redraw_all (void)
 {
@@ -3568,6 +3680,7 @@ winome_shell_panel_plugin_remove (const char *key)
 static void
 on_panel_destroy (GtkWidget *panel, gpointer user_data G_GNUC_UNUSED)
 {
+  clear_panel_unhide_sync (panel, false);
   g_registered_panels.erase (
       std::remove (g_registered_panels.begin (), g_registered_panels.end (),
                    panel),

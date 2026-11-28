@@ -8,7 +8,8 @@
 # into a self-contained portable bundle and .zip archive.
 #
 # Usage:
-#   ./WINOME/package.sh [--no-build] [--skip-zip] [--out-dir <dir>]
+#   ./WINOME/package.sh [--no-build] [--skip-zip] [--out-dir <dir>] [-v|--version <ver>]
+#   WINOME_VERSION=0.4.0 ./WINOME/package.sh
 # =============================================================================
 
 set -euo pipefail
@@ -22,6 +23,7 @@ PROJ="$ROOT/WINOME"
 NO_BUILD=0
 SKIP_ZIP=0
 OUT_DIR="$PROJ/dist"
+CLI_VERSION=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -41,8 +43,20 @@ while [ $# -gt 0 ]; do
       OUT_DIR="$2"
       shift 2
       ;;
+    -v|--version)
+      if [ $# -lt 2 ]; then
+        echo "Missing argument for $1" >&2
+        exit 2
+      fi
+      CLI_VERSION="$2"
+      shift 2
+      ;;
+    --version=*)
+      CLI_VERSION="${1#--version=}"
+      shift
+      ;;
     -h|--help)
-      sed -n '2,14p' "$0"
+      sed -n '2,13p' "$0"
       exit 0
       ;;
     *)
@@ -60,11 +74,35 @@ EXE_SRC="$PROJ/build-release/src/winome.exe"
 CTL_SRC="$PROJ/build-release/ctl/winome-ctl.exe"
 if [ "$NO_BUILD" -eq 0 ]; then
   info "Building release binary via build.sh..."
-  "$ROOT/build.sh" release
+  RAW_PKG_VER="${CLI_VERSION:-${WINOME_VERSION:-}}"
+  if [ -n "$RAW_PKG_VER" ]; then
+    "$ROOT/build.sh" release --version "$RAW_PKG_VER"
+  else
+    "$ROOT/build.sh" release
+  fi
 fi
 
 [ -f "$EXE_SRC" ] || fail "Release binary not found: $EXE_SRC (run ./build.sh release first)"
 [ -f "$CTL_SRC" ] || fail "Release CLI binary not found: $CTL_SRC (run ./build.sh release first)"
+
+BUNDLE_VERSION="$(python3 - "$(cygpath -m "$PROJ/build-release/winome-version.h")" "$(cygpath -m "$PROJ/tools/resolve-version.py")" "${CLI_VERSION:-${WINOME_VERSION:-}}" << 'PYEOF'
+import pathlib, re, subprocess, sys
+
+hdr = pathlib.Path(sys.argv[1])
+resolver = sys.argv[2]
+explicit = sys.argv[3].strip()
+if hdr.is_file():
+    m = re.search(r'#define\s+WINOME_VERSION\s+"([^"\r\n]+)"', hdr.read_text(encoding="utf-8", errors="ignore"))
+    if m:
+        print(m.group(1), end="")
+        sys.exit(0)
+out = subprocess.check_output([sys.executable, resolver, "--version", explicit], text=True).strip()
+print(out, end="")
+PYEOF
+)"
+BUNDLE_VERSION="${BUNDLE_VERSION//$'\r'/}"
+[ -n "$BUNDLE_VERSION" ] || fail "Failed to resolve bundle version"
+info "Bundle version: $BUNDLE_VERSION"
 
 UCRT_PREFIX="/ucrt64"
 [ -d "$UCRT_PREFIX/bin" ] || fail "MSYS2 UCRT64 toolchain directory not found: $UCRT_PREFIX"
@@ -209,16 +247,19 @@ if [ -d "$PROJ/examples/plugins" ]; then
   cp -r "$PROJ/examples/plugins" "$STAGE_DIR/examples/"
 fi
 
-# 8. Helper scripts and portable usage note (CRLF line endings for cmd.exe/Notepad)
+# 8. Helper scripts, VERSION.txt, and portable usage note (CRLF line endings)
 printf '@echo off\r\n"%%~dp0winome.exe" --restore\r\n' > "$STAGE_DIR/restore-taskbar.bat"
 printf '@echo off\r\n"%%~dp0winome.exe" --settings\r\n' > "$STAGE_DIR/open-settings.bat"
+printf '%s\r\n' "$BUNDLE_VERSION" > "$STAGE_DIR/VERSION.txt"
 
-python3 - "$(cygpath -m "$STAGE_DIR/README.txt")" << 'PYEOF'
+python3 - "$(cygpath -m "$STAGE_DIR/README.txt")" "$BUNDLE_VERSION" << 'PYEOF'
 import pathlib, sys
 
+ver = sys.argv[2]
+title = f"WINOME Portable ({ver}) - Windows 10/11"
 text = (
-    "WINOME Portable (Windows 10/11)\r\n"
-    "===============================\r\n\r\n"
+    f"{title}\r\n"
+    + ("=" * len(title)) + "\r\n\r\n"
     "Quick Start:\r\n"
     "1. Right-click winome.exe and choose 'Run as administrator'\r\n"
     "   (required to hide the native Windows taskbar and manage virtual desktops).\r\n"
@@ -254,6 +295,8 @@ for req in \
   "$SCHEMAS_DST/gschemas.compiled" \
   "$ADWAITA_DST/index.theme" \
   "$STAGE_DIR/etc/fonts/fonts.conf" \
+  "$STAGE_DIR/VERSION.txt" \
+  "$STAGE_DIR/README.txt" \
   "$STAGE_DIR/restore-taskbar.bat"
 do
   [ -f "$req" ] || fail "Missing required staged artifact: $req"
@@ -292,10 +335,20 @@ for req in \
   "$BUNDLE_DIR/share/glib-2.0/schemas/gschemas.compiled" \
   "$BUNDLE_DIR/share/icons/Adwaita/index.theme" \
   "$BUNDLE_DIR/etc/fonts/fonts.conf" \
+  "$BUNDLE_DIR/VERSION.txt" \
+  "$BUNDLE_DIR/README.txt" \
   "$BUNDLE_DIR/restore-taskbar.bat"
 do
   [ -f "$req" ] || fail "Missing required final artifact in $BUNDLE_DIR: $req"
 done
+
+# Verify that the bundle version is identical in the generated header, both PE
+# VERSIONINFO resources, both CLI outputs, VERSION.txt and README.txt before
+# producing an archive.
+if [ -f "$PROJ/tools/check-version-sync.sh" ]; then
+  info "Verifying version consistency across build artifacts..."
+  bash "$PROJ/tools/check-version-sync.sh" "$BUNDLE_VERSION" "$BUNDLE_DIR"
+fi
 
 BUNDLE_SIZE="$(du -sh "$BUNDLE_DIR" | cut -f1)"
 ok "Portable bundle staged: $BUNDLE_DIR ($BUNDLE_SIZE)"

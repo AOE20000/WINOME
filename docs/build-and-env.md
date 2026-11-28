@@ -50,13 +50,25 @@ C:\msys64\usr\bin\bash.exe -lc 'export PATH=/ucrt64/bin:$PATH && ...'
 WINOME 主工程在 `WINOME/` 目录下，统一使用仓库根目录的交互式构建脚本 [build.sh](../build.sh)：
 
 ```bash
-./build.sh            # 交互式菜单（显示各方案产物状态）
-./build.sh release    # 生产：release + LTO + NDEBUG -> WINOME/build-release/
-./build.sh test       # 测试：debugoptimized         -> WINOME/build/
-./build.sh debug      # 调试：-O0 -g                 -> WINOME/build-debug/
-./build.sh run        # 运行最近构建的 winome.exe
-./build.sh clean      # 清理全部构建目录
+./build.sh                  # 交互式菜单（支持按 v 设置版本号）
+./build.sh release          # 生产：release + LTO + NDEBUG -> WINOME/build-release/
+./build.sh release -v 0.4.0 # 手动指定版本号（也可通过环境变量 WINOME_VERSION=0.4.0）
+./build.sh test             # 测试：debugoptimized         -> WINOME/build/
+./build.sh debug            # 调试：-O0 -g                 -> WINOME/build-debug/
+./build.sh run              # 运行最近构建的 winome.exe
+./build.sh clean            # 清理全部构建目录
 ```
+
+**版本号同步机制**：
+- **本地默认（无固定版本号）**：未指定 `-v` / `--version` 或 `WINOME_VERSION` 时，由 `WINOME/tools/resolve-version.py` 自动生成当前时间戳（`YYYYMMDD-HHMMSS`），因此本地每次构建都会得到新的构建号。
+- **手动指定**：通过 `./build.sh <方案> -v <version>`、`./WINOME/package.sh --version <version>` 或 `meson setup -Dwinome_version=<version>` 传入，允许任意语义化/自定义版本（可选前导 `v` 自动剥离，例如 `v0.4.0` → `0.4.0`）。
+- **GitHub 自动注入**：`.github/workflows/ci.yml` 在分支/PR 构建时解析一次时间戳写入 `WINOME_VERSION`，测试与发布两套构建共用同一版本；`v*` 标签触发 `.github/workflows/release.yml` 时，工作流会 checkout 该标签、剥离 `v` 前缀并把标签版本注入 `WINOME_VERSION`；`workflow_dispatch` 也可手动传入 `tag`。
+- **全链路同步位置**：`winome-version.h`、`winome.exe` 与 `winome-ctl.exe` 的 Win32 PE `VERSIONINFO` 资源（FileVersion/ProductVersion 数值与字符串）、`winome.exe --version` / `winome-ctl.exe --version`、IPC `ping` / `status` JSON、`Settings -> About`、排障压缩包 `system-info.txt` 以及便携包 `VERSION.txt` / `README.txt`。
+- **自动校验**：`WINOME/package.sh`（`./build.sh release` 的打包步骤）在生成 zip 前会自动调用 `WINOME/tools/check-version-sync.sh <version>`，逐项比对头文件、两个 EXE 的 PE 资源、两个 CLI 输出与便携包元数据；CI 的两个 workflow 在打包后也执行同一脚本，任意位置不一致即失败。也可手动运行：
+  ```bash
+  bash WINOME/tools/check-version-sync.sh 0.4.0
+  bash WINOME/tools/check-version-sync.sh 20261129-041103
+  ```
 
 | 方案 | 配置 | 构建目录 | 实测产物基线 | 说明 |
 |------|------|----------|--------------|------|
@@ -65,6 +77,20 @@ WINOME 主工程在 `WINOME/` 目录下，统一使用仓库根目录的交互�
 | `debug` | `debug` (`-O0 -g`) | `WINOME/build-debug/` | — | GDB 友好 |
 
 三方案使用**独立构建目录**，切换互不触发重编；LTO 安全（COM 接口走运行时 `vcall` 裸函数指针，链接器无法去虚拟化）。
+
+### 官网版本注入（GitHub Pages）
+
+线上站点 `https://aoe20000.github.io/WINOME/` 的顶栏版本标签（`docs/index.html` 中的 `#brandVersionTag`）与构建版本使用同一套解析逻辑：
+
+- **部署时注入**：[.github/workflows/pages.yml](../.github/workflows/pages.yml) 先把 `docs/` 复制到 `_site/`，再调用 [.github/scripts/inject-site-version.py](../.github/scripts/inject-site-version.py) 把标签改写为 `v<version>`；`docs/index.html` 中的静态值仅作为分支 Pages / 本地直接打开的兜底。
+- **版本来源**：`release: published` 事件取 `github.event.release.tag_name`；`v*` 标签推送取 `github.ref_name`；`docs/**` 推送或手动触发时取 `git describe --tags --abbrev=0`（最近可达标签）。以上都交给 `resolve-version.py` 去 `v` 前缀后处理，仓库没有标签时显示 `dev`。
+- **触发时机**：`docs/**` 变更推送到 `main`、`v*` 标签推送（发布主路径）、GitHub Release 发布、`workflow_dispatch` 手动触发。注意：由 `GITHUB_TOKEN` 自动创建的 Release 不会再触发下游工作流，因此站点版本跟随发布的主路径是标签推送。
+- **一次性设置**：仓库 `Settings -> Pages -> Build and deployment -> Source` 需要选择 **GitHub Actions**（尚未启用 Pages 时先启用）。若仍是分支部署，工作流会检测到并在日志中给出 notice 后跳过部署（不会失败）；切换后手动运行一次该工作流即可发布。
+- **本地预览注入效果**：
+  ```bash
+  cp -R docs /tmp/winome-site
+  python3 .github/scripts/inject-site-version.py /tmp/winome-site/index.html v0.4.0
+  ```
 
 ### 单元测试、样式检查与便携打包
 

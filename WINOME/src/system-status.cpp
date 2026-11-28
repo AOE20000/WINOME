@@ -328,12 +328,37 @@ struct Dxva2Cache {
   HMONITOR mon = nullptr;
   bool probed = false;
   bool supported = false;
+  bool probe_in_flight = false;
+  double cached_value = 0.5;
   DWORD min_b = 0;
   DWORD max_b = 0;
+  int64_t last_probe_us = 0;
   int64_t last_fail_us = 0;
 };
 
 Dxva2Cache g_dxva2_cache;
+std::atomic<BrightnessProbeUpdatedCb> g_brightness_probe_cb{nullptr};
+
+void update_dxva2_probe_result(HMONITOR mon,
+                               bool supported,
+                               DWORD min_b,
+                               DWORD max_b,
+                               double val) {
+  std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
+  const int64_t now_us = g_get_monotonic_time();
+  g_dxva2_cache.mon = mon;
+  g_dxva2_cache.probed = true;
+  g_dxva2_cache.supported = supported;
+  g_dxva2_cache.probe_in_flight = false;
+  g_dxva2_cache.last_probe_us = now_us;
+  if (supported) {
+    g_dxva2_cache.min_b = min_b;
+    g_dxva2_cache.max_b = max_b;
+    g_dxva2_cache.cached_value = val;
+  } else {
+    g_dxva2_cache.last_fail_us = now_us;
+  }
+}
 
 bool get_dxva2_brightness(double *out) {
   const Dxva2Api &api = dxva2_api();
@@ -345,46 +370,40 @@ bool get_dxva2_brightness(double *out) {
     return false;
 
   // Avoid repeatedly stalling the UI thread on DDC/CI I2C timeouts for desktop
-  // displays that do not support DDC/CI (re-probe after 60s or display change).
+  // displays that do not support DDC/CI (re-probe after 300s or display change).
   {
     std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
     const int64_t now_us = g_get_monotonic_time();
     if (g_dxva2_cache.probed && g_dxva2_cache.mon == mon &&
         !g_dxva2_cache.supported &&
-        (now_us - g_dxva2_cache.last_fail_us) < 60LL * 1000 * 1000) {
+        (now_us - g_dxva2_cache.last_fail_us) < 300LL * 1000 * 1000) {
       return false;
     }
   }
 
   DWORD count = 0;
   if (!api.get_count(mon, &count) || count == 0) {
-    std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
-    g_dxva2_cache.mon = mon;
-    g_dxva2_cache.probed = true;
-    g_dxva2_cache.supported = false;
-    g_dxva2_cache.last_fail_us = g_get_monotonic_time();
+    update_dxva2_probe_result(mon, false, 0, 0, 0.5);
     return false;
   }
 
   std::vector<WinomePhysicalMonitor> mons(count);
   if (!api.get_mons(mon, count, mons.data())) {
-    std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
-    g_dxva2_cache.mon = mon;
-    g_dxva2_cache.probed = true;
-    g_dxva2_cache.supported = false;
-    g_dxva2_cache.last_fail_us = g_get_monotonic_time();
+    update_dxva2_probe_result(mon, false, 0, 0, 0.5);
     return false;
   }
 
   bool result = false;
+  double probed_val = 0.5;
   DWORD got_min = 0, got_max = 0;
   for (DWORD i = 0; i < count; ++i) {
     DWORD min_b = 0, cur_b = 0, max_b = 0;
     if (api.get_bright(mons[i].hPhysicalMonitor, &min_b, &cur_b, &max_b) &&
         max_b > min_b) {
-      *out = std::clamp(
+      probed_val = std::clamp(
           static_cast<double>(cur_b - min_b) / static_cast<double>(max_b - min_b),
           0.0, 1.0);
+      *out = probed_val;
       got_min = min_b;
       got_max = max_b;
       result = true;
@@ -393,18 +412,7 @@ bool get_dxva2_brightness(double *out) {
   }
 
   api.destroy_mons(count, mons.data());
-  {
-    std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
-    g_dxva2_cache.mon = mon;
-    g_dxva2_cache.probed = true;
-    g_dxva2_cache.supported = result;
-    if (result) {
-      g_dxva2_cache.min_b = got_min;
-      g_dxva2_cache.max_b = got_max;
-    } else {
-      g_dxva2_cache.last_fail_us = g_get_monotonic_time();
-    }
-  }
+  update_dxva2_probe_result(mon, result, got_min, got_max, probed_val);
   return result;
 }
 
@@ -424,7 +432,7 @@ bool set_dxva2_brightness(double fraction) {
     if (g_dxva2_cache.probed && g_dxva2_cache.mon == mon) {
       if (!g_dxva2_cache.supported &&
           (g_get_monotonic_time() - g_dxva2_cache.last_fail_us) <
-              60LL * 1000 * 1000) {
+              300LL * 1000 * 1000) {
         return false;
       }
       if (g_dxva2_cache.supported && g_dxva2_cache.max_b > g_dxva2_cache.min_b) {
@@ -461,6 +469,10 @@ bool set_dxva2_brightness(double fraction) {
   }
 
   api.destroy_mons(count, mons.data());
+  if (result) {
+    std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
+    g_dxva2_cache.cached_value = clamped;
+  }
   return result;
 }
 
@@ -608,6 +620,7 @@ struct BrightnessWorkerState {
   bool running = false;
   bool stop = false;
   bool has_pending = false;
+  bool has_probe = false;
   double pending_value = 0.5;
 };
 
@@ -615,19 +628,113 @@ BrightnessWorkerState g_bright_worker;
 
 void brightness_worker_loop() {
   for (;;) {
+    bool do_probe = false;
+    bool do_write = false;
     double target = 0.5;
     {
       std::unique_lock<std::mutex> lock(g_bright_worker.mu);
       g_bright_worker.cv.wait(lock, [] {
-        return g_bright_worker.stop || g_bright_worker.has_pending;
+        return g_bright_worker.stop || g_bright_worker.has_pending ||
+               g_bright_worker.has_probe;
       });
       if (g_bright_worker.stop)
         break;
+      do_probe = g_bright_worker.has_probe;
+      g_bright_worker.has_probe = false;
+      do_write = g_bright_worker.has_pending;
       target = g_bright_worker.pending_value;
       g_bright_worker.has_pending = false;
     }
-    set_brightness(target);
+    if (do_probe) {
+      bool prev_supported = false;
+      {
+        std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
+        prev_supported = g_dxva2_cache.probed && g_dxva2_cache.supported;
+      }
+      double probed_val = 0.5;
+      const bool ok = get_dxva2_brightness(&probed_val);
+      {
+        std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
+        g_dxva2_cache.probe_in_flight = false;
+      }
+      if (ok)
+        s_cached_brightness = probed_val;
+      update_brightness_capability(ok, "Display brightness unavailable");
+      if (ok || prev_supported != ok) {
+        if (g_brightness_probe_cb.load(std::memory_order_acquire) != nullptr) {
+          g_main_context_invoke(
+              nullptr,
+              +[](gpointer) -> gboolean {
+                if (auto cb = g_brightness_probe_cb.load(
+                        std::memory_order_acquire)) {
+                  cb();
+                }
+                return G_SOURCE_REMOVE;
+              },
+              nullptr);
+        }
+      }
+    }
+    if (do_write)
+      set_brightness(target);
   }
+}
+
+void set_brightness_probe_updated_cb(BrightnessProbeUpdatedCb cb) {
+  g_brightness_probe_cb.store(cb, std::memory_order_release);
+}
+
+bool get_brightness_nonblocking(double* out) {
+  double value = 0.5;
+  if (get_lcd_brightness(&value)) {
+    s_cached_brightness = value;
+    update_brightness_capability(true, nullptr);
+    if (out != nullptr)
+      *out = value;
+    return true;
+  }
+
+  HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  bool need_probe = false;
+  bool have_cached = false;
+  double cached_val = 0.5;
+  if (mon != nullptr) {
+    std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
+    const bool same_mon = (g_dxva2_cache.mon == mon);
+    const int64_t age_us =
+        (g_dxva2_cache.last_probe_us > 0)
+            ? (g_get_monotonic_time() - g_dxva2_cache.last_probe_us)
+            : INT64_MAX;
+    need_probe = dxva2_cache_needs_probe(
+        g_dxva2_cache.probed, g_dxva2_cache.supported, same_mon, age_us,
+        g_dxva2_cache.probe_in_flight);
+    if (need_probe)
+      g_dxva2_cache.probe_in_flight = true;
+    have_cached = g_dxva2_cache.probed && same_mon && g_dxva2_cache.supported;
+    cached_val = g_dxva2_cache.cached_value;
+  } else {
+    update_brightness_capability(false, "Display brightness unavailable");
+  }
+
+  if (need_probe) {
+    {
+      std::lock_guard<std::mutex> lock(g_bright_worker.mu);
+      g_bright_worker.has_probe = true;
+      if (!g_bright_worker.running) {
+        g_bright_worker.stop = false;
+        g_bright_worker.running = true;
+        g_bright_worker.worker = std::thread(brightness_worker_loop);
+      }
+    }
+    g_bright_worker.cv.notify_one();
+  }
+
+  if (have_cached) {
+    if (out != nullptr)
+      *out = cached_val;
+    return true;
+  }
+  return false;
 }
 
 void stop_brightness_worker() {
@@ -638,6 +745,7 @@ void stop_brightness_worker() {
       return;
     g_bright_worker.stop = true;
     g_bright_worker.has_pending = false;
+    g_bright_worker.has_probe = false;
     g_bright_worker.running = false;
     to_join = std::move(g_bright_worker.worker);
   }
@@ -667,6 +775,7 @@ void invalidate_brightness_cache() {
   g_dxva2_cache.probed = false;
   g_dxva2_cache.supported = false;
   g_dxva2_cache.mon = nullptr;
+  g_dxva2_cache.last_probe_us = 0;
   g_dxva2_cache.last_fail_us = 0;
 }
 

@@ -1,5 +1,5 @@
 project('winome', ['c', 'cpp'],
-  version: '0.3.1',
+  version: '0.0.0',
   meson_version: '>= 1.3.0',
   default_options: [
     'cpp_std=c++17',
@@ -10,10 +10,33 @@ project('winome', ['c', 'cpp'],
   license: 'GPL-2.0-only',
 )
 
+py = find_program('python3', 'python')
+ver_info = run_command(
+  py,
+  meson.current_source_dir() / 'tools' / 'resolve-version.py',
+  '--meson-lines',
+  '--version', get_option('winome_version'),
+  check: true,
+).stdout().strip().splitlines()
+
+winome_version = ver_info[0]
+winome_version_quad = ver_info[1]
+winome_version_dot = ver_info[2]
+winome_rc_fileflags = ver_info[3]
+
 ver_conf = configuration_data()
-ver_conf.set_quoted('WINOME_VERSION', meson.project_version())
+ver_conf.set_quoted('WINOME_VERSION', winome_version)
+ver_conf.set('WINOME_VERSION_QUAD', winome_version_quad)
+ver_conf.set_quoted('WINOME_VERSION_DOT', winome_version_dot)
 configure_file(output: 'winome-version.h', configuration: ver_conf)
+
+rc_conf = configuration_data()
+rc_conf.set('WINOME_VERSION', winome_version)
+rc_conf.set('WINOME_VERSION_QUAD', winome_version_quad)
+rc_conf.set('WINOME_RC_FILEFLAGS', winome_rc_fileflags)
+
 winome_root_inc = include_directories('.')
+windows = import('windows')
 
 gtk4_dep = dependency('gtk4', version: '>= 4.0')
 fontconfig_dep = dependency('fontconfig')

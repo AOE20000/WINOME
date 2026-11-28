@@ -7,6 +7,8 @@
 #include <windows.h>
 
 #include <atomic>
+#include <cstdint>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -20,6 +22,47 @@ inline bool should_send_taskbar_autohide_state(bool is_primary,
                                                bool edge_occupied_by_other) {
   return is_primary && !already_autohide && !edge_occupied_by_other;
 }
+
+enum class TaskbarRehideAction {
+  ApplyHide,
+  CloakOnly,
+};
+
+// Detects when Explorer or a third-party shell utility immediately reverts
+// ShowWindowAsync(Shell_TrayWnd, SW_HIDE) (causing a 1.5s SPI_SETWORKAREA
+// reset loop on Win11 24H2) and falls back to DWM cloaking instead of
+// endlessly spamming SW_HIDE.
+struct TaskbarRehideTracker {
+  static constexpr uint64_t kRapidWindowMs = 10000;
+  static constexpr int kMaxRapidRehides = 3;
+
+  uint64_t window_start_ms = 0;
+  int rapid_count = 0;
+  bool cloak_fallback = false;
+
+  void reset() {
+    window_start_ms = 0;
+    rapid_count = 0;
+    cloak_fallback = false;
+  }
+
+  TaskbarRehideAction on_visible_detected(uint64_t now_ms) {
+    if (cloak_fallback)
+      return TaskbarRehideAction::CloakOnly;
+    if (window_start_ms == 0 || now_ms < window_start_ms ||
+        (now_ms - window_start_ms) > kRapidWindowMs) {
+      window_start_ms = now_ms;
+      rapid_count = 1;
+      return TaskbarRehideAction::ApplyHide;
+    }
+    ++rapid_count;
+    if (rapid_count > kMaxRapidRehides) {
+      cloak_fallback = true;
+      return TaskbarRehideAction::CloakOnly;
+    }
+    return TaskbarRehideAction::ApplyHide;
+  }
+};
 
 // Owns the visibility of the native Windows taskbar. hide() launches a
 // keeper thread that re-hides the taskbar whenever Explorer brings it back,
@@ -46,10 +89,13 @@ class NativeTaskbar {
   // Immediately re-suppresses the native taskbar after Explorer restarts
   // (e.g. TaskbarCreated broadcast).
   static void on_explorer_restarted();
+  // Re-suppresses a taskbar that became visible while NativeTaskbar owns hiding.
+  static void rehide_now(HWND specific_hwnd = nullptr);
 
  private:
   static std::vector<HWND> find_taskbars(HWND* out_primary = nullptr);
   static bool set_visibility(HWND hwnd, bool visible, int restore_state);
+  static void suppress_visible_taskbar(HWND hwnd, bool count_rapid);
   static void keeper_loop();
 
   // Set to true while we are suppressing the taskbar. Guarded by the state
@@ -58,12 +104,15 @@ class NativeTaskbar {
   static inline std::atomic_int original_state_{2 /*ABS_ALWAYSONTOP*/};
   static inline std::atomic<uint64_t> suspend_until_tick_{0};
   static inline std::atomic_bool primary_cloaked_{false};
+  static inline std::atomic_bool cloak_fallback_active_{false};
 
   // Keeper thread lifecycle: the thread is parked on stop_event_ and wakes up
   // every kRehideIntervalMs to re-apply the hidden state. restore() signals
   // the event to wind the thread down before showing the taskbar again.
   static std::thread keeper_thread_;
   static HANDLE stop_event_;
+  static std::mutex rehide_mu_;
+  static TaskbarRehideTracker rehide_tracker_;
 };
 
 }  // namespace winome

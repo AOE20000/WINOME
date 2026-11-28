@@ -1,3 +1,9 @@
 # WINOME Meson options.
 # NOTE: buildtype/debug are built-in Meson options and are declared in
 # meson.build default_options, not here.
+
+option('winome_version',
+  type: 'string',
+  value: '',
+  description: 'Explicit WINOME build/release version (empty = WINOME_VERSION env or current timestamp)',
+)

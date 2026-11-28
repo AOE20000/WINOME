@@ -13,6 +13,13 @@
 #include <dwmapi.h>
 #include <glib.h>
 
+#ifndef EVENT_OBJECT_CLOAKED
+#define EVENT_OBJECT_CLOAKED 0x8017
+#endif
+#ifndef EVENT_OBJECT_UNCLOAKED
+#define EVENT_OBJECT_UNCLOAKED 0x8018
+#endif
+
 #include <algorithm>
 #include <string>
 #include <unordered_map>
@@ -36,6 +43,9 @@ HWINEVENTHOOK g_fg_hook = nullptr;
 HWINEVENTHOOK g_loc_hook = nullptr;
 HWINEVENTHOOK g_state_hook = nullptr;
 HWINEVENTHOOK g_movesize_hook = nullptr;
+HWINEVENTHOOK g_hide_hook = nullptr;
+HWINEVENTHOOK g_cloak_hook = nullptr;
+HWINEVENTHOOK g_focus_hook = nullptr;
 
 struct CachedPidName {
   std::wstring base;
@@ -81,6 +91,8 @@ guint g_hide_debounce_id = 0;
 guint g_drag_trailing_eval_id = 0;
 int64_t g_drag_trailing_deadline_us = 0;
 guint g_location_eval_id = 0;
+guint g_show_desktop_recheck_fast_id = 0;
+guint g_show_desktop_recheck_slow_id = 0;
 
 int64_t monotonic_ms() {
   return g_get_monotonic_time() / 1000;
@@ -119,6 +131,60 @@ bool is_desktop_shell_class(HWND hwnd) {
   if (GetClassNameW(hwnd, cls, 64) <= 0)
     return false;
   return wcscmp(cls, L"Progman") == 0 || wcscmp(cls, L"WorkerW") == 0;
+}
+
+bool is_desktop_or_taskbar_focus_hwnd(HWND hwnd) {
+  if (hwnd == nullptr)
+    return false;
+  wchar_t cls[64] = {0};
+  if (GetClassNameW(hwnd, cls, 64) <= 0)
+    return false;
+  return is_desktop_or_taskbar_focus_class(cls);
+}
+
+bool is_own_shell_window(HWND hwnd, DWORD pid) {
+  if (hwnd == nullptr || pid == 0 || pid != GetCurrentProcessId())
+    return false;
+  wchar_t cls[64] = {0};
+  if (GetClassNameW(hwnd, cls, 64) <= 0)
+    return false;
+  return is_winome_shell_window_class(cls);
+}
+
+bool is_raised_desktop_view_window(HWND hwnd) {
+  return is_desktop_shell_class(hwnd) &&
+         FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr) != nullptr;
+}
+
+bool is_desktop_raised_above_window(HWND tracked) {
+  if (tracked == nullptr || !IsWindow(tracked))
+    return false;
+  for (HWND prev = GetWindow(tracked, GW_HWNDPREV); prev != nullptr;
+       prev = GetWindow(prev, GW_HWNDPREV)) {
+    if (!IsWindowVisible(prev) || IsIconic(prev) || is_window_cloaked(prev))
+      continue;
+    if (is_raised_desktop_view_window(prev))
+      return true;
+  }
+  return false;
+}
+
+bool is_tracked_fullscreen_hwnd(HWND hwnd) {
+  if (hwnd == nullptr)
+    return false;
+  for (const auto& entry : g_panels) {
+    if (entry.tracked_fs_hwnd == hwnd)
+      return true;
+  }
+  return false;
+}
+
+bool any_panel_currently_hidden() {
+  for (const auto& entry : g_panels) {
+    if (entry.hidden)
+      return true;
+  }
+  return false;
 }
 
 bool is_transient_overlay_window(HWND hwnd) {
@@ -204,9 +270,15 @@ bool is_tracked_fullscreen_still_active(HWND tracked, HMONITOR mon) {
        prev = GetWindow(prev, GW_HWNDPREV)) {
     if (!IsWindowVisible(prev) || IsIconic(prev) || is_window_cloaked(prev))
       continue;
+    if (is_raised_desktop_view_window(prev))
+      return false;
+    wchar_t prev_cls[64] = {0};
+    const bool sys_overlay =
+        GetClassNameW(prev, prev_cls, 64) > 0 &&
+        is_system_zorder_overlay_class(prev_cls);
     DWORD pid = 0;
     GetWindowThreadProcessId(prev, &pid);
-    if (pid == self_pid || is_owned_by_window(prev, tracked) ||
+    if (pid == self_pid || sys_overlay || is_owned_by_window(prev, tracked) ||
         is_transient_overlay_window(prev) || is_desktop_shell_class(prev)) {
       continue;
     }
@@ -253,6 +325,11 @@ void cancel_drag_trailing_eval() {
 
 void cancel_location_eval() {
   safe_remove_source(&g_location_eval_id);
+}
+
+void cancel_show_desktop_rechecks() {
+  safe_remove_source(&g_show_desktop_recheck_fast_id);
+  safe_remove_source(&g_show_desktop_recheck_slow_id);
 }
 
 void reassert_primary_workarea_and_styles();
@@ -338,6 +415,27 @@ gboolean location_eval_cb(gpointer G_GNUC_UNUSED data) {
 void schedule_location_eval() {
   if (g_location_eval_id == 0)
     g_location_eval_id = g_timeout_add(40, location_eval_cb, nullptr);
+}
+
+gboolean show_desktop_recheck_fast_cb(gpointer G_GNUC_UNUSED data) {
+  g_show_desktop_recheck_fast_id = 0;
+  evaluate_fullscreen_state();
+  return G_SOURCE_REMOVE;
+}
+
+gboolean show_desktop_recheck_slow_cb(gpointer G_GNUC_UNUSED data) {
+  g_show_desktop_recheck_slow_id = 0;
+  evaluate_fullscreen_state();
+  return G_SOURCE_REMOVE;
+}
+
+void schedule_show_desktop_recheck() {
+  if (g_show_desktop_recheck_fast_id == 0)
+    g_show_desktop_recheck_fast_id =
+        g_timeout_add(25, show_desktop_recheck_fast_cb, nullptr);
+  if (g_show_desktop_recheck_slow_id == 0)
+    g_show_desktop_recheck_slow_id =
+        g_timeout_add(120, show_desktop_recheck_slow_cb, nullptr);
 }
 
 bool strip_panel_resize_styles(HWND hwnd) {
@@ -634,7 +732,7 @@ void detect_fullscreen_state(bool* all_locked, HMONITOR* fullscreen_mon) {
 
   DWORD fg_pid = 0;
   GetWindowThreadProcessId(fg, &fg_pid);
-  if (fg_pid == GetCurrentProcessId())
+  if (is_own_shell_window(fg, fg_pid))
     return;
 
   if (belongs_to_process_pid(fg_pid, L"LogonUI.exe")) {
@@ -707,8 +805,37 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
                                   LONG id_child,
                                   DWORD thread G_GNUC_UNUSED,
                                   DWORD time G_GNUC_UNUSED) {
+  if (event == EVENT_OBJECT_FOCUS) {
+    if (!any_panel_currently_hidden() || hwnd == nullptr)
+      return;
+    HWND root = GetAncestor(hwnd, GA_ROOT);
+    if (is_desktop_or_taskbar_focus_hwnd(hwnd) ||
+        is_desktop_or_taskbar_focus_hwnd(root)) {
+      evaluate_fullscreen_state();
+      if (any_panel_currently_hidden())
+        schedule_show_desktop_recheck();
+    }
+    return;
+  }
   if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF)
     return;
+  if (event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_CLOAKED ||
+      event == EVENT_OBJECT_UNCLOAKED) {
+    if (event == EVENT_OBJECT_UNCLOAKED) {
+      if (hwnd != GetForegroundWindow() && !is_tracked_fullscreen_hwnd(hwnd))
+        return;
+    } else if (!is_tracked_fullscreen_hwnd(hwnd)) {
+      return;
+    }
+    evaluate_fullscreen_state();
+    return;
+  }
+  if (event == EVENT_SYSTEM_MINIMIZESTART) {
+    evaluate_fullscreen_state();
+    if (any_panel_currently_hidden())
+      schedule_show_desktop_recheck();
+    return;
+  }
   if (event == EVENT_SYSTEM_MOVESIZESTART) {
     overview_on_external_window_drag_start(hwnd);
     return;
@@ -720,7 +847,7 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
     return;
   }
   if (event == EVENT_OBJECT_LOCATIONCHANGE) {
-    if (hwnd != GetForegroundWindow())
+    if (hwnd != GetForegroundWindow() && !is_tracked_fullscreen_hwnd(hwnd))
       return;
     if (is_in_move_size()) {
       overview_on_external_window_drag_move(hwnd);
@@ -759,8 +886,9 @@ void evaluate_fullscreen_state(void) {
     cancel_workarea_retry();
     cancel_workarea_settle_eval();
     cancel_drag_trailing_eval();
-  cancel_location_eval();
-  g_pid_name_cache.clear();
+    cancel_location_eval();
+    cancel_show_desktop_rechecks();
+    g_pid_name_cache.clear();
     return;
   }
 
@@ -772,9 +900,11 @@ void evaluate_fullscreen_state(void) {
   DWORD fg_pid = 0;
   if (fg != nullptr)
     GetWindowThreadProcessId(fg, &fg_pid);
-  const bool fg_is_self = (fg != nullptr && fg_pid == GetCurrentProcessId());
+  const bool fg_is_self = is_own_shell_window(fg, fg_pid);
+  const bool fg_is_desktop_or_shell =
+      !fg_is_self && is_desktop_or_taskbar_focus_hwnd(fg);
   const bool fg_transient_or_null =
-      !fg_is_self && is_transient_overlay_window(fg);
+      !fg_is_self && !fg_is_desktop_or_shell && is_transient_overlay_window(fg);
 
   const int64_t now_ms = monotonic_ms();
 
@@ -810,12 +940,25 @@ void evaluate_fullscreen_state(void) {
     eval_in.raw_fullscreen_mon = raw_for_panel;
     eval_in.tracked_fs_mon = (entry.tracked_fs_hwnd != nullptr) ? pmon : nullptr;
     if (raw_for_panel == nullptr && !all_locked && !ov_open && !pop_open &&
-        entry.hidden && entry.tracked_fs_hwnd != nullptr) {
-      eval_in.fg_is_transient_or_null = fg_transient_or_null;
-      eval_in.fg_owned_by_tracked_fs =
-          !fg_is_self && is_owned_by_window(fg, entry.tracked_fs_hwnd);
-      eval_in.tracked_fs_still_covering =
-          is_tracked_fullscreen_still_active(entry.tracked_fs_hwnd, pmon);
+        entry.hidden) {
+      if (entry.tracked_fs_hwnd != nullptr) {
+        const bool tracked_gone_or_iconic =
+            !IsWindow(entry.tracked_fs_hwnd) ||
+            IsIconic(entry.tracked_fs_hwnd);
+        const bool desktop_raised =
+            !tracked_gone_or_iconic &&
+            is_desktop_raised_above_window(entry.tracked_fs_hwnd);
+        eval_in.immediate_unhide =
+            fg_is_desktop_or_shell || tracked_gone_or_iconic || desktop_raised;
+        eval_in.fg_is_transient_or_null = fg_transient_or_null;
+        eval_in.fg_owned_by_tracked_fs =
+            !fg_is_self && is_owned_by_window(fg, entry.tracked_fs_hwnd);
+        eval_in.tracked_fs_still_covering =
+            !eval_in.immediate_unhide &&
+            is_tracked_fullscreen_still_active(entry.tracked_fs_hwnd, pmon);
+      } else if (fg_is_desktop_or_shell) {
+        eval_in.immediate_unhide = true;
+      }
     }
 
     const FullscreenEvalResult eval_out = entry.hysteresis.step(eval_in);
@@ -876,6 +1019,7 @@ void evaluate_fullscreen_state(void) {
         ShowWindow(entry.hwnd, SW_SHOWNOACTIVATE);
         RedrawWindow(entry.hwnd, nullptr, nullptr,
                      RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME);
+        winome_shell_panel_mark_unhide_redraw(entry.hwnd);
         winome_shell_panel_queue_redraw_all();
         schedule_panel_redraw_followup(120);
         any_shown = true;
@@ -907,6 +1051,19 @@ void evaluate_fullscreen_state(void) {
 
   if (any_shown)
     winome::overview_restack();
+}
+
+void notify_show_desktop_hint_async(void) {
+  g_main_context_invoke(
+      nullptr,
+      +[](gpointer) -> gboolean {
+        if (!g_panels.empty()) {
+          evaluate_fullscreen_state();
+          schedule_show_desktop_recheck();
+        }
+        return G_SOURCE_REMOVE;
+      },
+      nullptr);
 }
 
 void register_panel_window(HWND panel_hwnd) {
@@ -991,12 +1148,27 @@ void start_fullscreen_watcher(HWND primary_panel_hwnd) {
   }
   if (g_state_hook == nullptr) {
     g_state_hook = SetWinEventHook(
-        EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND, nullptr,
+        EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr,
         fg_win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
   }
   if (g_movesize_hook == nullptr) {
     g_movesize_hook = SetWinEventHook(
         EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, nullptr,
+        fg_win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+  }
+  if (g_hide_hook == nullptr) {
+    g_hide_hook = SetWinEventHook(
+        EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE, nullptr,
+        fg_win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+  }
+  if (g_cloak_hook == nullptr) {
+    g_cloak_hook = SetWinEventHook(
+        EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
+        fg_win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+  }
+  if (g_focus_hook == nullptr) {
+    g_focus_hook = SetWinEventHook(
+        EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS, nullptr,
         fg_win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
   }
 
@@ -1015,6 +1187,7 @@ void stop_fullscreen_watcher(void) {
   cancel_workarea_settle_eval();
   cancel_drag_trailing_eval();
   cancel_location_eval();
+  cancel_show_desktop_rechecks();
   cancel_panel_redraw_followup();
   g_pid_name_cache.clear();
   safe_remove_source(&g_tick_source);
@@ -1033,6 +1206,18 @@ void stop_fullscreen_watcher(void) {
   if (g_movesize_hook != nullptr) {
     UnhookWinEvent(g_movesize_hook);
     g_movesize_hook = nullptr;
+  }
+  if (g_hide_hook != nullptr) {
+    UnhookWinEvent(g_hide_hook);
+    g_hide_hook = nullptr;
+  }
+  if (g_cloak_hook != nullptr) {
+    UnhookWinEvent(g_cloak_hook);
+    g_cloak_hook = nullptr;
+  }
+  if (g_focus_hook != nullptr) {
+    UnhookWinEvent(g_focus_hook);
+    g_focus_hook = nullptr;
   }
   for (const auto& entry : g_panels)
     detach_panel_subclass(entry.hwnd);

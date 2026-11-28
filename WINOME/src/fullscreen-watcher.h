@@ -64,6 +64,7 @@ struct WorkareaAssertGuard {
   static constexpr int64_t kBackoffDurationMs = 1000;
   static constexpr int64_t kMaxBackoffDurationMs = 8000;
   static constexpr int64_t kWorkareaSettleGraceMs = 600;
+  static constexpr int64_t kStableResetMs = 1500;
 
   int64_t last_apply_ms = -1;
   int64_t burst_window_start_ms = -1;
@@ -94,13 +95,17 @@ struct WorkareaAssertGuard {
     }
 
     if (rects_equal(desired, current)) {
+      const bool stable =
+          (last_apply_ms < 0) || (now_ms - last_apply_ms) >= kStableResetMs;
       if (burst_window_start_ms >= 0 &&
           (now_ms - burst_window_start_ms) >= kBurstWindowMs) {
         burst_window_start_ms = -1;
         burst_count = 0;
       }
-      backoff_until_ms = 0;
-      consecutive_backoff_count = 0;
+      if (stable && now_ms >= backoff_until_ms) {
+        backoff_until_ms = 0;
+        consecutive_backoff_count = 0;
+      }
       pending_after_defer = false;
       return WorkareaAssertAction::SkipUnchanged;
     }
@@ -225,6 +230,7 @@ struct FullscreenEvalInput {
   bool fg_is_transient_or_null = false;
   bool fg_owned_by_tracked_fs = false;
   bool tracked_fs_still_covering = false;
+  bool immediate_unhide = false;
   HMONITOR tracked_fs_mon = nullptr;
 };
 
@@ -304,6 +310,13 @@ struct FullscreenHysteresisTracker {
     pending_hide_mon = nullptr;
     out.cancel_hide_timer = true;
 
+    if (in.immediate_unhide) {
+      pending_unhide_deadline_ms = -1;
+      out.effective_fullscreen_mon = nullptr;
+      out.cancel_unhide_timer = true;
+      return out;
+    }
+
     if (in.currently_hidden && in.tracked_fs_mon != nullptr &&
         in.tracked_fs_still_covering &&
         (in.fg_owned_by_tracked_fs || in.fg_is_transient_or_null)) {
@@ -360,6 +373,10 @@ void set_session_locked(bool locked);
 
 // Re-evaluate all panels immediately (called on display or lock changes).
 void evaluate_fullscreen_state(void);
+
+// Thread-safe hint from global keyboard hook (e.g. Win+D / Win+M) to
+// re-evaluate fullscreen panel visibility shortly after Explorer acts.
+void notify_show_desktop_hint_async(void);
 
 // Immediately re-assert panel workarea & toolwindow style (e.g. SPI_SETWORKAREA).
 void reassert_panel_workarea_now(void);
@@ -437,12 +454,56 @@ inline bool is_system_zorder_overlay_class(const wchar_t* cls) {
       L"ThumbnailDeviceHelperWnd",
       L"XamlExplorerHostIslandWindow",
       L"MultitaskingViewFrame",
+      L"SoPY_Status",
   };
   for (const wchar_t* sys : kSystemClasses) {
     if (wcscmp(cls, sys) == 0)
       return true;
   }
   return false;
+}
+
+// Desktop shell & taskbar classes whose focus/foreground activation during
+// Show Desktop (Win+D / Win+M) means the fullscreen app is no longer owning
+// the screen and the panel should unhide without waiting on transient debounces.
+inline bool is_desktop_or_taskbar_focus_class(const wchar_t* cls) {
+  if (cls == nullptr || cls[0] == L'\0')
+    return false;
+  static constexpr const wchar_t* kDesktopOrTaskbarClasses[] = {
+      L"Progman",
+      L"WorkerW",
+      L"SHELLDLL_DefView",
+      L"SysListView32",
+      L"Shell_TrayWnd",
+      L"Shell_SecondaryTrayWnd",
+  };
+  for (const wchar_t* target : kDesktopOrTaskbarClasses) {
+    if (wcscmp(cls, target) == 0)
+      return true;
+  }
+  return false;
+}
+
+// Whether an Overview view should keep the shell panel visible on its monitor
+// (already open, or in the middle of its synchronous opening path before
+// start_state_transition() flips m_target_state from HIDDEN).
+inline bool overview_view_requires_panel_visible(bool is_open,
+                                                 bool opening_in_progress) {
+  return is_open || opening_in_progress;
+}
+
+// Pure gate deciding when an armed Overview open-uncloak should proceed:
+// either the safety fallback timer fired, or both the Overview frame and any
+// newly-unhidden shell panel frame on that monitor have painted.
+inline bool should_complete_overview_uncloak(bool uncloak_armed,
+                                             bool overview_painted,
+                                             bool panel_pending_unhide_paint,
+                                             bool fallback_timed_out) {
+  if (!uncloak_armed)
+    return false;
+  if (fallback_timed_out)
+    return true;
+  return overview_painted && !panel_pending_unhide_paint;
 }
 
 }  // namespace winome

@@ -1,0 +1,120 @@
+name: WINOME Pages
+
+# Publishes docs/ to GitHub Pages with the brand version injected at deploy
+# time, so the website tag tracks the release tag instead of a hand-edited
+# string in docs/index.html.
+#
+# One-time prerequisite: Settings > Pages > Build and deployment > Source must
+# be "GitHub Actions". While Pages still builds from a branch, this workflow
+# detects that and skips the deployment with a notice instead of failing.
+
+on:
+  push:
+    branches: [ main ]
+    paths:
+      - 'docs/**'
+      - 'WINOME/tools/resolve-version.py'
+      - '.github/scripts/inject-site-version.py'
+      - '.github/workflows/pages.yml'
+    # Path filters are not evaluated for tag pushes, so release tags always
+    # publish the site with the tag version injected.
+    tags:
+      - 'v*'
+  release:
+    types: [ published ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      enabled: ${{ steps.detect.outputs.enabled }}
+      display: ${{ steps.version.outputs.display }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Detect Pages build source
+        id: detect
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          build_type="none"
+          if detected="$(gh api "repos/$REPO/pages" --jq .build_type 2>/dev/null)"; then
+            build_type="$detected"
+          fi
+          echo "build_type=$build_type" >> "$GITHUB_OUTPUT"
+          if [ "$build_type" = "workflow" ]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Pages source is '$build_type'::Enable Pages and set Settings > Pages > Build and deployment > Source to 'GitHub Actions', then run this workflow once."
+          fi
+
+      - name: Resolve site version
+        id: version
+        if: steps.detect.outputs.enabled == 'true'
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          REF_IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          tag="$RELEASE_TAG"
+          if [ -z "$tag" ] && [ "$REF_IS_TAG" = "true" ]; then
+            tag="$REF_NAME"
+          fi
+          if [ -z "$tag" ]; then
+            tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          fi
+          if [ -n "$tag" ]; then
+            resolved="$(python3 WINOME/tools/resolve-version.py --version "$tag" | tr -d '\r')"
+            display="v$resolved"
+          else
+            display="dev"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "display=$display" >> "$GITHUB_OUTPUT"
+          echo "Site version: $display (tag=${tag:-<none>})"
+
+  deploy:
+    needs: prepare
+    if: needs.prepare.outputs.enabled == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Stage docs with injected version
+        env:
+          DISPLAY_VERSION: ${{ needs.prepare.outputs.display }}
+        run: |
+          rm -rf _site
+          cp -R docs _site
+          python3 .github/scripts/inject-site-version.py _site/index.html "$DISPLAY_VERSION"
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

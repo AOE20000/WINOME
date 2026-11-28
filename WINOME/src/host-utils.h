@@ -110,6 +110,16 @@ inline LONG_PTR strip_overlay_minimize_styles(LONG_PTR style) {
                                         WS_THICKFRAME);
 }
 
+// True only for WINOME's own GTK4 Win32 surfaces and internal shell HWNDs,
+// excluding third-party injected IME/COM windows sharing our process ID
+// (e.g. Sogou Pinyin SoPY_Status, IME, MSCTFIME UI, tooltips_class32).
+inline bool is_winome_shell_window_class(const wchar_t* cls) {
+  if (cls == nullptr || cls[0] == L'\0')
+    return false;
+  return wcsncmp(cls, L"gdkSurface", 10) == 0 ||
+         wcsncmp(cls, L"WINOME_", 7) == 0;
+}
+
 // Harden a shell overlay HWND (panel, popover, toast banner, OSD, overview
 // chrome) against accidental minimization on Win+D / display changes.
 void harden_shell_overlay_hwnd(HWND hwnd);

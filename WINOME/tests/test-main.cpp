@@ -1170,7 +1170,10 @@ void test_ipc_dispatch_and_named_pipe_roundtrip() {
   CHECK(ping.find("\"ok\":true") != std::string::npos);
   CHECK(ping.find("\"pong\":true") != std::string::npos);
   CHECK(ping.find(std::string("\"version\":\"") + WINOME_VERSION + "\"") != std::string::npos);
-  CHECK(std::string(WINOME_VERSION) == "0.3.1");
+  const std::string ver_str(WINOME_VERSION);
+  CHECK(!ver_str.empty());
+  CHECK(ver_str.find('\n') == std::string::npos &&
+        ver_str.find('\r') == std::string::npos);
 
   const std::string st = winome::ipc_dispatch_request_json("{\"cmd\":\"status\"}", cbs);
   CHECK(st.find("\"ok\":true") != std::string::npos);
@@ -4518,6 +4521,263 @@ int main() {
     CHECK(bg_only.size() == 1);
     CHECK(bg_only[0].kind == winome::BackgroundAppKind::BackgroundApp);
     CHECK(bg_only[0].title == "Spotify");
+  }
+
+  // Test fullscreen-panel Overview open/uncloak synchronization helpers.
+  {
+    CHECK(!winome::overview_view_requires_panel_visible(false, false));
+    CHECK(winome::overview_view_requires_panel_visible(false, true));
+    CHECK(winome::overview_view_requires_panel_visible(true, false));
+    CHECK(winome::overview_view_requires_panel_visible(true, true));
+
+    // Uncloak not armed: never complete regardless of paint/timer flags.
+    CHECK(!winome::should_complete_overview_uncloak(false, false, false, false));
+    CHECK(!winome::should_complete_overview_uncloak(false, true, false, false));
+    CHECK(!winome::should_complete_overview_uncloak(false, true, false, true));
+
+    // Armed: wait until BOTH Overview painted and panel finished unhide paint.
+    CHECK(!winome::should_complete_overview_uncloak(true, false, false, false));
+    CHECK(!winome::should_complete_overview_uncloak(true, true, true, false));
+    CHECK(!winome::should_complete_overview_uncloak(true, false, true, false));
+    CHECK(winome::should_complete_overview_uncloak(true, true, false, false));
+
+    // Fallback timer overrides incomplete paints when armed.
+    CHECK(winome::should_complete_overview_uncloak(true, false, true, true));
+    CHECK(winome::should_complete_overview_uncloak(true, true, true, true));
+  }
+
+  // Test Show Desktop (Win+D / Win+M) class classification & immediate unhide gate.
+  {
+    CHECK(winome::is_desktop_or_taskbar_focus_class(L"Progman"));
+    CHECK(winome::is_desktop_or_taskbar_focus_class(L"WorkerW"));
+    CHECK(winome::is_desktop_or_taskbar_focus_class(L"SHELLDLL_DefView"));
+    CHECK(winome::is_desktop_or_taskbar_focus_class(L"SysListView32"));
+    CHECK(winome::is_desktop_or_taskbar_focus_class(L"Shell_TrayWnd"));
+    CHECK(winome::is_desktop_or_taskbar_focus_class(L"Shell_SecondaryTrayWnd"));
+    CHECK(!winome::is_desktop_or_taskbar_focus_class(L"IME"));
+    CHECK(!winome::is_desktop_or_taskbar_focus_class(L"MSCTFIME UI"));
+    CHECK(!winome::is_desktop_or_taskbar_focus_class(L"tooltips_class32"));
+    CHECK(!winome::is_desktop_or_taskbar_focus_class(L"ForegroundStaging"));
+    CHECK(!winome::is_desktop_or_taskbar_focus_class(L"Chrome_WidgetWin_1"));
+    CHECK(!winome::is_desktop_or_taskbar_focus_class(nullptr));
+    CHECK(!winome::is_desktop_or_taskbar_focus_class(L""));
+
+    winome::FullscreenHysteresisTracker sd_tracker;
+    HMONITOR sd_mon = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x9ABC));
+    winome::FullscreenEvalInput sd_in{};
+    sd_in.now_ms = 1000;
+    sd_in.currently_hidden = true;
+    sd_in.tracked_fs_mon = sd_mon;
+    sd_in.fg_is_transient_or_null = true;
+    sd_in.tracked_fs_still_covering = true;
+    sd_in.immediate_unhide = true;
+    auto sd_res = sd_tracker.step(sd_in);
+    CHECK(sd_res.effective_fullscreen_mon == nullptr);
+    CHECK(sd_res.cancel_unhide_timer);
+    CHECK(!sd_res.schedule_unhide_timer);
+
+    // Locked session and active raw fullscreen still keep the panel hidden.
+    sd_in.session_locked = true;
+    CHECK(sd_tracker.step(sd_in).hide_all_locked);
+    sd_in.session_locked = false;
+    sd_in.raw_fullscreen_mon = sd_mon;
+    CHECK(sd_tracker.step(sd_in).effective_fullscreen_mon == sd_mon);
+  }
+
+  // Test WorkareaAssertGuard stability window across quick 220ms trailing checks
+  // and full exponential backoff escalation (1s -> 2s -> 4s -> 8s).
+  {
+    const RECT want{0, 32, 1920, 1080};
+    const RECT reset{0, 0, 1920, 1080};
+    winome::WorkareaAssertGuard storm;
+    int64_t t = 10000;
+    for (int k = 0; k < winome::WorkareaAssertGuard::kMaxBurstApplies; ++k) {
+      CHECK(storm.evaluate(t, want, reset, true, false, false) ==
+            winome::WorkareaAssertAction::Apply);
+      t += 150;
+    }
+    // 9th attempt enters 1s backoff (consecutive_backoff_count = 1).
+    CHECK(storm.evaluate(t, want, reset, true, false, false) ==
+          winome::WorkareaAssertAction::DeferBackoff);
+    CHECK(storm.consecutive_backoff_count == 1);
+    CHECK(storm.backoff_until_ms == t + 1000);
+
+    // Wake after 1s backoff -> probe Apply.
+    t += 1025;
+    CHECK(storm.evaluate(t, want, reset, true, false, false) ==
+          winome::WorkareaAssertAction::Apply);
+
+    // 220ms trailing check sees matching workarea before Explorer's ~480ms reset:
+    // MUST NOT clear consecutive_backoff_count!
+    CHECK(storm.evaluate(t + 220, want, want, true, false, false) ==
+          winome::WorkareaAssertAction::SkipUnchanged);
+    CHECK(storm.consecutive_backoff_count == 1);
+
+    // Explorer overwrites at 486ms -> escalates to 2s, then 4s, then 8s.
+    t += 486;
+    CHECK(storm.evaluate(t, want, reset, true, false, false) ==
+          winome::WorkareaAssertAction::DeferBackoff);
+    CHECK(storm.consecutive_backoff_count == 2);
+    CHECK(storm.backoff_until_ms == t + 2000);
+
+    t += 2025;
+    CHECK(storm.evaluate(t, want, reset, true, false, false) ==
+          winome::WorkareaAssertAction::Apply);
+    t += 486;
+    CHECK(storm.evaluate(t, want, reset, true, false, false) ==
+          winome::WorkareaAssertAction::DeferBackoff);
+    CHECK(storm.consecutive_backoff_count == 3);
+    CHECK(storm.backoff_until_ms == t + 4000);
+
+    t += 4025;
+    CHECK(storm.evaluate(t, want, reset, true, false, false) ==
+          winome::WorkareaAssertAction::Apply);
+    t += 486;
+    CHECK(storm.evaluate(t, want, reset, true, false, false) ==
+          winome::WorkareaAssertAction::DeferBackoff);
+    CHECK(storm.consecutive_backoff_count == 4);
+    CHECK(storm.backoff_until_ms == t + 8000);
+
+    // Only once backoff expires AND workarea stays matching >= kStableResetMs (1500ms)
+    // does escalation reset cleanly.
+    t += 8500;
+    CHECK(storm.evaluate(t, want, want, true, false, false) ==
+          winome::WorkareaAssertAction::SkipUnchanged);
+    CHECK(storm.consecutive_backoff_count == 0);
+  }
+
+  // Test TaskbarRehideTracker rapid re-show detection & DWM cloak fallback.
+  {
+    winome::TaskbarRehideTracker rt;
+    // Spaced re-shows (>10s apart) always apply normal SW_HIDE.
+    CHECK(rt.on_visible_detected(1000) == winome::TaskbarRehideAction::ApplyHide);
+    CHECK(rt.on_visible_detected(12000) == winome::TaskbarRehideAction::ApplyHide);
+    CHECK(!rt.cloak_fallback);
+
+    // 3 rapid re-shows within 10s return ApplyHide; 4th triggers CloakOnly.
+    CHECK(rt.on_visible_detected(13500) == winome::TaskbarRehideAction::ApplyHide);
+    CHECK(rt.on_visible_detected(15000) == winome::TaskbarRehideAction::ApplyHide);
+    CHECK(!rt.cloak_fallback);
+    CHECK(rt.on_visible_detected(16500) == winome::TaskbarRehideAction::CloakOnly);
+    CHECK(rt.cloak_fallback);
+    CHECK(rt.on_visible_detected(30000) == winome::TaskbarRehideAction::CloakOnly);
+
+    rt.reset();
+    CHECK(!rt.cloak_fallback);
+    CHECK(rt.on_visible_detected(31000) == winome::TaskbarRehideAction::ApplyHide);
+  }
+
+  // Test non-blocking DDC/CI probe cadence & injected IME window class filtering.
+  {
+    constexpr int64_t kSec = 1000LL * 1000;
+    // In-flight probe always suppresses overlapping worker probes.
+    CHECK(!winome::dxva2_cache_needs_probe(false, false, false, 0, true));
+    CHECK(!winome::dxva2_cache_needs_probe(true, true, true, 60 * kSec, true));
+    // Unprobed or monitor change triggers probe immediately.
+    CHECK(winome::dxva2_cache_needs_probe(false, false, true, 0, false));
+    CHECK(winome::dxva2_cache_needs_probe(true, false, false, 10 * kSec, false));
+    // Unsupported desktop monitors wait 300s before re-probing.
+    CHECK(!winome::dxva2_cache_needs_probe(true, false, true, 60 * kSec, false));
+    CHECK(!winome::dxva2_cache_needs_probe(true, false, true, 299 * kSec, false));
+    CHECK(winome::dxva2_cache_needs_probe(true, false, true, 300 * kSec, false));
+    // Supported DDC/CI monitors refresh asynchronously every 5s.
+    CHECK(!winome::dxva2_cache_needs_probe(true, true, true, 4 * kSec, false));
+    CHECK(winome::dxva2_cache_needs_probe(true, true, true, 5 * kSec, false));
+
+    // Only WINOME's own GTK/control classes count as WINOME shell windows.
+    CHECK(winome::is_winome_shell_window_class(L"gdkSurfaceToplevel"));
+    CHECK(winome::is_winome_shell_window_class(L"gdkSurfacePopup"));
+    CHECK(winome::is_winome_shell_window_class(L"WINOME_ControlWindow"));
+    CHECK(!winome::is_winome_shell_window_class(L"SoPY_Status"));
+    CHECK(!winome::is_winome_shell_window_class(L"IME"));
+    CHECK(!winome::is_winome_shell_window_class(L"MSCTFIME UI"));
+    CHECK(!winome::is_winome_shell_window_class(L"tooltips_class32"));
+    CHECK(!winome::is_winome_shell_window_class(L"OleMainThreadWndClass"));
+    CHECK(!winome::is_winome_shell_window_class(L"Chrome_WidgetWin_1"));
+    CHECK(!winome::is_winome_shell_window_class(nullptr));
+    CHECK(!winome::is_winome_shell_window_class(L""));
+    CHECK(winome::is_system_zorder_overlay_class(L"SoPY_Status"));
+  }
+
+  // Test order-independent OverviewWindowStamp live-refresh change detection.
+  {
+    const auto mk_hwnd = [](uintptr_t v) { return reinterpret_cast<HWND>(v); };
+    const auto mk_mon = [](uintptr_t v) {
+      return reinterpret_cast<HMONITOR>(v);
+    };
+
+    const std::vector<winome::OverviewWindowStamp> empty;
+    CHECK(!winome::overview_window_stamps_changed(empty, empty));
+
+    winome::OverviewWindowStamp s1{mk_hwnd(0x101), mk_mon(0x1), false, 0};
+    winome::OverviewWindowStamp s2{mk_hwnd(0x102), mk_mon(0x1), false, 0};
+    const std::vector<winome::OverviewWindowStamp> order_a{s1, s2};
+    const std::vector<winome::OverviewWindowStamp> order_b{s2, s1};
+    // Pure Z-order permutation does not trigger an overview rebuild.
+    CHECK(!winome::overview_window_stamps_changed(order_a, order_b));
+
+    // Newly appeared window triggers relayout.
+    winome::OverviewWindowStamp s3{mk_hwnd(0x103), mk_mon(0x1), false, 0};
+    const std::vector<winome::OverviewWindowStamp> added{s1, s2, s3};
+    CHECK(winome::overview_window_stamps_changed(order_a, added));
+    CHECK(winome::overview_window_stamps_changed(empty, added));
+
+    // Removed/closed/hidden window triggers relayout.
+    const std::vector<winome::OverviewWindowStamp> removed{s1};
+    CHECK(winome::overview_window_stamps_changed(order_a, removed));
+
+    // Cross-monitor move triggers relayout.
+    winome::OverviewWindowStamp s2_mon2{mk_hwnd(0x102), mk_mon(0x2), false, 0};
+    CHECK(winome::overview_window_stamps_changed(order_a, {s1, s2_mon2}));
+
+    // Minimize/restore state toggle triggers relayout.
+    winome::OverviewWindowStamp s2_min{mk_hwnd(0x102), mk_mon(0x1), true, 0};
+    CHECK(winome::overview_window_stamps_changed(order_a, {s1, s2_min}));
+
+    // Virtual-desktop cloak transition triggers relayout.
+    winome::OverviewWindowStamp s2_cloak{mk_hwnd(0x102), mk_mon(0x1), false, 2};
+    CHECK(winome::overview_window_stamps_changed(order_a, {s1, s2_cloak}));
+  }
+
+  // Test minimized corner origin, restored rect offset, and click-vs-drag guards.
+  {
+    const RECT full_ws{0, 32, 1920, 1080};
+    const RECT corner = winome::compute_minimized_corner_rect(full_ws);
+    CHECK(corner.left == 0 && corner.top == 32 && corner.right == 1 &&
+          corner.bottom == 33);
+
+    const RECT mon0{0, 0, 1920, 1080};
+    const RECT work0{0, 32, 1920, 1080};
+    const RECT norm{100, 100, 900, 700};
+    const RECT restored =
+        winome::compute_restored_window_rect(norm, 0, mon0, work0);
+    CHECK(restored.left == 100 && restored.top == 132 &&
+          restored.right == 900 && restored.bottom == 732);
+
+    const RECT restored_max = winome::compute_restored_window_rect(
+        norm, WPF_RESTORETOMAXIMIZED, mon0, work0);
+    CHECK(EqualRect(&restored_max, &work0));
+
+    // Secondary monitor keeps monitor origin aligned and only adds workarea offset.
+    const RECT mon1{1920, 0, 3840, 1080};
+    const RECT work1{1920, 32, 3840, 1080};
+    const RECT norm1{2020, 50, 2820, 650};
+    const RECT restored1 =
+        winome::compute_restored_window_rect(norm1, 0, mon1, work1);
+    CHECK(restored1.left == 2020 && restored1.top == 82 &&
+          restored1.right == 2820 && restored1.bottom == 682);
+
+    // Drag hysteresis ignores micro-jitter up to 11.9px, accepts >= 12px.
+    CHECK(!winome::should_start_overview_slot_drag(0.0, 0.0));
+    CHECK(!winome::should_start_overview_slot_drag(8.0, 8.0));
+    CHECK(winome::should_start_overview_slot_drag(12.0, 0.0));
+    CHECK(winome::should_start_overview_slot_drag(9.0, 9.0));
+
+    // Post-drag click suppression only triggers inside the 30ms release window.
+    CHECK(!winome::should_suppress_post_drag_click(100000, 0));
+    CHECK(winome::should_suppress_post_drag_click(105000, 100000));
+    CHECK(!winome::should_suppress_post_drag_click(130000, 100000));
+    CHECK(!winome::should_suppress_post_drag_click(99999, 100000));
   }
 
   if (g_failures == 0)

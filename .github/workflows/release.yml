@@ -24,6 +24,10 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # Build exactly the tag being released: the workflow_dispatch input
+          # when provided, otherwise the tag ref that triggered this run.
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Set up MSYS2 UCRT64
         uses: msys2/setup-msys2@v2
@@ -41,6 +45,23 @@ jobs:
             mingw-w64-ucrt-x86_64-sqlite3
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
             mingw-w64-ucrt-x86_64-python
+
+      - name: Resolve GitHub Release tag version
+        env:
+          DISPATCH_TAG: ${{ inputs.tag }}
+          REF_IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          raw_tag=""
+          if [ "$REF_IS_TAG" = "true" ]; then
+            raw_tag="$REF_NAME"
+          fi
+          if [ -n "$DISPATCH_TAG" ]; then
+            raw_tag="$DISPATCH_TAG"
+          fi
+          resolved="$(python3 WINOME/tools/resolve-version.py --version "$raw_tag" | tr -d '\r')"
+          echo "WINOME_VERSION=$resolved" >> "$GITHUB_ENV"
+          echo "Resolved WINOME_VERSION=$resolved (raw_tag=${raw_tag:-<timestamp>})"
 
       - name: Build test configuration and run unit tests
         run: |
@@ -60,13 +81,15 @@ jobs:
           ./build.sh release
           meson test -C WINOME/build-release --print-errorlogs
 
-      - name: Package portable bundle and verify DLL closure
+      - name: Package portable bundle, verify DLL closure and version sync
         run: |
           ./WINOME/package.sh --no-build
           if PATH=/usr/bin ldd WINOME/dist/WINOME-portable/winome.exe | grep -qi "not found"; then
             PATH=/usr/bin ldd WINOME/dist/WINOME-portable/winome.exe | grep -i "not found"
             exit 1
           fi
+          [ -n "$WINOME_VERSION" ] || { echo "WINOME_VERSION is empty" >&2; exit 1; }
+          bash WINOME/tools/check-version-sync.sh "$WINOME_VERSION"
           (cd WINOME/dist && sha256sum WINOME-win64-portable.zip | tee SHA256SUMS.txt > WINOME-win64-portable.zip.sha256)
           cat WINOME/dist/SHA256SUMS.txt
 

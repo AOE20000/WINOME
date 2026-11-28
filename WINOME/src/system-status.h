@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace winome {
 
 // Battery state, mirroring UPower semantics used by gnome-shell status/system.js.
@@ -42,8 +44,38 @@ bool get_network_name(char* out, int out_size);
 // Whether any LCD backlight or DDC/CI monitor brightness control is available.
 bool has_brightness_control();
 
+// Pure decision helper for background DDC/CI brightness probing:
+// - Never starts overlapping probes while @probe_in_flight is true.
+// - Probes immediately when unprobed or the primary monitor handle changed.
+// - Re-probes unsupported monitors only after 300s (WM_DISPLAYCHANGE clears
+//   the cache immediately via invalidate_brightness_cache()).
+// - Refreshes supported DDC/CI brightness asynchronously every 5s.
+inline bool dxva2_cache_needs_probe(bool probed,
+                                    bool supported,
+                                    bool same_monitor,
+                                    int64_t age_us,
+                                    bool probe_in_flight) {
+  if (probe_in_flight)
+    return false;
+  if (!probed || !same_monitor)
+    return true;
+  constexpr int64_t kUnsupportedRetryUs = 300LL * 1000 * 1000;
+  constexpr int64_t kSupportedRefreshUs = 5LL * 1000 * 1000;
+  return age_us >= (supported ? kSupportedRefreshUs : kUnsupportedRetryUs);
+}
+
 // Get current screen brightness as 0..1 fraction (returns false when unavailable).
 bool get_brightness(double* out);
+
+// Non-blocking brightness read for UI threads: reads local \\.\LCD
+// immediately, and uses cached DDC/CI state while scheduling any needed
+// DDC/CI probe asynchronously on the brightness worker thread.
+bool get_brightness_nonblocking(double* out);
+
+// Register an optional callback invoked on the GLib main loop when an
+// asynchronous DDC/CI brightness probe updates availability/value.
+typedef void (*BrightnessProbeUpdatedCb)();
+void set_brightness_probe_updated_cb(BrightnessProbeUpdatedCb cb);
 
 // Set current screen brightness as 0..1 fraction.
 bool set_brightness(double fraction);
@@ -53,6 +85,9 @@ void set_brightness_async(double fraction);
 
 // Invalidate cached DDC/CI brightness capability (e.g. on display change).
 void invalidate_brightness_cache();
+
+// Stop the background brightness worker cleanly on shutdown.
+void stop_brightness_worker();
 
 // Get/set Windows dark mode via fine-grained Personalize registry flags
 // (AppsUseLightTheme / SystemUsesLightTheme). Never writes or applies

@@ -4020,6 +4020,7 @@ winome_quick_settings_new (void)
     GtkWidget *row = make_quick_slider ("display-brightness-symbolic",
                                         &brightness_slider, NULL, NULL);
     brightness_row = row;
+    gtk_widget_set_visible (brightness_row, FALSE);
     winome_quick_settings_grid_attach (grid, row, 2);
   }
 
@@ -4155,7 +4156,31 @@ winome_quick_settings_new (void)
   g_object_set_data (G_OBJECT (root), "bg-apps-toggle", bg_apps);
 
   qs_register_and_sync_plugins (root);
-  winome_quick_settings_refresh (root);
+  guint *init_refresh_id = new guint (0);
+  g_object_set_data_full (
+      G_OBJECT (root), "qs-init-refresh-id", init_refresh_id,
+      +[](gpointer p) {
+        auto *id_ptr = static_cast<guint *> (p);
+        if (*id_ptr != 0 &&
+            g_main_context_find_source_by_id (nullptr, *id_ptr) != nullptr) {
+          g_source_remove (*id_ptr);
+        }
+        delete id_ptr;
+      });
+  *init_refresh_id = g_idle_add_full (
+      G_PRIORITY_DEFAULT_IDLE,
+      +[](gpointer user_data) -> gboolean {
+        GtkWidget *w = GTK_WIDGET (user_data);
+        if (GTK_IS_WIDGET (w)) {
+          if (auto *id_ptr = static_cast<guint *> (
+                  g_object_get_data (G_OBJECT (w), "qs-init-refresh-id"))) {
+            *id_ptr = 0;
+          }
+          winome_quick_settings_refresh (w);
+        }
+        return G_SOURCE_REMOVE;
+      },
+      root, nullptr);
 
   return root;
 }
@@ -4325,8 +4350,19 @@ refresh_all_quick_settings_instances (GtkWidget *preferred_panel)
 }
 
 static void
+qs_on_brightness_probe_updated (void)
+{
+  refresh_all_quick_settings_instances (NULL);
+}
+
+static void
 qs_register_and_sync_plugins (GtkWidget *root)
 {
+  static bool s_brightness_cb_registered = false;
+  if (!s_brightness_cb_registered) {
+    s_brightness_cb_registered = true;
+    winome::set_brightness_probe_updated_cb (qs_on_brightness_probe_updated);
+  }
   g_qs_root_instances.push_back (root);
   winome::background_apps_add_listener (on_qs_background_apps_changed, root);
   g_signal_connect (root, "destroy", G_CALLBACK (on_qs_root_destroy), NULL);
@@ -4476,7 +4512,7 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
   }
 
   double brightness = 0.5;
-  const bool has_brightness = winome::get_brightness (&brightness);
+  const bool has_brightness = winome::get_brightness_nonblocking (&brightness);
   if (brightness_row &&
       gtk_widget_get_visible (brightness_row) != (has_brightness ? TRUE : FALSE))
     gtk_widget_set_visible (brightness_row, has_brightness ? TRUE : FALSE);

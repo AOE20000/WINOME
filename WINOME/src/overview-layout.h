@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <vector>
 
 namespace winome {
@@ -121,6 +122,94 @@ inline RECT compute_overview_hwnd_rect(const RECT &monitor_rect,
       monitor_rect.right,
       monitor_rect.bottom,
   };
+}
+
+// Lightweight snapshot entry for an eligible overview window used to detect
+// real-time additions, removals, monitor moves, minimize/restore transitions,
+// and virtual-desktop cloak changes while Overview is open (ignoring pure
+// Z-order changes or routine title updates of already-tracked windows).
+struct OverviewWindowStamp {
+  HWND hwnd = nullptr;
+  HMONITOR monitor = nullptr;
+  bool minimized = false;
+  DWORD cloaked = 0;
+
+  bool operator==(const OverviewWindowStamp &o) const {
+    return hwnd == o.hwnd && monitor == o.monitor &&
+           minimized == o.minimized && cloaked == o.cloaked;
+  }
+  bool operator<(const OverviewWindowStamp &o) const {
+    const auto a = reinterpret_cast<uintptr_t>(hwnd);
+    const auto b = reinterpret_cast<uintptr_t>(o.hwnd);
+    if (a != b) return a < b;
+    const auto ma = reinterpret_cast<uintptr_t>(monitor);
+    const auto mb = reinterpret_cast<uintptr_t>(o.monitor);
+    if (ma != mb) return ma < mb;
+    if (minimized != o.minimized) return minimized < o.minimized;
+    return cloaked < o.cloaked;
+  }
+};
+
+// Order-independent comparison of two overview window stamp snapshots.
+inline bool overview_window_stamps_changed(
+    const std::vector<OverviewWindowStamp> &prev,
+    const std::vector<OverviewWindowStamp> &curr) {
+  if (prev.size() != curr.size())
+    return true;
+  if (prev.empty())
+    return false;
+  std::vector<OverviewWindowStamp> a = prev;
+  std::vector<OverviewWindowStamp> b = curr;
+  std::sort(a.begin(), a.end());
+  std::sort(b.begin(), b.end());
+  return a != b;
+}
+
+// Top-left 1x1 origin inside @workspace_full_box matching GNOME Shell's
+// minimize/unminimize enter/exit corner animation.
+inline RECT compute_minimized_corner_rect(const RECT &workspace_full_box) {
+  return RECT{
+      workspace_full_box.left,
+      workspace_full_box.top,
+      workspace_full_box.left + 1,
+      workspace_full_box.top + 1,
+  };
+}
+
+// Convert GetWindowPlacement::rcNormalPosition (workspace coordinates) to
+// virtual screen coordinates, or return @work_rect when maximized-before-minimize.
+inline RECT compute_restored_window_rect(const RECT &normal_pos,
+                                         UINT wp_flags,
+                                         const RECT &monitor_rect,
+                                         const RECT &work_rect) {
+  if ((wp_flags & WPF_RESTORETOMAXIMIZED) != 0 &&
+      work_rect.right > work_rect.left &&
+      work_rect.bottom > work_rect.top) {
+    return work_rect;
+  }
+  RECT r = normal_pos;
+  const LONG dx = work_rect.left - monitor_rect.left;
+  const LONG dy = work_rect.top - monitor_rect.top;
+  if (dx != 0 || dy != 0)
+    OffsetRect(&r, dx, dy);
+  return r;
+}
+
+// Require meaningful pointer travel (12 logical px by default) before turning
+// a slot press into a window drag, preventing micro-jitter on fast clicks.
+inline bool should_start_overview_slot_drag(double dx,
+                                            double dy,
+                                            double threshold_px = 12.0) {
+  return (dx * dx + dy * dy) >= (threshold_px * threshold_px);
+}
+
+// Suppress GtkGestureClick::released only immediately after an actual drag
+// sequence ended, so a stale flag can never swallow the next regular click.
+inline bool should_suppress_post_drag_click(int64_t now_us,
+                                            int64_t drag_end_us,
+                                            int64_t window_us = 30000) {
+  return drag_end_us > 0 && now_us >= drag_end_us &&
+         (now_us - drag_end_us) < window_us;
 }
 
 }  // namespace winome
