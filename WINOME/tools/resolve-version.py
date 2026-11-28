@@ -24,8 +24,6 @@ _LEAD_NUMS_RE = re.compile(r"^(\d+(?:\.\d+){0,3})")
 def normalize_version(raw: str, now: datetime | None = None) -> str:
     val = (raw or "").strip()
     if not val:
-        val = (os.environ.get("WINOME_VERSION") or "").strip()
-    if not val:
         dt = now if now is not None else datetime.now()
         return dt.strftime("%Y%m%d-%H%M%S")
     # Strip optional leading 'v' / 'V' from release tags such as 'v0.4.0'
@@ -36,6 +34,14 @@ def normalize_version(raw: str, now: datetime | None = None) -> str:
         dt = now if now is not None else datetime.now()
         return dt.strftime("%Y%m%d-%H%M%S")
     return val
+
+
+def resolve_version(explicit: str = "") -> str:
+    """Apply the CLI > WINOME_VERSION env > timestamp precedence."""
+    val = (explicit or "").strip()
+    if not val:
+        val = (os.environ.get("WINOME_VERSION") or "").strip()
+    return normalize_version(val)
 
 
 def clamp_u16(n: int) -> int:
@@ -74,6 +80,23 @@ def run_self_test() -> int:
     assert normalize_version("V1.2.3-rc.1", now=fixed) == "1.2.3-rc.1"
     assert normalize_version("0.5.0", now=fixed) == "0.5.0"
 
+    # Regression: CI exports WINOME_VERSION for every build step, so the
+    # self-test must stay deterministic even when that variable is present.
+    # normalize_version() takes only its arguments; resolve_version() applies
+    # the CLI > env > timestamp precedence.
+    previous = os.environ.get("WINOME_VERSION")
+    os.environ["WINOME_VERSION"] = "v9.9.9"
+    try:
+        assert normalize_version("", now=fixed) == "20261129-040512"
+        assert resolve_version("") == "9.9.9"
+        assert resolve_version("v1.2.3") == "1.2.3"
+        assert resolve_version("  ") == "9.9.9"
+    finally:
+        if previous is None:
+            os.environ.pop("WINOME_VERSION", None)
+        else:
+            os.environ["WINOME_VERSION"] = previous
+
     assert version_to_pe_quad("20261129-040512") == (0, 2026, 1129, 405)
     assert version_to_pe_quad("0.4.0") == (0, 4, 0, 0)
     assert version_to_pe_quad("1.2.3-rc.1") == (1, 2, 3, 0)
@@ -101,7 +124,7 @@ def main() -> int:
     if args.self_test:
         return run_self_test()
 
-    ver = normalize_version(args.version)
+    ver = resolve_version(args.version)
     quad = version_to_pe_quad(ver)
     quad_comma = f"{quad[0]},{quad[1]},{quad[2]},{quad[3]}"
     quad_dot = f"{quad[0]}.{quad[1]}.{quad[2]}.{quad[3]}"
