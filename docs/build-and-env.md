@@ -85,7 +85,7 @@ WINOME 主工程在 `WINOME/` 目录下，统一使用仓库根目录的交互�
 - **部署时注入**：[.github/workflows/pages.yml](../.github/workflows/pages.yml) 先把 `docs/` 复制到 `_site/`，再调用 [.github/scripts/inject-site-version.py](../.github/scripts/inject-site-version.py) 把标签改写为 `v<version>`；`docs/index.html` 中的静态值仅作为分支 Pages / 本地直接打开的兜底。
 - **版本来源**：`release: published` 事件取 `github.event.release.tag_name`；`v*` 标签推送取 `github.ref_name`；`docs/**` 推送或手动触发时取 `git describe --tags --abbrev=0`（最近可达标签）。以上都交给 `resolve-version.py` 去 `v` 前缀后处理，仓库没有标签时显示 `dev`。
 - **触发时机**：`docs/**` 变更推送到 `main`、`v*` 标签推送（发布主路径）、GitHub Release 发布、`workflow_dispatch` 手动触发。注意：由 `GITHUB_TOKEN` 自动创建的 Release 不会再触发下游工作流，因此站点版本跟随发布的主路径是标签推送。
-- **一次性设置**：仓库 `Settings -> Pages -> Build and deployment -> Source` 需要选择 **GitHub Actions**（尚未启用 Pages 时先启用）。若仍是分支部署，工作流会检测到并在日志中给出 notice 后跳过部署（不会失败）；切换后手动运行一次该工作流即可发布。
+- **一次性设置**：仓库 `Settings -> Pages -> Build and deployment -> Source` 需要选择 **GitHub Actions**（尚未启用 Pages 时先启用）；同时 `Settings -> Environments -> github-pages -> Deployment branches and tags` 需要允许 `main` 分支与 `v*` 标签，否则标签触发的部署会被环境保护规则拒绝。若仍是分支部署，工作流会检测到并在日志中给出 notice 后跳过部署（不会失败）；切换后手动运行一次该工作流即可发布。
 - **本地预览注入效果**：
   ```bash
   cp -R docs /tmp/winome-site

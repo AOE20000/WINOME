@@ -4,9 +4,13 @@ name: WINOME Pages
 # time, so the website tag tracks the release tag instead of a hand-edited
 # string in docs/index.html.
 #
-# One-time prerequisite: Settings > Pages > Build and deployment > Source must
-# be "GitHub Actions". While Pages still builds from a branch, this workflow
-# detects that and skips the deployment with a notice instead of failing.
+# One-time prerequisites:
+# - Settings > Pages > Build and deployment > Source must be "GitHub Actions".
+#   While Pages still builds from a branch, this workflow detects that and
+#   skips the deployment with a notice instead of failing.
+# - The github-pages environment must allow the main branch and v* tags
+#   (Settings > Environments > github-pages > Deployment branches and tags);
+#   otherwise tag-triggered deployments are rejected by protection rules.
 
 on:
   push:
