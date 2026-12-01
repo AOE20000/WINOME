@@ -63,6 +63,8 @@ struct WinomeThumbs {
   double panel_top_ratio = 0.0;
 
   GdkTexture *wallpaper = nullptr;
+  std::vector<GdkTexture *> pill_wallpapers;
+  std::vector<uint32_t> pill_colors;
 
   double spacing = kSpacingFallback;
   double padding = kPaddingFallback;
@@ -160,9 +162,16 @@ winome_thumbs_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
     gtk_snapshot_push_rounded_clip (snapshot, &clip);
 
     bool drawn = false;
-    if (self->wallpaper != nullptr) {
-      double tw = gdk_texture_get_width (self->wallpaper);
-      double th = gdk_texture_get_height (self->wallpaper);
+    const bool has_per_desktop = !self->pill_wallpapers.empty ();
+    GdkTexture *pill_tex =
+        has_per_desktop
+            ? ((i < static_cast<int> (self->pill_wallpapers.size ()))
+                   ? self->pill_wallpapers[static_cast<size_t> (i)]
+                   : nullptr)
+            : self->wallpaper;
+    if (pill_tex != nullptr) {
+      double tw = gdk_texture_get_width (pill_tex);
+      double th = gdk_texture_get_height (pill_tex);
       if (tw > 0 && th > 0 && pill.w > 0 && pill.h > 0) {
         WallpaperDrawRect wr = compute_workarea_wallpaper_draw_rect (
             pill.x, pill.y, pill.w, pill.h, tw, th, self->panel_top_ratio);
@@ -170,15 +179,24 @@ winome_thumbs_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
         graphene_rect_init (&tex_rect, (float)wr.x, (float)wr.y, (float)wr.w,
                             (float)wr.h);
         gtk_snapshot_append_scaled_texture (
-            snapshot, self->wallpaper,
+            snapshot, pill_tex,
             has_transform ? GSK_SCALING_FILTER_NEAREST
                           : GSK_SCALING_FILTER_LINEAR,
             &tex_rect);
         drawn = true;
       }
     }
-    if (!drawn)
-      gtk_snapshot_append_color (snapshot, &self->pill_color, &rect);
+    if (!drawn) {
+      GdkRGBA fill = self->pill_color;
+      if (i < static_cast<int> (self->pill_colors.size ())) {
+        uint32_t rgb = self->pill_colors[static_cast<size_t> (i)];
+        fill.red = ((rgb >> 16) & 0xffu) / 255.0f;
+        fill.green = ((rgb >> 8) & 0xffu) / 255.0f;
+        fill.blue = (rgb & 0xffu) / 255.0f;
+        fill.alpha = 1.0f;
+      }
+      gtk_snapshot_append_color (snapshot, &fill, &rect);
+    }
 
     gtk_snapshot_pop (snapshot);
 
@@ -320,10 +338,20 @@ winome_thumbs_clicked (GtkGestureClick *gesture, int n_press, double x,
 }
 
 static void
+clear_pill_wallpapers (WinomeThumbs *self)
+{
+  for (GdkTexture *&t : self->pill_wallpapers)
+    g_clear_object (&t);
+  self->pill_wallpapers.clear ();
+  self->pill_colors.clear ();
+}
+
+static void
 winome_thumbs_dispose (GObject *object)
 {
   WinomeThumbs *self = WINOME_THUMBS (object);
   g_clear_object (&self->wallpaper);
+  clear_pill_wallpapers (self);
   G_OBJECT_CLASS (winome_thumbs_parent_class)->dispose (object);
 }
 
@@ -332,7 +360,11 @@ winome_thumbs_finalize (GObject *object)
 {
   WinomeThumbs *self = WINOME_THUMBS (object);
   using ThumbVecT = std::vector<ThumbRect>;
+  using TexVecT = std::vector<GdkTexture *>;
+  using ColorVecT = std::vector<uint32_t>;
   self->pills.~ThumbVecT ();
+  self->pill_wallpapers.~TexVecT ();
+  self->pill_colors.~ColorVecT ();
   G_OBJECT_CLASS (winome_thumbs_parent_class)->finalize (object);
 }
 
@@ -352,6 +384,8 @@ winome_thumbs_init (WinomeThumbs *self)
   // g_object_new zero-fills C structs without running C++ constructors or
   // default member initializers.
   new (&self->pills) std::vector<ThumbRect> ();
+  new (&self->pill_wallpapers) std::vector<GdkTexture *> ();
+  new (&self->pill_colors) std::vector<uint32_t> ();
   self->active = -1;
   self->hover_index = -1;
   self->drop_target = -1;
@@ -418,6 +452,7 @@ overview_thumbs_repopulate (GtkWidget *thumbs, int count, int active,
       compute_thumbs_summary (count, can_manage, force_show);
   if (!summary.visible || porthole_h <= 0 || porthole_w <= 0 || box_h <= 0) {
     g_clear_object (&self->wallpaper);
+    clear_pill_wallpapers (self);
     gtk_widget_queue_draw (thumbs);
     gtk_widget_queue_resize (thumbs);
     return;
@@ -437,6 +472,7 @@ overview_thumbs_repopulate (GtkWidget *thumbs, int count, int active,
   double thumb_w = std::round (porthole_h * scale * (porthole_w / porthole_h));
   if (thumb_h < 1 || thumb_w < 1) {
     g_clear_object (&self->wallpaper);
+    clear_pill_wallpapers (self);
     gtk_widget_queue_draw (thumbs);
     gtk_widget_queue_resize (thumbs);
     return;
@@ -458,6 +494,10 @@ overview_thumbs_repopulate (GtkWidget *thumbs, int count, int active,
   self->active = active;
   self->scale = thumb_h / porthole_h;
 
+  if (!self->pill_wallpapers.empty () &&
+      static_cast<int> (self->pill_wallpapers.size ()) != count) {
+    clear_pill_wallpapers (self);
+  }
   g_set_object (&self->wallpaper, wallpaper);
 
   const int new_w = overview_thumbs_get_width (thumbs);
@@ -473,9 +513,38 @@ overview_thumbs_set_wallpaper (GtkWidget *thumbs, GdkTexture *wallpaper)
   if (thumbs == nullptr)
     return;
   WinomeThumbs *self = WINOME_THUMBS (thumbs);
-  if (self->wallpaper == wallpaper)
+  bool changed = (self->wallpaper != wallpaper) || !self->pill_wallpapers.empty () ||
+                 !self->pill_colors.empty ();
+  if (!changed)
     return;
+  clear_pill_wallpapers (self);
   g_set_object (&self->wallpaper, wallpaper);
+  if (!self->pills.empty () && gtk_widget_get_visible (thumbs) &&
+      gtk_widget_get_opacity (thumbs) > 0.01) {
+    gtk_widget_queue_draw (thumbs);
+  }
+}
+
+void
+overview_thumbs_set_per_desktop_wallpapers (
+    GtkWidget *thumbs,
+    const std::vector<GdkTexture *> &wallpapers,
+    const std::vector<uint32_t> &fallback_colors_rgb)
+{
+  if (thumbs == nullptr)
+    return;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  if (self->pill_wallpapers == wallpapers &&
+      self->pill_colors == fallback_colors_rgb) {
+    return;
+  }
+  for (GdkTexture *t : wallpapers) {
+    if (t != nullptr)
+      g_object_ref (t);
+  }
+  clear_pill_wallpapers (self);
+  self->pill_wallpapers = wallpapers;
+  self->pill_colors = fallback_colors_rgb;
   if (!self->pills.empty () && gtk_widget_get_visible (thumbs) &&
       gtk_widget_get_opacity (thumbs) > 0.01) {
     gtk_widget_queue_draw (thumbs);

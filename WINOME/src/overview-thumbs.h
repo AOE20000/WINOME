@@ -123,6 +123,14 @@ void overview_thumbs_repopulate (GtkWidget *thumbs, int count, int active,
 // rebuilding pill geometry or triggering resize churn.
 void overview_thumbs_set_wallpaper (GtkWidget *thumbs, GdkTexture *wallpaper);
 
+// Update per-desktop wallpaper textures and solid fallback colors (0x00RRGGBB)
+// for each pill without rebuilding pill geometry. Passing an empty vector
+// clears per-desktop overrides and falls back to the shared wallpaper.
+void overview_thumbs_set_per_desktop_wallpapers (
+    GtkWidget *thumbs,
+    const std::vector<GdkTexture *> &wallpapers,
+    const std::vector<uint32_t> &fallback_colors_rgb = {});
+
 // Natural size in LOGICAL px; height 0 when there is nothing to show.
 int overview_thumbs_get_width (GtkWidget *thumbs);
 int overview_thumbs_get_height (GtkWidget *thumbs);

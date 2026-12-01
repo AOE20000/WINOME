@@ -117,6 +117,11 @@ void on_window_event(DWORD event, HWND hwnd) {
 
   switch (event) {
     case EVENT_OBJECT_UNCLOAKED: {
+      if (wcscmp(cls, kTaskbarClass) == 0 ||
+          wcscmp(cls, kSecondaryTaskbarClass) == 0) {
+        NativeTaskbar::on_uncloaked(hwnd);
+        break;
+      }
       // Notification center / notification previews reappear uncloaked.
       if (wcscmp(cls, kNotificationCenterClass) == 0 &&
           belongs_to_process(hwnd, kShellExperienceHost)) {
@@ -137,6 +142,18 @@ void on_window_event(DWORD event, HWND hwnd) {
                          wcscmp(pcls, kSecondaryTaskbarClass) == 0;
             if (is_taskbar)
               taskbar_hwnd = parent;
+          }
+        }
+      }
+      if (!is_taskbar) {
+        if (HWND root = GetAncestor(hwnd, GA_ROOT);
+            root != nullptr && root != hwnd) {
+          wchar_t rcls[kClassBuffer] = {0};
+          if (GetClassNameW(root, rcls, kClassBuffer) > 0) {
+            is_taskbar = wcscmp(rcls, kTaskbarClass) == 0 ||
+                         wcscmp(rcls, kSecondaryTaskbarClass) == 0;
+            if (is_taskbar)
+              taskbar_hwnd = root;
           }
         }
       }

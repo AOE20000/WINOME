@@ -73,7 +73,9 @@ scheme_info() {
     release)
       NAME="生产 (release + LTO + NDEBUG)"
       DIR="build-release"
-      MESON_OPTS=(--buildtype=release -Db_ndebug=true -Db_lto=true)
+      local lto_threads
+      lto_threads="$(nproc 2>/dev/null || printf '4')"
+      MESON_OPTS=(--buildtype=release -Db_ndebug=true -Db_lto=true -Db_lto_threads="$lto_threads")
       ;;
     test)
       NAME="测试 (debugoptimized，项目默认)"
@@ -115,9 +117,24 @@ scheme_status() {
 # 构建方案都要手工 rm。
 clean_stale_static_lib() {
   local dir=$1 lib="$1/st-compat/libstcompat.a"
-  if [ -f "$lib" ]; then
+  [ -f "$lib" ] || return 0
+  local need_clean=0 size=0 f magic=""
+  size=$(wc -c < "$lib" 2>/dev/null || printf '0')
+  magic=$(head -c 7 "$lib" 2>/dev/null || true)
+  # Meson 默认生成 thin archive（约 14 KB，`!<thin>`）；仅在文件过小/头损坏或输入更新时清理
+  if [ "$size" -lt 4096 ] || { [ "$magic" != '!<thin>' ] && [ "$magic" != '!<arch>' ]; }; then
+    need_clean=1
+  else
+    for f in "$PROJ/st-compat/"*.c "$PROJ/st-compat/"*.h "$PROJ/st-compat/croco/"*.c "$PROJ/st-compat/croco/"*.h "$dir/st-compat/libstcompat.a.p/"*.obj; do
+      if [ -f "$f" ] && [ "$f" -nt "$lib" ]; then
+        need_clean=1
+        break
+      fi
+    done
+  fi
+  if [ "$need_clean" -eq 1 ]; then
     rm -f "$lib"
-    info "已清理陈旧的 st-compat/libstcompat.a（规避 gcc-ar 静默归档失败）"
+    info "已清理待更新的 st-compat/libstcompat.a（规避 gcc-ar 静默归档失败）"
   fi
 }
 
@@ -159,6 +176,9 @@ do_build() {
   local exe="$dir/src/winome.exe"
   if [ -f "$exe" ]; then
     ok "构建成功: $DIR/src/winome.exe ($build_ver, $(du -h "$exe" | cut -f1))，用时 $((SECONDS - t0))s"
+    if [ -f "$dir/worker/winome-worker.exe" ]; then
+      cp -f "$dir/worker/winome-worker.exe" "$dir/src/winome-worker.exe"
+    fi
     if [ "$key" = "release" ] && [ -f "$PROJ/package.sh" ]; then
       info "同步更新便携版目录 WINOME/dist/WINOME-portable 与运行时 DLL..."
       WINOME_VERSION="$build_ver" "$PROJ/package.sh" --no-build --skip-zip

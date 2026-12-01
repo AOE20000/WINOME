@@ -26,7 +26,8 @@ pacman -S mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-pkgconf \
           mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja \
           mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libepoxy \
           mingw-w64-ucrt-x86_64-librsvg mingw-w64-ucrt-x86_64-sqlite3 \
-          mingw-w64-ucrt-x86_64-adwaita-icon-theme
+          mingw-w64-ucrt-x86_64-adwaita-icon-theme \
+          mingw-w64-ucrt-x86_64-make
 ```
 
 ### 调用方式
@@ -135,9 +136,9 @@ ninja -C build
 
 - **现象**：`ninja` 报 `FAILED: [code=1] st-compat/libstcompat.a`，没有任何 stderr 输出，构建立即中止。
 - **原因**：在中文用户名路径环境下，`gcc-ar` 覆盖已存在的 `libstcompat.a` 时静默返回 1（逐个 `.obj` 归档均成功，仅覆盖目标 `.a` 时失败；正常归档约 1.4MB，损坏时常见仅十余 KB）。
-- **对策**：`build.sh` 每次执行 `ninja` 前通过 `clean_stale_static_lib()` 自动删除 `st-compat/libstcompat.a`；手动执行 `ninja` 遇到同样报错时先执行 `rm build*/st-compat/libstcompat.a` 再重编。
+- **对策**：`build.sh` 每次执行 `ninja` 前通过 `clean_stale_static_lib()` 仅在 `st-compat/libstcompat.a` 异常偏小（< 4 KB，正常 thin archive 约 14 KB）或头部损坏，或 `st-compat` 源码/对象比其更新时才自动删除重建，从而避免无改动时触发整个主题 CSS 与资源链重编；手动执行 `ninja` 遇到同样报错时先执行 `rm build*/st-compat/libstcompat.a` 再重编。
 
-### 2. LTO 链接临时路径失败（仅 `release` 方案）
+### 2. LTO 链接临时路径失败与并行 LTO（仅 `release` 方案）
 
 - **现象**：
   ```text
@@ -149,6 +150,7 @@ ninja -C build
   ```bash
   WINOME_TMP='C:\tmp_winome' ./build.sh release
   ```
+- **并行 LTO 说明**：`build.sh release` 已通过 `-Db_lto_threads` 启用多线程 LTO（GCC 传参 `-flto=<nproc>`），但 MinGW GCC 的 `lto-wrapper.exe` 依赖 `PATH` 上存在 `mingw32-make` 或 `make` 才能并发执行 LTRANS 阶段；未安装 `mingw-w64-ucrt-x86_64-make` 时会退回串行编译并提示 `using serial compilation of ... LTRANS jobs`。
 
 ### 3. 链接失败伪像：运行中进程占用 `winome.exe`
 

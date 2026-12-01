@@ -233,7 +233,7 @@ bool should_apply_dwm_theming_to_hwnd_info(const wchar_t* class_name,
   return true;
 }
 
-void window_theming_sync_all() {
+void window_theming_sync_all(bool force_reapply) {
   const WinomeConfig& cfg = get_config();
   const bool allow_theming = !is_safe_mode();
   const bool want_dark = allow_theming && cfg.unify_dark_titlebars;
@@ -248,6 +248,8 @@ void window_theming_sync_all() {
     g_theming.corners_enabled = want_corners;
     reset_dark = !g_theming.dark_enabled && g_theming.prev_dark_enabled;
     reset_corners = !g_theming.corners_enabled && g_theming.prev_corners_enabled;
+    if (force_reapply && (want_dark || want_corners))
+      g_theming.applied_flags.clear();
   }
 
   ensure_hooks_for_state();

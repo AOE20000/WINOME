@@ -64,6 +64,7 @@
 #include "workspace-manager.h"
 #include "i18n.h"
 #include "live-wallpaper.h"
+#include "wallpaper-resolver.h"
 #include "perf-metrics.h"
 #include "overview-layout.h"
 #include "overview-dash.h"
@@ -215,21 +216,68 @@ constexpr guint kWorkspaceScrollTimeoutMs = 150;
 std::atomic<bool> g_atomic_can_shift_app_grid{false};
 std::atomic<bool> g_pending_shift_app_grid{false};
 
-GdkTexture *g_wallpaper = nullptr;
-GdkTexture *g_wallpaper_thumb = nullptr;
 GdkTexture *g_live_wallpaper = nullptr;
 GdkTexture *g_live_wallpaper_thumb = nullptr;
 bool g_using_live_wallpaper = false;
 
-struct WallpaperCacheKey {
+constexpr size_t kMaxWallpaperAssetLru = 12;
+constexpr size_t kMaxWorkspaceWallpaperSlots = 32;
+
+struct DecodedWallpaperKey {
   std::wstring path;
   FILETIME mtime{};
   uint64_t size = 0;
   int target_w = 0;
   int target_h = 0;
   bool valid = false;
+
+  bool operator== (const DecodedWallpaperKey &o) const {
+    return valid == o.valid && path == o.path &&
+           mtime.dwLowDateTime == o.mtime.dwLowDateTime &&
+           mtime.dwHighDateTime == o.mtime.dwHighDateTime &&
+           size == o.size && target_w == o.target_w && target_h == o.target_h;
+  }
 };
-WallpaperCacheKey g_wallpaper_cache;
+
+struct WallpaperAsset {
+  DecodedWallpaperKey key;
+  GdkTexture *full_tex = nullptr;
+  GdkTexture *thumb_tex = nullptr;
+  cairo_surface_t *full_cairo = nullptr;
+  uint64_t last_used_seq = 0;
+
+  ~WallpaperAsset () {
+    if (full_cairo != nullptr) {
+      cairo_surface_destroy (full_cairo);
+      full_cairo = nullptr;
+    }
+    g_clear_object (&full_tex);
+    g_clear_object (&thumb_tex);
+  }
+};
+
+struct WorkspaceWallpaperKey {
+  std::wstring desktop_guid;
+  std::wstring monitor_id;
+
+  bool operator== (const WorkspaceWallpaperKey &o) const {
+    return desktop_guid == o.desktop_guid && monitor_id == o.monitor_id;
+  }
+};
+
+struct WorkspaceWallpaperSlot {
+  WorkspaceWallpaperKey key;
+  winome::ResolvedWallpaper resolved;
+  std::shared_ptr<WallpaperAsset> asset;
+  uint64_t last_used_seq = 0;
+};
+
+uint64_t g_wallpaper_lru_seq = 0;
+std::vector<std::shared_ptr<WallpaperAsset>> g_wallpaper_assets;
+std::vector<WorkspaceWallpaperSlot> g_workspace_wallpapers;
+std::unordered_map<HMONITOR, std::wstring> g_monitor_ids;
+std::shared_ptr<WallpaperAsset> g_fallback_wallpaper_asset;
+winome::ResolvedWallpaper g_fallback_wallpaper_resolved;
 
 // Shared hover-chrome toplevels (at most one monitor is hovered at a time).
 GtkWidget *g_chrome_window = nullptr;
@@ -1098,81 +1146,40 @@ app_grid_clip_set_transition (GtkWidget *clip_widget, bool active,
 
 // --- wallpaper ----------------------------------------------------------------
 
-// Pack a GdkPixbuf into a tight, opaque 3-channel RGB GdkTexture (compositing
-// any alpha against COLOR_DESKTOP so g_ws_bg never exposes controls beneath it
-// and saves 25% GPU texture bandwidth on integrated GPUs).
-static GdkTexture *
-pixbuf_to_opaque_rgb_texture (GdkPixbuf *pb)
+static std::string
+wide_to_utf8 (const std::wstring &ws)
 {
-  if (pb == nullptr)
-    return nullptr;
-  const int n_channels = gdk_pixbuf_get_n_channels (pb);
-  const int bps = gdk_pixbuf_get_bits_per_sample (pb);
-  const int rowstride = gdk_pixbuf_get_rowstride (pb);
-  const int pw = gdk_pixbuf_get_width (pb);
-  const int ph = gdk_pixbuf_get_height (pb);
-  if (pw <= 0 || ph <= 0 || bps != 8 || (n_channels != 3 && n_channels != 4))
-    return nullptr;
-  const gsize src_line_bytes =
-      static_cast<gsize> (pw) * static_cast<gsize> (n_channels);
-  const gsize pix_bytes = gdk_pixbuf_get_byte_length (pb);
-  const gsize required_src =
-      static_cast<gsize> (ph - 1) * static_cast<gsize> (rowstride) +
-      src_line_bytes;
-  if (static_cast<gsize> (rowstride) < src_line_bytes ||
-      pix_bytes < required_src) {
-    return nullptr;
-  }
-  const gsize dst_stride = static_cast<gsize> (pw) * 3u;
-  guint8 *packed = static_cast<guint8 *> (
-      g_try_malloc_n (static_cast<gsize> (ph), dst_stride));
-  if (packed == nullptr)
-    return nullptr;
-
-  const guint8 *src = gdk_pixbuf_read_pixels (pb);
-  if (n_channels == 3) {
-    for (int y = 0; y < ph; ++y) {
-      std::memcpy (packed + static_cast<gsize> (y) * dst_stride,
-                   src + static_cast<gsize> (y) * static_cast<gsize> (rowstride),
-                   dst_stride);
-    }
-  } else {
-    DWORD bg = GetSysColor (COLOR_DESKTOP);
-    const unsigned bg_r = (bg >> 0) & 0xffu;
-    const unsigned bg_g = (bg >> 8) & 0xffu;
-    const unsigned bg_b = (bg >> 16) & 0xffu;
-    for (int y = 0; y < ph; ++y) {
-      const guint8 *srow =
-          src + static_cast<gsize> (y) * static_cast<gsize> (rowstride);
-      guint8 *drow = packed + static_cast<gsize> (y) * dst_stride;
-      for (int x = 0; x < pw; ++x) {
-        const unsigned a = srow[x * 4 + 3];
-        if (a == 255u) {
-          drow[x * 3 + 0] = srow[x * 4 + 0];
-          drow[x * 3 + 1] = srow[x * 4 + 1];
-          drow[x * 3 + 2] = srow[x * 4 + 2];
-        } else {
-          const unsigned inv = 255u - a;
-          drow[x * 3 + 0] =
-              static_cast<guint8> ((srow[x * 4 + 0] * a + bg_r * inv) / 255u);
-          drow[x * 3 + 1] =
-              static_cast<guint8> ((srow[x * 4 + 1] * a + bg_g * inv) / 255u);
-          drow[x * 3 + 2] =
-              static_cast<guint8> ((srow[x * 4 + 2] * a + bg_b * inv) / 255u);
-        }
-      }
-    }
-  }
-  GBytes *bytes =
-      g_bytes_new_take (packed, static_cast<gsize> (ph) * dst_stride);
-  GdkTexture *tex = gdk_memory_texture_new (pw, ph, GDK_MEMORY_R8G8B8, bytes,
-                                            dst_stride);
-  g_bytes_unref (bytes);
-  return tex;
+  if (ws.empty ())
+    return {};
+  int need = WideCharToMultiByte (CP_UTF8, 0, ws.c_str (), -1, nullptr, 0,
+                                  nullptr, nullptr);
+  if (need <= 1)
+    return {};
+  std::string out (static_cast<size_t> (need - 1), '\0');
+  WideCharToMultiByte (CP_UTF8, 0, ws.c_str (), -1, out.data (), need,
+                       nullptr, nullptr);
+  return out;
 }
 
-static cairo_surface_t *g_wallpaper_cairo = nullptr;
-static cairo_surface_t *g_wallpaper_thumb_cairo = nullptr;
+static std::wstring
+monitor_rect_fallback_id (const RECT &rc)
+{
+  wchar_t buf[64]{};
+  std::swprintf (buf, sizeof (buf) / sizeof (buf[0]), L"mon:%ld,%ld,%ld,%ld",
+                 rc.left, rc.top, rc.right, rc.bottom);
+  return buf;
+}
+
+static std::wstring
+monitor_id_for_hmonitor (HMONITOR mon, const RECT &mon_rect)
+{
+  if (mon != nullptr) {
+    auto it = g_monitor_ids.find (mon);
+    if (it != g_monitor_ids.end () && !it->second.empty ())
+      return it->second;
+  }
+  return monitor_rect_fallback_id (mon_rect);
+}
 
 static cairo_surface_t *
 texture_to_cairo_rgb24_surface (GdkTexture *tex)
@@ -1199,134 +1206,141 @@ texture_to_cairo_rgb24_surface (GdkTexture *tex)
 }
 
 static void
-clear_wallpaper_surfaces (void)
+clear_all_wallpaper_caches (void)
 {
-  if (g_wallpaper_cairo != nullptr) {
-    cairo_surface_destroy (g_wallpaper_cairo);
-    g_wallpaper_cairo = nullptr;
-  }
-  if (g_wallpaper_thumb_cairo != nullptr) {
-    cairo_surface_destroy (g_wallpaper_thumb_cairo);
-    g_wallpaper_thumb_cairo = nullptr;
-  }
+  g_workspace_wallpapers.clear ();
+  g_wallpaper_assets.clear ();
+  g_monitor_ids.clear ();
+  g_fallback_wallpaper_asset.reset ();
+  g_fallback_wallpaper_resolved = winome::ResolvedWallpaper{};
+}
+
+static bool
+has_warm_wallpaper_cache (void)
+{
+  return !g_workspace_wallpapers.empty () ||
+         g_fallback_wallpaper_asset != nullptr;
 }
 
 static void
-sync_wallpaper_cairo_surfaces (GdkTexture *full_tex, GdkTexture *thumb_tex)
+compute_wallpaper_target_size (int *out_w, int *out_h)
 {
-  clear_wallpaper_surfaces ();
-  g_wallpaper_cairo = texture_to_cairo_rgb24_surface (full_tex);
-  g_wallpaper_thumb_cairo = texture_to_cairo_rgb24_surface (thumb_tex);
-}
-
-void
-load_wallpaper (bool force = false)
-{
-  wchar_t path[MAX_PATH] = L"";
-  SystemParametersInfoW (SPI_GETDESKWALLPAPER, MAX_PATH, path, 0);
-
   int target_w = GetSystemMetrics (SM_CXSCREEN);
   int target_h = GetSystemMetrics (SM_CYSCREEN);
   for (const auto &md : enumerate_monitors ()) {
     target_w = std::max<int> (target_w, md.monitor_rect.right - md.monitor_rect.left);
     target_h = std::max<int> (target_h, md.monitor_rect.bottom - md.monitor_rect.top);
   }
-  target_w = std::max (target_w, 1280);
-  target_h = std::max (target_h, 720);
-
-  if (path[0] != L'\0') {
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    FILETIME mtime{};
-    uint64_t file_size = 0;
-    if (GetFileAttributesExW (path, GetFileExInfoStandard, &fad)) {
-      mtime = fad.ftLastWriteTime;
-      file_size = (static_cast<uint64_t> (fad.nFileSizeHigh) << 32) |
-                  fad.nFileSizeLow;
-    }
-    if (!force && g_wallpaper != nullptr && g_wallpaper_cache.valid &&
-        g_wallpaper_cache.path == path &&
-        g_wallpaper_cache.mtime.dwLowDateTime == mtime.dwLowDateTime &&
-        g_wallpaper_cache.mtime.dwHighDateTime == mtime.dwHighDateTime &&
-        g_wallpaper_cache.size == file_size &&
-        g_wallpaper_cache.target_w == target_w &&
-        g_wallpaper_cache.target_h == target_h) {
-      return;
-    }
-
-    char utf8[MAX_PATH * 3];
-    int n = WideCharToMultiByte (CP_UTF8, 0, path, -1, utf8, sizeof (utf8),
-                                 nullptr, nullptr);
-    if (n > 0) {
-      // Bound uncompressed wallpaper memory to monitor cover resolution and
-      // build a tiny <=320x180 RGB thumbnail texture for g_thumbs so workspace
-      // pills never thrash the GPU texture cache sampling full 1080p/4K images.
-      GdkTexture *texture = nullptr;
-      GdkTexture *thumb_tex = nullptr;
-      int img_w = 0, img_h = 0;
-      GdkPixbuf *base_pb = nullptr;
-      if (gdk_pixbuf_get_file_info (utf8, &img_w, &img_h) != nullptr &&
-          img_w > 0 && img_h > 0) {
-        if (img_w > target_w || img_h > target_h) {
-          double cover = std::max (static_cast<double> (target_w) / img_w,
-                                   static_cast<double> (target_h) / img_h);
-          int scaled_w =
-              std::max (1, static_cast<int> (std::ceil (img_w * std::min (cover, 1.0))));
-          int scaled_h =
-              std::max (1, static_cast<int> (std::ceil (img_h * std::min (cover, 1.0))));
-          base_pb = gdk_pixbuf_new_from_file_at_scale (utf8, scaled_w, scaled_h,
-                                                       FALSE, nullptr);
-        } else {
-          base_pb = gdk_pixbuf_new_from_file (utf8, nullptr);
-        }
-      }
-
-      if (base_pb != nullptr) {
-        texture = pixbuf_to_opaque_rgb_texture (base_pb);
-        const int bw = gdk_pixbuf_get_width (base_pb);
-        const int bh = gdk_pixbuf_get_height (base_pb);
-        if (bw > 0 && bh > 0) {
-          double ts = std::min ({320.0 / bw, 180.0 / bh, 1.0});
-          int tw = std::max (1, static_cast<int> (std::lround (bw * ts)));
-          int th = std::max (1, static_cast<int> (std::lround (bh * ts)));
-          GdkPixbuf *tpb =
-              (tw < bw || th < bh)
-                  ? gdk_pixbuf_scale_simple (base_pb, tw, th, GDK_INTERP_BILINEAR)
-                  : g_object_ref (base_pb);
-          if (tpb != nullptr) {
-            thumb_tex = pixbuf_to_opaque_rgb_texture (tpb);
-            g_object_unref (tpb);
-          }
-        }
-        g_object_unref (base_pb);
-      }
-
-      if (texture == nullptr) {
-        GFile *file = g_file_new_for_path (utf8);
-        texture = gdk_texture_new_from_file (file, nullptr);
-        g_object_unref (file);
-      }
-
-      if (texture != nullptr) {
-        g_clear_object (&g_wallpaper);
-        g_clear_object (&g_wallpaper_thumb);
-        g_wallpaper = texture;
-        g_wallpaper_thumb = thumb_tex;
-        sync_wallpaper_cairo_surfaces (g_wallpaper, g_wallpaper_thumb);
-        g_wallpaper_cache = {path, mtime, file_size, target_w, target_h, true};
-        return;
-      }
-      g_clear_object (&thumb_tex);
-    }
-  }
-  g_wallpaper_cache = WallpaperCacheKey{};
-  clear_wallpaper_surfaces ();
-  g_clear_object (&g_wallpaper);
-  g_clear_object (&g_wallpaper_thumb);
+  if (out_w != nullptr)
+    *out_w = std::max (target_w, 1280);
+  if (out_h != nullptr)
+    *out_h = std::max (target_h, 720);
 }
 
-struct AsyncWallpaperResult {
-  std::shared_ptr<std::atomic<bool>> alive;
-  WallpaperCacheKey key;
+static std::shared_ptr<WallpaperAsset>
+find_cached_wallpaper_asset (const DecodedWallpaperKey &key)
+{
+  if (!key.valid)
+    return nullptr;
+  for (auto &asset : g_wallpaper_assets) {
+    if (asset && asset->key == key) {
+      asset->last_used_seq = ++g_wallpaper_lru_seq;
+      return asset;
+    }
+  }
+  return nullptr;
+}
+
+static void
+insert_cached_wallpaper_asset (const std::shared_ptr<WallpaperAsset> &asset)
+{
+  if (!asset || !asset->key.valid)
+    return;
+  asset->last_used_seq = ++g_wallpaper_lru_seq;
+  for (auto &existing : g_wallpaper_assets) {
+    if (existing && existing->key == asset->key) {
+      existing = asset;
+      return;
+    }
+  }
+  while (g_wallpaper_assets.size () >= kMaxWallpaperAssetLru) {
+    auto oldest = std::min_element (
+        g_wallpaper_assets.begin (), g_wallpaper_assets.end (),
+        [] (const std::shared_ptr<WallpaperAsset> &a,
+            const std::shared_ptr<WallpaperAsset> &b) {
+          const uint64_t sa = a ? a->last_used_seq : 0;
+          const uint64_t sb = b ? b->last_used_seq : 0;
+          return sa < sb;
+        });
+    g_wallpaper_assets.erase (oldest);
+  }
+  g_wallpaper_assets.push_back (asset);
+}
+
+static bool
+upsert_workspace_wallpaper_slot (const WorkspaceWallpaperKey &wkey,
+                                 const winome::ResolvedWallpaper &resolved,
+                                 const std::shared_ptr<WallpaperAsset> &asset)
+{
+  const uint64_t seq = ++g_wallpaper_lru_seq;
+  for (auto &slot : g_workspace_wallpapers) {
+    if (slot.key == wkey) {
+      const bool changed =
+          slot.resolved.kind != resolved.kind ||
+          slot.resolved.path != resolved.path ||
+          slot.resolved.color_rgb != resolved.color_rgb ||
+          slot.asset != asset;
+      slot.resolved = resolved;
+      slot.asset = asset;
+      slot.last_used_seq = seq;
+      return changed;
+    }
+  }
+  while (g_workspace_wallpapers.size () >= kMaxWorkspaceWallpaperSlots) {
+    auto oldest = std::min_element (
+        g_workspace_wallpapers.begin (), g_workspace_wallpapers.end (),
+        [] (const WorkspaceWallpaperSlot &a,
+            const WorkspaceWallpaperSlot &b) {
+          return a.last_used_seq < b.last_used_seq;
+        });
+    g_workspace_wallpapers.erase (oldest);
+  }
+  g_workspace_wallpapers.push_back (
+      WorkspaceWallpaperSlot{wkey, resolved, asset, seq});
+  return true;
+}
+
+static const WorkspaceWallpaperSlot *
+lookup_workspace_wallpaper_slot (const GUID &desktop_guid,
+                                 HMONITOR mon,
+                                 const RECT &mon_rect)
+{
+  const std::wstring mon_id = monitor_id_for_hmonitor (mon, mon_rect);
+  const std::wstring guid_str = winome::format_guid_braced_upper (desktop_guid);
+  for (auto &slot : g_workspace_wallpapers) {
+    if (slot.key.desktop_guid == guid_str && slot.key.monitor_id == mon_id) {
+      slot.last_used_seq = ++g_wallpaper_lru_seq;
+      if (slot.asset)
+        slot.asset->last_used_seq = slot.last_used_seq;
+      return &slot;
+    }
+  }
+  if (winome::is_non_null_guid (desktop_guid)) {
+    const std::wstring zero_guid = winome::format_guid_braced_upper (GUID{});
+    for (auto &slot : g_workspace_wallpapers) {
+      if (slot.key.desktop_guid == zero_guid && slot.key.monitor_id == mon_id) {
+        slot.last_used_seq = ++g_wallpaper_lru_seq;
+        if (slot.asset)
+          slot.asset->last_used_seq = slot.last_used_seq;
+        return &slot;
+      }
+    }
+  }
+  return nullptr;
+}
+
+struct DecodedWallpaperBytes {
+  DecodedWallpaperKey key;
   GBytes *full_bytes = nullptr;
   int full_w = 0;
   int full_h = 0;
@@ -1335,11 +1349,21 @@ struct AsyncWallpaperResult {
   int thumb_w = 0;
   int thumb_h = 0;
   gsize thumb_stride = 0;
+  bool fallback_from_gfile = false;
+  std::string utf8_path;
+
+  ~DecodedWallpaperBytes () {
+    if (full_bytes != nullptr)
+      g_bytes_unref (full_bytes);
+    if (thumb_bytes != nullptr)
+      g_bytes_unref (thumb_bytes);
+  }
 };
 
 static bool
-pixbuf_to_opaque_rgb_bytes (GdkPixbuf *pb, GBytes **out_bytes, int *out_w,
-                            int *out_h, gsize *out_stride)
+pixbuf_to_opaque_rgb_bytes (GdkPixbuf *pb, uint32_t fallback_rgb,
+                            GBytes **out_bytes, int *out_w, int *out_h,
+                            gsize *out_stride)
 {
   if (pb == nullptr || out_bytes == nullptr || out_w == nullptr ||
       out_h == nullptr || out_stride == nullptr)
@@ -1375,10 +1399,9 @@ pixbuf_to_opaque_rgb_bytes (GdkPixbuf *pb, GBytes **out_bytes, int *out_w,
                    dst_stride);
     }
   } else {
-    DWORD bg = GetSysColor (COLOR_DESKTOP);
-    const unsigned bg_r = (bg >> 0) & 0xffu;
-    const unsigned bg_g = (bg >> 8) & 0xffu;
-    const unsigned bg_b = (bg >> 16) & 0xffu;
+    const unsigned bg_r = (fallback_rgb >> 16) & 0xffu;
+    const unsigned bg_g = (fallback_rgb >> 8) & 0xffu;
+    const unsigned bg_b = (fallback_rgb >> 0) & 0xffu;
     for (int y = 0; y < ph; ++y) {
       const guint8 *srow =
           src + static_cast<gsize> (y) * static_cast<gsize> (rowstride);
@@ -1408,141 +1431,389 @@ pixbuf_to_opaque_rgb_bytes (GdkPixbuf *pb, GBytes **out_bytes, int *out_w,
   return true;
 }
 
-static gboolean
-on_async_wallpaper_ready (gpointer user_data)
+static DecodedWallpaperKey
+stat_wallpaper_key (const std::wstring &path, int target_w, int target_h)
 {
-  auto *res = static_cast<AsyncWallpaperResult *> (user_data);
-  const bool alive = res->alive && res->alive->load (std::memory_order_acquire);
-  if (alive && g_global_initialized && g_wallpaper == nullptr &&
-      res->full_bytes != nullptr && res->full_w > 0 && res->full_h > 0) {
-    GdkTexture *full_tex = gdk_memory_texture_new (
-        res->full_w, res->full_h, GDK_MEMORY_R8G8B8, res->full_bytes,
-        res->full_stride);
-    GdkTexture *thumb_tex = nullptr;
-    if (res->thumb_bytes != nullptr && res->thumb_w > 0 && res->thumb_h > 0) {
-      thumb_tex = gdk_memory_texture_new (
-          res->thumb_w, res->thumb_h, GDK_MEMORY_R8G8B8, res->thumb_bytes,
-          res->thumb_stride);
-    }
-    if (full_tex != nullptr) {
-      g_clear_object (&g_wallpaper);
-      g_clear_object (&g_wallpaper_thumb);
-      g_wallpaper = full_tex;
-      g_wallpaper_thumb = thumb_tex;
-      sync_wallpaper_cairo_surfaces (g_wallpaper, g_wallpaper_thumb);
-      g_wallpaper_cache = res->key;
+  DecodedWallpaperKey key{};
+  if (path.empty ())
+    return key;
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (!GetFileAttributesExW (path.c_str (), GetFileExInfoStandard, &fad))
+    return key;
+  if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    return key;
+  key.path = path;
+  key.mtime = fad.ftLastWriteTime;
+  key.size = (static_cast<uint64_t> (fad.nFileSizeHigh) << 32) |
+             fad.nFileSizeLow;
+  key.target_w = target_w;
+  key.target_h = target_h;
+  key.valid = (key.size > 0);
+  return key;
+}
+
+static std::unique_ptr<DecodedWallpaperBytes>
+decode_wallpaper_file_bytes (const DecodedWallpaperKey &key,
+                             uint32_t fallback_rgb)
+{
+  if (!key.valid)
+    return nullptr;
+  const std::string utf8 = wide_to_utf8 (key.path);
+  if (utf8.empty ())
+    return nullptr;
+
+  int img_w = 0, img_h = 0;
+  GdkPixbuf *base_pb = nullptr;
+  if (gdk_pixbuf_get_file_info (utf8.c_str (), &img_w, &img_h) != nullptr &&
+      img_w > 0 && img_h > 0) {
+    if (img_w > key.target_w || img_h > key.target_h) {
+      double cover = std::max (static_cast<double> (key.target_w) / img_w,
+                               static_cast<double> (key.target_h) / img_h);
+      int scaled_w = std::max (
+          1, static_cast<int> (std::ceil (img_w * std::min (cover, 1.0))));
+      int scaled_h = std::max (
+          1, static_cast<int> (std::ceil (img_h * std::min (cover, 1.0))));
+      base_pb = gdk_pixbuf_new_from_file_at_scale (utf8.c_str (), scaled_w,
+                                                   scaled_h, FALSE, nullptr);
     } else {
-      g_clear_object (&thumb_tex);
+      base_pb = gdk_pixbuf_new_from_file (utf8.c_str (), nullptr);
     }
   }
-  if (res->full_bytes != nullptr)
-    g_bytes_unref (res->full_bytes);
-  if (res->thumb_bytes != nullptr)
-    g_bytes_unref (res->thumb_bytes);
-  delete res;
+
+  auto out = std::make_unique<DecodedWallpaperBytes> ();
+  out->key = key;
+  if (base_pb == nullptr) {
+    out->fallback_from_gfile = true;
+    out->utf8_path = utf8;
+    return out;
+  }
+
+  const bool ok = pixbuf_to_opaque_rgb_bytes (
+      base_pb, fallback_rgb, &out->full_bytes, &out->full_w, &out->full_h,
+      &out->full_stride);
+  if (ok) {
+    const int bw = gdk_pixbuf_get_width (base_pb);
+    const int bh = gdk_pixbuf_get_height (base_pb);
+    if (bw > 0 && bh > 0) {
+      double ts = std::min ({320.0 / bw, 180.0 / bh, 1.0});
+      int tw = std::max (1, static_cast<int> (std::lround (bw * ts)));
+      int th = std::max (1, static_cast<int> (std::lround (bh * ts)));
+      GdkPixbuf *tpb =
+          (tw < bw || th < bh)
+              ? gdk_pixbuf_scale_simple (base_pb, tw, th, GDK_INTERP_BILINEAR)
+              : g_object_ref (base_pb);
+      if (tpb != nullptr) {
+        pixbuf_to_opaque_rgb_bytes (tpb, fallback_rgb, &out->thumb_bytes,
+                                    &out->thumb_w, &out->thumb_h,
+                                    &out->thumb_stride);
+        g_object_unref (tpb);
+      }
+    }
+  }
+  g_object_unref (base_pb);
+  if (!ok)
+    return nullptr;
+  return out;
+}
+
+static std::shared_ptr<WallpaperAsset>
+materialize_wallpaper_asset (const DecodedWallpaperBytes &bytes)
+{
+  GdkTexture *full_tex = nullptr;
+  GdkTexture *thumb_tex = nullptr;
+  if (bytes.full_bytes != nullptr && bytes.full_w > 0 && bytes.full_h > 0) {
+    full_tex = gdk_memory_texture_new (bytes.full_w, bytes.full_h,
+                                       GDK_MEMORY_R8G8B8, bytes.full_bytes,
+                                       bytes.full_stride);
+    if (bytes.thumb_bytes != nullptr && bytes.thumb_w > 0 && bytes.thumb_h > 0) {
+      thumb_tex = gdk_memory_texture_new (
+          bytes.thumb_w, bytes.thumb_h, GDK_MEMORY_R8G8B8, bytes.thumb_bytes,
+          bytes.thumb_stride);
+    }
+  } else if (bytes.fallback_from_gfile && !bytes.utf8_path.empty ()) {
+    GFile *file = g_file_new_for_path (bytes.utf8_path.c_str ());
+    full_tex = gdk_texture_new_from_file (file, nullptr);
+    g_object_unref (file);
+  }
+  if (full_tex == nullptr) {
+    g_clear_object (&thumb_tex);
+    return nullptr;
+  }
+  auto asset = std::make_shared<WallpaperAsset> ();
+  asset->key = bytes.key;
+  asset->full_tex = full_tex;
+  asset->thumb_tex = thumb_tex;
+  asset->full_cairo = texture_to_cairo_rgb24_surface (full_tex);
+  insert_cached_wallpaper_asset (asset);
+  return asset;
+}
+
+static void
+load_wallpapers_sync_for_monitor (HMONITOR monitor,
+                                  const RECT &mon_rect,
+                                  const std::vector<vd::DesktopInfo> &desktops,
+                                  int active_index)
+{
+  int target_w = 0, target_h = 0;
+  compute_wallpaper_target_size (&target_w, &target_h);
+
+  std::vector<GUID> guids;
+  if (desktops.empty ()) {
+    guids.push_back (GUID{});
+  } else {
+    guids.reserve (desktops.size ());
+    for (const auto &d : desktops)
+      guids.push_back (d.id);
+  }
+
+  std::wstring mon_id;
+  std::vector<winome::ResolvedWallpaper> resolved =
+      winome::resolve_workspace_wallpapers (mon_rect, guids, active_index,
+                                            &mon_id);
+  if (monitor != nullptr && !mon_id.empty ())
+    g_monitor_ids[monitor] = mon_id;
+
+  const int safe_active =
+      (active_index >= 0 && active_index < static_cast<int> (resolved.size ()))
+          ? active_index
+          : 0;
+
+  for (size_t i = 0; i < resolved.size () && i < guids.size (); ++i) {
+    const auto &rw = resolved[i];
+    std::shared_ptr<WallpaperAsset> asset;
+    if (rw.kind == winome::WallpaperKind::Image && !rw.path.empty ()) {
+      DecodedWallpaperKey dkey = stat_wallpaper_key (rw.path, target_w, target_h);
+      asset = find_cached_wallpaper_asset (dkey);
+      if (!asset && dkey.valid) {
+        if (auto bytes = decode_wallpaper_file_bytes (dkey, rw.color_rgb))
+          asset = materialize_wallpaper_asset (*bytes);
+      }
+    }
+    const WorkspaceWallpaperKey wkey{
+        winome::format_guid_braced_upper (guids[i]), mon_id};
+    upsert_workspace_wallpaper_slot (wkey, rw, asset);
+    if (static_cast<int> (i) == safe_active) {
+      g_fallback_wallpaper_asset = asset;
+      g_fallback_wallpaper_resolved = rw;
+    }
+  }
+}
+
+struct AsyncMonitorProbeSpec {
+  HMONITOR monitor = nullptr;
+  RECT monitor_rect{};
+  std::vector<GUID> guids;
+  int active_index = 0;
+};
+
+struct AsyncMonitorResolvedBatch {
+  HMONITOR monitor = nullptr;
+  std::wstring monitor_id;
+  std::vector<GUID> guids;
+  std::vector<winome::ResolvedWallpaper> resolved;
+  std::vector<DecodedWallpaperKey> asset_keys;
+  int active_index = 0;
+};
+
+struct AsyncWallpaperBatchResult {
+  std::shared_ptr<std::atomic<bool>> alive;
+  bool force_decode = false;
+  bool only_if_changed = false;
+  std::vector<std::unique_ptr<DecodedWallpaperBytes>> decoded;
+  std::vector<AsyncMonitorResolvedBatch> monitors;
+};
+
+static std::atomic<bool> g_wallpaper_refresh_in_flight{false};
+static std::atomic<bool> g_wallpaper_refresh_pending{false};
+static std::atomic<bool> g_wallpaper_refresh_pending_force{false};
+static std::atomic<bool> g_wallpaper_refresh_pending_only_changed{true};
+
+static void start_workspace_wallpapers_refresh_async (bool force_decode,
+                                                      bool only_if_changed);
+static void sync_all_open_views_wallpapers (bool redraw_all);
+
+static gboolean
+on_async_wallpaper_batch_ready (gpointer user_data)
+{
+  std::unique_ptr<AsyncWallpaperBatchResult> res (
+      static_cast<AsyncWallpaperBatchResult *> (user_data));
+  const bool alive = res->alive && res->alive->load (std::memory_order_acquire);
+  if (alive && g_global_initialized) {
+    std::vector<std::shared_ptr<WallpaperAsset>> newly_materialized;
+    newly_materialized.reserve (res->decoded.size ());
+    for (const auto &item : res->decoded) {
+      if (!item)
+        continue;
+      if (auto asset = materialize_wallpaper_asset (*item))
+        newly_materialized.push_back (std::move (asset));
+    }
+
+    auto resolve_asset_for_key =
+        [&] (const DecodedWallpaperKey &dkey) -> std::shared_ptr<WallpaperAsset> {
+      if (!dkey.valid)
+        return nullptr;
+      for (const auto &asset : newly_materialized) {
+        if (asset && asset->key == dkey)
+          return asset;
+      }
+      return find_cached_wallpaper_asset (dkey);
+    };
+
+    bool any_changed = false;
+    for (const auto &mb : res->monitors) {
+      if (mb.monitor != nullptr && !mb.monitor_id.empty ())
+        g_monitor_ids[mb.monitor] = mb.monitor_id;
+      const int safe_active =
+          (mb.active_index >= 0 &&
+           mb.active_index < static_cast<int> (mb.resolved.size ()))
+              ? mb.active_index
+              : 0;
+      for (size_t i = 0; i < mb.resolved.size () && i < mb.guids.size (); ++i) {
+        const auto &rw = mb.resolved[i];
+        std::shared_ptr<WallpaperAsset> asset;
+        if (rw.kind == winome::WallpaperKind::Image &&
+            i < mb.asset_keys.size ()) {
+          asset = resolve_asset_for_key (mb.asset_keys[i]);
+        }
+        const WorkspaceWallpaperKey wkey{
+            winome::format_guid_braced_upper (mb.guids[i]), mb.monitor_id};
+        if (upsert_workspace_wallpaper_slot (wkey, rw, asset))
+          any_changed = true;
+        if (static_cast<int> (i) == safe_active) {
+          g_fallback_wallpaper_asset = asset;
+          g_fallback_wallpaper_resolved = rw;
+        }
+      }
+    }
+
+    if (any_changed || !res->only_if_changed)
+      sync_all_open_views_wallpapers (any_changed || !res->only_if_changed);
+  }
+
+  if (alive && g_global_initialized &&
+      g_wallpaper_refresh_pending.exchange (false, std::memory_order_acq_rel)) {
+    const bool p_force =
+        g_wallpaper_refresh_pending_force.exchange (false, std::memory_order_acq_rel);
+    const bool p_only_changed = g_wallpaper_refresh_pending_only_changed.exchange (
+        true, std::memory_order_acq_rel);
+    start_workspace_wallpapers_refresh_async (p_force, p_only_changed);
+  }
   return G_SOURCE_REMOVE;
 }
 
-static std::atomic<bool> g_wallpaper_prewarm_in_flight{false};
+static void
+collect_wallpaper_probe_targets (std::vector<AsyncMonitorProbeSpec> *out_specs);
 
 static void
-start_wallpaper_prewarm_async (void)
+start_workspace_wallpapers_refresh_async (bool force_decode,
+                                          bool only_if_changed)
 {
-  if (g_wallpaper != nullptr || !g_overview_alive)
+  if (!g_overview_alive)
     return;
-  if (g_wallpaper_prewarm_in_flight.exchange (true, std::memory_order_acq_rel))
+  if (g_wallpaper_refresh_in_flight.exchange (true, std::memory_order_acq_rel)) {
+    if (force_decode)
+      g_wallpaper_refresh_pending_force.store (true, std::memory_order_release);
+    if (!only_if_changed)
+      g_wallpaper_refresh_pending_only_changed.store (false, std::memory_order_release);
+    g_wallpaper_refresh_pending.store (true, std::memory_order_release);
     return;
-  int max_w = GetSystemMetrics (SM_CXSCREEN);
-  int max_h = GetSystemMetrics (SM_CYSCREEN);
-  for (const auto &md : enumerate_monitors ()) {
-    max_w = std::max<int> (max_w, md.monitor_rect.right - md.monitor_rect.left);
-    max_h = std::max<int> (max_h, md.monitor_rect.bottom - md.monitor_rect.top);
   }
-  const int target_w = std::max (max_w, 1280);
-  const int target_h = std::max (max_h, 720);
+
+  std::vector<AsyncMonitorProbeSpec> specs;
+  collect_wallpaper_probe_targets (&specs);
+  if (specs.empty ()) {
+    g_wallpaper_refresh_in_flight.store (false, std::memory_order_release);
+    return;
+  }
+
+  int target_w = 0, target_h = 0;
+  compute_wallpaper_target_size (&target_w, &target_h);
+
+  std::vector<DecodedWallpaperKey> cached_keys;
+  if (!force_decode) {
+    cached_keys.reserve (g_wallpaper_assets.size ());
+    for (const auto &asset : g_wallpaper_assets) {
+      if (asset && asset->key.valid)
+        cached_keys.push_back (asset->key);
+    }
+  }
+
   std::shared_ptr<std::atomic<bool>> alive = g_overview_alive;
-  std::thread ([alive, target_w, target_h] () {
-    struct PrewarmResetGuard {
-      ~PrewarmResetGuard () {
-        g_wallpaper_prewarm_in_flight.store (false, std::memory_order_release);
+  std::thread ([alive, specs = std::move (specs),
+                cached_keys = std::move (cached_keys),
+                target_w, target_h, force_decode, only_if_changed] () mutable {
+    struct RefreshResetGuard {
+      ~RefreshResetGuard () {
+        g_wallpaper_refresh_in_flight.store (false, std::memory_order_release);
       }
     } reset_guard;
     if (!alive->load (std::memory_order_acquire))
       return;
-    wchar_t path[MAX_PATH] = L"";
-    SystemParametersInfoW (SPI_GETDESKWALLPAPER, MAX_PATH, path, 0);
-    if (path[0] == L'\0')
-      return;
 
-    WIN32_FILE_ATTRIBUTE_DATA fad{};
-    FILETIME mtime{};
-    uint64_t file_size = 0;
-    if (GetFileAttributesExW (path, GetFileExInfoStandard, &fad)) {
-      mtime = fad.ftLastWriteTime;
-      file_size = (static_cast<uint64_t> (fad.nFileSizeHigh) << 32) |
-                  fad.nFileSizeLow;
-    }
-    char utf8[MAX_PATH * 3];
-    int n = WideCharToMultiByte (CP_UTF8, 0, path, -1, utf8, sizeof (utf8),
-                                 nullptr, nullptr);
-    if (n <= 0)
-      return;
+    auto batch = std::make_unique<AsyncWallpaperBatchResult> ();
+    batch->alive = alive;
+    batch->force_decode = force_decode;
+    batch->only_if_changed = only_if_changed;
 
-    int img_w = 0, img_h = 0;
-    GdkPixbuf *base_pb = nullptr;
-    if (gdk_pixbuf_get_file_info (utf8, &img_w, &img_h) != nullptr &&
-        img_w > 0 && img_h > 0) {
-      if (img_w > target_w || img_h > target_h) {
-        double cover = std::max (static_cast<double> (target_w) / img_w,
-                                 static_cast<double> (target_h) / img_h);
-        int scaled_w = std::max (
-            1, static_cast<int> (std::ceil (img_w * std::min (cover, 1.0))));
-        int scaled_h = std::max (
-            1, static_cast<int> (std::ceil (img_h * std::min (cover, 1.0))));
-        base_pb = gdk_pixbuf_new_from_file_at_scale (utf8, scaled_w, scaled_h,
-                                                     FALSE, nullptr);
-      } else {
-        base_pb = gdk_pixbuf_new_from_file (utf8, nullptr);
-      }
-    }
-    if (base_pb == nullptr)
-      return;
-
-    auto *res = new AsyncWallpaperResult ();
-    res->alive = alive;
-    res->key = {path, mtime, file_size, target_w, target_h, true};
-    bool ok = pixbuf_to_opaque_rgb_bytes (
-        base_pb, &res->full_bytes, &res->full_w, &res->full_h,
-        &res->full_stride);
-    if (ok) {
-      const int bw = gdk_pixbuf_get_width (base_pb);
-      const int bh = gdk_pixbuf_get_height (base_pb);
-      if (bw > 0 && bh > 0) {
-        double ts = std::min ({320.0 / bw, 180.0 / bh, 1.0});
-        int tw = std::max (1, static_cast<int> (std::lround (bw * ts)));
-        int th = std::max (1, static_cast<int> (std::lround (bh * ts)));
-        GdkPixbuf *tpb =
-            (tw < bw || th < bh)
-                ? gdk_pixbuf_scale_simple (base_pb, tw, th, GDK_INTERP_BILINEAR)
-                : g_object_ref (base_pb);
-        if (tpb != nullptr) {
-          pixbuf_to_opaque_rgb_bytes (tpb, &res->thumb_bytes, &res->thumb_w,
-                                      &res->thumb_h, &res->thumb_stride);
-          g_object_unref (tpb);
+    auto key_already_available = [&] (const DecodedWallpaperKey &k) -> bool {
+      if (!force_decode) {
+        for (const auto &ck : cached_keys) {
+          if (ck == k)
+            return true;
         }
       }
+      for (const auto &db : batch->decoded) {
+        if (db && db->key == k)
+          return true;
+      }
+      return false;
+    };
+
+    for (const auto &sp : specs) {
+      if (!alive->load (std::memory_order_acquire))
+        return;
+      std::vector<GUID> query_guids = sp.guids;
+      if (query_guids.empty ())
+        query_guids.push_back (GUID{});
+
+      AsyncMonitorResolvedBatch mb;
+      mb.monitor = sp.monitor;
+      mb.guids = query_guids;
+      mb.active_index = sp.active_index;
+      mb.resolved = winome::resolve_workspace_wallpapers (
+          sp.monitor_rect, query_guids, sp.active_index, &mb.monitor_id);
+      mb.asset_keys.resize (mb.resolved.size ());
+
+      for (size_t i = 0; i < mb.resolved.size (); ++i) {
+        const auto &rw = mb.resolved[i];
+        if (rw.kind != winome::WallpaperKind::Image || rw.path.empty ())
+          continue;
+        DecodedWallpaperKey dkey =
+            stat_wallpaper_key (rw.path, target_w, target_h);
+        if (!dkey.valid)
+          continue;
+        mb.asset_keys[i] = dkey;
+        if (!key_already_available (dkey)) {
+          if (auto bytes = decode_wallpaper_file_bytes (dkey, rw.color_rgb))
+            batch->decoded.push_back (std::move (bytes));
+        }
+      }
+      batch->monitors.push_back (std::move (mb));
     }
-    g_object_unref (base_pb);
-    if (!ok || !alive->load (std::memory_order_acquire)) {
-      if (res->full_bytes != nullptr)
-        g_bytes_unref (res->full_bytes);
-      if (res->thumb_bytes != nullptr)
-        g_bytes_unref (res->thumb_bytes);
-      delete res;
+
+    if (!alive->load (std::memory_order_acquire))
       return;
-    }
-    g_idle_add_full (G_PRIORITY_LOW, on_async_wallpaper_ready, res, nullptr);
+    g_idle_add_full (G_PRIORITY_LOW, on_async_wallpaper_batch_ready,
+                     batch.release (), nullptr);
   }).detach ();
+}
+
+static void
+start_wallpaper_prewarm_async (void)
+{
+  if (has_warm_wallpaper_cache ())
+    return;
+  start_workspace_wallpapers_refresh_async (false, false);
 }
 
 
@@ -2596,6 +2867,7 @@ struct OverviewView {
   std::vector<MiniSlot> m_mini_slots;
 
   int m_monitor_w = 0, m_monitor_h = 0;
+  RECT m_mon_rect = {0, 0, 0, 0};
   int m_last_layout_w = 0, m_last_layout_h = 0;
   int m_placed_scale = 0;
   int m_placed_search_h = 0;
@@ -2827,13 +3099,47 @@ struct OverviewView {
         g_timeout_add (120, uncloak_fallback_static_cb, this);
   }
 
+  GUID desktop_guid_for_index (int d) const
+  {
+    if (d >= 0 && d < static_cast<int> (m_desktops.size ()))
+      return m_desktops[static_cast<size_t> (d)].id;
+    return GUID{};
+  }
+
+  RECT resolve_monitor_rect () const
+  {
+    if (m_mon_rect.right > m_mon_rect.left &&
+        m_mon_rect.bottom > m_mon_rect.top) {
+      return m_mon_rect;
+    }
+    HMONITOR mon = resolve_monitor ();
+    MONITORINFO mi{};
+    mi.cbSize = sizeof (mi);
+    if (mon != nullptr && GetMonitorInfoW (mon, &mi))
+      return mi.rcMonitor;
+    return RECT{0, 0, std::max (m_monitor_w, 1), std::max (m_monitor_h, 1)};
+  }
+
+  const WorkspaceWallpaperSlot *slot_for_desktop_index (int d) const
+  {
+    return lookup_workspace_wallpaper_slot (
+        desktop_guid_for_index (d), m_monitor, resolve_monitor_rect ());
+  }
+
   GdkTexture *active_wallpaper_texture () const
   {
     if (g_using_live_wallpaper && g_live_wallpaper_owner == this &&
         g_live_wallpaper != nullptr) {
       return g_live_wallpaper;
     }
-    return g_wallpaper;
+    if (const auto *slot = slot_for_desktop_index (m_desktop_active)) {
+      if (slot->resolved.kind == winome::WallpaperKind::SolidColor)
+        return nullptr;
+      if (slot->asset && slot->asset->full_tex != nullptr)
+        return slot->asset->full_tex;
+    }
+    return g_fallback_wallpaper_asset ? g_fallback_wallpaper_asset->full_tex
+                                      : nullptr;
   }
 
   GdkTexture *active_wallpaper_thumb_texture () const
@@ -2844,7 +3150,95 @@ struct OverviewView {
       if (g_live_wallpaper != nullptr)
         return g_live_wallpaper;
     }
-    return g_wallpaper_thumb != nullptr ? g_wallpaper_thumb : g_wallpaper;
+    if (const auto *slot = slot_for_desktop_index (m_desktop_active)) {
+      if (slot->resolved.kind == winome::WallpaperKind::SolidColor)
+        return nullptr;
+      if (slot->asset) {
+        return slot->asset->thumb_tex != nullptr ? slot->asset->thumb_tex
+                                                 : slot->asset->full_tex;
+      }
+    }
+    if (g_fallback_wallpaper_asset) {
+      return g_fallback_wallpaper_asset->thumb_tex != nullptr
+                 ? g_fallback_wallpaper_asset->thumb_tex
+                 : g_fallback_wallpaper_asset->full_tex;
+    }
+    return nullptr;
+  }
+
+  void sync_thumbs_wallpapers ()
+  {
+    if (m_thumbs == nullptr)
+      return;
+    if (g_using_live_wallpaper && g_live_wallpaper_owner == this) {
+      overview_thumbs_set_wallpaper (m_thumbs, active_wallpaper_thumb_texture ());
+      return;
+    }
+    if (m_desktops.empty ()) {
+      overview_thumbs_set_wallpaper (m_thumbs, active_wallpaper_thumb_texture ());
+      return;
+    }
+    const DWORD sys_bgr = GetSysColor (COLOR_DESKTOP);
+    const uint32_t fallback_rgb =
+        (static_cast<uint32_t> (GetRValue (sys_bgr)) << 16) |
+        (static_cast<uint32_t> (GetGValue (sys_bgr)) << 8) |
+        static_cast<uint32_t> (GetBValue (sys_bgr));
+    std::vector<GdkTexture *> textures;
+    std::vector<uint32_t> colors;
+    textures.reserve (m_desktops.size ());
+    colors.reserve (m_desktops.size ());
+    bool any_slot = false;
+    for (size_t i = 0; i < m_desktops.size (); ++i) {
+      const auto *slot = slot_for_desktop_index (static_cast<int> (i));
+      if (slot != nullptr) {
+        any_slot = true;
+        colors.push_back (slot->resolved.color_rgb);
+        if (slot->resolved.kind == winome::WallpaperKind::Image && slot->asset) {
+          textures.push_back (slot->asset->thumb_tex != nullptr
+                                  ? slot->asset->thumb_tex
+                                  : slot->asset->full_tex);
+        } else {
+          textures.push_back (nullptr);
+        }
+      } else {
+        textures.push_back (nullptr);
+        colors.push_back (fallback_rgb);
+      }
+    }
+    if (!any_slot) {
+      overview_thumbs_set_wallpaper (m_thumbs, active_wallpaper_thumb_texture ());
+      return;
+    }
+    overview_thumbs_set_per_desktop_wallpapers (m_thumbs, textures, colors);
+  }
+
+  void ensure_view_wallpapers_loaded (const RECT &mon_rect)
+  {
+    m_mon_rect = mon_rect;
+    const auto *active_slot = slot_for_desktop_index (m_desktop_active);
+    if (active_slot == nullptr) {
+      load_wallpapers_sync_for_monitor (m_monitor, mon_rect, m_desktops,
+                                        m_desktop_active);
+      return;
+    }
+    bool missing_any = false;
+    const std::wstring mon_id = monitor_id_for_hmonitor (m_monitor, mon_rect);
+    for (const auto &d : m_desktops) {
+      const std::wstring gstr = winome::format_guid_braced_upper (d.id);
+      bool found = false;
+      for (const auto &slot : g_workspace_wallpapers) {
+        if (slot.key.desktop_guid == gstr && slot.key.monitor_id == mon_id) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        missing_any = true;
+        break;
+      }
+    }
+    if (missing_any)
+      start_workspace_wallpapers_refresh_async (false, true);
   }
 
   void dismiss (const char *reason)
@@ -3996,6 +4390,7 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
         (double)mw / scale, (double)mw, (double)wa_h,
         active_wallpaper_thumb_texture (),
         can_manage, m_drag_active, panel_ratio);
+    sync_thumbs_wallpapers ();
     thumbs_h = overview_thumbs_get_height (m_thumbs) * scale;
   } else {
     overview_thumbs_repopulate (m_thumbs, 0, -1, 0, 0, 0, 0, nullptr, false,
@@ -4423,8 +4818,7 @@ place_overview_locked (bool opening, int switch_dir = 0,
   m_panel_height = panel_height;
   m_monitor_w = w;
   m_monitor_h = h;
-
-  load_wallpaper ();
+  m_mon_rect = mi.rcMonitor;
 
   // Hybrid third-party live wallpaper engine support (single WGC session,
   // bound to the focused/first view whose monitor runs a live wallpaper engine).
@@ -4482,6 +4876,7 @@ place_overview_locked (bool opening, int switch_dir = 0,
     reset_drag_state ();
   g_print ("[ov] desktops=%zu active=%d\n", m_desktops.size (),
            m_desktop_active);
+  ensure_view_wallpapers_loaded (mi.rcMonitor);
   winome_shell_panel_set_workspace_scroll_for_monitor (
       panel_scroll_target_monitor (),
       std::max (static_cast<int> (m_desktops.size ()), 1),
@@ -5558,6 +5953,7 @@ switch_workspace_animated (int to, bool is_internal = false,
         (double)m_monitor_w / scale, (double)m_monitor_w, (double)wa_h,
         active_wallpaper_thumb_texture (),
         can_manage, false, panel_ratio);
+    sync_thumbs_wallpapers ();
   }
 
   if (g_live_wallpaper_owner == this) live_wallpaper_set_paused (true);
@@ -8205,6 +8601,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller,
                static_cast<void *> (m_monitor), m_desktops.size (), count);
       rebuild_now ();
     }
+    start_workspace_wallpapers_refresh_async (false, true);
   }
 
   void reposition_view ()
@@ -8371,13 +8768,37 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
       gtk_snapshot_push_clip (snapshot, &rect);
 
     bool painted_tex = false;
-    GdkTexture *wp_tex = v->active_wallpaper_texture ();
-    if (!g_using_live_wallpaper && wp_tex != nullptr &&
-        wp_tex == g_wallpaper && g_wallpaper_cairo != nullptr) {
+    const bool use_live =
+        g_using_live_wallpaper && g_live_wallpaper_owner == v &&
+        g_live_wallpaper != nullptr;
+    const WorkspaceWallpaperSlot *ws_slot =
+        !use_live ? v->slot_for_desktop_index (d) : nullptr;
+    cairo_surface_t *ws_cairo =
+        (!use_live && ws_slot != nullptr &&
+         ws_slot->resolved.kind == winome::WallpaperKind::Image &&
+         ws_slot->asset)
+            ? ws_slot->asset->full_cairo
+            : nullptr;
+    GdkTexture *wp_tex = nullptr;
+    if (use_live) {
+      wp_tex = g_live_wallpaper;
+    } else if (ws_slot != nullptr) {
+      if (ws_slot->resolved.kind == winome::WallpaperKind::Image &&
+          ws_slot->asset) {
+        wp_tex = ws_slot->asset->full_tex;
+      }
+    } else if (g_fallback_wallpaper_resolved.kind !=
+                   winome::WallpaperKind::SolidColor &&
+               g_fallback_wallpaper_asset) {
+      ws_cairo = g_fallback_wallpaper_asset->full_cairo;
+      wp_tex = g_fallback_wallpaper_asset->full_tex;
+    }
+
+    if (ws_cairo != nullptr) {
       const double tw = static_cast<double> (
-          cairo_image_surface_get_width (g_wallpaper_cairo));
+          cairo_image_surface_get_width (ws_cairo));
       const double th = static_cast<double> (
-          cairo_image_surface_get_height (g_wallpaper_cairo));
+          cairo_image_surface_get_height (ws_cairo));
       if (tw > 0.0 && th > 0.0) {
         const double wa_h_px =
             std::max<double> (v->m_bg_full.bottom - v->m_bg_full.top, 1.0);
@@ -8395,7 +8816,7 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
           cairo_t *cr = gtk_snapshot_append_cairo (snapshot, &rect);
           cairo_translate (cr, wr.x, wr.y);
           cairo_scale (cr, wr.w / tw, wr.h / th);
-          cairo_set_source_surface (cr, g_wallpaper_cairo, 0.0, 0.0);
+          cairo_set_source_surface (cr, ws_cairo, 0.0, 0.0);
           cairo_pattern_set_filter (
               cairo_get_source (cr),
               animating ? CAIRO_FILTER_FAST : CAIRO_FILTER_BILINEAR);
@@ -8428,10 +8849,18 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
       }
     }
     if (!painted_tex) {
-      DWORD c = GetSysColor (COLOR_DESKTOP);
-      GdkRGBA desktop_color = {((c >> 0) & 0xff) / 255.0f,
-                               ((c >> 8) & 0xff) / 255.0f,
-                               ((c >> 16) & 0xff) / 255.0f, 1.0f};
+      uint32_t rgb = 0;
+      if (ws_slot != nullptr) {
+        rgb = ws_slot->resolved.color_rgb;
+      } else {
+        DWORD c = GetSysColor (COLOR_DESKTOP);
+        rgb = (static_cast<uint32_t> (GetRValue (c)) << 16) |
+              (static_cast<uint32_t> (GetGValue (c)) << 8) |
+              static_cast<uint32_t> (GetBValue (c));
+      }
+      GdkRGBA desktop_color = {((rgb >> 16) & 0xff) / 255.0f,
+                               ((rgb >> 8) & 0xff) / 255.0f,
+                               (rgb & 0xff) / 255.0f, 1.0f};
       gtk_snapshot_append_color (snapshot, &desktop_color, &rect);
     }
     gtk_snapshot_pop (snapshot);
@@ -9817,6 +10246,109 @@ on_overview_desktop_changed_global (HMONITOR monitor, int count,
   }
   if (!any_handled && g_global_initialized && !g_in_dynamic_ws_sync)
     schedule_dynamic_workspaces_check (250);
+  if (g_global_initialized && has_warm_wallpaper_cache ())
+    start_workspace_wallpapers_refresh_async (false, true);
+}
+
+static void
+collect_wallpaper_probe_targets (std::vector<AsyncMonitorProbeSpec> *out_specs)
+{
+  if (out_specs == nullptr)
+    return;
+  out_specs->clear ();
+
+  std::vector<vd::DesktopInfo> global_desktops;
+  int global_active = -1;
+  bool global_queried = false;
+  auto ensure_global_desktops = [&] () {
+    if (!global_queried) {
+      global_queried = true;
+      global_desktops = vd::desktops ();
+      global_active = vd::current_index ();
+    }
+  };
+
+  std::vector<HMONITOR> seen_monitors;
+  for (const auto &up : g_views) {
+    if (!up || !up->is_open ())
+      continue;
+    HMONITOR mon = up->resolve_monitor ();
+    if (mon == nullptr)
+      continue;
+    if (std::find (seen_monitors.begin (), seen_monitors.end (), mon) !=
+        seen_monitors.end ()) {
+      continue;
+    }
+    MONITORINFO mi{};
+    mi.cbSize = sizeof (mi);
+    if (!GetMonitorInfoW (mon, &mi))
+      continue;
+    seen_monitors.push_back (mon);
+    AsyncMonitorProbeSpec spec{};
+    spec.monitor = mon;
+    spec.monitor_rect = mi.rcMonitor;
+    if (!up->m_desktops.empty ()) {
+      spec.guids.reserve (up->m_desktops.size ());
+      for (const auto &d : up->m_desktops)
+        spec.guids.push_back (d.id);
+      spec.active_index = std::max (up->m_desktop_active, 0);
+    } else {
+      ensure_global_desktops ();
+      spec.guids.reserve (global_desktops.size ());
+      for (const auto &d : global_desktops)
+        spec.guids.push_back (d.id);
+      spec.active_index = std::max (global_active, 0);
+    }
+    out_specs->push_back (std::move (spec));
+  }
+
+  if (out_specs->empty ()) {
+    ensure_global_desktops ();
+    const auto mons = enumerate_monitors ();
+    for (const auto &md : mons) {
+      AsyncMonitorProbeSpec spec{};
+      spec.monitor = md.hmonitor;
+      spec.monitor_rect = md.monitor_rect;
+      spec.guids.reserve (global_desktops.size ());
+      for (const auto &d : global_desktops)
+        spec.guids.push_back (d.id);
+      spec.active_index = std::max (global_active, 0);
+      out_specs->push_back (std::move (spec));
+    }
+    if (out_specs->empty ()) {
+      HMONITOR pri = MonitorFromPoint (POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+      MONITORINFO mi{};
+      mi.cbSize = sizeof (mi);
+      if (pri != nullptr && GetMonitorInfoW (pri, &mi)) {
+        AsyncMonitorProbeSpec spec{};
+        spec.monitor = pri;
+        spec.monitor_rect = mi.rcMonitor;
+        spec.guids.reserve (global_desktops.size ());
+        for (const auto &d : global_desktops)
+          spec.guids.push_back (d.id);
+        spec.active_index = std::max (global_active, 0);
+        out_specs->push_back (std::move (spec));
+      }
+    }
+  }
+}
+
+static void
+sync_all_open_views_wallpapers (bool redraw_all)
+{
+  for (auto &up : g_views) {
+    if (!up)
+      continue;
+    up->sync_thumbs_wallpapers ();
+    if (redraw_all && up->m_ws_bg != nullptr &&
+        gtk_widget_get_visible (up->m_ws_bg)) {
+      gtk_widget_queue_draw (up->m_ws_bg);
+    }
+    if (redraw_all && up->m_window != nullptr &&
+        gtk_widget_get_visible (up->m_window)) {
+      gtk_widget_queue_draw (up->m_window);
+    }
+  }
 }
 
 static void
@@ -9857,9 +10389,7 @@ on_overview_config_changed_global (void *user_data G_GNUC_UNUSED)
       if (prev_owner->m_ws_bg != nullptr &&
           gtk_widget_get_visible (prev_owner->m_ws_bg))
         gtk_widget_queue_draw (prev_owner->m_ws_bg);
-      if (prev_owner->m_thumbs != nullptr)
-        overview_thumbs_set_wallpaper (
-            prev_owner->m_thumbs, prev_owner->active_wallpaper_thumb_texture ());
+      prev_owner->sync_thumbs_wallpapers ();
     }
   } else if (OverviewView *v = active_chrome_or_focused_view ()) {
     HMONITOR mon = v->resolve_monitor ();
@@ -9904,7 +10434,7 @@ on_app_index_ready (void *user_data G_GNUC_UNUSED)
       return;
     }
   }
-  if (g_wallpaper == nullptr)
+  if (!has_warm_wallpaper_cache ())
     start_wallpaper_prewarm_async ();
 
   // Prewarm App Grid layout on the primary view only (other monitors build on demand).
@@ -9957,7 +10487,7 @@ overview_prewarm_idle_cb (gpointer user_data G_GNUC_UNUSED)
     }
   }
   if (g_prewarm_step == 0) {
-    if (g_wallpaper == nullptr)
+    if (!has_warm_wallpaper_cache ())
       start_wallpaper_prewarm_async ();
     g_prewarm_step = 1;
     g_prewarm_timer = g_timeout_add_full (
@@ -10389,10 +10919,7 @@ overview_shutdown (void)
   winome_shell_panel_set_workspace_scroll_for_monitor (nullptr, -1, -1.0);
   live_wallpaper_stop ();
   g_using_live_wallpaper = false;
-  g_wallpaper_cache = WallpaperCacheKey{};
-  clear_wallpaper_surfaces ();
-  g_clear_object (&g_wallpaper);
-  g_clear_object (&g_wallpaper_thumb);
+  clear_all_wallpaper_caches ();
   g_clear_object (&g_live_wallpaper);
   g_clear_object (&g_live_wallpaper_thumb);
 
@@ -10803,16 +11330,17 @@ overview_hide_async (void)
 void
 overview_invalidate_wallpaper (void)
 {
-  load_wallpaper (true);
-  for (auto &up : g_views) {
-    if (!up)
-      continue;
-    if (up->m_thumbs != nullptr)
-      overview_thumbs_set_wallpaper (up->m_thumbs,
-                                     up->active_wallpaper_thumb_texture ());
-    if (up->m_window != nullptr && gtk_widget_get_visible (up->m_window))
-      gtk_widget_queue_draw (up->m_window);
-  }
+  if (!g_overview_alive || !g_global_initialized)
+    return;
+  start_workspace_wallpapers_refresh_async (true, false);
+}
+
+void
+overview_validate_wallpaper_async (void)
+{
+  if (!g_overview_alive || !g_global_initialized)
+    return;
+  start_workspace_wallpapers_refresh_async (false, true);
 }
 
 void

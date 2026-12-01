@@ -205,6 +205,16 @@ def main():
               ' main() in convert-st-css.py.')
         failures.append('transitions')
 
+    # 5. All St color functions and accent tokens must be resolved to plain
+    #    GTK4 CSS colors (never silently left as st-mix(...) / -st-accent-*).
+    unresolved = re.findall(
+        r'(?:st-(?:mix|lighten|darken|transparentize)\([^\n;{}]*|-st-accent-[a-z-]+)',
+        gtk4_body)
+    if unresolved:
+        print('FAIL colors: %d unresolved St color expression(s)/token(s) remain,'
+              ' starting with: %r' % (len(unresolved), unresolved[:3]))
+        failures.append('colors')
+
     if failures:
         print('\n%d check(s) failed: %s' % (len(failures), ', '.join(failures)))
         return 1

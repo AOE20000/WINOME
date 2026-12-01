@@ -78,6 +78,11 @@ int overview_workspace_count();
 // Reload desktop wallpaper texture on WM_SETTINGCHANGE (SPI_SETDESKWALLPAPER).
 void overview_invalidate_wallpaper();
 
+// Lightweight delayed consistency check (e.g. after .theme / ImmersiveColorSet
+// change) that probes per-desktop/monitor wallpapers off the main thread and
+// only reloads/redraws when resolved paths, timestamps, or colors changed.
+void overview_validate_wallpaper_async();
+
 // Reflow overview geometry and window bounds after display/DPI changes.
 void overview_reposition();
 

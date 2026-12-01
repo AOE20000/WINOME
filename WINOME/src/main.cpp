@@ -571,6 +571,7 @@ log_gsk_renderer (GtkWidget *widget)
 }
 
 static GtkApplication *g_gtk_app = nullptr;
+static guint g_theme_wallpaper_check_timer = 0;
 
 static void
 position_panel (GtkWidget *panel)
@@ -663,6 +664,20 @@ position_panel (GtkWidget *panel)
   };
   mm_cbs.on_workarea_changed = winome::reassert_panel_workarea_now;
   mm_cbs.on_wallpaper_changed = winome::overview_invalidate_wallpaper;
+  mm_cbs.on_theme_changed = [] () {
+    winome_quick_settings_refresh_all ();
+    winome::window_theming_sync_all (true);
+    if (g_theme_wallpaper_check_timer != 0)
+      g_source_remove (g_theme_wallpaper_check_timer);
+    g_theme_wallpaper_check_timer = g_timeout_add (
+        450,
+        [] (gpointer G_GNUC_UNUSED) -> gboolean {
+          g_theme_wallpaper_check_timer = 0;
+          winome::overview_validate_wallpaper_async ();
+          return G_SOURCE_REMOVE;
+        },
+        nullptr);
+  };
   mm_cbs.on_shell_primary_changed = [] (HMONITOR G_GNUC_UNUSED new_primary) {
     winome::ws::on_monitors_changed ();
     winome::overview_refresh_all_open ();
@@ -1609,6 +1624,10 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   if (g_deferred_plugins_idle != 0) {
     g_source_remove (g_deferred_plugins_idle);
     g_deferred_plugins_idle = 0;
+  }
+  if (g_theme_wallpaper_check_timer != 0) {
+    g_source_remove (g_theme_wallpaper_check_timer);
+    g_theme_wallpaper_check_timer = 0;
   }
   winome::vd::remove_change_listener (on_vd_changed_for_plugins, nullptr);
   winome::plugin_host_shutdown ();

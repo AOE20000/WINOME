@@ -16,6 +16,7 @@
 #include "hot-corner.h"
 #include "i18n.h"
 #include "live-wallpaper.h"
+#include "wallpaper-resolver.h"
 #include "monitor-manager.h"
 #include "native-taskbar.h"
 #include "notifications.h"
@@ -41,6 +42,9 @@
 #include "wifi-networks.h"
 #include "window-theming.h"
 #include "winrt-bridge.h"
+#include "worker-protocol.h"
+#include "worker-shm.h"
+#include "worker-supervisor.h"
 #include "ws-osd.h"
 
 #include <cmath>
@@ -4665,6 +4669,111 @@ int main() {
     rt.reset();
     CHECK(!rt.cloak_fallback);
     CHECK(rt.on_visible_detected(31000) == winome::TaskbarRehideAction::ApplyHide);
+    CHECK(rt.in_workarea_settle_cooldown(31100));
+    CHECK(!rt.in_workarea_settle_cooldown(31400));
+
+    // Uncloak during CloakOnly keeps CloakOnly and enters autohide cooldown.
+    CHECK(rt.on_visible_detected(32000) == winome::TaskbarRehideAction::ApplyHide);
+    CHECK(rt.on_visible_detected(33000) == winome::TaskbarRehideAction::ApplyHide);
+    CHECK(rt.on_visible_detected(34000) == winome::TaskbarRehideAction::CloakOnly);
+    CHECK(!rt.should_assert_autohide(34500));
+    CHECK(rt.on_uncloaked_detected(36000) == winome::TaskbarRehideAction::CloakOnly);
+    CHECK(rt.in_workarea_settle_cooldown(36150));
+    CHECK(!rt.should_assert_autohide(36150));
+    CHECK(rt.should_assert_autohide(41000));
+  }
+
+  // Test compute_desired_workarea_rect edge preservation during Explorer contention.
+  {
+    const RECT full_mon{0, 0, 1920, 1080};
+    const RECT explorer_wa{0, 0, 1920, 1032};
+    const RECT full_claim =
+        winome::compute_desired_workarea_rect(full_mon, explorer_wa, 32, false);
+    CHECK(full_claim.left == 0 && full_claim.top == 32 &&
+          full_claim.right == 1920 && full_claim.bottom == 1080);
+
+    const RECT preserved =
+        winome::compute_desired_workarea_rect(full_mon, explorer_wa, 32, true);
+    CHECK(preserved.left == 0 && preserved.top == 32 &&
+          preserved.right == 1920 && preserved.bottom == 1032);
+  }
+
+  // Test wallpaper-resolver pure logic: GUID formatting, desktop color parsing,
+  // per-desktop isolation, slideshow/spotlight mtime precedence, and solid color.
+  {
+    const GUID zero_g{};
+    CHECK(!winome::is_non_null_guid(zero_g));
+    const GUID g{0x12345678, 0x9abc, 0xdef0,
+                 {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88}};
+    CHECK(winome::is_non_null_guid(g));
+    CHECK(winome::format_guid_braced_upper(g) ==
+          L"{12345678-9ABC-DEF0-1122-334455667788}");
+
+    CHECK(winome::parse_desktop_color_rgb(L"18 52 86", RGB(0, 0, 0)) ==
+          0x00123456u);
+    CHECK(winome::parse_desktop_color_rgb(L"bad", RGB(10, 20, 30)) ==
+          0x000A141Eu);
+
+    // Solid color (BackgroundType == 1) without live image -> SolidColor.
+    winome::WallpaperProbeInputs in{};
+    in.background_type = 1;
+    in.is_active_desktop = true;
+    in.solid_color_rgb = 0x0024486Cu;
+    in.transcoded_path = L"C:\\stale\\TranscodedWallpaper";
+    in.transcoded_exists = true;
+    auto rw = winome::select_wallpaper_from_probe(in);
+    CHECK(rw.kind == winome::WallpaperKind::SolidColor);
+    CHECK(rw.color_rgb == 0x0024486Cu);
+
+    // Win11 per-desktop wallpapers differ -> active uses its per-desktop path.
+    in = {};
+    in.background_type = 0;
+    in.is_active_desktop = true;
+    in.any_distinct_per_desktop = true;
+    in.per_desktop_path = L"C:\\walls\\ws2.jpg";
+    in.per_desktop_exists = true;
+    in.monitor_path = L"C:\\walls\\ws1_stale.jpg";
+    in.monitor_path_exists = true;
+    rw = winome::select_wallpaper_from_probe(in);
+    CHECK(rw.kind == winome::WallpaperKind::Image);
+    CHECK(rw.per_desktop);
+    CHECK(rw.path == L"C:\\walls\\ws2.jpg");
+
+    // Inactive desktop uses its own distinct per-desktop wallpaper.
+    in.is_active_desktop = false;
+    in.per_desktop_path = L"C:\\walls\\ws3.png";
+    in.per_desktop_exists = true;
+    in.active_per_desktop_path = L"C:\\walls\\ws2.jpg";
+    rw = winome::select_wallpaper_from_probe(in);
+    CHECK(rw.kind == winome::WallpaperKind::Image);
+    CHECK(rw.per_desktop);
+    CHECK(rw.path == L"C:\\walls\\ws3.png");
+
+    // Slideshow (BackgroundType == 2) with stale SPI_GETDESKWALLPAPER prefers
+    // CurrentWallpaperPath over stale SPI when COM monitor path is unavailable.
+    in = {};
+    in.background_type = 2;
+    in.is_active_desktop = true;
+    in.spi_path = L"C:\\walls\\old_spi.jpg";
+    in.spi_path_exists = true;
+    in.spi_mtime = 100000000ULL;
+    in.slideshow_current_path = L"C:\\walls\\slide_now.jpg";
+    in.slideshow_current_exists = true;
+    in.slideshow_current_mtime = 200000000ULL;
+    in.transcoded_path = L"C:\\AppData\\TranscodedWallpaper";
+    in.transcoded_exists = true;
+    in.transcoded_mtime = 150000000ULL;
+    rw = winome::select_wallpaper_from_probe(in);
+    CHECK(rw.kind == winome::WallpaperKind::Image);
+    CHECK(rw.path == L"C:\\walls\\slide_now.jpg");
+
+    // Spotlight (BackgroundType == 3) when TranscodedWallpaper is much newer
+    // (>2s) than CurrentWallpaperPath picks TranscodedWallpaper.
+    in.background_type = 3;
+    in.transcoded_mtime = 300000000ULL;
+    rw = winome::select_wallpaper_from_probe(in);
+    CHECK(rw.kind == winome::WallpaperKind::Image);
+    CHECK(rw.path == L"C:\\AppData\\TranscodedWallpaper");
   }
 
   // Test non-blocking DDC/CI probe cadence & injected IME window class filtering.
@@ -4778,6 +4887,202 @@ int main() {
     CHECK(winome::should_suppress_post_drag_click(105000, 100000));
     CHECK(!winome::should_suppress_post_drag_click(130000, 100000));
     CHECK(!winome::should_suppress_post_drag_click(99999, 100000));
+  }
+
+  // --- Phase 0: Out-of-process worker protocol, SHM, and supervisor tests ---
+  {
+    // 1. Frame encode/decode (normal, multi-frame, partial, oversize error).
+    std::string w1, w2;
+    CHECK(winome::worker_frame_encode("{\"op\":\"ping\"}", &w1));
+    CHECK(winome::worker_frame_encode("{\"ok\":true}", &w2));
+    std::string stream = w1 + w2;
+    std::string out1, out2;
+    bool err = false;
+    // Partial header/body yields 0 bytes consumed without error.
+    CHECK(winome::worker_frame_decode_next(stream.data(), 3, &out1, &err) == 0);
+    CHECK(!err);
+    CHECK(winome::worker_frame_decode_next(stream.data(), w1.size() - 1, &out1, &err) == 0);
+    CHECK(!err);
+    const size_t c1 = winome::worker_frame_decode_next(stream.data(), stream.size(), &out1, &err);
+    CHECK(c1 == w1.size() && !err && out1 == "{\"op\":\"ping\"}");
+    const size_t c2 = winome::worker_frame_decode_next(
+        stream.data() + c1, stream.size() - c1, &out2, &err);
+    CHECK(c2 == w2.size() && !err && out2 == "{\"ok\":true}");
+
+    // Oversized frame header flags error immediately.
+    const uint8_t bad_hdr[4] = {0xFF, 0xFF, 0xFF, 0x7F};
+    CHECK(winome::worker_frame_decode_next(
+              reinterpret_cast<const char*>(bad_hdr), 4, &out1, &err) == 0);
+    CHECK(err);
+
+    // 2. Zero-dependency JSON helpers.
+    const std::string sample =
+        "{\"type\":\"resp\",\"id\":42,\"ok\":true,\"neg\":-7,\"rtt\":1.25,"
+        "\"msg\":\"hi\\n\\\"winome\\\"\",\"data\":{\"nested\":[1,2]}}";
+    std::string s_val, raw_val;
+    uint64_t u_val = 0;
+    int64_t i_val = 0;
+    double d_val = 0.0;
+    bool b_val = false;
+    CHECK(winome::worker_json_get_string(sample, "type", &s_val) && s_val == "resp");
+    CHECK(winome::worker_json_get_string(sample, "msg", &s_val) && s_val == "hi\n\"winome\"");
+    CHECK(winome::worker_json_get_uint64(sample, "id", &u_val) && u_val == 42u);
+    CHECK(winome::worker_json_get_int64(sample, "neg", &i_val) && i_val == -7);
+    CHECK(winome::worker_json_get_double(sample, "rtt", &d_val) && std::fabs(d_val - 1.25) < 1e-6);
+    CHECK(winome::worker_json_get_bool(sample, "ok", &b_val) && b_val);
+    CHECK(winome::worker_json_get_raw(sample, "data", &raw_val) && raw_val == "{\"nested\":[1,2]}");
+
+    // 3. Double-buffered Named Shared Memory roundtrip & unchanged-seq skip.
+    const std::wstring shm_name =
+        winome::worker_shm_name(GetCurrentProcessId(), "unit", "buf", 1);
+    winome::WorkerShmDoubleBuffer writer;
+    winome::WorkerShmDoubleBuffer reader;
+    CHECK(writer.create(shm_name, 1024));
+    CHECK(reader.open_read_only(shm_name));
+    const std::vector<uint8_t> px1(16, 0xAB);
+    uint64_t seq1 = 0;
+    CHECK(writer.write(2, 2, 8, winome::WorkerPixelFormat::Rgba8,
+                       px1.data(), static_cast<uint32_t>(px1.size()), 7, &seq1));
+    CHECK(seq1 == 1);
+    winome::WorkerShmFrame frame;
+    uint64_t seen_seq = 0;
+    bool unchanged = false;
+    CHECK(reader.read(&frame, &seen_seq, &unchanged));
+    CHECK(!unchanged && seen_seq == 1 && frame.width == 2 && frame.height == 2 &&
+          frame.stride == 8 && frame.flags == 7 && frame.bytes == px1);
+    // Reading again with same seen_seq skips copy cleanly.
+    CHECK(!reader.read(&frame, &seen_seq, &unchanged));
+    CHECK(unchanged);
+    // Second write flips slot and advances seq.
+    const std::vector<uint8_t> px2(16, 0x3C);
+    uint64_t seq2 = 0;
+    CHECK(writer.write(2, 2, 8, winome::WorkerPixelFormat::Bgra8,
+                       px2.data(), static_cast<uint32_t>(px2.size()), 9, &seq2));
+    CHECK(seq2 == 2);
+    CHECK(reader.read(&frame, &seen_seq, &unchanged));
+    CHECK(!unchanged && seen_seq == 2 &&
+          frame.format == winome::WorkerPixelFormat::Bgra8 && frame.bytes == px2);
+    reader.close();
+    writer.close();
+
+    // 4. End-to-end live winome-worker.exe tests (echo, events, SHM, crash
+    //    auto-respawn, heartbeat hang-kill, and circuit-breaker trip/reset).
+    const std::wstring worker_path = winome::resolve_worker_executable_path();
+    CHECK(GetFileAttributesW(worker_path.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+    std::mutex ev_mu;
+    std::condition_variable ev_cv;
+    std::string last_ev_name, last_ev_data;
+
+    winome::WorkerDomainConfig wcfg;
+    wcfg.domain = "echo";
+    wcfg.worker_exe_override = worker_path;
+    wcfg.max_memory_mb = 64;
+    wcfg.heartbeat_interval_ms = 120;
+    wcfg.heartbeat_timeout_ms = 150;
+    wcfg.max_missed_heartbeats = 2;
+    wcfg.crash_trip_threshold = 3;
+    wcfg.crash_trip_window_ms = 60000;
+    wcfg.restart_backoff_base_ms = 50;
+    wcfg.restart_backoff_max_ms = 200;
+    wcfg.on_event = [&](const std::string& name, const std::string& data) {
+      std::lock_guard<std::mutex> lk(ev_mu);
+      last_ev_name = name;
+      last_ev_data = data;
+      ev_cv.notify_all();
+    };
+
+    winome::WorkerDomainClient client;
+    CHECK(client.start(wcfg));
+    CHECK(client.wait_until_running(4000));
+
+    // Verify RPC echo + registry listing.
+    std::string resp_data, resp_err;
+    CHECK(client.request_sync("echo", "{\"msg\":\"hello-worker\"}", &resp_data, &resp_err, 2000));
+    std::string echoed;
+    CHECK(winome::worker_json_get_string(resp_data, "echo", &echoed) && echoed == "hello-worker");
+    const std::string list_json = winome::worker_supervisor_list_json();
+    CHECK(list_json.find("\"domain\":\"echo\"") != std::string::npos);
+
+    // Verify async event push from worker -> shell.
+    CHECK(client.send_async("emit_event", "{\"event\":\"demo.tick\",\"value\":\"ok42\"}"));
+    {
+      std::unique_lock<std::mutex> lk(ev_mu);
+      CHECK(ev_cv.wait_for(lk, std::chrono::milliseconds(2000),
+                           [&] { return last_ev_name == "demo.tick"; }));
+      std::string v;
+      CHECK(winome::worker_json_get_string(last_ev_data, "value", &v) && v == "ok42");
+    }
+
+    // Verify cross-process SHM pixel transfer from worker -> shell.
+    CHECK(client.request_sync("shm_write", "{\"width\":4,\"height\":4,\"fill\":119}",
+                              &resp_data, &resp_err, 2000));
+    std::string worker_shm_utf8;
+    CHECK(winome::worker_json_get_string(resp_data, "shm_name", &worker_shm_utf8) &&
+          !worker_shm_utf8.empty());
+    std::wstring worker_shm_w(worker_shm_utf8.begin(), worker_shm_utf8.end());
+    winome::WorkerShmDoubleBuffer cross_reader;
+    CHECK(cross_reader.open_read_only(worker_shm_w));
+    winome::WorkerShmFrame cross_frame;
+    CHECK(cross_reader.read(&cross_frame));
+    CHECK(cross_frame.width == 4 && cross_frame.height == 4 &&
+          cross_frame.bytes.size() == 64 && cross_frame.bytes[0] == 119 &&
+          cross_frame.bytes[63] == 119);
+    cross_reader.close();
+
+    // Verify automatic respawn after worker crash.
+    const auto h_before_crash = client.health();
+    CHECK(h_before_crash.pid != 0 && h_before_crash.generation == 1);
+    (void)client.send_async("fault.crash", "{}");
+    bool respawned_after_crash = false;
+    for (int i = 0; i < 60; ++i) {
+      Sleep(50);
+      const auto h = client.health();
+      if (h.state == winome::WorkerState::Running &&
+          h.generation > h_before_crash.generation) {
+        respawned_after_crash = true;
+        break;
+      }
+    }
+    CHECK(respawned_after_crash);
+    CHECK(client.request_sync("echo", "{\"msg\":\"after-crash\"}", &resp_data, &resp_err, 2000));
+    CHECK(winome::worker_json_get_string(resp_data, "echo", &echoed) && echoed == "after-crash");
+
+    // Verify heartbeat hang detection kills frozen worker & respawns cleanly.
+    const auto h_before_hang = client.health();
+    (void)client.send_async("fault.hang", "{}");
+    bool recovered_from_hang = false;
+    for (int i = 0; i < 80; ++i) {
+      Sleep(50);
+      const auto h = client.health();
+      if (h.state == winome::WorkerState::Running &&
+          h.generation > h_before_hang.generation && h.hang_kills >= 1) {
+        recovered_from_hang = true;
+        break;
+      }
+    }
+    CHECK(recovered_from_hang);
+    CHECK(client.request_sync("echo", "{\"msg\":\"after-hang\"}", &resp_data, &resp_err, 2000));
+    CHECK(winome::worker_json_get_string(resp_data, "echo", &echoed) && echoed == "after-hang");
+
+    // Third fault inside 60s window trips the circuit breaker; reset_breaker() recovers.
+    (void)client.send_async("fault.crash", "{}");
+    bool tripped = false;
+    for (int i = 0; i < 60; ++i) {
+      Sleep(50);
+      if (client.health().state == winome::WorkerState::Tripped) {
+        tripped = true;
+        break;
+      }
+    }
+    CHECK(tripped);
+    CHECK(client.reset_breaker());
+    CHECK(client.wait_until_running(4000));
+    CHECK(client.request_sync("echo", "{\"msg\":\"after-reset\"}", &resp_data, &resp_err, 2000));
+    CHECK(winome::worker_json_get_string(resp_data, "echo", &echoed) && echoed == "after-reset");
+
+    client.stop();
+    CHECK(client.health().state == winome::WorkerState::Stopped);
   }
 
   if (g_failures == 0)

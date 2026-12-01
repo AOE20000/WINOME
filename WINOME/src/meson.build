@@ -10,6 +10,7 @@ winome_sources = files(
   'win-event-hook.cpp',
   'overview-trigger.cpp',
   'live-wallpaper.cpp',
+  'wallpaper-resolver.cpp',
   'overview.cpp',
   'overview-layout.cpp',
   'overview-dash.cpp',
@@ -45,6 +46,9 @@ winome_sources = files(
   'run-dialog.cpp',
   'calendar.cpp',
   'st-engine.cpp',
+  'worker-protocol.cpp',
+  'worker-shm.cpp',
+  'worker-supervisor.cpp',
 )
 
 winome_src_inc = include_directories('.')

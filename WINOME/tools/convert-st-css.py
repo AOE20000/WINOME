@@ -67,13 +67,72 @@ DROP = set([
 # engine (st-theme-node.c) so the results are bit-exact with GNOME. We no
 # longer reimplement st-mix/st-lighten/... in Python.
 
-import subprocess
+import atexit
 import os
+import shutil
+import subprocess
+import tempfile
 
 ST_CSS_EVAL = os.environ.get(
     'ST_CSS_EVAL',
     os.path.join(os.path.dirname(os.path.abspath(__file__)),
                  '..', 'build', 'st-compat', 'st-css-eval.exe'))
+
+_RESOLVED_EVAL_BIN = None
+_STAGED_EVAL_DIR = None
+_COLOR_EXPR_CACHE = {}
+
+
+def _cleanup_staged_eval_dir():
+    global _STAGED_EVAL_DIR
+    if _STAGED_EVAL_DIR and os.path.isdir(_STAGED_EVAL_DIR):
+        shutil.rmtree(_STAGED_EVAL_DIR, ignore_errors=True)
+        _STAGED_EVAL_DIR = None
+
+
+atexit.register(_cleanup_staged_eval_dir)
+
+
+def _probe_eval_bin(exe_path):
+    if not exe_path or not os.path.isfile(exe_path):
+        return False
+    try:
+        res = subprocess.run(
+            [exe_path, 'st-mix(#ffffff, #36363a, 9%)'],
+            capture_output=True, text=True, timeout=5)
+        out = res.stdout.strip()
+        return res.returncode == 0 and (out.startswith('#') or out.startswith('rgb'))
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def _get_eval_bin():
+    global _RESOLVED_EVAL_BIN, _STAGED_EVAL_DIR
+    if _RESOLVED_EVAL_BIN is not None:
+        return _RESOLVED_EVAL_BIN
+
+    if _probe_eval_bin(ST_CSS_EVAL):
+        _RESOLVED_EVAL_BIN = ST_CSS_EVAL
+        return _RESOLVED_EVAL_BIN
+
+    # On Windows, binaries sitting inside a Low-Mandatory-Level workspace can
+    # fail DLL init (0xC0000142) when invoked in-place. Copy to TMP (shutil.copyfile
+    # creates a fresh file inheriting TMP's standard security descriptor).
+    if os.path.isfile(ST_CSS_EVAL):
+        tmp_base = os.environ.get('TMP') or os.environ.get('TEMP') or tempfile.gettempdir()
+        os.makedirs(tmp_base, exist_ok=True)
+        _STAGED_EVAL_DIR = tempfile.mkdtemp(prefix='winome-st-eval-', dir=tmp_base)
+        staged = os.path.join(_STAGED_EVAL_DIR, os.path.basename(ST_CSS_EVAL))
+        shutil.copyfile(ST_CSS_EVAL, staged)
+        try:
+            os.chmod(staged, 0o755)
+        except OSError:
+            pass
+        if _probe_eval_bin(staged):
+            _RESOLVED_EVAL_BIN = staged
+            return _RESOLVED_EVAL_BIN
+
+    raise RuntimeError(f'st-css-eval executable unusable: {ST_CSS_EVAL}')
 
 
 def eval_color_expr(expr):
@@ -84,13 +143,19 @@ def eval_color_expr(expr):
        re.match(r'^rgba?\(', expr) or expr == 'transparent':
         return expr
 
-    try:
-        out = subprocess.run([ST_CSS_EVAL, expr],
-                             capture_output=True, text=True,
-                             timeout=5, check=True).stdout.strip()
-        return out
-    except (subprocess.SubprocessError, OSError):
-        return expr
+    cached = _COLOR_EXPR_CACHE.get(expr)
+    if cached is not None:
+        return cached
+
+    exe = _get_eval_bin()
+    res = subprocess.run([exe, expr],
+                         capture_output=True, text=True,
+                         timeout=5, check=True)
+    out = res.stdout.strip()
+    if not out:
+        raise RuntimeError(f'st-css-eval returned empty output for {expr!r}')
+    _COLOR_EXPR_CACHE[expr] = out
+    return out
 
 
 def split_args(s):

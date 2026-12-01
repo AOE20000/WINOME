@@ -49,6 +49,7 @@ winome_tests = executable('winome-tests',
     '../src/power-modes.cpp',
     '../src/overview-layout.cpp',
     '../src/live-wallpaper.cpp',
+    '../src/wallpaper-resolver.cpp',
     '../src/overview-search.cpp',
     '../src/app-index.cpp',
     '../src/app-grid.cpp',
@@ -65,13 +66,16 @@ winome_tests = executable('winome-tests',
     '../src/dev-channel.cpp',
     '../src/plugin-host.cpp',
     '../src/run-dialog.cpp',
+    '../src/worker-protocol.cpp',
+    '../src/worker-shm.cpp',
+    '../src/worker-supervisor.cpp',
   ) + resources,
   dependencies: test_deps,
   include_directories: [winome_test_inc, winome_root_inc],
   cpp_args: ['-DUNICODE', '-D_UNICODE'],
 )
 
-test('unit-tests', winome_tests, depends: [winome_mock_plugin])
+test('unit-tests', winome_tests, depends: [winome_mock_plugin, winome_worker])
 
 python3 = find_program('python3', 'python')
 test('css-converter', python3,

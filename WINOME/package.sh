@@ -72,6 +72,7 @@ fail() { printf ' [FAIL] %s\n' "$*" >&2; exit 1; }
 
 EXE_SRC="$PROJ/build-release/src/winome.exe"
 CTL_SRC="$PROJ/build-release/ctl/winome-ctl.exe"
+WORKER_SRC="$PROJ/build-release/worker/winome-worker.exe"
 if [ "$NO_BUILD" -eq 0 ]; then
   info "Building release binary via build.sh..."
   RAW_PKG_VER="${CLI_VERSION:-${WINOME_VERSION:-}}"
@@ -84,6 +85,7 @@ fi
 
 [ -f "$EXE_SRC" ] || fail "Release binary not found: $EXE_SRC (run ./build.sh release first)"
 [ -f "$CTL_SRC" ] || fail "Release CLI binary not found: $CTL_SRC (run ./build.sh release first)"
+[ -f "$WORKER_SRC" ] || fail "Release worker binary not found: $WORKER_SRC (run ./build.sh release first)"
 
 BUNDLE_VERSION="$(python3 - "$(cygpath -m "$PROJ/build-release/winome-version.h")" "$(cygpath -m "$PROJ/tools/resolve-version.py")" "${CLI_VERSION:-${WINOME_VERSION:-}}" << 'PYEOF'
 import pathlib, re, subprocess, sys
@@ -121,9 +123,10 @@ info "Staging bundle via temporary directory $STAGE_DIR (preserving $BUNDLE_DIR 
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR" "$BUNDLE_DIR"
 
-# 1. Main executable, winome-ctl.exe, and GLib/GTK Windows helper binaries
+# 1. Main executable, winome-ctl.exe, winome-worker.exe, and GLib/GTK Windows helper binaries
 cp -f "$EXE_SRC" "$STAGE_DIR/winome.exe"
 cp -f "$CTL_SRC" "$STAGE_DIR/winome-ctl.exe"
+cp -f "$WORKER_SRC" "$STAGE_DIR/winome-worker.exe"
 for helper in gdbus.exe gspawn-win64-helper.exe gspawn-win64-helper-console.exe; do
   if [ -f "$UCRT_PREFIX/bin/$helper" ]; then
     cp -f "$UCRT_PREFIX/bin/$helper" "$STAGE_DIR/$helper"
@@ -180,11 +183,18 @@ queue = deque(seeds)
 pat = re.compile(r"=>\s+/ucrt64/bin/([^\s]+\.dll)\b", re.IGNORECASE)
 
 while queue:
-    target = queue.popleft()
+    batch = []
+    while queue and len(batch) < 64:
+        batch.append(queue.popleft())
     try:
-        out = subprocess.check_output(["ldd", target], text=True, stderr=subprocess.DEVNULL)
+        out = subprocess.check_output(["ldd"] + batch, text=True, stderr=subprocess.DEVNULL)
     except subprocess.CalledProcessError:
-        continue
+        out = ""
+        for target in batch:
+            try:
+                out += subprocess.check_output(["ldd", target], text=True, stderr=subprocess.DEVNULL)
+            except subprocess.CalledProcessError:
+                pass
     for line in out.splitlines():
         m = pat.search(line)
         if not m:
@@ -285,6 +295,7 @@ PYEOF
 for req in \
   "$STAGE_DIR/winome.exe" \
   "$STAGE_DIR/winome-ctl.exe" \
+  "$STAGE_DIR/winome-worker.exe" \
   "$STAGE_DIR/libgtk-4-1.dll" \
   "$STAGE_DIR/libglib-2.0-0.dll" \
   "$STAGE_DIR/libcairo-2.dll" \
@@ -311,9 +322,9 @@ cp -rf "$STAGE_DIR"/. "$BUNDLE_DIR"/
 # never fails with missing libcairo-2.dll / libstdc++-6.dll / libgcc_s_seh-1.dll.
 for build_src_dir in "$PROJ/build-release/src" "$PROJ/build/src" "$PROJ/build-debug/src"; do
   if [ -d "$build_src_dir" ]; then
-    cp -lf "$STAGE_DIR/"*.dll "$build_src_dir/" 2>/dev/null || cp -f "$STAGE_DIR/"*.dll "$build_src_dir/"
+    cp -lf "$STAGE_DIR/"*.dll "$build_src_dir/" 2>/dev/null || cp -uf "$STAGE_DIR/"*.dll "$build_src_dir/"
     for sub_asset in lib share etc; do
-      if [ -d "$STAGE_DIR/$sub_asset" ]; then
+      if [ -d "$STAGE_DIR/$sub_asset" ] && [ ! -d "$build_src_dir/$sub_asset" ]; then
         cp -rf "$STAGE_DIR/$sub_asset" "$build_src_dir/"
       fi
     done
@@ -325,6 +336,7 @@ rm -rf "$STAGE_DIR"
 for req in \
   "$BUNDLE_DIR/winome.exe" \
   "$BUNDLE_DIR/winome-ctl.exe" \
+  "$BUNDLE_DIR/winome-worker.exe" \
   "$BUNDLE_DIR/libgtk-4-1.dll" \
   "$BUNDLE_DIR/libglib-2.0-0.dll" \
   "$BUNDLE_DIR/libcairo-2.dll" \

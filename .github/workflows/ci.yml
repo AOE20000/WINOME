@@ -34,6 +34,7 @@ jobs:
             mingw-w64-ucrt-x86_64-sqlite3
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
             mingw-w64-ucrt-x86_64-python
+            mingw-w64-ucrt-x86_64-make
 
       - name: Resolve CI build version
         run: |

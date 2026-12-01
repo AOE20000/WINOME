@@ -170,6 +170,34 @@ struct WorkareaAssertGuard {
   }
 };
 
+// Compute the desired primary workarea rect for the GNOME top bar.
+// Normally reclaims the full monitor below @panel_height; when Explorer keeps
+// Shell_TrayWnd unhidden (CloakOnly fallback or sustained SPI_SETWORKAREA
+// conflict), preserves Explorer's bottom/side taskbar band in @current_workarea
+// so local SPI_SETWORKAREA does not trigger continuous layout ping-pong.
+inline RECT compute_desired_workarea_rect(const RECT& monitor_rect,
+                                          const RECT& current_workarea,
+                                          int panel_height,
+                                          bool preserve_external_edges) {
+  RECT want = monitor_rect;
+  const int safe_h =
+      clamp_panel_height_for_monitor(monitor_rect, panel_height, 32);
+  const int top_reserved = monitor_rect.top + safe_h;
+  if (preserve_external_edges) {
+    if (current_workarea.left >= monitor_rect.left &&
+        current_workarea.right <= monitor_rect.right &&
+        current_workarea.bottom <= monitor_rect.bottom &&
+        current_workarea.bottom >= top_reserved + 64 &&
+        (current_workarea.right - current_workarea.left) >= 120) {
+      want.left = current_workarea.left;
+      want.right = current_workarea.right;
+      want.bottom = current_workarea.bottom;
+    }
+  }
+  want.top = top_reserved;
+  return want;
+}
+
 // Returns true for standard decorated or resizable maximized desktop windows
 // (including custom-chrome Electron/WPF/Chromium frames that omit WS_CAPTION
 // while retaining WS_THICKFRAME + WS_MAXIMIZEBOX).

@@ -25,6 +25,8 @@ void window_theming_init();
 void window_theming_shutdown();
 
 // Forces an immediate re-evaluation against top-level windows.
-void window_theming_sync_all();
+// When @force_reapply is true, previously tracked flags are cleared so DWM
+// attributes are re-asserted after external theme/ImmersiveColorSet changes.
+void window_theming_sync_all(bool force_reapply = false);
 
 }  // namespace winome

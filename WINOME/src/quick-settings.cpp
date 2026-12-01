@@ -3910,7 +3910,9 @@ sync_background_apps_toggle (GtkWidget *quick_settings)
   const bool drawer_open =
       quick_settings_is_menu_open_for (quick_settings, btn);
   const bool want_vis = drawer_open || !entries.empty ();
-  if (gtk_widget_get_visible (btn) != (want_vis ? TRUE : FALSE))
+  const bool vis_changed =
+      gtk_widget_get_visible (btn) != (want_vis ? TRUE : FALSE);
+  if (vis_changed)
     gtk_widget_set_visible (btn, want_vis ? TRUE : FALSE);
 
   if (GtkWidget *drawer = quick_settings_open_drawer_child (quick_settings)) {
@@ -3919,6 +3921,8 @@ sync_background_apps_toggle (GtkWidget *quick_settings)
       background_apps_menu_populate (m, entries, false);
     }
   }
+  if (vis_changed)
+    winome_shell_panel_sync_popover_size (quick_settings);
 }
 
 static void
@@ -4182,6 +4186,13 @@ winome_quick_settings_new (void)
       },
       root, nullptr);
 
+  g_signal_connect (
+      root, "map",
+      G_CALLBACK (+[](GtkWidget *, gpointer) {
+        winome::background_apps_refresh_async (false);
+      }),
+      nullptr);
+
   return root;
 }
 
@@ -4355,6 +4366,12 @@ qs_on_brightness_probe_updated (void)
   refresh_all_quick_settings_instances (NULL);
 }
 
+void
+winome_quick_settings_refresh_all (void)
+{
+  refresh_all_quick_settings_instances (NULL);
+}
+
 static void
 qs_register_and_sync_plugins (GtkWidget *root)
 {
@@ -4481,6 +4498,7 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
       GTK_WIDGET (g_object_get_data (G_OBJECT (quick_settings), "airplane-toggle"));
 
   winome::BatteryStatus battery;
+  bool layout_changed = false;
   if (power_toggle && power_icon && power_title
       && winome::get_battery_status (&battery)) {
     gchar text[16];
@@ -4490,10 +4508,13 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
 
     // Native keeps the PowerToggle hidden when there is no battery/UPS and
     // shows the action buttons pushed to the right edge instead.
-    if (!gtk_widget_get_visible (power_toggle))
+    if (!gtk_widget_get_visible (power_toggle)) {
       gtk_widget_set_visible (power_toggle, TRUE);
+      layout_changed = true;
+    }
   } else if (power_toggle && gtk_widget_get_visible (power_toggle)) {
     gtk_widget_set_visible (power_toggle, FALSE);
+    layout_changed = true;
   }
 
   double volume = 0.0;
@@ -4514,8 +4535,10 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
   double brightness = 0.5;
   const bool has_brightness = winome::get_brightness_nonblocking (&brightness);
   if (brightness_row &&
-      gtk_widget_get_visible (brightness_row) != (has_brightness ? TRUE : FALSE))
+      gtk_widget_get_visible (brightness_row) != (has_brightness ? TRUE : FALSE)) {
     gtk_widget_set_visible (brightness_row, has_brightness ? TRUE : FALSE);
+    layout_changed = true;
+  }
   if (brightness_slider && has_brightness) {
     g_signal_handlers_block_by_func (brightness_slider,
         (gpointer) on_brightness_changed, NULL);
@@ -4550,8 +4573,10 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
     char bt_name[249] = "";
     winome::get_bluetooth_status (&bt_present, &bt_enabled, bt_name,
                                   sizeof (bt_name));
-    if (gtk_widget_get_visible (bluetooth_toggle) != (bt_present ? TRUE : FALSE))
+    if (gtk_widget_get_visible (bluetooth_toggle) != (bt_present ? TRUE : FALSE)) {
       gtk_widget_set_visible (bluetooth_toggle, bt_present ? TRUE : FALSE);
+      layout_changed = true;
+    }
     set_toggle_active_blocked (bluetooth_toggle,
                                bt_enabled ? TRUE : FALSE,
                                G_CALLBACK (on_bluetooth_toggled), quick_settings);
@@ -4638,8 +4663,10 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
       if (g != nullptr && g->drawer_anchor == wsmode_toggle)
         winome_quick_settings_close_menu (quick_settings, FALSE);
     }
-    if (gtk_widget_get_visible (wsmode_toggle) != (show_ws_mode ? TRUE : FALSE))
+    if (gtk_widget_get_visible (wsmode_toggle) != (show_ws_mode ? TRUE : FALSE)) {
       gtk_widget_set_visible (wsmode_toggle, show_ws_mode ? TRUE : FALSE);
+      layout_changed = true;
+    }
     if (show_ws_mode) {
       const auto &cfg = winome::get_config ();
       const std::string &cur = cfg.multi_monitor_workspace_mode;
@@ -4671,6 +4698,8 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
   }
 
   sync_background_apps_toggle (quick_settings);
+  if (layout_changed)
+    winome_shell_panel_sync_popover_size (quick_settings);
   if (gtk_widget_get_mapped (quick_settings))
     winome::background_apps_refresh_async (false);
 }

@@ -12,8 +12,10 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -54,6 +56,11 @@ struct MonitorManagerState {
   BOOL(WINAPI* wts_unreg)(HWND) = nullptr;
   guint display_debounce_id = 0;
   guint workarea_idle_id = 0;
+  guint wallpaper_debounce_id = 0;
+  guint theme_idle_id = 0;
+  std::atomic<bool> reg_watch_alive{false};
+  HANDLE reg_watch_stop_event = nullptr;
+  std::thread reg_watch_thread;
   guint os_primary_recover_id1 = 0;
   guint os_primary_recover_id2 = 0;
   std::wstring shell_primary_device;
@@ -204,13 +211,96 @@ void on_secondary_realize(GtkWidget* widget, gpointer user_data) {
 }
 
 gboolean idle_handle_wallpaper_change(gpointer G_GNUC_UNUSED data) {
-  if (g_mm.cbs.on_wallpaper_changed != nullptr)
+  g_mm.wallpaper_debounce_id = 0;
+  if (g_mm.initialized && g_mm.cbs.on_wallpaper_changed != nullptr)
     g_mm.cbs.on_wallpaper_changed();
   return G_SOURCE_REMOVE;
 }
 
+void schedule_coalesced_wallpaper_change(guint delay_ms = 0) {
+  if (!g_mm.initialized)
+    return;
+  if (g_mm.wallpaper_debounce_id != 0)
+    g_source_remove(g_mm.wallpaper_debounce_id);
+  if (delay_ms > 0) {
+    g_mm.wallpaper_debounce_id =
+        g_timeout_add(delay_ms, idle_handle_wallpaper_change, nullptr);
+  } else {
+    g_mm.wallpaper_debounce_id =
+        g_idle_add(idle_handle_wallpaper_change, nullptr);
+  }
+}
+
+gboolean idle_reg_watch_notify(gpointer G_GNUC_UNUSED data) {
+  schedule_coalesced_wallpaper_change(120);
+  return G_SOURCE_REMOVE;
+}
+
+void wallpaper_registry_watcher_main() {
+  constexpr const wchar_t* kKeys[3] = {
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops",
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+      L"Control Panel\\Colors",
+  };
+  constexpr BOOL kSubtree[3] = {TRUE, FALSE, FALSE};
+
+  HKEY hkeys[3] = {nullptr, nullptr, nullptr};
+  HANDLE events[4] = {g_mm.reg_watch_stop_event, nullptr, nullptr, nullptr};
+  std::vector<HANDLE> wait_handles;
+  int key_idx_for_wait[4] = {-1, -1, -1, -1};
+
+  wait_handles.push_back(g_mm.reg_watch_stop_event);
+  for (int i = 0; i < 3; ++i) {
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, kKeys[i], 0, KEY_NOTIFY, &hkeys[i]) ==
+        ERROR_SUCCESS) {
+      events[i + 1] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+      if (events[i + 1] != nullptr) {
+        if (RegNotifyChangeKeyValue(
+                hkeys[i], kSubtree[i],
+                REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+                events[i + 1], TRUE) == ERROR_SUCCESS) {
+          key_idx_for_wait[wait_handles.size()] = i;
+          wait_handles.push_back(events[i + 1]);
+        }
+      }
+    }
+  }
+
+  if (wait_handles.size() > 1) {
+    while (g_mm.reg_watch_alive.load(std::memory_order_acquire)) {
+      DWORD wr = WaitForMultipleObjects(
+          static_cast<DWORD>(wait_handles.size()), wait_handles.data(), FALSE,
+          INFINITE);
+      if (wr == WAIT_OBJECT_0 || wr == WAIT_FAILED ||
+          !g_mm.reg_watch_alive.load(std::memory_order_acquire)) {
+        break;
+      }
+      const DWORD idx = wr - WAIT_OBJECT_0;
+      if (idx >= 1 && idx < wait_handles.size()) {
+        const int ki = key_idx_for_wait[idx];
+        if (ki >= 0 && ki < 3 && events[ki + 1] != nullptr) {
+          ResetEvent(events[ki + 1]);
+          RegNotifyChangeKeyValue(
+              hkeys[ki], kSubtree[ki],
+              REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
+              events[ki + 1], TRUE);
+        }
+        g_idle_add(idle_reg_watch_notify, nullptr);
+      }
+    }
+  }
+
+  for (int i = 0; i < 3; ++i) {
+    if (events[i + 1] != nullptr)
+      CloseHandle(events[i + 1]);
+    if (hkeys[i] != nullptr)
+      RegCloseKey(hkeys[i]);
+  }
+}
+
 gboolean idle_handle_theme_change(gpointer G_GNUC_UNUSED data) {
-  if (g_mm.cbs.on_theme_changed != nullptr)
+  g_mm.theme_idle_id = 0;
+  if (g_mm.initialized && g_mm.cbs.on_theme_changed != nullptr)
     g_mm.cbs.on_theme_changed();
   return G_SOURCE_REMOVE;
 }
@@ -259,18 +349,27 @@ LRESULT CALLBACK watcher_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
       return 0;
 
     case WM_SETTINGCHANGE: {
-      bool is_wallpaper = (wParam == SPI_SETDESKWALLPAPER);
       const wchar_t* area = reinterpret_cast<const wchar_t*>(lParam);
+      const bool is_wallpaper =
+          (wParam == SPI_SETDESKWALLPAPER) ||
+          (wParam == SPI_SETDESKPATTERN) ||
+          (area != nullptr &&
+           (_wcsicmp(area, L"Control Panel\\Desktop") == 0 ||
+            _wcsicmp(area,
+                     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers") == 0 ||
+            _wcsicmp(area, L"VirtualDesktops") == 0));
       if (is_wallpaper) {
-        g_idle_add(idle_handle_wallpaper_change, nullptr);
+        schedule_coalesced_wallpaper_change();
       } else if (wParam == SPI_SETWORKAREA) {
         invalidate_monitor_cache();
         if (g_mm.workarea_idle_id == 0)
           g_mm.workarea_idle_id = g_idle_add(idle_handle_workarea_change, nullptr);
       } else if (area != nullptr &&
                  (_wcsicmp(area, L"ImmersiveColorSet") == 0 ||
+                  _wcsicmp(area, L"WindowsThemeElement") == 0 ||
                   _wcsicmp(area, L"Environment") == 0)) {
-        g_idle_add(idle_handle_theme_change, nullptr);
+        if (g_mm.theme_idle_id == 0)
+          g_mm.theme_idle_id = g_idle_add(idle_handle_theme_change, nullptr);
       }
       return 0;
     }
@@ -892,6 +991,11 @@ void monitor_manager_init(HWND primary_panel_hwnd,
   }
 
   add_config_listener(on_monitor_config_changed, nullptr);
+  g_mm.reg_watch_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (g_mm.reg_watch_stop_event != nullptr) {
+    g_mm.reg_watch_alive.store(true, std::memory_order_release);
+    g_mm.reg_watch_thread = std::thread(wallpaper_registry_watcher_main);
+  }
   monitor_manager_sync();
 }
 
@@ -900,7 +1004,25 @@ void monitor_manager_shutdown() {
     return;
   g_mm.initialized = false;
 
+  g_mm.reg_watch_alive.store(false, std::memory_order_release);
+  if (g_mm.reg_watch_stop_event != nullptr)
+    SetEvent(g_mm.reg_watch_stop_event);
+  if (g_mm.reg_watch_thread.joinable())
+    g_mm.reg_watch_thread.join();
+  if (g_mm.reg_watch_stop_event != nullptr) {
+    CloseHandle(g_mm.reg_watch_stop_event);
+    g_mm.reg_watch_stop_event = nullptr;
+  }
+
   remove_config_listener(on_monitor_config_changed, nullptr);
+  if (g_mm.wallpaper_debounce_id != 0) {
+    g_source_remove(g_mm.wallpaper_debounce_id);
+    g_mm.wallpaper_debounce_id = 0;
+  }
+  if (g_mm.theme_idle_id != 0) {
+    g_source_remove(g_mm.theme_idle_id);
+    g_mm.theme_idle_id = 0;
+  }
   if (g_mm.display_debounce_id != 0) {
     g_source_remove(g_mm.display_debounce_id);
     g_mm.display_debounce_id = 0;

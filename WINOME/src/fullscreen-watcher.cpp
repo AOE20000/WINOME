@@ -5,6 +5,7 @@
 #include "fullscreen-watcher.h"
 #include "host-utils.h"
 #include "hot-corner.h"
+#include "native-taskbar.h"
 #include "overview-trigger.h"
 #include "overview.h"
 #include "shell-panel.h"
@@ -655,8 +656,18 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
   if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &current, 0))
     return;
 
-  RECT want_work = mi.rcMonitor;
-  want_work.top += canonical_h;
+  if (NativeTaskbar::is_rehide_contending()) {
+    g_workarea_guard.pending_after_defer = true;
+    schedule_workarea_retry(
+        static_cast<int>(TaskbarRehideTracker::kWorkareaSettleCooldownMs));
+    return;
+  }
+
+  const bool preserve_external_edges =
+      NativeTaskbar::is_cloak_fallback_active() ||
+      g_workarea_guard.consecutive_backoff_count > 0;
+  RECT want_work = compute_desired_workarea_rect(
+      mi.rcMonitor, current, canonical_h, preserve_external_edges);
   const int64_t now_ms = monotonic_ms();
   const WorkareaAssertAction action = g_workarea_guard.evaluate(
       now_ms, want_work, current, primary_ok, panel_hidden, is_in_move_size());
@@ -669,9 +680,11 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
                 want_work.left, want_work.top, want_work.right, want_work.bottom,
                 current.left, current.top, current.right, current.bottom,
                 canonical_h);
-        // Perform one trailing verify in case Explorer overwrites the workarea
-        // shortly after Shell_TrayWnd / popup deactivation without rebroadcasting.
-        schedule_workarea_retry(220);
+        // Perform one trailing verify on clean transitions; during escalated
+        // backoff let WM_SETTINGCHANGE / maintenance ticks govern retries to
+        // avoid feeding a local SPI_SETWORKAREA ping-pong loop.
+        if (g_workarea_guard.consecutive_backoff_count == 0)
+          schedule_workarea_retry(220);
         if (g_workarea_guard.in_settle_grace(now_ms)) {
           schedule_workarea_settle_eval(
               static_cast<int>(WorkareaAssertGuard::kWorkareaSettleGraceMs) + 40);

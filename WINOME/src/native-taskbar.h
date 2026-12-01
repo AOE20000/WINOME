@@ -35,18 +35,25 @@ enum class TaskbarRehideAction {
 struct TaskbarRehideTracker {
   static constexpr uint64_t kRapidWindowMs = 10000;
   static constexpr int kMaxRapidRehides = 3;
+  static constexpr uint64_t kWorkareaSettleCooldownMs = 300;
+  static constexpr uint64_t kAutohideCloakCooldownMs = 5000;
 
   uint64_t window_start_ms = 0;
+  uint64_t last_transition_ms = 0;
+  uint64_t autohide_cooldown_until_ms = 0;
   int rapid_count = 0;
   bool cloak_fallback = false;
 
   void reset() {
     window_start_ms = 0;
+    last_transition_ms = 0;
+    autohide_cooldown_until_ms = 0;
     rapid_count = 0;
     cloak_fallback = false;
   }
 
   TaskbarRehideAction on_visible_detected(uint64_t now_ms) {
+    last_transition_ms = now_ms;
     if (cloak_fallback)
       return TaskbarRehideAction::CloakOnly;
     if (window_start_ms == 0 || now_ms < window_start_ms ||
@@ -58,9 +65,35 @@ struct TaskbarRehideTracker {
     ++rapid_count;
     if (rapid_count > kMaxRapidRehides) {
       cloak_fallback = true;
+      autohide_cooldown_until_ms = now_ms + kAutohideCloakCooldownMs;
       return TaskbarRehideAction::CloakOnly;
     }
     return TaskbarRehideAction::ApplyHide;
+  }
+
+  TaskbarRehideAction on_uncloaked_detected(uint64_t now_ms) {
+    last_transition_ms = now_ms;
+    if (cloak_fallback) {
+      autohide_cooldown_until_ms = now_ms + kAutohideCloakCooldownMs;
+      return TaskbarRehideAction::CloakOnly;
+    }
+    return on_visible_detected(now_ms);
+  }
+
+  bool should_assert_autohide(uint64_t now_ms) const {
+    if (!cloak_fallback)
+      return true;
+    return now_ms >= autohide_cooldown_until_ms;
+  }
+
+  void note_autohide_asserted(uint64_t now_ms) {
+    if (cloak_fallback)
+      autohide_cooldown_until_ms = now_ms + kAutohideCloakCooldownMs;
+  }
+
+  bool in_workarea_settle_cooldown(uint64_t now_ms) const {
+    return last_transition_ms != 0 && now_ms >= last_transition_ms &&
+           (now_ms - last_transition_ms) < kWorkareaSettleCooldownMs;
   }
 };
 
@@ -91,6 +124,10 @@ class NativeTaskbar {
   static void on_explorer_restarted();
   // Re-suppresses a taskbar that became visible while NativeTaskbar owns hiding.
   static void rehide_now(HWND specific_hwnd = nullptr);
+  // Immediately re-cloaks a taskbar uncloaked by Explorer (EVENT_OBJECT_UNCLOAKED).
+  static void on_uncloaked(HWND hwnd);
+  static bool is_cloak_fallback_active();
+  static bool is_rehide_contending();
 
  private:
   static std::vector<HWND> find_taskbars(HWND* out_primary = nullptr);

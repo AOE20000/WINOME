@@ -33,6 +33,9 @@ void winome_calendar_reset_to_today (GtkWidget *calendar);
 // Refresh battery percentage and volume state in the quick settings.
 void winome_quick_settings_refresh (GtkWidget *quick_settings);
 
+// Refresh all live Quick Settings panel instances (e.g. on external theme change).
+void winome_quick_settings_refresh_all (void);
+
 // If Quick Settings currently has an inline accordion menu drawer open,
 // close it (animated when @animate is TRUE) and return TRUE; otherwise return
 // FALSE. Safe to call with any widget.
