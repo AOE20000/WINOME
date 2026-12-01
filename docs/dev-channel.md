@@ -48,6 +48,11 @@ WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、
   - 顶栏字段：`panels[]`（`index`、`hwnd`、`visible`、`mapped`、`opacity`、`w`、`h`、`win32_visible`、`cloaked`、`topmost`、`exstyle`、`rect`、`overview_progress`）与 `panel_count`；
   - 浮层字段：`open_popovers[]`（`button`、`centered`、`hwnd`、`visible`、`mapped`、`w`、`h`、`win32_visible`、`cloaked`、`topmost`、`rect`）与 `open_popover_count`；
   - 宿主模式字段：`safe_mode`、`developer_mode`。
+- **进程外后台 Worker 监控与故障注入**：`winome-ctl.exe status` 的 `workers[]` 字段、`winome-ctl.exe inspect workers` 与 `winome-ctl.exe worker ...` 用于检查与控制 `system` / `explorer` / `media` 三个零 GTK 隔离 Worker 进程（`winome-worker.exe`）：
+  - `winome-ctl.exe inspect workers` / `winome-ctl.exe worker list`：返回各域 `state`、`pid`、`generation`、`restarts`、`hang_kills`、`rtt_ms`、`private_bytes`、`working_set_bytes`、`handles`、`last_error`；
+  - `winome-ctl.exe worker restart <system|explorer|media>`：主动重启指定域 Worker；
+  - `winome-ctl.exe worker reset <system|explorer|media>`：复位已熔断（`tripped`）域的熔断器并重新拉起；
+  - `winome-ctl.exe worker inject-crash <domain>` / `winome-ctl.exe worker inject-hang <domain>`（需开启 `developer_mode`）：向指定 Worker 注入崩溃或卡死以验证外壳零影响隔离与自动拉起/看门狗强杀。
 
 ---
 

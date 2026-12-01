@@ -191,5 +191,7 @@ std::string worker_supervisor_list_json();
 bool worker_supervisor_restart(const std::string& domain,
                                const std::string& reason = "ipc");
 bool worker_supervisor_reset(const std::string& domain);
+bool worker_supervisor_inject_fault(const std::string& domain,
+                                    const std::string& fault_op);
 
 }  // namespace winome

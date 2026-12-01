@@ -115,12 +115,15 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
     live_wallpaper_stop();
 
     {
+      std::lock_guard<std::mutex> plk(push_mu_);
+      pipe_ = nullptr;
+    }
+    {
       std::lock_guard<std::mutex> lk(shm_mu_);
       icon_shm_.close();
       lw_full_shm_.close();
       lw_thumb_shm_.close();
     }
-    pipe_ = nullptr;
   }
 
   bool handle_op(const std::string& op,
@@ -301,6 +304,7 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
   }
 
   void push_app_index_snapshot() {
+    std::lock_guard<std::mutex> plk(push_mu_);
     if (stop_flag_.load(std::memory_order_acquire) || pipe_ == nullptr ||
         !pipe_->is_open()) {
       return;
@@ -392,6 +396,7 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
 
   DWORD parent_pid_ = 0;
   uint64_t generation_ = 0;
+  std::mutex push_mu_;
   WorkerPipeChannel* pipe_ = nullptr;
   std::atomic<bool> stop_flag_{false};
 

@@ -15,6 +15,7 @@
 #include "virtual-desktop.h"
 #include "window-theming.h"
 #include "winome-version.h"
+#include "worker-supervisor.h"
 
 #include <gtk/gtk.h>
 #include <gdk/win32/gdkwin32.h>
@@ -781,6 +782,34 @@ void populate_diagnostics_box() {
     append_row_to_card(cap_card, make_row(title_buf, buf, nullptr), i > 0);
   }
   gtk_box_append(GTK_BOX(g_ui.diag_box), cap_card);
+
+  const auto workers = worker_supervisor_snapshot_all();
+  if (!workers.empty()) {
+    gtk_box_append(GTK_BOX(g_ui.diag_box),
+                   make_section_label(tr("Out-of-Process Backend Workers",
+                                         "进程外后端工作进程")));
+    GtkWidget* wk_card = make_card();
+    for (size_t i = 0; i < workers.size(); ++i) {
+      const auto& w = workers[i];
+      char title_buf[160];
+      std::snprintf(title_buf, sizeof(title_buf),
+                    "%s  [%s | pid=%lu | gen=%llu]",
+                    w.domain.c_str(), worker_state_name(w.state),
+                    static_cast<unsigned long>(w.pid),
+                    static_cast<unsigned long long>(w.generation));
+      std::snprintf(
+          buf, sizeof(buf),
+          "RTT: %.2f ms | Mem: %.1f MiB | Handles: %lu | Restarts: %u | HangKills: %u%s%s",
+          w.last_rtt_ms,
+          static_cast<double>(w.worker_private_bytes) / (1024.0 * 1024.0),
+          static_cast<unsigned long>(w.worker_handles),
+          w.restart_count, w.hang_kills,
+          w.last_error.empty() ? "" : " | ",
+          w.last_error.empty() ? "" : w.last_error.c_str());
+      append_row_to_card(wk_card, make_row(title_buf, buf, nullptr), i > 0);
+    }
+    gtk_box_append(GTK_BOX(g_ui.diag_box), wk_card);
+  }
 }
 
 void on_diag_refresh_clicked(GtkButton* btn G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
@@ -863,10 +892,29 @@ void on_export_diagnostics_clicked(GtkButton* btn, gpointer ud G_GNUC_UNUSED) {
     summary += line;
   }
 
+  const auto workers = worker_supervisor_snapshot_all();
+  summary += "\nWorkers:\n";
+  for (const auto& w : workers) {
+    std::snprintf(
+        line, sizeof(line),
+        "  - %s [%s | pid=%lu | gen=%llu | rtt=%.2fms | priv=%.1fMiB | handles=%lu | restarts=%u | hangs=%u]: %s\n",
+        w.domain.c_str(), worker_state_name(w.state),
+        static_cast<unsigned long>(w.pid),
+        static_cast<unsigned long long>(w.generation),
+        w.last_rtt_ms,
+        static_cast<double>(w.worker_private_bytes) / (1024.0 * 1024.0),
+        static_cast<unsigned long>(w.worker_handles),
+        w.restart_count, w.hang_kills,
+        w.last_error.empty() ? "-" : w.last_error.c_str());
+    summary += line;
+  }
+
   DiagnosticsExportOptions opts{};
   opts.data_dir = local_app_winome_dir(nullptr);
   opts.extra_summary_text = std::move(summary);
   opts.flush_stdio = true;
+  opts.extra_files.push_back(
+      {"debug/workers.json", worker_supervisor_list_json()});
 
   const auto live_logs = debug_get_logs_since(0, "", 600);
   if (!live_logs.empty()) {

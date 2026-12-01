@@ -67,8 +67,14 @@ jobs:
       - name: Package portable bundle, verify DLL closure and version sync
         run: |
           ./WINOME/package.sh --no-build
-          if PATH=/usr/bin ldd WINOME/dist/WINOME-portable/winome.exe | grep -qi "not found"; then
-            PATH=/usr/bin ldd WINOME/dist/WINOME-portable/winome.exe | grep -i "not found"
+          for bin in winome.exe winome-worker.exe; do
+            if PATH=/usr/bin ldd "WINOME/dist/WINOME-portable/$bin" | grep -qi "not found"; then
+              PATH=/usr/bin ldd "WINOME/dist/WINOME-portable/$bin" | grep -i "not found"
+              exit 1
+            fi
+          done
+          if PATH=/usr/bin ldd WINOME/dist/WINOME-portable/winome-worker.exe | grep -qiE "gtk|glib|cairo|pango|fontconfig|epoxy"; then
+            echo "winome-worker.exe MUST NOT link GTK/GLib/Cairo/Pango!" >&2
             exit 1
           fi
           [ -n "$WINOME_VERSION" ] || { echo "WINOME_VERSION is empty" >&2; exit 1; }

@@ -11,6 +11,7 @@
 #include "perf-metrics.h"
 #include "systray.h"
 #include "winome-version.h"
+#include "worker-supervisor.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -492,6 +493,7 @@ std::string build_status_json(const IpcCallbacks& cbs) {
       static_cast<unsigned long long>(frames.dropped_frames),
       frames.avg_frame_ms, frames.p95_frame_ms, frames.max_frame_ms);
   out += num;
+  out += "\"workers\":" + worker_supervisor_list_json() + ",";
 
   out += "\"capabilities\":[";
   for (size_t i = 0; i < caps.size(); ++i) {
@@ -1102,6 +1104,35 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
                   is_safe_mode() ? "true" : "false",
                   get_config().developer_mode ? "true" : "false");
     return buf;
+  }
+  if (req.cmd == "inspect.workers" || req.cmd == "worker.list") {
+    return std::string("{\"ok\":true,\"result\":") +
+           worker_supervisor_list_json() + "}";
+  }
+  if (req.cmd == "worker.restart") {
+    if (req.name.empty())
+      return json_error("worker.restart requires domain in name");
+    const bool ok = worker_supervisor_restart(req.name, "ipc");
+    return ok ? "{\"ok\":true}"
+              : json_error("unknown or inactive worker domain: " + req.name);
+  }
+  if (req.cmd == "worker.reset") {
+    if (req.name.empty())
+      return json_error("worker.reset requires domain in name");
+    const bool ok = worker_supervisor_reset(req.name);
+    return ok ? "{\"ok\":true}"
+              : json_error("unknown or inactive worker domain: " + req.name);
+  }
+  if (req.cmd == "worker.inject_crash" || req.cmd == "worker.inject_hang") {
+    if (!get_config().developer_mode)
+      return json_error("worker fault injection requires developer_mode=true");
+    if (req.name.empty())
+      return json_error("worker fault injection requires domain in name");
+    const std::string op =
+        (req.cmd == "worker.inject_crash") ? "fault.crash" : "fault.hang";
+    const bool ok = worker_supervisor_inject_fault(req.name, op);
+    return ok ? "{\"ok\":true}"
+              : json_error("failed to inject fault on worker: " + req.name);
   }
   if (req.cmd == "theme.reload") {
     const bool ok = cbs.theme_reload ? cbs.theme_reload() : false;

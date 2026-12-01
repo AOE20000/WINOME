@@ -1,6 +1,15 @@
 # 系统架构与模块设计
 
-WINOME 在宿主单进程 `winome.exe` 内以 C++17 + GTK4 渲染完整 Shell UI，并直接通过 Win32 / COM / DWM / Wlan / PowrProf API 对接 Windows 原生能力（无 DLL 注入）。
+WINOME 采用 **GTK4 薄外壳（`winome.exe`）+ 零 GTK 多域进程外后端（`winome-worker.exe`）** 的隔离架构（维度 A）：`winome.exe` 以 C++17 + GTK4 渲染完整 Shell UI，主线程仅读取本地异步快照缓存与派发非阻塞指令；所有高风险/高抖动的 Windows 原生内容与系统后端均运行在无 GTK/GLib 依赖的 `winome-worker.exe` 子进程内，并通过持久化 Overlapped Named Pipe + 命名共享内存（Shared Memory 双缓冲）与外壳协同（零 DLL 注入）。
+
+### 进程外三域隔离（`worker/`、`src/worker-*.cpp`、`src/*-worker-proxy.cpp`）
+
+| 进程 / 域 | 承载模块 | 隔离与传输机制 |
+|---|---|---|
+| **`winome.exe`（GTK 薄外壳）** | 顶栏、弹出窗纯视图、Activities 概览、全局钩子、`WorkerSupervisor` 与各域 Proxy | 编译期剥离 `sqlite3`/`powrprof`/`wininet`/`bcrypt` 及 `live-wallpaper`/`virtual-desktop`/`systray`/`winrt-bridge`/`wifi-networks`/`system-status`/`power-modes`，主线程零同步 COM/WLAN/WinRT 阻塞 |
+| **`winome-worker.exe --domain system`** | `winrt-bridge`（蓝牙/SMTC/通知/`wpndatabase.db`）、`wifi-networks`、`system-status`、`power-modes` | Win32 Job Object（96MB 上限）+ 2s 心跳防卡死强杀 + 60s/3 次崩溃熔断；事件驱动推送增量快照与能力状态 |
+| **`winome-worker.exe --domain explorer`** | `virtual-desktop`（裸 vtable COM）、`systray`（`ToolbarWindow32` + Win11 `IUIAutomation2`） | 专用 Win32 消息泵线程监听 `EVENT_SYSTEM_DESKTOPSWITCH`；托盘 RGBA 图标经 1MB 双缓冲 SHM 零 Base64 交付 |
+| **`winome-worker.exe --domain media`** | `app-index`（开始菜单扫描/`start2.bin` AES 解密/`IShellItemImageFactory` 图标解码）、`live-wallpaper`（D3D11 + WGC 30fps） | 应用图标与 30fps 动态壁纸帧均经双缓冲 `WorkerShmDoubleBuffer` 传递；`winome-ctl inspect workers` / `worker restart|reset` 与 `Settings -> Diagnostics` 实时呈现各域 PID、RTT、RSS 与句柄数 |
 
 ---
 

@@ -5263,6 +5263,28 @@ int main() {
     CHECK(med_client.health().state == winome::WorkerState::Stopped);
   }
 
+  // --- Phase 4: Worker CLI protocol & IPC dispatch tests ---
+  {
+    std::string req_json, err;
+    CHECK(winome::ctl::ctl_build_request_json({"inspect", "workers"}, &req_json, &err));
+    CHECK(req_json == "{\"cmd\":\"inspect.workers\"}");
+    CHECK(winome::ctl::ctl_build_request_json({"worker", "list"}, &req_json, &err));
+    CHECK(req_json == "{\"cmd\":\"worker.list\"}");
+    CHECK(winome::ctl::ctl_build_request_json({"worker", "restart", "system"}, &req_json, &err));
+    CHECK(req_json.find("\"cmd\":\"worker.restart\"") != std::string::npos &&
+          req_json.find("\"name\":\"system\"") != std::string::npos);
+    CHECK(winome::ctl::ctl_build_request_json({"worker", "reset", "explorer"}, &req_json, &err));
+    CHECK(req_json.find("\"cmd\":\"worker.reset\"") != std::string::npos);
+    CHECK(winome::ctl::ctl_build_request_json({"worker", "inject-hang", "media"}, &req_json, &err));
+    CHECK(req_json.find("\"cmd\":\"worker.inject_hang\"") != std::string::npos);
+
+    winome::IpcCallbacks ipc_cbs{};
+    const std::string st_resp = winome::ipc_dispatch_request_json("{\"cmd\":\"status\"}", ipc_cbs);
+    CHECK(st_resp.find("\"workers\":[") != std::string::npos);
+    const std::string wk_resp = winome::ipc_dispatch_request_json("{\"cmd\":\"inspect.workers\"}", ipc_cbs);
+    CHECK(wk_resp.find("\"ok\":true,\"result\":[") != std::string::npos);
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

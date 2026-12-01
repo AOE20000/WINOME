@@ -831,4 +831,19 @@ bool worker_supervisor_reset(const std::string& domain) {
   return target != nullptr && target->reset_breaker();
 }
 
+bool worker_supervisor_inject_fault(const std::string& domain,
+                                    const std::string& fault_op) {
+  if (fault_op != "fault.crash" && fault_op != "fault.hang")
+    return false;
+  WorkerDomainClient* target = nullptr;
+  {
+    auto& r = global_registry();
+    std::lock_guard<std::mutex> lk(r.mu);
+    auto it = r.clients.find(domain);
+    if (it != r.clients.end())
+      target = it->second;
+  }
+  return target != nullptr && target->send_async(fault_op, "{}");
+}
+
 }  // namespace winome

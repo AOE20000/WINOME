@@ -223,8 +223,14 @@ bool wait_overlapped(HANDLE pipe,
   // Timeout or cancel: ALWAYS cancel in-flight I/O and wait for completion so
   // the kernel never writes into our stack-allocated OVERLAPPED after return.
   CancelIoEx(pipe, ov);
-  DWORD dummy = 0;
-  GetOverlappedResult(pipe, ov, &dummy, TRUE);
+  DWORD transferred = 0;
+  if (GetOverlappedResult(pipe, ov, &transferred, TRUE)) {
+    // I/O completed just before cancellation took effect; preserve the
+    // transferred byte count so the byte stream never drops bytes mid-frame.
+    if (out_transferred != nullptr)
+      *out_transferred = transferred;
+    return true;
+  }
   if (wait_rc == WAIT_TIMEOUT && out_timed_out != nullptr)
     *out_timed_out = true;
   return false;

@@ -137,12 +137,34 @@ inline bool ctl_build_request_json(const std::vector<std::string>& args,
   if (sub == "inspect") {
     const std::string target = args.size() >= 2 ? args[1] : "windows";
     if (target == "windows" || target == "panel" || target == "tray" ||
-        target == "appgrid") {
+        target == "appgrid" || target == "workers") {
       *out_json = "{\"cmd\":\"inspect." + target + "\"}";
       return true;
     }
     if (out_err != nullptr)
-      *out_err = "inspect target must be windows, panel, tray, or appgrid";
+      *out_err = "inspect target must be windows, panel, tray, appgrid, or workers";
+    return false;
+  }
+  if (sub == "worker" || sub == "workers") {
+    if (args.size() < 2 || args[1] == "list") {
+      *out_json = "{\"cmd\":\"worker.list\"}";
+      return true;
+    }
+    const std::string& op = args[1];
+    if ((op == "restart" || op == "reset" || op == "inject-crash" ||
+         op == "inject-hang") &&
+        args.size() >= 3) {
+      std::string cmd_name = "worker." + op;
+      if (op == "inject-crash") cmd_name = "worker.inject_crash";
+      else if (op == "inject-hang") cmd_name = "worker.inject_hang";
+      std::string req = "{\"cmd\":\"" + cmd_name + "\",\"name\":";
+      append_json_str(args[2], &req);
+      req += "}";
+      *out_json = std::move(req);
+      return true;
+    }
+    if (out_err != nullptr)
+      *out_err = "worker requires: list | restart|reset|inject-crash|inject-hang <domain>";
     return false;
   }
   if (sub == "flags") {
