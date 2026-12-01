@@ -28,6 +28,7 @@
 #include "debug-runtime.h"
 #include "dev-channel.h"
 #include "end-session-dialog.h"
+#include "explorer-worker-proxy.h"
 #include "host-utils.h"
 #include "i18n.h"
 #include "looking-glass.h"
@@ -1032,6 +1033,7 @@ on_activate (GtkApplication      *app,
 
   // Live WinRT notifications + toast banner + SMTC store.
   winome::system_worker_init ();
+  winome::explorer_worker_init ();
   winome::notifications_init ();
 
   // Compatible system tray collector (classic toolbar + Win11 UIA).
@@ -1668,6 +1670,7 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome::stop_win_event_hook ();
   winome::ws::shutdown ();
   winome::vd::shutdown ();
+  winome::explorer_worker_shutdown ();
 
   // Release the panel-strip work area reservation before restoring the
   // taskbar, so the shell recalculates the work area around it.

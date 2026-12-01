@@ -22,6 +22,7 @@
 #include "i18n.h"
 #include "st-engine.h"
 #include "system-status.h"
+#include "explorer-worker-proxy.h"
 #include "virtual-desktop.h"
 #include "workspace-manager.h"
 #include "wifi-networks.h"
@@ -1864,7 +1865,7 @@ keep_popovers_visible_for_vd (int active_index)
     DWORD cloaked = 0;
     DwmGetWindowAttribute (hwnd, DWMWA_CLOAKED, &cloaked, sizeof (cloaked));
     if ((cloaked & 0x2u /* DWM_CLOAKED_SHELL */) != 0 && target_vd >= 0) {
-      winome::vd::move_window_to_desktop (hwnd, target_vd);
+      winome::vd::move_window_to_desktop_async (hwnd, target_vd);
       winome::vd::pin_window_async (hwnd);
     }
     SetWindowPos (hwnd, HWND_TOPMOST, 0, 0, 0, 0,

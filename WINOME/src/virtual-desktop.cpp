@@ -25,7 +25,11 @@
 #include "virtual-desktop.h"
 #include "perf-metrics.h"
 
+#ifdef WINOME_NO_GLIB
+#include "glib-compat.h"
+#else
 #include <glib.h>
+#endif
 #include <objbase.h>
 
 #include <algorithm>

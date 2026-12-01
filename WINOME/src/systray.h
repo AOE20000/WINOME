@@ -4,7 +4,11 @@
 
 #pragma once
 
+#ifndef WINOME_NO_GLIB
 #include <gtk/gtk.h>
+#else
+#include "glib-compat.h"
+#endif
 
 #include <cstdint>
 #include <string>
@@ -59,8 +63,10 @@ void systray_toggle_native_overflow();
 void systray_add_listener(SystrayChangedCallback cb, void* user_data);
 void systray_remove_listener(SystrayChangedCallback cb, void* user_data);
 
+#ifndef WINOME_NO_GLIB
 // Create a GdkTexture from an entry's RGBA buffer, or nullptr if absent.
 GdkTexture* systray_create_texture(const TrayIconEntry& entry);
+#endif
 
 // Diagnostic snapshot of live Windows tray surfaces, child HWNDs, and UIA items.
 std::string systray_debug_inspect_json();

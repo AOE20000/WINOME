@@ -6,6 +6,7 @@
 // explorer, media) communicating with winome.exe via persistent Overlapped
 // Named Pipe + Named Shared Memory.
 
+#include "domain-explorer.h"
 #include "domain-handler.h"
 #include "domain-system.h"
 #include "worker-protocol.h"
@@ -167,6 +168,8 @@ std::unique_ptr<winome::IWorkerDomainHandler> create_domain_handler(
     return std::make_unique<EchoDomainHandler>(parent_pid, generation);
   if (domain == "system")
     return winome::create_system_domain_handler();
+  if (domain == "explorer")
+    return winome::create_explorer_domain_handler(parent_pid, generation);
   return nullptr;
 }
 

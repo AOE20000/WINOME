@@ -1812,6 +1812,7 @@ void systray_remove_listener(SystrayChangedCallback cb, void* user_data) {
       g_tray.listeners.end());
 }
 
+#ifndef WINOME_NO_GLIB
 GdkTexture* systray_create_texture(const TrayIconEntry& entry) {
   if (entry.icon_width <= 0 || entry.icon_height <= 0)
     return nullptr;
@@ -1828,6 +1829,7 @@ GdkTexture* systray_create_texture(const TrayIconEntry& entry) {
   g_bytes_unref(bytes);
   return tex;
 }
+#endif
 
 std::vector<TrayNotifyParams> build_tray_click_messages(uint32_t callback_msg,
                                                         uint32_t u_id,

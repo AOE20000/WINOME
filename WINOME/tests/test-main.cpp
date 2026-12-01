@@ -5150,6 +5150,47 @@ int main() {
     CHECK(sys_client.health().state == winome::WorkerState::Stopped);
   }
 
+  // --- Phase 2: Out-of-process "explorer" worker domain (VD + Systray) ---
+  {
+    winome::WorkerDomainConfig ecfg;
+    ecfg.domain = "explorer";
+    ecfg.worker_exe_override = winome::resolve_worker_executable_path();
+    ecfg.max_memory_mb = 96;
+    ecfg.heartbeat_interval_ms = 500;
+    ecfg.heartbeat_timeout_ms = 1000;
+    ecfg.max_missed_heartbeats = 3;
+    ecfg.restart_backoff_base_ms = 80;
+
+    winome::WorkerDomainClient exp_client;
+    CHECK(exp_client.start(ecfg));
+    CHECK(exp_client.wait_until_running(4000));
+
+    std::string resp_data, resp_err;
+    CHECK(exp_client.request_sync("systray.inspect", "{}", &resp_data, &resp_err, 3000));
+    std::string tray_json;
+    CHECK(winome::worker_json_get_string(resp_data, "json", &tray_json) &&
+          !tray_json.empty());
+
+    CHECK(exp_client.request_sync("vd.probe_now", "{}", &resp_data, &resp_err, 2000));
+
+    // Crash the explorer worker and verify clean auto-respawn.
+    const auto before = exp_client.health();
+    (void)exp_client.send_async("fault.crash", "{}");
+    bool respawned = false;
+    for (int i = 0; i < 80; ++i) {
+      Sleep(50);
+      const auto h = exp_client.health();
+      if (h.state == winome::WorkerState::Running && h.generation > before.generation) {
+        respawned = true;
+        break;
+      }
+    }
+    CHECK(respawned);
+    CHECK(exp_client.request_sync("systray.inspect", "{}", &resp_data, &resp_err, 3000));
+    exp_client.stop();
+    CHECK(exp_client.health().state == winome::WorkerState::Stopped);
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

@@ -30,6 +30,9 @@ typedef gboolean (*GSourceFunc)(gpointer user_data);
 #ifndef G_SOURCE_REMOVE
 #define G_SOURCE_REMOVE FALSE
 #endif
+#ifndef G_SOURCE_CONTINUE
+#define G_SOURCE_CONTINUE TRUE
+#endif
 #ifndef G_GNUC_UNUSED
 #if defined(__GNUC__) || defined(__clang__)
 #define G_GNUC_UNUSED __attribute__((unused))
@@ -75,14 +78,23 @@ inline gint64 g_get_monotonic_time(void) {
       .count();
 }
 
-// Asynchronous non-reentrant callback dispatch backed by worker-shims.cpp.
+// Asynchronous non-reentrant callback & timer dispatch backed by worker-shims.cpp.
 namespace winome {
-void worker_deferred_post(GSourceFunc fn, gpointer data);
+guint worker_deferred_post(GSourceFunc fn, gpointer data);
+guint worker_deferred_timeout_add(guint interval_ms, GSourceFunc fn, gpointer data);
+gboolean worker_deferred_source_remove(guint id);
 }  // namespace winome
 
 inline guint g_idle_add(GSourceFunc fn, gpointer data) {
-  winome::worker_deferred_post(fn, data);
-  return 1u;
+  return winome::worker_deferred_post(fn, data);
+}
+
+inline guint g_timeout_add(guint interval_ms, GSourceFunc fn, gpointer data) {
+  return winome::worker_deferred_timeout_add(interval_ms, fn, data);
+}
+
+inline gboolean g_source_remove(guint id) {
+  return winome::worker_deferred_source_remove(id);
 }
 
 inline void g_main_context_invoke(gpointer /*ctx*/,
@@ -90,3 +102,6 @@ inline void g_main_context_invoke(gpointer /*ctx*/,
                                   gpointer data) {
   winome::worker_deferred_post(fn, data);
 }
+
+template <typename... Args>
+inline void g_print(const char* /*fmt*/, Args&&... /*args*/) {}
