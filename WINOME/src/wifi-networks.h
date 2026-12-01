@@ -9,7 +9,11 @@
 
 #pragma once
 
+#ifdef WINOME_NO_GLIB
+#include "glib-compat.h"
+#else
 #include <glib.h>
+#endif
 
 typedef struct {
   // UTF-8, NUL-terminated. A 32-byte SSID can expand to 96 bytes when every

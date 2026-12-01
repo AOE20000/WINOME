@@ -6,13 +6,17 @@
 // explorer, media) communicating with winome.exe via persistent Overlapped
 // Named Pipe + Named Shared Memory.
 
+#include "domain-handler.h"
+#include "domain-system.h"
 #include "worker-protocol.h"
+#include "worker-shims.h"
 #include "worker-shm.h"
 #include "winome-version.h"
 
 #include <windows.h>
 #include <psapi.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -62,19 +66,7 @@ std::string build_ping_data_json() {
   return buf;
 }
 
-class IWorkerDomainHandler {
- public:
-  virtual ~IWorkerDomainHandler() = default;
-  virtual bool handle_op(const std::string& op,
-                         const std::string& params_json,
-                         winome::WorkerPipeChannel* pipe,
-                         std::string* out_data_json,
-                         std::string* out_err) = 0;
-};
-
-// Built-in verification domain used by automated unit/integration tests and
-// developer-mode fault-injection drills.
-class EchoDomainHandler : public IWorkerDomainHandler {
+class EchoDomainHandler final : public winome::IWorkerDomainHandler {
  public:
   EchoDomainHandler(DWORD parent_pid, uint64_t generation)
       : parent_pid_(parent_pid), generation_(generation) {}
@@ -149,13 +141,10 @@ class EchoDomainHandler : public IWorkerDomainHandler {
       return true;
     }
     if (op == "fault.crash") {
-      // Simulate an unrecoverable fatal crash without popping Windows WER UI.
       TerminateProcess(GetCurrentProcess(), 0xC0000005u);
       return false;
     }
     if (op == "fault.hang") {
-      // Block the main dispatcher loop so heartbeat probes time out and the
-      // supervisor exercises its hang-kill + respawn path.
       while (true)
         Sleep(1000);
     }
@@ -170,20 +159,20 @@ class EchoDomainHandler : public IWorkerDomainHandler {
   std::string shm_name_utf8_;
 };
 
-std::unique_ptr<IWorkerDomainHandler> create_domain_handler(
+std::unique_ptr<winome::IWorkerDomainHandler> create_domain_handler(
     const std::string& domain,
     DWORD parent_pid,
     uint64_t generation) {
   if (domain == "echo")
     return std::make_unique<EchoDomainHandler>(parent_pid, generation);
+  if (domain == "system")
+    return winome::create_system_domain_handler();
   return nullptr;
 }
 
 }  // namespace
 
 int main(int argc, char** argv) {
-  // Suppress Windows crash/error dialogs so worker faults exit immediately
-  // and let WorkerSupervisor respawn cleanly.
   SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX |
                SEM_NOOPENFILEERRORBOX);
 
@@ -225,8 +214,6 @@ int main(int argc, char** argv) {
   if (stop_event == nullptr)
     return 4;
 
-  // Independent parent-PID watchdog: even if the domain dispatcher hangs,
-  // exiting the parent shell terminates this worker immediately.
   std::atomic<bool> exiting{false};
   std::thread parent_watcher;
   if (parent_pid != 0) {
@@ -253,6 +240,10 @@ int main(int argc, char** argv) {
     CloseHandle(stop_event);
     return 5;
   }
+
+  winome::worker_deferred_start();
+  winome::worker_perf_set_pipe(&pipe);
+  handler->start(&pipe);
 
   while (!exiting.load(std::memory_order_acquire)) {
     std::string payload;
@@ -320,6 +311,9 @@ int main(int argc, char** argv) {
 
   exiting.store(true, std::memory_order_release);
   SetEvent(stop_event);
+  handler->stop();
+  winome::worker_perf_set_pipe(nullptr);
+  winome::worker_deferred_stop();
   pipe.close();
   if (parent_watcher.joinable())
     parent_watcher.join();

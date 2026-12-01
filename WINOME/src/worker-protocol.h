@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <mutex>
 #include <string>
+#include <vector>
 
 namespace winome {
 
@@ -63,6 +64,9 @@ bool worker_json_get_bool(const std::string& json,
 bool worker_json_get_raw(const std::string& json,
                          const char* key,
                          std::string* out);
+// Splits a JSON array "[a, b, c]" into raw element strings.
+bool worker_json_split_array(const std::string& array_json,
+                             std::vector<std::string>* out_items);
 
 // --- Persistent full-duplex Overlapped Named Pipe ----------------------------
 

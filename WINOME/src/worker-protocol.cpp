@@ -355,6 +355,38 @@ bool worker_json_get_raw(const std::string& json,
   return true;
 }
 
+bool worker_json_split_array(const std::string& array_json,
+                             std::vector<std::string>* out_items) {
+  if (out_items == nullptr)
+    return false;
+  out_items->clear();
+  size_t pos = 0;
+  skip_ws(array_json, &pos);
+  if (pos >= array_json.size() || array_json[pos] != '[')
+    return false;
+  ++pos;
+  while (pos < array_json.size()) {
+    skip_ws(array_json, &pos);
+    if (pos >= array_json.size())
+      return false;
+    if (array_json[pos] == ']')
+      return true;
+    const size_t start = pos;
+    if (!skip_json_value(array_json, &pos))
+      return false;
+    out_items->push_back(array_json.substr(start, pos - start));
+    skip_ws(array_json, &pos);
+    if (pos < array_json.size() && array_json[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    if (pos < array_json.size() && array_json[pos] == ']')
+      return true;
+    return false;
+  }
+  return false;
+}
+
 bool worker_json_get_string(const std::string& json,
                             const char* key,
                             std::string* out) {

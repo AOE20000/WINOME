@@ -5085,6 +5085,71 @@ int main() {
     CHECK(client.health().state == winome::WorkerState::Stopped);
   }
 
+  // --- Phase 1: Out-of-process "system" worker domain & JSON array tests ---
+  {
+    std::vector<std::string> arr;
+    CHECK(winome::worker_json_split_array("[]", &arr) && arr.empty());
+    CHECK(winome::worker_json_split_array("[{\"a\":1},{\"b\":\"x,y\"},[2,3]]", &arr) &&
+          arr.size() == 3 && arr[0] == "{\"a\":1}" &&
+          arr[1] == "{\"b\":\"x,y\"}" && arr[2] == "[2,3]");
+
+    std::mutex sys_mu;
+    std::condition_variable sys_cv;
+    bool got_status = false;
+    bool got_notifs = false;
+    std::string status_payload;
+
+    winome::WorkerDomainConfig scfg;
+    scfg.domain = "system";
+    scfg.worker_exe_override = winome::resolve_worker_executable_path();
+    scfg.max_memory_mb = 96;
+    scfg.heartbeat_interval_ms = 500;
+    scfg.heartbeat_timeout_ms = 1000;
+    scfg.max_missed_heartbeats = 3;
+    scfg.restart_backoff_base_ms = 80;
+    scfg.on_event = [&](const std::string& name, const std::string& data) {
+      std::lock_guard<std::mutex> lk(sys_mu);
+      if (name == "system.status") {
+        got_status = true;
+        status_payload = data;
+      } else if (name == "system.notifications") {
+        got_notifs = true;
+      }
+      sys_cv.notify_all();
+    };
+
+    winome::WorkerDomainClient sys_client;
+    CHECK(sys_client.start(scfg));
+    CHECK(sys_client.wait_until_running(4000));
+    {
+      std::unique_lock<std::mutex> lk(sys_mu);
+      CHECK(sys_cv.wait_for(lk, std::chrono::milliseconds(5000),
+                            [&] { return got_status; }));
+    }
+    bool theme_ok = false;
+    CHECK(winome::worker_json_get_bool(status_payload, "theme_ok", &theme_ok));
+
+    std::string resp_data, resp_err;
+    CHECK(sys_client.request_sync("system.refresh", "{}", &resp_data, &resp_err, 2000));
+
+    // Crash the system worker and verify clean auto-respawn.
+    const auto before = sys_client.health();
+    (void)sys_client.send_async("fault.crash", "{}");
+    bool respawned = false;
+    for (int i = 0; i < 80; ++i) {
+      Sleep(50);
+      const auto h = sys_client.health();
+      if (h.state == winome::WorkerState::Running && h.generation > before.generation) {
+        respawned = true;
+        break;
+      }
+    }
+    CHECK(respawned);
+    CHECK(sys_client.request_sync("system.refresh", "{}", &resp_data, &resp_err, 2000));
+    sys_client.stop();
+    CHECK(sys_client.health().state == winome::WorkerState::Stopped);
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

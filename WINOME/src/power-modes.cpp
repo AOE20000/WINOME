@@ -3,7 +3,9 @@
 // Windows power mode switching (PowrProf Overlay Schemes + legacy fallback).
 
 #include "power-modes.h"
+#ifndef WINOME_NO_GLIB
 #include "i18n.h"
+#endif
 
 #include <windows.h>
 #include <powrprof.h>
@@ -371,6 +373,7 @@ winome_power_mode_available (WinomePowerMode mode)
   return FALSE;
 }
 
+#ifndef WINOME_NO_GLIB
 const char *
 winome_power_mode_label (WinomePowerMode mode)
 {
@@ -386,6 +389,7 @@ winome_power_mode_label (WinomePowerMode mode)
     return "";
   }
 }
+#endif
 
 const char *
 winome_power_mode_icon (WinomePowerMode mode)

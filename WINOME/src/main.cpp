@@ -49,6 +49,7 @@
 #include "systray.h"
 #include "background-apps.h"
 #include "system-status.h"
+#include "system-worker-proxy.h"
 #include "workspace-manager.h"
 #include "wifi-networks.h"
 #include "window-theming.h"
@@ -1030,6 +1031,7 @@ on_activate (GtkApplication      *app,
   winome::ws_osd_init ();
 
   // Live WinRT notifications + toast banner + SMTC store.
+  winome::system_worker_init ();
   winome::notifications_init ();
 
   // Compatible system tray collector (classic toolbar + Win11 UIA).
@@ -1655,6 +1657,7 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome_wifi_shutdown_notifications ();
   winome::notifications_shutdown ();
   winome::winrt_shutdown ();
+  winome::system_worker_shutdown ();
 
   if (g_pin_show_hook != nullptr) {
     UnhookWinEvent (g_pin_show_hook);

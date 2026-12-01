@@ -12,7 +12,11 @@
 
 #pragma once
 
+#ifdef WINOME_NO_GLIB
+#include "glib-compat.h"
+#else
 #include <glib.h>
+#endif
 
 typedef enum {
   WINOME_POWER_SAVER,

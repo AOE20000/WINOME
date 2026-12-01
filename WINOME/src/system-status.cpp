@@ -18,7 +18,11 @@
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <audiopolicy.h>
+#ifdef WINOME_NO_GLIB
+#include "glib-compat.h"
+#else
 #include <glib.h>
+#endif
 
 #include <algorithm>
 #include <atomic>

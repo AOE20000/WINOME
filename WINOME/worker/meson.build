@@ -14,22 +14,39 @@ winome_worker_rc = configure_file(
 winome_worker_res = windows.compile_resources(winome_worker_rc)
 
 worker_deps = [
+  sqlite3_dep,
   worker_cc.find_library('advapi32', required: true),
   worker_cc.find_library('psapi', required: true),
+  worker_cc.find_library('ole32', required: true),
+  worker_cc.find_library('oleaut32', required: true),
+  worker_cc.find_library('shell32', required: true),
+  worker_cc.find_library('user32', required: true),
+  worker_cc.find_library('gdi32', required: true),
+  worker_cc.find_library('dwmapi', required: true),
+  worker_cc.find_library('powrprof', required: true),
+  worker_cc.find_library('wininet', required: true),
+  worker_cc.find_library('shlwapi', required: true),
 ]
 
 winome_worker = executable('winome-worker',
   [
     files(
       'worker-main.cpp',
+      'worker-shims.cpp',
+      'domain-system.cpp',
       '../src/worker-protocol.cpp',
       '../src/worker-shm.cpp',
+      '../src/host-utils.cpp',
+      '../src/winrt-bridge.cpp',
+      '../src/wifi-networks.cpp',
+      '../src/system-status.cpp',
+      '../src/power-modes.cpp',
     ),
     winome_worker_res,
   ],
   dependencies: worker_deps,
   include_directories: [winome_root_inc, include_directories('../src')],
-  cpp_args: ['-DUNICODE', '-D_UNICODE'],
+  cpp_args: ['-DUNICODE', '-D_UNICODE', '-DWINOME_NO_GLIB'],
   win_subsystem: 'windows',
   install: true,
 )
