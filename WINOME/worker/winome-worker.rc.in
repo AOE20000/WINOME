@@ -1,0 +1,31 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Generated Win32 PE VERSIONINFO resource for winome-worker.exe.
+
+1 VERSIONINFO
+FILEVERSION @WINOME_VERSION_QUAD@
+PRODUCTVERSION @WINOME_VERSION_QUAD@
+FILEFLAGSMASK 0x3fL
+FILEFLAGS @WINOME_RC_FILEFLAGS@
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "WINOME contributors\0"
+      VALUE "FileDescription", "WINOME Out-of-Process Backend Worker\0"
+      VALUE "FileVersion", "@WINOME_VERSION@\0"
+      VALUE "InternalName", "winome-worker\0"
+      VALUE "LegalCopyright", "Copyright (C) 2026 WINOME contributors (GPL-2.0-only)\0"
+      VALUE "OriginalFilename", "winome-worker.exe\0"
+      VALUE "ProductName", "WINOME Shell\0"
+      VALUE "ProductVersion", "@WINOME_VERSION@\0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

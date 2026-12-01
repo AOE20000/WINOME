@@ -84,20 +84,22 @@ else
   printf ' [skip] header not found: %s\n' "$HEADER"
 fi
 
-# 2. Win32 PE VERSIONINFO resource of both executables.
-for exe_name in winome.exe winome-ctl.exe; do
+# 2. Win32 PE VERSIONINFO resource of all executables.
+for exe_name in winome.exe winome-ctl.exe winome-worker.exe; do
   exe="$BUNDLE_DIR/$exe_name"
   [ -f "$exe" ] || fail "missing executable: $exe"
   assert_eq "PE FileVersion ($exe_name)" "$(pe_version_field "$exe" FileVersion)"
   assert_eq "PE ProductVersion ($exe_name)" "$(pe_version_field "$exe" ProductVersion)"
 done
 
-# 3. Runtime --version output of both executables (run inside the bundle so the
+# 3. Runtime --version output of all executables (run inside the bundle so the
 #    adjacent UCRT64 DLLs resolve).
 assert_eq "winome.exe --version" \
   "$(cd "$BUNDLE_DIR" && ./winome.exe --version 2>/dev/null | tr -d '\r\n')"
 assert_eq "winome-ctl.exe --version" \
   "$(cd "$BUNDLE_DIR" && ./winome-ctl.exe --version 2>/dev/null | tr -d '\r\n')"
+assert_eq "winome-worker.exe --version" \
+  "$(cd "$BUNDLE_DIR" && ./winome-worker.exe --version 2>/dev/null | tr -d '\r\n')"
 
 # 4. Portable bundle metadata.
 [ -f "$BUNDLE_DIR/VERSION.txt" ] || fail "missing VERSION.txt in $BUNDLE_DIR"
