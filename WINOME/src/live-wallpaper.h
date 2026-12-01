@@ -16,7 +16,11 @@
 
 #include <windows.h>
 
+#ifdef WINOME_NO_GLIB
+#include "glib-compat.h"
+#else
 #include <gtk/gtk.h>
+#endif
 
 #include <cstdint>
 #include <string>
@@ -54,6 +58,25 @@ LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect);
 // arrives. Textures are owned by the caller for the duration of the callback;
 // call g_object_ref() if retaining them. @thumb_tex may be nullptr on
 // intermediate frames when only the full-resolution frame updated.
+#ifdef WINOME_NO_GLIB
+using LiveWallpaperRawFrameCb = void (*)(const uint8_t* full_bgrx,
+                                         size_t full_bytes,
+                                         int full_w,
+                                         int full_h,
+                                         size_t full_stride,
+                                         const uint8_t* thumb_bgrx,
+                                         size_t thumb_bytes,
+                                         int thumb_w,
+                                         int thumb_h,
+                                         size_t thumb_stride,
+                                         void* user_data);
+
+bool live_wallpaper_start_raw(const LiveWallpaperTarget& target,
+                              const RECT& monitor_rect,
+                              bool live_stream,
+                              LiveWallpaperRawFrameCb on_raw_frame,
+                              void* user_data);
+#else
 using LiveWallpaperFrameCb = void (*)(GdkTexture* full_tex,
                                       GdkTexture* thumb_tex,
                                       void* user_data);
@@ -66,6 +89,7 @@ bool live_wallpaper_start(const LiveWallpaperTarget& target,
                           bool live_stream,
                           LiveWallpaperFrameCb on_frame,
                           void* user_data);
+#endif
 
 // Pause or resume frame readbacks while keeping the WGC session alive (used to
 // guarantee zero D3D11 contention during 250ms Overview animations). Frame 0

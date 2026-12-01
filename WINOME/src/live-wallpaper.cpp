@@ -360,7 +360,11 @@ struct LiveSessionState {
   LiveWallpaperTarget target{};
   RECT monitor_rect{};
   bool live_stream = true;
+#ifdef WINOME_NO_GLIB
+  LiveWallpaperRawFrameCb on_raw_frame = nullptr;
+#else
   LiveWallpaperFrameCb on_frame = nullptr;
+#endif
   void* user_data = nullptr;
 
   // Drop-oldest single-slot mailbox to the GTK main thread.
@@ -389,6 +393,34 @@ gboolean deliver_frame_idle(gpointer /*user_data*/) {
   if (frame_gen != g_session.session_gen.load(std::memory_order_acquire))
     return G_SOURCE_REMOVE;
 
+#ifdef WINOME_NO_GLIB
+  LiveWallpaperRawFrameCb cb = nullptr;
+  void* ud = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_session.mu);
+    cb = g_session.on_raw_frame;
+    ud = g_session.user_data;
+  }
+  if (cb == nullptr)
+    return G_SOURCE_REMOVE;
+
+  gsize full_len = 0;
+  const auto* full_ptr = static_cast<const uint8_t*>(
+      g_bytes_get_data(frame->full_bytes, &full_len));
+  gsize thumb_len = 0;
+  const uint8_t* thumb_ptr = nullptr;
+  if (frame->thumb_bytes != nullptr && frame->thumb_w > 0 &&
+      frame->thumb_h > 0) {
+    thumb_ptr = static_cast<const uint8_t*>(
+        g_bytes_get_data(frame->thumb_bytes, &thumb_len));
+  }
+  if (full_ptr != nullptr && full_len > 0) {
+    cb(full_ptr, full_len, frame->full_w, frame->full_h, frame->full_stride,
+       thumb_ptr, thumb_len, frame->thumb_w, frame->thumb_h,
+       frame->thumb_stride, ud);
+  }
+  return G_SOURCE_REMOVE;
+#else
   LiveWallpaperFrameCb cb = nullptr;
   void* ud = nullptr;
   {
@@ -416,6 +448,7 @@ gboolean deliver_frame_idle(gpointer /*user_data*/) {
   if (thumb_tex != nullptr)
     g_object_unref(thumb_tex);
   return G_SOURCE_REMOVE;
+#endif
 }
 
 void publish_frame(std::unique_ptr<CapturedFrameBuffers> frame, uint64_t gen) {
@@ -991,6 +1024,51 @@ LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
   return best;
 }
 
+#ifdef WINOME_NO_GLIB
+bool live_wallpaper_start_raw(const LiveWallpaperTarget& target,
+                              const RECT& monitor_rect,
+                              bool live_stream,
+                              LiveWallpaperRawFrameCb on_raw_frame,
+                              void* user_data) {
+  if (!target.active || target.capture_hwnd == nullptr ||
+      on_raw_frame == nullptr) {
+    live_wallpaper_stop();
+    return false;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_session.mu);
+    if (g_session.running.load(std::memory_order_acquire) &&
+        g_session.target.capture_hwnd == target.capture_hwnd &&
+        g_session.target.engine_child_hwnd == target.engine_child_hwnd &&
+        EqualRect(&g_session.monitor_rect, &monitor_rect) &&
+        g_session.live_stream == live_stream) {
+      g_session.on_raw_frame = on_raw_frame;
+      g_session.user_data = user_data;
+      return true;
+    }
+  }
+  live_wallpaper_stop();
+
+  std::lock_guard<std::mutex> lk(g_session.mu);
+  g_session.stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (g_session.stop_event == nullptr)
+    return false;
+
+  g_session.target = target;
+  g_session.monitor_rect = monitor_rect;
+  g_session.live_stream = live_stream;
+  g_session.on_raw_frame = on_raw_frame;
+  g_session.user_data = user_data;
+  const uint64_t gen =
+      g_session.session_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+  g_session.running.store(true, std::memory_order_release);
+
+  HANDLE ev = g_session.stop_event;
+  g_session.worker = std::thread(worker_main, target, monitor_rect, live_stream,
+                                 gen, ev);
+  return true;
+}
+#else
 bool live_wallpaper_start(const LiveWallpaperTarget& target,
                           const RECT& monitor_rect,
                           bool live_stream,
@@ -1035,6 +1113,7 @@ bool live_wallpaper_start(const LiveWallpaperTarget& target,
                                  gen, ev);
   return true;
 }
+#endif
 
 void live_wallpaper_set_paused(bool paused) {
   g_session.paused.store(paused, std::memory_order_release);
@@ -1054,7 +1133,11 @@ void live_wallpaper_stop() {
       g_session.stop_event = nullptr;
     }
     to_retire = std::move(g_session.worker);
+#ifdef WINOME_NO_GLIB
+    g_session.on_raw_frame = nullptr;
+#else
     g_session.on_frame = nullptr;
+#endif
     g_session.user_data = nullptr;
   }
   if (to_retire.joinable())

@@ -2,11 +2,15 @@
 // Copyright (C) 2026 WINOME contributors
 
 #include "app-index.h"
+#ifndef WINOME_NO_GLIB
 #include "config.h"
-#include "host-utils.h"
 #include "monitor-manager.h"
+#endif
+#include "host-utils.h"
 
+#ifndef WINOME_SHELL_MEDIA_PROXY
 #include <bcrypt.h>
+#endif
 #include <commctrl.h>
 #include <commoncontrols.h>
 #include <shellapi.h>
@@ -41,6 +45,7 @@ constexpr GUID kIID_IImageList = {
     0x46eb5926, 0x582e, 0x4017,
     {0x9f, 0xdf, 0xe8, 0x99, 0x8d, 0xaa, 0x09, 0x50}};
 
+#ifndef WINOME_NO_GLIB
 struct CacheItem {
   std::string key;
   GdkTexture *texture = nullptr;
@@ -49,6 +54,7 @@ struct CacheItem {
 std::mutex g_cache_mu;
 std::list<CacheItem> g_cache_lru; // front = MRU, back = LRU
 std::unordered_map<std::string, std::list<CacheItem>::iterator> g_cache_map;
+#endif
 
 std::mutex g_index_mu;
 std::vector<AppEntry> g_entries;
@@ -57,10 +63,25 @@ bool g_index_populated = false;
 std::atomic<bool> g_refresh_running{false};
 std::atomic<uint64_t> g_index_revision{0};
 
+#ifdef WINOME_NO_GLIB
+std::mutex g_snap_cb_mu;
+void (*g_on_snapshot_changed_cb) (void *) = nullptr;
+void *g_on_snapshot_changed_ud = nullptr;
+#endif
+
+#ifdef WINOME_SHELL_MEDIA_PROXY
+std::mutex g_remote_hooks_mu;
+void (*g_remote_request_refresh) (void (*) (void *), void *) = nullptr;
+RawDecodedIcon (*g_remote_decode_entry) (const AppEntry &, int) = nullptr;
+bool (*g_remote_decode_path) (const std::wstring &, int, RawDecodedIcon *) = nullptr;
+#endif
+
+#ifndef WINOME_SHELL_MEDIA_PROXY
 std::mutex g_watch_mu;
 std::thread g_watch_thread;
 HANDLE g_watch_stop_event = nullptr;
 bool g_watch_running = false;
+#endif
 
 std::wstring
 wide_from_utf8_local (const std::string &s)
@@ -130,6 +151,7 @@ natural_name_less (const std::wstring &a, const std::wstring &b)
   return _wcsicmp (a.c_str (), b.c_str ()) < 0;
 }
 
+#ifndef WINOME_NO_GLIB
 int
 canonical_icon_cache_size (int size)
 {
@@ -144,6 +166,7 @@ make_sized_key (const std::string &key, int size)
   return normalize_app_id (key) + "#" +
          std::to_string (canonical_icon_cache_size (size));
 }
+#endif
 
 std::wstring
 basename_lower (const std::wstring &path)
@@ -331,6 +354,7 @@ collect_start_menu_dir (const std::wstring &dir, int depth, bool is_user,
   }
 }
 
+#ifndef WINOME_SHELL_MEDIA_PROXY
 std::vector<AppEntry>
 scan_start_menu_sync ()
 {
@@ -477,6 +501,7 @@ scan_start_menu_sync ()
              });
   return dedup;
 }
+#endif
 
 struct ReadyDispatch {
   void (*cb) (void *) = nullptr;
@@ -743,7 +768,14 @@ load_shell_image_raw_for_path (const std::wstring &path, int size,
 {
   if (path.empty () || size <= 0 || out == nullptr)
     return false;
-
+#ifdef WINOME_SHELL_MEDIA_PROXY
+  bool (*fn) (const std::wstring &, int, RawDecodedIcon *) = nullptr;
+  {
+    std::lock_guard<std::mutex> lk (g_remote_hooks_mu);
+    fn = g_remote_decode_path;
+  }
+  return fn != nullptr ? fn (path, size, out) : false;
+#else
   HRESULT hr = CoInitializeEx (
       nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
   bool did_co = SUCCEEDED (hr);
@@ -807,8 +839,10 @@ load_shell_image_raw_for_path (const std::wstring &path, int size,
     DestroyIcon (sfi.hIcon);
   }
   return ok;
+#endif
 }
 
+#ifndef WINOME_NO_GLIB
 GdkTexture *
 load_shell_image_for_path (const std::wstring &path, int size)
 {
@@ -819,6 +853,7 @@ load_shell_image_for_path (const std::wstring &path, int size)
   app_icon_raw_clear (raw);
   return tex;
 }
+#endif
 
 }  // namespace
 
@@ -965,6 +1000,7 @@ filter_and_sort_apps (const std::vector<AppEntry> &entries,
 
 namespace {
 
+#ifndef WINOME_SHELL_MEDIA_PROXY
 bool
 get_file_write_stamp (const std::wstring &path, std::string *out_stamp)
 {
@@ -1001,6 +1037,7 @@ write_file_bytes_local (const std::wstring &path, const std::string &data)
   CloseHandle (hf);
   return ok != FALSE && wrote == data.size ();
 }
+#endif
 
 void
 skip_json_ws (const std::string &s, size_t *pos)
@@ -1386,6 +1423,7 @@ parse_pinned_array (const std::string &s, size_t *pos, int depth,
   return false;
 }
 
+#ifndef WINOME_SHELL_MEDIA_PROXY
 std::string
 read_file_bytes_local (const std::wstring &path)
 {
@@ -1484,6 +1522,7 @@ watch_thread_proc ()
   for (size_t i = 1; i < handles.size (); ++i)
     FindCloseChangeNotification (handles[i]);
 }
+#endif
 
 }  // namespace
 
@@ -1535,6 +1574,7 @@ parse_windows_start_layout_json (const std::string &json_text)
   return result;
 }
 
+#ifndef WINOME_SHELL_MEDIA_PROXY
 bool
 decrypt_start2_bin_bytes (const std::string &raw_bytes, std::string *out_json)
 {
@@ -1759,6 +1799,7 @@ load_windows_start_menu_pinned ()
   }
   return {};
 }
+#endif
 
 namespace {
 
@@ -2078,6 +2119,7 @@ build_app_grid_items (const std::vector<AppEntry> &apps,
 void
 app_index_start_watch ()
 {
+#ifndef WINOME_SHELL_MEDIA_PROXY
   std::lock_guard<std::mutex> lock (g_watch_mu);
   if (g_watch_running)
     return;
@@ -2086,11 +2128,13 @@ app_index_start_watch ()
     return;
   g_watch_running = true;
   g_watch_thread = std::thread (watch_thread_proc);
+#endif
 }
 
 void
 app_index_stop_watch ()
 {
+#ifndef WINOME_SHELL_MEDIA_PROXY
   std::thread to_join;
   HANDLE ev = nullptr;
   {
@@ -2110,6 +2154,7 @@ app_index_stop_watch ()
     CloseHandle (g_watch_stop_event);
     g_watch_stop_event = nullptr;
   }
+#endif
 }
 
 std::string
@@ -2201,9 +2246,66 @@ rebuild_id_index_locked (void)
   }
 }
 
+#ifdef WINOME_NO_GLIB
+void
+app_index_set_on_snapshot_changed (void (*cb) (void *), void *user_data)
+{
+  std::lock_guard<std::mutex> lk (g_snap_cb_mu);
+  g_on_snapshot_changed_cb = cb;
+  g_on_snapshot_changed_ud = user_data;
+}
+
+bool
+app_icon_decode_path_raw_worker (const std::wstring &path, int size,
+                                 RawDecodedIcon *out)
+{
+  return load_shell_image_raw_for_path (path, size, out);
+}
+#endif
+
+#ifdef WINOME_SHELL_MEDIA_PROXY
+void
+app_index_apply_remote_snapshot (std::vector<AppEntry> entries,
+                                 std::vector<StartMenuPinnedItem> pinned)
+{
+  std::lock_guard<std::mutex> lock (g_index_mu);
+  g_entries = std::move (entries);
+  g_pinned_layout = std::move (pinned);
+  rebuild_id_index_locked ();
+  g_index_populated = true;
+  g_index_revision.fetch_add (1, std::memory_order_release);
+}
+
+void
+app_index_set_remote_hooks (
+    void (*request_refresh) (void (*) (void *), void *),
+    RawDecodedIcon (*decode_entry) (const AppEntry &, int),
+    bool (*decode_path) (const std::wstring &, int, RawDecodedIcon *))
+{
+  std::lock_guard<std::mutex> lk (g_remote_hooks_mu);
+  g_remote_request_refresh = request_refresh;
+  g_remote_decode_entry = decode_entry;
+  g_remote_decode_path = decode_path;
+}
+#endif
+
 void
 app_index_refresh_async (void (*on_ready) (void *), void *user_data)
 {
+#ifdef WINOME_SHELL_MEDIA_PROXY
+  void (*req) (void (*) (void *), void *) = nullptr;
+  {
+    std::lock_guard<std::mutex> lk (g_remote_hooks_mu);
+    req = g_remote_request_refresh;
+  }
+  if (req != nullptr) {
+    req (on_ready, user_data);
+  } else if (on_ready != nullptr) {
+    auto *d = new ReadyDispatch{on_ready, user_data};
+    g_idle_add (dispatch_ready_idle, d);
+  }
+  return;
+#else
   app_index_start_watch ();
   bool expected = false;
   if (!g_refresh_running.compare_exchange_strong (expected, true)) {
@@ -2230,16 +2332,40 @@ app_index_refresh_async (void (*on_ready) (void *), void *user_data)
       g_index_revision.fetch_add (1, std::memory_order_release);
     }
     g_refresh_running.store (false);
+#ifdef WINOME_NO_GLIB
+    void (*snap_cb) (void *) = nullptr;
+    void *snap_ud = nullptr;
+    {
+      std::lock_guard<std::mutex> lk (g_snap_cb_mu);
+      snap_cb = g_on_snapshot_changed_cb;
+      snap_ud = g_on_snapshot_changed_ud;
+    }
+    if (snap_cb != nullptr)
+      snap_cb (snap_ud);
+#endif
     if (on_ready != nullptr) {
       auto *d = new ReadyDispatch{on_ready, user_data};
       g_idle_add (dispatch_ready_idle, d);
     }
   }).detach ();
+#endif
 }
 
 std::vector<AppEntry>
 app_index_get_all (void)
 {
+#ifdef WINOME_SHELL_MEDIA_PROXY
+  bool need_refresh = false;
+  std::vector<AppEntry> copy;
+  {
+    std::lock_guard<std::mutex> lock (g_index_mu);
+    need_refresh = !g_index_populated;
+    copy = g_entries;
+  }
+  if (need_refresh)
+    app_index_refresh_async (nullptr, nullptr);
+  return copy;
+#else
   {
     std::lock_guard<std::mutex> lock (g_index_mu);
     if (g_index_populated || g_refresh_running.load (std::memory_order_acquire))
@@ -2259,6 +2385,7 @@ app_index_get_all (void)
     }
     return g_entries;
   }
+#endif
 }
 
 std::vector<StartMenuPinnedItem>
@@ -2311,6 +2438,7 @@ app_index_find_by_id (const std::string &id_or_aumid, AppEntry *out)
   return false;
 }
 
+#ifndef WINOME_NO_GLIB
 bool
 is_app_id_pinned (const std::vector<std::string> &pinned_apps,
                   const std::string &id_or_aumid)
@@ -2461,6 +2589,7 @@ app_index_launch_best_match (const std::string &query_lower,
     return false;
   return app_index_launch (matches[0], false, target_monitor);
 }
+#endif
 
 void
 app_icon_raw_clear (RawDecodedIcon &raw)
@@ -2474,6 +2603,7 @@ app_icon_raw_clear (RawDecodedIcon &raw)
   raw.unpremultiplied = false;
 }
 
+#ifndef WINOME_NO_GLIB
 GdkTexture *
 app_icon_texture_from_raw (const RawDecodedIcon &raw)
 {
@@ -2485,10 +2615,24 @@ app_icon_texture_from_raw (const RawDecodedIcon &raw)
   return gdk_memory_texture_new (raw.width, raw.height, fmt, raw.bytes,
                                  (gsize)raw.width * 4);
 }
+#endif
 
 RawDecodedIcon
 app_icon_decode_entry_raw (const AppEntry &entry, int size)
 {
+#ifdef WINOME_SHELL_MEDIA_PROXY
+  RawDecodedIcon (*fn) (const AppEntry &, int) = nullptr;
+  {
+    std::lock_guard<std::mutex> lk (g_remote_hooks_mu);
+    fn = g_remote_decode_entry;
+  }
+  if (fn != nullptr)
+    return fn (entry, size);
+  RawDecodedIcon empty;
+  empty.id = entry.id;
+  empty.size = size;
+  return empty;
+#else
   RawDecodedIcon raw;
   raw.id = entry.id;
   raw.size = size;
@@ -2551,8 +2695,10 @@ app_icon_decode_entry_raw (const AppEntry &entry, int size)
   if (!ok)
     app_icon_raw_clear (raw);
   return raw;
+#endif
 }
 
+#ifndef WINOME_NO_GLIB
 GdkTexture *
 hicon_to_texture (HICON icon)
 {
@@ -2971,5 +3117,6 @@ app_index_close_windows (const std::vector<HWND> &hwnds)
       PostMessageW (hwnd, WM_CLOSE, 0, 0);
   }
 }
+#endif
 
 }  // namespace winome

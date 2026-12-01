@@ -8,6 +8,7 @@
 
 #include "domain-explorer.h"
 #include "domain-handler.h"
+#include "domain-media.h"
 #include "domain-system.h"
 #include "worker-protocol.h"
 #include "worker-shims.h"
@@ -170,6 +171,8 @@ std::unique_ptr<winome::IWorkerDomainHandler> create_domain_handler(
     return winome::create_system_domain_handler();
   if (domain == "explorer")
     return winome::create_explorer_domain_handler(parent_pid, generation);
+  if (domain == "media")
+    return winome::create_media_domain_handler(parent_pid, generation);
   return nullptr;
 }
 

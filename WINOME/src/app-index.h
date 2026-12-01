@@ -6,7 +6,11 @@
 
 #pragma once
 
+#ifdef WINOME_NO_GLIB
+#include "glib-compat.h"
+#else
 #include <gdk/gdk.h>
+#endif
 #include <windows.h>
 
 #include <cstddef>
@@ -138,9 +142,31 @@ struct RawDecodedIcon {
 };
 
 void app_icon_raw_clear (RawDecodedIcon &raw);
+#ifndef WINOME_NO_GLIB
 GdkTexture *app_icon_texture_from_raw (const RawDecodedIcon &raw);
+#endif
 RawDecodedIcon app_icon_decode_entry_raw (const AppEntry &entry, int size);
 
+#ifdef WINOME_NO_GLIB
+// Worker-side helpers: decode arbitrary file/shell path icons to raw BGRA and
+// subscribe to app-index refresh completions.
+bool app_icon_decode_path_raw_worker (const std::wstring &path, int size,
+                                      RawDecodedIcon *out);
+void app_index_set_on_snapshot_changed (void (*cb) (void *), void *user_data);
+#endif
+
+#ifdef WINOME_SHELL_MEDIA_PROXY
+// Shell-side bridge hooks populated by media-worker-proxy.cpp so winome.exe
+// never runs Start Menu scanning, start2.bin crypto, or IShellItemImageFactory.
+void app_index_apply_remote_snapshot (std::vector<AppEntry> entries,
+                                      std::vector<StartMenuPinnedItem> pinned);
+void app_index_set_remote_hooks (
+    void (*request_refresh) (void (*) (void *), void *),
+    RawDecodedIcon (*decode_entry) (const AppEntry &, int),
+    bool (*decode_path) (const std::wstring &, int, RawDecodedIcon *));
+#endif
+
+#ifndef WINOME_NO_GLIB
 // GdkTexture conversion & bounded LRU icon cache.
 GdkTexture *hicon_to_texture (HICON icon);
 GdkTexture *texture_from_hbitmap (HBITMAP bmp);
@@ -158,5 +184,6 @@ GdkTexture *app_icon_for_path (const std::wstring &path, int size,
 GdkTexture *app_icon_for_entry (const AppEntry &entry, int size);
 GdkTexture *app_icon_for_window (HWND hwnd, const std::wstring &exe, int size,
                                  const std::string &cache_key = {});
+#endif
 
 }  // namespace winome

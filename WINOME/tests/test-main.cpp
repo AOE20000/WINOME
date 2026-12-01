@@ -5191,6 +5191,78 @@ int main() {
     CHECK(exp_client.health().state == winome::WorkerState::Stopped);
   }
 
+  // --- Phase 3: Out-of-process "media" worker domain (AppIndex + SHM icons + WGC) ---
+  {
+    std::mutex med_mu;
+    std::condition_variable med_cv;
+    bool got_apps = false;
+    std::string apps_payload;
+
+    winome::WorkerDomainConfig mcfg;
+    mcfg.domain = "media";
+    mcfg.worker_exe_override = winome::resolve_worker_executable_path();
+    mcfg.max_memory_mb = 256;
+    mcfg.heartbeat_interval_ms = 500;
+    mcfg.heartbeat_timeout_ms = 1000;
+    mcfg.max_missed_heartbeats = 3;
+    mcfg.restart_backoff_base_ms = 80;
+    mcfg.on_event = [&](const std::string& name, const std::string& data) {
+      if (name == "media.app_index") {
+        std::lock_guard<std::mutex> lk(med_mu);
+        got_apps = true;
+        apps_payload = data;
+        med_cv.notify_all();
+      }
+    };
+
+    winome::WorkerDomainClient med_client;
+    CHECK(med_client.start(mcfg));
+    CHECK(med_client.wait_until_running(4000));
+    {
+      std::unique_lock<std::mutex> lk(med_mu);
+      CHECK(med_cv.wait_for(lk, std::chrono::milliseconds(8000),
+                            [&] { return got_apps; }));
+    }
+    uint64_t rev = 0;
+    CHECK(winome::worker_json_get_uint64(apps_payload, "revision", &rev) && rev >= 1);
+
+    // Decode notepad.exe icon out-of-process and read raw BGRA pixels via SHM.
+    std::string resp_data, resp_err;
+    CHECK(med_client.request_sync(
+        "media.decode_path_icon",
+        "{\"path\":\"C:\\\\Windows\\\\System32\\\\notepad.exe\",\"size\":48}",
+        &resp_data, &resp_err, 3000));
+    bool dec_ok = false;
+    std::string icon_shm_utf8;
+    CHECK(winome::worker_json_get_bool(resp_data, "ok", &dec_ok) && dec_ok);
+    CHECK(winome::worker_json_get_string(resp_data, "shm_name", &icon_shm_utf8) &&
+          !icon_shm_utf8.empty());
+    std::wstring icon_shm_w(icon_shm_utf8.begin(), icon_shm_utf8.end());
+    winome::WorkerShmDoubleBuffer icon_reader;
+    CHECK(icon_reader.open_read_only(icon_shm_w));
+    winome::WorkerShmFrame icon_frame;
+    CHECK(icon_reader.read(&icon_frame) && icon_frame.width > 0 &&
+          icon_frame.height > 0 && !icon_frame.bytes.empty());
+    icon_reader.close();
+
+    // Crash the media worker and verify clean auto-respawn.
+    const auto before = med_client.health();
+    (void)med_client.send_async("fault.crash", "{}");
+    bool respawned = false;
+    for (int i = 0; i < 80; ++i) {
+      Sleep(50);
+      const auto h = med_client.health();
+      if (h.state == winome::WorkerState::Running && h.generation > before.generation) {
+        respawned = true;
+        break;
+      }
+    }
+    CHECK(respawned);
+    CHECK(med_client.request_sync("media.lw_stop", "{}", &resp_data, &resp_err, 2000));
+    med_client.stop();
+    CHECK(med_client.health().state == winome::WorkerState::Stopped);
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

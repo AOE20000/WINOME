@@ -32,6 +32,7 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "looking-glass.h"
+#include "media-worker-proxy.h"
 #include "native-taskbar.h"
 #include "overview-trigger.h"
 #include "overview.h"
@@ -1034,6 +1035,7 @@ on_activate (GtkApplication      *app,
   // Live WinRT notifications + toast banner + SMTC store.
   winome::system_worker_init ();
   winome::explorer_worker_init ();
+  winome::media_worker_init ();
   winome::notifications_init ();
 
   // Compatible system tray collector (classic toolbar + Win11 UIA).
@@ -1651,6 +1653,7 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome::stop_hot_corner ();
   winome::stop_fullscreen_watcher ();
   winome::app_index_stop_watch ();
+  winome::media_worker_shutdown ();
   winome::background_apps_shutdown ();
   winome::systray_shutdown ();
   winome::stop_volume_monitor ();

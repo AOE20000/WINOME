@@ -9,7 +9,7 @@ winome_sources = files(
   'perf-metrics.cpp',
   'win-event-hook.cpp',
   'overview-trigger.cpp',
-  'live-wallpaper.cpp',
+  'media-worker-proxy.cpp',
   'wallpaper-resolver.cpp',
   'overview.cpp',
   'overview-layout.cpp',
@@ -85,9 +85,9 @@ winome_ver_res = windows.compile_resources(winome_rc)
 
 executable('winome',
   [winome_sources, resources, winome_ver_res],
-  dependencies: [gtk4_dep, fontconfig_dep, pangoft2_dep, zlib_dep, shell32_dep, user32_dep, gdi32_dep, psapi_dep, shlwapi_dep, advapi32_dep, ole32_dep, oleaut32_dep, dwmapi_dep, version_dep, bcrypt_dep, stcompat_dep, epoxy_dep],
+  dependencies: [gtk4_dep, fontconfig_dep, pangoft2_dep, zlib_dep, shell32_dep, user32_dep, gdi32_dep, psapi_dep, shlwapi_dep, advapi32_dep, ole32_dep, oleaut32_dep, dwmapi_dep, version_dep, stcompat_dep, epoxy_dep],
   include_directories: [winome_src_inc, winome_root_inc, include_directories('.')],
-  cpp_args: ['-DUNICODE', '-D_UNICODE'],
+  cpp_args: ['-DUNICODE', '-D_UNICODE', '-DWINOME_SHELL_MEDIA_PROXY'],
   win_subsystem: 'windows',
   install: true,
 )
