@@ -332,8 +332,11 @@ winome_thumbs_clicked (GtkGestureClick *gesture, int n_press, double x,
     return;
 
   if (hit < (int)self->pills.size ()) {
-    if (button == GDK_BUTTON_PRIMARY && self->click_cb != nullptr)
-      self->click_cb (hit, self->click_data);
+    if (button == GDK_BUTTON_PRIMARY) {
+      gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+      if (self->click_cb != nullptr)
+        self->click_cb (hit, self->click_data);
+    }
   }
 }
 

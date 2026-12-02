@@ -499,6 +499,7 @@ static void on_overview_desktop_changed_global (HMONITOR monitor, int count,
 static void on_overview_config_changed_global (void *user_data);
 static void schedule_dynamic_workspaces_check (guint delay_ms = 250);
 static bool is_external_foreground_target (HWND fg);
+static void mark_ws_switch_settled_for_live_watch (void);
 
 // --- helpers -----------------------------------------------------------------
 
@@ -4343,24 +4344,36 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
       !gtk_widget_get_realized (m_search)) {
     gtk_widget_realize (m_search);
   }
-  GtkRequisition search_nat{};
-  if (m_search != nullptr)
-    gtk_widget_get_preferred_size (m_search, nullptr, &search_nat);
-  static int s_last_valid_search_h = 0;
-  if (search_nat.height > 0)
-    s_last_valid_search_h = search_nat.height;
-  int search_w = search_nat.width;
+  int target_search_w = 0;
   StEngine *engine = StEngine::get ();
   if (engine != nullptr) {
     StEngine::Node node (*engine, nullptr, "", "search-entry", "");
     double v = 0;
     if (node.lookup_length ("width", &v) && v > 0)
-      search_w = (int)(v + 0.5);
+      target_search_w = (int)(v + 0.5);
   }
-  if (search_w <= 0)
-    search_w = 352;
-  int search_h = search_nat.height > 0
-                     ? search_nat.height
+  if (target_search_w <= 0)
+    target_search_w = 352;
+  // Apply the desired minimum width BEFORE measuring so GTK4's actual natural
+  // width (which includes CSS `min-width: 24em` + horizontal padding/border)
+  // is used for horizontal centering; otherwise GtkFixed allocates a wider
+  // widget than `search_w` and shifts the entry right of center.
+  int search_min_w = 0, search_nat_w = 0;
+  int search_min_h = 0, search_nat_h = 0;
+  if (m_search != nullptr) {
+    gtk_widget_set_size_request (m_search, target_search_w, -1);
+    gtk_widget_measure (m_search, GTK_ORIENTATION_HORIZONTAL, -1,
+                        &search_min_w, &search_nat_w, nullptr, nullptr);
+    const int measure_w = std::max ({target_search_w, search_min_w, search_nat_w});
+    gtk_widget_measure (m_search, GTK_ORIENTATION_VERTICAL, measure_w,
+                        &search_min_h, &search_nat_h, nullptr, nullptr);
+  }
+  static int s_last_valid_search_h = 0;
+  if (search_nat_h > 0)
+    s_last_valid_search_h = search_nat_h;
+  int search_w = std::max ({target_search_w, search_min_w, search_nat_w});
+  int search_h = search_nat_h > 0
+                     ? search_nat_h
                      : (s_last_valid_search_h > 0 ? s_last_valid_search_h : 56);
   m_placed_scale = scale;
   m_placed_search_h = search_h;
@@ -5498,7 +5511,10 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
       ((t < 1.0 || anim.to_state != ControlsState::HIDDEN) &&
        gtk_will_paint && m_overview_after_paint_id != 0);
   if (defer_to_after_paint) {
-    for (SlotEntry &s : m_slots) {
+    for (size_t si = 0; si < m_slots.size (); ++si) {
+      if (m_drag_active && static_cast<int> (si) == m_drag_slot)
+        continue;
+      SlotEntry &s = m_slots[si];
       int op = (int)(s.anim_from_opacity +
                      ((double)s.anim_to_opacity - s.anim_from_opacity) * e + 0.5);
       s.pending_rect = lerp_rect (s.anim_from, s.anim_to, e);
@@ -5510,7 +5526,10 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
     m_dwm_frame_pending = true;
   } else {
     clear_pending_dwm_frame ();
-    for (SlotEntry &s : m_slots) {
+    for (size_t si = 0; si < m_slots.size (); ++si) {
+      if (m_drag_active && static_cast<int> (si) == m_drag_slot)
+        continue;
+      SlotEntry &s = m_slots[si];
       int op = (int)(s.anim_from_opacity +
                      ((double)s.anim_to_opacity - s.anim_from_opacity) * e + 0.5);
       BYTE clamped_op = static_cast<BYTE> (std::clamp (op, 0, 255));
@@ -5710,6 +5729,11 @@ switch_finish (bool restore_hover)
   }
   if (m_anim.source == 0)
     if (g_live_wallpaper_owner == this) live_wallpaper_set_paused (false);
+  // Synchronize live window stamps after the workspace switch completes so
+  // Explorer's DWM_CLOAKED_SHELL flips on the previous/new workspace never
+  // trigger a spurious `[ov-live] refresh windows N -> N` full rebuild right
+  // when the user begins dragging a window on the destination workspace.
+  mark_ws_switch_settled_for_live_watch ();
 }
 
 gboolean
@@ -6651,14 +6675,16 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
     set_hover (-1, true);
     promote_slot_thumb_to_top (m_slots[m_drag_slot]);
     m_drag_scale_start_us = g_get_monotonic_time ();
+    // Apply initial drag transform immediately instead of waiting an extra
+    // frame for the tick callback so window dragging responds on frame 0.
+    update_dragged_slot_transform (m_drag_scale_start_us);
     if (m_drag_tick_source == 0) {
       m_drag_tick_source = gtk_widget_add_tick_callback (
           m_window, drag_scale_tick_cb, this, nullptr);
     }
-  }
-
-  if (m_drag_tick_source == 0)
+  } else if (m_drag_tick_source == 0) {
     update_dragged_slot_transform (g_get_monotonic_time ());
+  }
 
   POINT screen_pt{};
   HMONITOR cur_mon = nullptr;
@@ -10699,6 +10725,21 @@ live_window_poll_cb (gpointer user_data G_GNUC_UNUSED)
   return G_SOURCE_CONTINUE;
 }
 
+static gint64 g_live_last_ws_switch_us = 0;
+
+static void
+mark_ws_switch_settled_for_live_watch (void)
+{
+  g_live_last_ws_switch_us = g_get_monotonic_time ();
+  if (!g_live_watch_active)
+    return;
+  if (g_live_reconcile_timer != 0) {
+    g_source_remove (g_live_reconcile_timer);
+    g_live_reconcile_timer = 0;
+  }
+  g_live_window_stamps = capture_live_window_stamps ();
+}
+
 static void
 reconcile_live_windows_now (void)
 {
@@ -10713,6 +10754,18 @@ reconcile_live_windows_now (void)
   std::vector<OverviewWindowStamp> current = capture_live_window_stamps ();
   if (!overview_window_stamps_changed (g_live_window_stamps, current))
     return;
+  // Explorer flips DWM_CLOAKED_SHELL (0x2) on windows across desktops right
+  // after an Overview workspace switch. If ONLY shell-cloak bits changed
+  // within 600ms of our own switch, absorb the updated stamps without firing
+  // a spurious full overview rebuild + 200ms relayout animation.
+  const gint64 now_us = g_get_monotonic_time ();
+  if (g_live_last_ws_switch_us > 0 &&
+      (now_us - g_live_last_ws_switch_us) < 600LL * 1000LL &&
+      !overview_window_stamps_changed_ignoring_shell_cloak (
+          g_live_window_stamps, current)) {
+    g_live_window_stamps = std::move (current);
+    return;
+  }
   g_print ("[ov-live] refresh windows %zu -> %zu\n",
            g_live_window_stamps.size (), current.size ());
   g_live_window_stamps = std::move (current);

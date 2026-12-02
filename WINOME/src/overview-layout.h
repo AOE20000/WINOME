@@ -165,6 +165,28 @@ inline bool overview_window_stamps_changed(
   return a != b;
 }
 
+// Same comparison while ignoring DWM_CLOAKED_SHELL (0x2) transitions caused by
+// switching virtual desktops inside Overview (still detects window add/remove,
+// monitor moves, minimize/restore, and app/inherited cloaks 0x1/0x4).
+inline bool overview_window_stamps_changed_ignoring_shell_cloak(
+    const std::vector<OverviewWindowStamp> &prev,
+    const std::vector<OverviewWindowStamp> &curr) {
+  if (prev.size() != curr.size())
+    return true;
+  if (prev.empty())
+    return false;
+  constexpr DWORD kNonShellCloakMask = ~static_cast<DWORD>(0x2u);
+  std::vector<OverviewWindowStamp> a = prev;
+  std::vector<OverviewWindowStamp> b = curr;
+  for (auto &s : a)
+    s.cloaked &= kNonShellCloakMask;
+  for (auto &s : b)
+    s.cloaked &= kNonShellCloakMask;
+  std::sort(a.begin(), a.end());
+  std::sort(b.begin(), b.end());
+  return a != b;
+}
+
 // Top-left 1x1 origin inside @workspace_full_box matching GNOME Shell's
 // minimize/unminimize enter/exit corner animation.
 inline RECT compute_minimized_corner_rect(const RECT &workspace_full_box) {

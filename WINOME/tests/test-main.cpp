@@ -5330,6 +5330,37 @@ int main() {
         static_cast<long long>(handles_after) - static_cast<long long>(handles_mid);
     CHECK(delta_steady < 20);
     (void)handles_before;
+
+    // Overview live-watch shell-cloak suppression: pure DWM_CLOAKED_SHELL (0x2)
+    // flips after switching workspaces must not trigger spurious rebuilds, while
+    // app cloak (0x1), minimize, monitor moves, or add/remove still trigger.
+    const HWND h1 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1001));
+    const HWND h2 = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1002));
+    const HMONITOR m1 = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x2001));
+    const HMONITOR m2 = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x2002));
+    std::vector<winome::OverviewWindowStamp> st_before = {
+        {h1, m1, false, 0x0u},
+        {h2, m1, false, 0x2u},
+    };
+    std::vector<winome::OverviewWindowStamp> st_after_ws_switch = {
+        {h1, m1, false, 0x2u},
+        {h2, m1, false, 0x0u},
+    };
+    CHECK(winome::overview_window_stamps_changed(st_before, st_after_ws_switch));
+    CHECK(!winome::overview_window_stamps_changed_ignoring_shell_cloak(
+        st_before, st_after_ws_switch));
+    std::vector<winome::OverviewWindowStamp> st_app_cloak = {
+        {h1, m1, false, 0x1u},
+        {h2, m1, false, 0x2u},
+    };
+    CHECK(winome::overview_window_stamps_changed_ignoring_shell_cloak(
+        st_before, st_app_cloak));
+    std::vector<winome::OverviewWindowStamp> st_mon_move = {
+        {h1, m2, false, 0x0u},
+        {h2, m1, false, 0x2u},
+    };
+    CHECK(winome::overview_window_stamps_changed_ignoring_shell_cloak(
+        st_before, st_mon_move));
   }
 
   if (g_failures == 0)
