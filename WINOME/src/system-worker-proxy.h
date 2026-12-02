@@ -16,4 +16,9 @@ void system_worker_init();
 // Gracefully stops the system worker and joins its supervisor thread.
 void system_worker_shutdown();
 
+// Called when a hardware media volume/mute key (VK_VOLUME_UP/DOWN/MUTE) is
+// pressed: clears any Quick Settings suppression window and ensures the GNOME
+// volume OSD displays even at 0%/100% bounds where WASAPI emits no delta.
+void system_proxy_note_hardware_volume_key();
+
 }  // namespace winome

@@ -14,6 +14,8 @@
 #include <bluetoothapis.h>
 #include <shellapi.h>
 #include <powrprof.h>
+#include <wbemidl.h>
+#include <oleauto.h>
 
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
@@ -327,6 +329,441 @@ bool set_lcd_brightness(double fraction) {
   return ok != FALSE;
 }
 
+// --- WMI hardware backlight (root\wmi WmiMonitorBrightness) -----------------
+// Modern WDDM hybrid-GPU laptops often do not expose \\.\LCD IOCTLs, while
+// root\wmi WmiMonitorBrightness / WmiMonitorBrightnessMethods and
+// WmiMonitorBrightnessEvent work natively across Intel/AMD/NVIDIA panels.
+
+constexpr CLSID kClsidWbemLocator = {
+    0x4590f811, 0x1d3a, 0x11d0,
+    {0x89, 0x1f, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}};
+constexpr IID kIidIWbemLocator = {
+    0xdc12a687, 0x737f, 0x11cf,
+    {0x88, 0x4d, 0x00, 0xaa, 0x00, 0x4b, 0x2e, 0x24}};
+
+struct ScopedBstr {
+  BSTR bstr = nullptr;
+  explicit ScopedBstr(const wchar_t* s)
+      : bstr(s != nullptr ? SysAllocString(s) : nullptr) {}
+  ~ScopedBstr() {
+    if (bstr != nullptr)
+      SysFreeString(bstr);
+  }
+  ScopedBstr(const ScopedBstr&) = delete;
+  ScopedBstr& operator=(const ScopedBstr&) = delete;
+};
+
+bool variant_to_int(const VARIANT& v, int* out) {
+  if (out == nullptr)
+    return false;
+  switch (v.vt) {
+    case VT_UI1: *out = static_cast<int>(v.bVal); return true;
+    case VT_I1:  *out = static_cast<int>(v.cVal); return true;
+    case VT_I2:  *out = static_cast<int>(v.iVal); return true;
+    case VT_UI2: *out = static_cast<int>(v.uiVal); return true;
+    case VT_I4:  *out = static_cast<int>(v.lVal); return true;
+    case VT_UI4: *out = static_cast<int>(v.ulVal); return true;
+    case VT_INT: *out = static_cast<int>(v.intVal); return true;
+    case VT_UINT:*out = static_cast<int>(v.uintVal); return true;
+    default: return false;
+  }
+}
+
+bool connect_root_wmi(IWbemServices** out_svc, bool* out_com_inited) {
+  if (out_svc == nullptr)
+    return false;
+  *out_svc = nullptr;
+  if (out_com_inited != nullptr)
+    *out_com_inited = false;
+
+  HRESULT hr_com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  if (SUCCEEDED(hr_com) && out_com_inited != nullptr) {
+    *out_com_inited = true;
+  } else if (hr_com != RPC_E_CHANGED_MODE) {
+    return false;
+  }
+
+  IWbemLocator* loc = nullptr;
+  HRESULT hr = CoCreateInstance(kClsidWbemLocator, nullptr, CLSCTX_INPROC_SERVER,
+                                kIidIWbemLocator, reinterpret_cast<void**>(&loc));
+  if (FAILED(hr) || loc == nullptr) {
+    if (out_com_inited != nullptr && *out_com_inited) {
+      CoUninitialize();
+      *out_com_inited = false;
+    }
+    return false;
+  }
+
+  ScopedBstr ns(L"ROOT\\WMI");
+  IWbemServices* svc = nullptr;
+  hr = loc->ConnectServer(ns.bstr, nullptr, nullptr, nullptr, 0, nullptr,
+                          nullptr, &svc);
+  loc->Release();
+  if (FAILED(hr) || svc == nullptr) {
+    if (out_com_inited != nullptr && *out_com_inited) {
+      CoUninitialize();
+      *out_com_inited = false;
+    }
+    return false;
+  }
+
+  CoSetProxyBlanket(svc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, nullptr,
+                    RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+                    nullptr, EOAC_NONE);
+  *out_svc = svc;
+  return true;
+}
+
+struct WmiBrightnessCache {
+  std::mutex mu;
+  bool probed = false;
+  bool supported = false;
+  double cached_value = 0.5;
+  int64_t last_probe_us = 0;
+  int64_t last_fail_us = 0;
+  std::vector<BYTE> levels;
+};
+
+WmiBrightnessCache g_wmi_cache;
+
+struct WmiBrightnessWatcher {
+  std::mutex mu;
+  std::thread thread;
+  std::atomic<bool> stop{false};
+  bool running = false;
+};
+
+WmiBrightnessWatcher g_wmi_watcher;
+
+BYTE snap_wmi_brightness_level(BYTE target, const std::vector<BYTE>& levels) {
+  if (levels.empty())
+    return target;
+  BYTE best = levels[0];
+  int best_dist = std::abs(static_cast<int>(best) - static_cast<int>(target));
+  for (size_t i = 1; i < levels.size(); ++i) {
+    int dist = std::abs(static_cast<int>(levels[i]) - static_cast<int>(target));
+    if (dist < best_dist) {
+      best = levels[i];
+      best_dist = dist;
+    }
+  }
+  return best;
+}
+
+void notify_brightness_updated_async();
+
+void wmi_brightness_event_loop() {
+  IWbemServices* svc = nullptr;
+  bool com_inited = false;
+  if (!connect_root_wmi(&svc, &com_inited))
+    return;
+
+  ScopedBstr wql(L"WQL");
+  ScopedBstr query(L"SELECT * FROM WmiMonitorBrightnessEvent");
+  IEnumWbemClassObject* enumerator = nullptr;
+  HRESULT hr = svc->ExecNotificationQuery(
+      wql.bstr, query.bstr,
+      WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr,
+      &enumerator);
+  if (SUCCEEDED(hr) && enumerator != nullptr) {
+    while (!g_wmi_watcher.stop.load(std::memory_order_acquire)) {
+      IWbemClassObject* evt = nullptr;
+      ULONG returned = 0;
+      HRESULT next_hr = enumerator->Next(250, 1, &evt, &returned);
+      if (g_wmi_watcher.stop.load(std::memory_order_acquire)) {
+        if (evt != nullptr)
+          evt->Release();
+        break;
+      }
+      if (SUCCEEDED(next_hr) && returned == 1 && evt != nullptr) {
+        VARIANT v_bright;
+        VariantInit(&v_bright);
+        int pct = -1;
+        if (SUCCEEDED(evt->Get(L"Brightness", 0, &v_bright, nullptr, nullptr)) &&
+            variant_to_int(v_bright, &pct) && pct >= 0 && pct <= 100) {
+          const double frac = std::clamp(static_cast<double>(pct) / 100.0, 0.0, 1.0);
+          {
+            std::lock_guard<std::mutex> lk(g_wmi_cache.mu);
+            g_wmi_cache.probed = true;
+            g_wmi_cache.supported = true;
+            g_wmi_cache.cached_value = frac;
+            g_wmi_cache.last_probe_us = g_get_monotonic_time();
+          }
+          s_cached_brightness = frac;
+          notify_brightness_updated_async();
+        }
+        VariantClear(&v_bright);
+        evt->Release();
+      } else if (FAILED(next_hr) && next_hr != static_cast<HRESULT>(WBEM_S_TIMEDOUT)) {
+        // WMI service hiccup; back off briefly before exiting watcher loop.
+        break;
+      }
+    }
+    enumerator->Release();
+  }
+
+  svc->Release();
+  if (com_inited)
+    CoUninitialize();
+}
+
+void ensure_wmi_brightness_watcher_started() {
+  std::lock_guard<std::mutex> lk(g_wmi_watcher.mu);
+  if (g_wmi_watcher.running)
+    return;
+  g_wmi_watcher.stop.store(false, std::memory_order_release);
+  g_wmi_watcher.running = true;
+  g_wmi_watcher.thread = std::thread(wmi_brightness_event_loop);
+}
+
+void stop_wmi_brightness_watcher() {
+  std::thread to_join;
+  {
+    std::lock_guard<std::mutex> lk(g_wmi_watcher.mu);
+    if (!g_wmi_watcher.running)
+      return;
+    g_wmi_watcher.stop.store(true, std::memory_order_release);
+    g_wmi_watcher.running = false;
+    to_join = std::move(g_wmi_watcher.thread);
+  }
+  if (to_join.joinable())
+    to_join.join();
+}
+
+bool get_wmi_brightness(double* out) {
+  {
+    std::lock_guard<std::mutex> lk(g_wmi_cache.mu);
+    const int64_t now_us = g_get_monotonic_time();
+    if (g_wmi_cache.probed && !g_wmi_cache.supported &&
+        (now_us - g_wmi_cache.last_fail_us) < 300LL * 1000 * 1000) {
+      return false;
+    }
+  }
+
+  IWbemServices* svc = nullptr;
+  bool com_inited = false;
+  if (!connect_root_wmi(&svc, &com_inited)) {
+    std::lock_guard<std::mutex> lk(g_wmi_cache.mu);
+    const int64_t now_us = g_get_monotonic_time();
+    g_wmi_cache.probed = true;
+    g_wmi_cache.supported = false;
+    g_wmi_cache.last_probe_us = now_us;
+    g_wmi_cache.last_fail_us = now_us;
+    return false;
+  }
+
+  ScopedBstr wql(L"WQL");
+  ScopedBstr query(L"SELECT CurrentBrightness, Active, Level FROM WmiMonitorBrightness");
+  IEnumWbemClassObject* enumerator = nullptr;
+  HRESULT hr = svc->ExecQuery(
+      wql.bstr, query.bstr,
+      WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr,
+      &enumerator);
+
+  bool found = false;
+  double value = 0.5;
+  std::vector<BYTE> levels;
+
+  if (SUCCEEDED(hr) && enumerator != nullptr) {
+    while (true) {
+      IWbemClassObject* obj = nullptr;
+      ULONG returned = 0;
+      if (FAILED(enumerator->Next(2000, 1, &obj, &returned)) ||
+          returned == 0 || obj == nullptr) {
+        break;
+      }
+
+      bool is_active = true;
+      VARIANT v_active;
+      VariantInit(&v_active);
+      if (SUCCEEDED(obj->Get(L"Active", 0, &v_active, nullptr, nullptr)) &&
+          v_active.vt == VT_BOOL) {
+        is_active = (v_active.boolVal != VARIANT_FALSE);
+      }
+      VariantClear(&v_active);
+
+      VARIANT v_cur;
+      VariantInit(&v_cur);
+      int pct = -1;
+      const bool got_cur =
+          SUCCEEDED(obj->Get(L"CurrentBrightness", 0, &v_cur, nullptr, nullptr)) &&
+          variant_to_int(v_cur, &pct) && pct >= 0 && pct <= 100;
+      VariantClear(&v_cur);
+
+      if (got_cur && (is_active || !found)) {
+        value = std::clamp(static_cast<double>(pct) / 100.0, 0.0, 1.0);
+        found = true;
+
+        levels.clear();
+        VARIANT v_lvl;
+        VariantInit(&v_lvl);
+        if (SUCCEEDED(obj->Get(L"Level", 0, &v_lvl, nullptr, nullptr)) &&
+            (v_lvl.vt == (VT_ARRAY | VT_UI1)) && v_lvl.parray != nullptr) {
+          LONG lb = 0, ub = -1;
+          if (SUCCEEDED(SafeArrayGetLBound(v_lvl.parray, 1, &lb)) &&
+              SUCCEEDED(SafeArrayGetUBound(v_lvl.parray, 1, &ub)) &&
+              ub >= lb) {
+            const BYTE* raw = nullptr;
+            if (SUCCEEDED(SafeArrayAccessData(v_lvl.parray,
+                                              reinterpret_cast<void**>(
+                                                  const_cast<BYTE**>(&raw)))) &&
+                raw != nullptr) {
+              levels.assign(raw, raw + (ub - lb + 1));
+              SafeArrayUnaccessData(v_lvl.parray);
+            }
+          }
+        }
+        VariantClear(&v_lvl);
+
+        if (is_active) {
+          obj->Release();
+          break;
+        }
+      }
+      obj->Release();
+    }
+    enumerator->Release();
+  }
+
+  svc->Release();
+  if (com_inited)
+    CoUninitialize();
+
+  {
+    std::lock_guard<std::mutex> lk(g_wmi_cache.mu);
+    const int64_t now_us = g_get_monotonic_time();
+    g_wmi_cache.probed = true;
+    g_wmi_cache.supported = found;
+    g_wmi_cache.last_probe_us = now_us;
+    if (found) {
+      g_wmi_cache.cached_value = value;
+      g_wmi_cache.levels = std::move(levels);
+    } else {
+      g_wmi_cache.last_fail_us = now_us;
+    }
+  }
+
+  if (found) {
+    ensure_wmi_brightness_watcher_started();
+    if (out != nullptr)
+      *out = value;
+  }
+  return found;
+}
+
+bool set_wmi_brightness(double fraction) {
+  std::vector<BYTE> levels;
+  {
+    std::lock_guard<std::mutex> lk(g_wmi_cache.mu);
+    if (g_wmi_cache.probed && !g_wmi_cache.supported &&
+        (g_get_monotonic_time() - g_wmi_cache.last_fail_us) <
+            300LL * 1000 * 1000) {
+      return false;
+    }
+    levels = g_wmi_cache.levels;
+  }
+
+  IWbemServices* svc = nullptr;
+  bool com_inited = false;
+  if (!connect_root_wmi(&svc, &com_inited))
+    return false;
+
+  const double clamped = std::clamp(fraction, 0.0, 1.0);
+  BYTE target = static_cast<BYTE>(
+      std::clamp(static_cast<int>(clamped * 100.0 + 0.5), 0, 100));
+  target = snap_wmi_brightness_level(target, levels);
+
+  bool ok = false;
+  ScopedBstr cls_name(L"WmiMonitorBrightnessMethods");
+  ScopedBstr method_name(L"WmiSetBrightness");
+  IWbemClassObject* cls_obj = nullptr;
+  if (SUCCEEDED(svc->GetObject(cls_name.bstr, 0, nullptr, &cls_obj, nullptr)) &&
+      cls_obj != nullptr) {
+    IWbemClassObject* in_def = nullptr;
+    if (SUCCEEDED(cls_obj->GetMethod(method_name.bstr, 0, &in_def, nullptr)) &&
+        in_def != nullptr) {
+      IWbemClassObject* in_params = nullptr;
+      if (SUCCEEDED(in_def->SpawnInstance(0, &in_params)) &&
+          in_params != nullptr) {
+        VARIANT v_timeout;
+        VariantInit(&v_timeout);
+        v_timeout.vt = VT_I4;
+        v_timeout.lVal = 0;
+        in_params->Put(L"Timeout", 0, &v_timeout, 0);
+        VariantClear(&v_timeout);
+
+        VARIANT v_bright;
+        VariantInit(&v_bright);
+        v_bright.vt = VT_UI1;
+        v_bright.bVal = target;
+        in_params->Put(L"Brightness", 0, &v_bright, 0);
+        VariantClear(&v_bright);
+
+        ScopedBstr wql(L"WQL");
+        ScopedBstr query(L"SELECT __RELPATH, Active FROM WmiMonitorBrightnessMethods");
+        IEnumWbemClassObject* enumerator = nullptr;
+        if (SUCCEEDED(svc->ExecQuery(
+                wql.bstr, query.bstr,
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr,
+                &enumerator)) &&
+            enumerator != nullptr) {
+          while (true) {
+            IWbemClassObject* inst = nullptr;
+            ULONG returned = 0;
+            if (FAILED(enumerator->Next(2000, 1, &inst, &returned)) ||
+                returned == 0 || inst == nullptr) {
+              break;
+            }
+            bool is_active = true;
+            VARIANT v_act;
+            VariantInit(&v_act);
+            if (SUCCEEDED(inst->Get(L"Active", 0, &v_act, nullptr, nullptr)) &&
+                v_act.vt == VT_BOOL) {
+              is_active = (v_act.boolVal != VARIANT_FALSE);
+            }
+            VariantClear(&v_act);
+
+            if (is_active) {
+              VARIANT v_path;
+              VariantInit(&v_path);
+              if (SUCCEEDED(inst->Get(L"__RELPATH", 0, &v_path, nullptr, nullptr)) &&
+                  v_path.vt == VT_BSTR && v_path.bstrVal != nullptr) {
+                IWbemClassObject* out_params = nullptr;
+                if (SUCCEEDED(svc->ExecMethod(v_path.bstrVal, method_name.bstr,
+                                              0, nullptr, in_params, &out_params,
+                                              nullptr))) {
+                  ok = true;
+                }
+                if (out_params != nullptr)
+                  out_params->Release();
+              }
+              VariantClear(&v_path);
+            }
+            inst->Release();
+          }
+          enumerator->Release();
+        }
+        in_params->Release();
+      }
+      in_def->Release();
+    }
+    cls_obj->Release();
+  }
+
+  svc->Release();
+  if (com_inited)
+    CoUninitialize();
+
+  if (ok) {
+    std::lock_guard<std::mutex> lk(g_wmi_cache.mu);
+    g_wmi_cache.probed = true;
+    g_wmi_cache.supported = true;
+    g_wmi_cache.cached_value = static_cast<double>(target) / 100.0;
+    g_wmi_cache.last_probe_us = g_get_monotonic_time();
+  }
+  return ok;
+}
+
 struct Dxva2Cache {
   std::mutex mu;
   HMONITOR mon = nullptr;
@@ -595,18 +1032,35 @@ void update_brightness_capability(bool ok, const char* fail_detail) {
   }
 }
 
+void notify_brightness_updated_async() {
+  if (g_brightness_probe_cb.load(std::memory_order_acquire) != nullptr) {
+    g_main_context_invoke(
+        nullptr,
+        +[](gpointer) -> gboolean {
+          if (auto cb = g_brightness_probe_cb.load(std::memory_order_acquire))
+            cb();
+          return G_SOURCE_REMOVE;
+        },
+        nullptr);
+  }
+}
+
 } // namespace
 
 bool has_brightness_control() {
   double value = 0.0;
-  const bool ok = get_lcd_brightness(&value) || get_dxva2_brightness(&value);
+  const bool ok = get_lcd_brightness(&value) ||
+                  get_wmi_brightness(&value) ||
+                  get_dxva2_brightness(&value);
   update_brightness_capability(ok, "Display brightness unavailable");
   return ok;
 }
 
 bool get_brightness(double* out) {
   double value = s_cached_brightness;
-  if (get_lcd_brightness(&value) || get_dxva2_brightness(&value)) {
+  if (get_lcd_brightness(&value) ||
+      get_wmi_brightness(&value) ||
+      get_dxva2_brightness(&value)) {
     s_cached_brightness = value;
     update_brightness_capability(true, nullptr);
     if (out != nullptr)
@@ -652,11 +1106,17 @@ void brightness_worker_loop() {
     if (do_probe) {
       bool prev_supported = false;
       {
+        std::lock_guard<std::mutex> lock(g_wmi_cache.mu);
+        prev_supported = g_wmi_cache.probed && g_wmi_cache.supported;
+      }
+      if (!prev_supported) {
         std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
         prev_supported = g_dxva2_cache.probed && g_dxva2_cache.supported;
       }
       double probed_val = 0.5;
-      const bool ok = get_dxva2_brightness(&probed_val);
+      bool ok = get_wmi_brightness(&probed_val);
+      if (!ok)
+        ok = get_dxva2_brightness(&probed_val);
       {
         std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
         g_dxva2_cache.probe_in_flight = false;
@@ -664,20 +1124,8 @@ void brightness_worker_loop() {
       if (ok)
         s_cached_brightness = probed_val;
       update_brightness_capability(ok, "Display brightness unavailable");
-      if (ok || prev_supported != ok) {
-        if (g_brightness_probe_cb.load(std::memory_order_acquire) != nullptr) {
-          g_main_context_invoke(
-              nullptr,
-              +[](gpointer) -> gboolean {
-                if (auto cb = g_brightness_probe_cb.load(
-                        std::memory_order_acquire)) {
-                  cb();
-                }
-                return G_SOURCE_REMOVE;
-              },
-              nullptr);
-        }
-      }
+      if (ok || prev_supported != ok)
+        notify_brightness_updated_async();
     }
     if (do_write)
       set_brightness(target);
@@ -693,9 +1141,21 @@ bool get_brightness_nonblocking(double* out) {
   if (get_lcd_brightness(&value)) {
     s_cached_brightness = value;
     update_brightness_capability(true, nullptr);
+    ensure_wmi_brightness_watcher_started();
     if (out != nullptr)
       *out = value;
     return true;
+  }
+
+  // Fast path: WMI hardware backlight (internal laptop panels). Once probed
+  // and supported, WmiMonitorBrightnessEvent keeps cached_value up to date.
+  {
+    std::lock_guard<std::mutex> lk(g_wmi_cache.mu);
+    if (g_wmi_cache.probed && g_wmi_cache.supported) {
+      if (out != nullptr)
+        *out = g_wmi_cache.cached_value;
+      return true;
+    }
   }
 
   HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
@@ -703,15 +1163,25 @@ bool get_brightness_nonblocking(double* out) {
   bool have_cached = false;
   double cached_val = 0.5;
   if (mon != nullptr) {
+    bool wmi_unprobed = false;
+    {
+      std::lock_guard<std::mutex> lk(g_wmi_cache.mu);
+      const int64_t now_us = g_get_monotonic_time();
+      wmi_unprobed = !g_wmi_cache.probed ||
+                     (!g_wmi_cache.supported &&
+                      (now_us - g_wmi_cache.last_fail_us) >=
+                          300LL * 1000 * 1000);
+    }
     std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
     const bool same_mon = (g_dxva2_cache.mon == mon);
     const int64_t age_us =
         (g_dxva2_cache.last_probe_us > 0)
             ? (g_get_monotonic_time() - g_dxva2_cache.last_probe_us)
             : INT64_MAX;
-    need_probe = dxva2_cache_needs_probe(
-        g_dxva2_cache.probed, g_dxva2_cache.supported, same_mon, age_us,
-        g_dxva2_cache.probe_in_flight);
+    need_probe = (!g_dxva2_cache.probe_in_flight && wmi_unprobed) ||
+                 dxva2_cache_needs_probe(
+                     g_dxva2_cache.probed, g_dxva2_cache.supported, same_mon,
+                     age_us, g_dxva2_cache.probe_in_flight);
     if (need_probe)
       g_dxva2_cache.probe_in_flight = true;
     have_cached = g_dxva2_cache.probed && same_mon && g_dxva2_cache.supported;
@@ -742,6 +1212,7 @@ bool get_brightness_nonblocking(double* out) {
 }
 
 void stop_brightness_worker() {
+  stop_wmi_brightness_watcher();
   std::thread to_join;
   {
     std::lock_guard<std::mutex> lock(g_bright_worker.mu);
@@ -762,6 +1233,11 @@ void set_brightness_async(double fraction) {
   const double clamped = std::clamp(fraction, 0.0, 1.0);
   s_cached_brightness = clamped;
   {
+    std::lock_guard<std::mutex> lk(g_wmi_cache.mu);
+    if (g_wmi_cache.probed && g_wmi_cache.supported)
+      g_wmi_cache.cached_value = clamped;
+  }
+  {
     std::lock_guard<std::mutex> lock(g_bright_worker.mu);
     g_bright_worker.pending_value = clamped;
     g_bright_worker.has_pending = true;
@@ -775,6 +1251,13 @@ void set_brightness_async(double fraction) {
 }
 
 void invalidate_brightness_cache() {
+  {
+    std::lock_guard<std::mutex> lk(g_wmi_cache.mu);
+    g_wmi_cache.probed = false;
+    g_wmi_cache.supported = false;
+    g_wmi_cache.last_probe_us = 0;
+    g_wmi_cache.last_fail_us = 0;
+  }
   std::lock_guard<std::mutex> lock(g_dxva2_cache.mu);
   g_dxva2_cache.probed = false;
   g_dxva2_cache.supported = false;
@@ -786,7 +1269,9 @@ void invalidate_brightness_cache() {
 bool set_brightness(double fraction) {
   double clamped = std::clamp(fraction, 0.0, 1.0);
   s_cached_brightness = clamped;
-  bool ok = set_lcd_brightness(clamped) || set_dxva2_brightness(clamped);
+  bool ok = set_lcd_brightness(clamped) ||
+            set_wmi_brightness(clamped) ||
+            set_dxva2_brightness(clamped);
   update_brightness_capability(ok, "Display brightness write failed");
   return ok;
 }

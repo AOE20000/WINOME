@@ -29,6 +29,7 @@
 #include "run-dialog.h"
 #include "shell-panel.h"
 #include "monitor-manager.h"
+#include "system-worker-proxy.h"
 #include "virtual-desktop.h"
 #include "workspace-manager.h"
 
@@ -104,6 +105,7 @@ enum class TriggerActionKind {
   ShowDesktopHint,
   ToggleRunDialog,
   UnfocusedEsc,
+  MediaVolumeKey,
 };
 
 struct TriggerAction {
@@ -713,6 +715,9 @@ void dispatch_worker_main() {
           g_idle_add_full(G_PRIORITY_HIGH_IDLE, handle_unfocused_esc_idle,
                           nullptr, nullptr);
           break;
+        case TriggerActionKind::MediaVolumeKey:
+          system_proxy_note_hardware_volume_key();
+          break;
       }
     }
   }
@@ -1181,6 +1186,16 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
         act.kind = TriggerActionKind::ShowDesktopHint;
         enqueue_trigger_action(act);
       }
+    } else if (down && !g_win_down &&
+               (state->vkCode == VK_VOLUME_UP ||
+                state->vkCode == VK_VOLUME_DOWN ||
+                state->vkCode == VK_VOLUME_MUTE)) {
+      // Never swallow hardware volume/mute keys: let Windows adjust audio
+      // normally and notify the proxy so our GNOME OSD also displays at
+      // 0%/100% bounds where WASAPI reports no numeric delta.
+      TriggerAction act{};
+      act.kind = TriggerActionKind::MediaVolumeKey;
+      enqueue_trigger_action(act);
     }
   }
   // Everything else (Alt+Tab, Ctrl+Esc, print-screen, ...) is passed through

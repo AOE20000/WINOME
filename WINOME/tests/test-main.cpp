@@ -16,6 +16,7 @@
 #include "hot-corner.h"
 #include "i18n.h"
 #include "live-wallpaper.h"
+#include "media-osd.h"
 #include "wallpaper-resolver.h"
 #include "monitor-manager.h"
 #include "native-taskbar.h"
@@ -41,6 +42,7 @@
 #include "workspace-manager.h"
 #include "wifi-networks.h"
 #include "window-theming.h"
+#include "win-event-hook.h"
 #include "winrt-bridge.h"
 #include "worker-protocol.h"
 #include "worker-shm.h"
@@ -5361,6 +5363,57 @@ int main() {
     };
     CHECK(winome::overview_window_stamps_changed_ignoring_shell_cloak(
         st_before, st_mon_move));
+  }
+
+  // --- Media OSD (gnome-shell osdWindow.js / barLevel.js), Win11 flyout
+  //     restore classification, and WMI hardware brightness backend ---
+  {
+    // 1. GNOME Shell volume icon thresholds & mute semantics.
+    CHECK(std::strcmp(winome::osd_volume_icon_name(0.0, false),
+                      "audio-volume-muted-symbolic") == 0);
+    CHECK(std::strcmp(winome::osd_volume_icon_name(0.6, true),
+                      "audio-volume-muted-symbolic") == 0);
+    CHECK(std::strcmp(winome::osd_volume_icon_name(0.15, false),
+                      "audio-volume-low-symbolic") == 0);
+    CHECK(std::strcmp(winome::osd_volume_icon_name(0.50, false),
+                      "audio-volume-medium-symbolic") == 0);
+    CHECK(std::strcmp(winome::osd_volume_icon_name(0.90, false),
+                      "audio-volume-high-symbolic") == 0);
+    CHECK(std::strcmp(winome::osd_volume_icon_name(1.25, false),
+                      "audio-volume-overamplified-symbolic") == 0);
+
+    CHECK(std::fabs(winome::osd_effective_volume_level(0.75, true) - 0.0) < 1e-6);
+    CHECK(std::fabs(winome::osd_effective_volume_level(0.75, false) - 0.75) < 1e-6);
+    CHECK(std::fabs(winome::osd_effective_volume_level(1.5, false, 1.0) - 1.0) < 1e-6);
+
+    // 2. BarLevel active fill geometry (radius = height/2 = 3px on 160x6px bar).
+    CHECK(std::fabs(winome::osd_bar_fill_end_x(160.0, 6.0, 0.0) - 0.0) < 1e-6);
+    CHECK(std::fabs(winome::osd_bar_fill_end_x(160.0, 6.0, 0.5) - 80.0) < 1e-6);
+    CHECK(std::fabs(winome::osd_bar_fill_end_x(160.0, 6.0, 1.0) - 157.0) < 1e-6);
+
+    // 3. Quick Settings local-write OSD suppression window.
+    CHECK(!winome::osd_should_suppress_local_write(1000000, 0));
+    CHECK(winome::osd_should_suppress_local_write(1200000, 1000000));
+    CHECK(!winome::osd_should_suppress_local_write(1700000, 1000000));
+
+    // 4. Win11 XAML Islands child window classification (restored on exit).
+    CHECK(winome::is_xaml_island_child_class(
+        L"Windows.UI.Composition.DesktopWindowContentBridge"));
+    CHECK(winome::is_xaml_island_child_class(
+        L"windows.ui.input.inputsite.windowclass"));
+    CHECK(!winome::is_xaml_island_child_class(L"XamlExplorerHostIslandWindow"));
+    CHECK(!winome::is_xaml_island_child_class(nullptr));
+
+    // 5. Brightness read (LCD / WMI / DXVA2) & clean watcher teardown.
+    double cur_b = -1.0;
+    const bool got_b = winome::get_brightness(&cur_b);
+    if (got_b) {
+      CHECK(cur_b >= 0.0 && cur_b <= 1.0);
+      double nb_b = -1.0;
+      CHECK(winome::get_brightness_nonblocking(&nb_b));
+      CHECK(nb_b >= 0.0 && nb_b <= 1.0);
+    }
+    winome::stop_brightness_worker();
   }
 
   if (g_failures == 0)

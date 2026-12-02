@@ -21,6 +21,7 @@ winome_sources = files(
   'explorer-worker-proxy.cpp',
   'workspace-manager.cpp',
   'ws-osd.cpp',
+  'media-osd.cpp',
   'fullscreen-watcher.cpp',
   'monitor-manager.cpp',
   'hot-corner.cpp',

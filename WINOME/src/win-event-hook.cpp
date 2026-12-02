@@ -24,9 +24,6 @@ constexpr wchar_t kTaskbarClass[] = L"Shell_TrayWnd";
 constexpr wchar_t kSecondaryTaskbarClass[] = L"Shell_SecondaryTrayWnd";
 constexpr wchar_t kNotificationCenterClass[] = L"Windows.UI.Core.CoreWindow";
 constexpr wchar_t kXamlIslandClass[] = L"XamlExplorerHostIslandWindow";
-constexpr wchar_t kContentBridgeClass[] =
-    L"Windows.UI.Composition.DesktopWindowContentBridge";
-constexpr wchar_t kInputSiteClass[] = L"Windows.UI.Input.InputSite.WindowClass";
 constexpr wchar_t kShellExperienceHost[] = L"ShellExperienceHost.exe";
 constexpr int kClassBuffer = 256;
 constexpr int kPathBuffer = MAX_PATH;
@@ -61,7 +58,7 @@ bool belongs_to_process(HWND hwnd, const wchar_t* name) {
   std::wstring base = (sep != std::wstring::npos)
                           ? full.substr(sep + 1)
                           : full;
-  return base == name;
+  return _wcsicmp(base.c_str(), name) == 0;
 }
 
 // True when @hwnd covers its entire monitor: the Alt-Tab/Task View switcher
@@ -85,28 +82,34 @@ bool covers_its_monitor(HWND hwnd) {
          r.bottom >= mi.rcMonitor.bottom - kTolerance;
 }
 
-// Hides @hwnd and, if it is an XAML island, its input/content bridge
-// children as well, so Explorer cannot show a partially-recreated flyout.
+// Hides top-level shell flyout @hwnd WITHOUT hiding its child XAML Islands
+// hosts (DesktopWindowContentBridge / InputSite). Explorer only calls
+// ShowWindow(top, SW_SHOW) when re-displaying its singleton volume/brightness
+// flyout and never re-shows hidden child bridges, so hiding child hosts would
+// leave the native Win11 flyout permanently invisible after WINOME exits.
 void suppress_window(HWND hwnd) {
-  wchar_t cls[kClassBuffer] = {0};
-  if (GetClassNameW(hwnd, cls, kClassBuffer) == 0)
-    return;
-
-  if (wcscmp(cls, kXamlIslandClass) != 0 ||
-      !window_title(hwnd).empty()) {
-    ShowWindowAsync(hwnd, SW_HIDE);
-    return;
-  }
-
-  HWND content = FindWindowExW(hwnd, nullptr, kContentBridgeClass, nullptr);
-  while (content != nullptr) {
-    HWND input = FindWindowExW(content, nullptr, kInputSiteClass, nullptr);
-    if (input != nullptr)
-      ShowWindowAsync(input, SW_HIDE);
-    ShowWindowAsync(content, SW_HIDE);
-    content = FindWindowExW(hwnd, content, kContentBridgeClass, nullptr);
-  }
   ShowWindowAsync(hwnd, SW_HIDE);
+}
+
+BOOL CALLBACK restore_xaml_child_proc(HWND child, LPARAM /*lparam*/) {
+  wchar_t cls[kClassBuffer] = {0};
+  if (GetClassNameW(child, cls, kClassBuffer) > 0 &&
+      is_xaml_island_child_class(cls) && !IsWindowVisible(child)) {
+    ShowWindowAsync(child, SW_SHOWNOACTIVATE);
+  }
+  return TRUE;
+}
+
+BOOL CALLBACK restore_xaml_top_proc(HWND hwnd, LPARAM /*lparam*/) {
+  wchar_t cls[kClassBuffer] = {0};
+  if (GetClassNameW(hwnd, cls, kClassBuffer) > 0 &&
+      wcscmp(cls, kXamlIslandClass) == 0) {
+    // Re-enable any DesktopWindowContentBridge / InputSite children that a
+    // prior session hid while keeping the top-level island itself hidden so
+    // no stale flyout flashes on exit.
+    EnumChildWindows(hwnd, restore_xaml_child_proc, 0);
+  }
+  return TRUE;
 }
 
 void on_window_event(DWORD event, HWND hwnd) {
@@ -126,6 +129,15 @@ void on_window_event(DWORD event, HWND hwnd) {
       if (wcscmp(cls, kNotificationCenterClass) == 0 &&
           belongs_to_process(hwnd, kShellExperienceHost)) {
         ShowWindowAsync(hwnd, SW_HIDE);
+        break;
+      }
+      // Win11 singleton hardware volume/brightness OSD reappears via uncloak
+      // on explorer.exe's untitled XamlExplorerHostIslandWindow.
+      if (wcscmp(cls, kXamlIslandClass) == 0 &&
+          window_title(hwnd).empty() &&
+          !covers_its_monitor(hwnd) &&
+          belongs_to_process(hwnd, L"explorer.exe")) {
+        suppress_window(hwnd);
       }
       break;
     }
@@ -231,12 +243,17 @@ void start_win_event_hook() {
     g_hook_thread = std::thread(hook_thread_main);
 }
 
+void restore_suppressed_shell_windows() {
+  EnumWindows(restore_xaml_top_proc, 0);
+}
+
 void stop_win_event_hook() {
   DWORD tid = g_hook_tid.exchange(0, std::memory_order_acq_rel);
   if (tid != 0)
     PostThreadMessageW(tid, WM_QUIT, 0, 0);
   if (g_hook_thread.joinable())
     g_hook_thread.join();
+  restore_suppressed_shell_windows();
 }
 
 }  // namespace winome

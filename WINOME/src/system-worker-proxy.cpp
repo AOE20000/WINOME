@@ -8,6 +8,7 @@
 #include "system-worker-proxy.h"
 
 #include "i18n.h"
+#include "media-osd.h"
 #include "perf-metrics.h"
 #include "power-modes.h"
 #include "system-status.h"
@@ -57,6 +58,10 @@ struct SystemCache {
 
   bool bright_ok = false;
   double bright = 0.5;
+  int64_t bright_ready_us = 0;
+  int64_t last_local_vol_write_us = 0;
+  int64_t last_local_bright_write_us = 0;
+  uint64_t vol_osd_seq = 0;
 
   bool wifi_ok = false;
   WinomeWifiStatus wifi{};
@@ -245,14 +250,22 @@ void apply_status_event(const std::string& data) {
   bool fire_vol = false;
   bool fire_wifi = false;
   bool fire_bright = false;
+  bool show_vol_osd = false;
+  double vol_osd_level = 0.0;
+  bool vol_osd_muted = false;
+  bool show_bright_osd = false;
+  double bright_osd_level = 0.5;
   {
     std::lock_guard<std::mutex> lk(c.mu);
     const bool first = !c.has_status;
     c.has_status = true;
+    const int64_t now_us = g_get_monotonic_time();
 
+    const bool prev_vol_ok = c.vol_ok;
     const double prev_vol = c.vol;
     const bool prev_muted = c.muted;
     const bool prev_bright_ok = c.bright_ok;
+    const double prev_bright = c.bright;
     const bool prev_wifi_conn = c.wifi.connected != FALSE;
     const bool prev_wifi_en = c.wifi.enabled != FALSE;
 
@@ -316,16 +329,48 @@ void apply_status_event(const std::string& data) {
     (void)winome::worker_json_get_bool(data, "ev_wifi", &ev_wifi);
     (void)winome::worker_json_get_bool(data, "ev_bright", &ev_bright);
 
-    fire_vol = first || ev_vol || (c.muted != prev_muted) ||
-               (std::abs(c.vol - prev_vol) > 0.002);
+    if (!prev_bright_ok && c.bright_ok)
+      c.bright_ready_us = now_us;
+
+    const bool vol_changed =
+        (c.muted != prev_muted) || (std::abs(c.vol - prev_vol) > 0.002);
+    const bool bright_changed =
+        c.bright_ok && (std::abs(c.bright - prev_bright) > 0.002);
+
+    fire_vol = first || ev_vol || vol_changed;
     fire_wifi = first || ev_wifi ||
                 ((c.wifi.connected != FALSE) != prev_wifi_conn) ||
                 ((c.wifi.enabled != FALSE) != prev_wifi_en);
-    fire_bright = first || ev_bright || (c.bright_ok != prev_bright_ok);
+    fire_bright = first || ev_bright || (c.bright_ok != prev_bright_ok) ||
+                  bright_changed;
+
+    // Trigger GNOME Media OSD on external/hardware changes (never on initial
+    // startup snapshot, never on initial brightness capability discovery, and
+    // suppressed briefly after Quick Settings slider/mute interactions).
+    if (!first && prev_vol_ok && c.vol_ok && (vol_changed || ev_vol) &&
+        !winome::osd_should_suppress_local_write(now_us,
+                                                 c.last_local_vol_write_us)) {
+      show_vol_osd = true;
+      vol_osd_level = c.vol;
+      vol_osd_muted = c.muted;
+      c.vol_osd_seq += 1;
+    }
+    if (!first && prev_bright_ok && c.bright_ok &&
+        (bright_changed ||
+         (ev_bright && (now_us - c.bright_ready_us) > 600000)) &&
+        !winome::osd_should_suppress_local_write(
+            now_us, c.last_local_bright_write_us)) {
+      show_bright_osd = true;
+      bright_osd_level = c.bright;
+    }
   }
   if (fire_vol) queue_volume_listeners();
   if (fire_wifi) queue_wifi_listeners();
   if (fire_bright) queue_brightness_cb();
+  if (show_vol_osd)
+    winome::media_osd_show_volume_async(vol_osd_level, vol_osd_muted);
+  if (show_bright_osd)
+    winome::media_osd_show_brightness_async(bright_osd_level);
 }
 
 void apply_notifications_event(const std::string& data) {
@@ -515,6 +560,39 @@ void system_worker_shutdown() {
   c.client.stop();
 }
 
+void system_proxy_note_hardware_volume_key() {
+  auto& c = cache();
+  uint64_t seq_before = 0;
+  {
+    std::lock_guard<std::mutex> lk(c.mu);
+    c.last_local_vol_write_us = 0;
+    seq_before = c.vol_osd_seq;
+  }
+  // If WASAPI does not emit a delta within 45ms (e.g. pressing Volume Down at
+  // 0% or Volume Up at 100%), still pop the GNOME OSD with the current level.
+  g_timeout_add(
+      45,
+      +[](gpointer ud) -> gboolean {
+        const uint64_t want_seq = static_cast<uint64_t>(GPOINTER_TO_SIZE(ud));
+        auto& sc = cache();
+        bool show = false;
+        double vol = 0.0;
+        bool muted = false;
+        {
+          std::lock_guard<std::mutex> lk(sc.mu);
+          if (sc.vol_ok && sc.vol_osd_seq == want_seq) {
+            show = true;
+            vol = sc.vol;
+            muted = sc.muted;
+          }
+        }
+        if (show)
+          media_osd_show_volume(vol, muted);
+        return G_SOURCE_REMOVE;
+      },
+      GSIZE_TO_POINTER(static_cast<gsize>(seq_before)));
+}
+
 // --- system-status.h proxy implementation (0ms non-blocking reads) -----------
 
 bool get_battery_status(BatteryStatus* out) {
@@ -542,6 +620,7 @@ bool set_volume(double fraction) {
     std::lock_guard<std::mutex> lk(c.mu);
     c.vol = clamped;
     c.vol_ok = true;
+    c.last_local_vol_write_us = g_get_monotonic_time();
   }
   char buf[64];
   std::snprintf(buf, sizeof(buf), "{\"value\":%.4f}", clamped);
@@ -563,6 +642,7 @@ bool toggle_mute() {
     std::lock_guard<std::mutex> lk(c.mu);
     c.muted = !c.muted;
     c.mute_ok = true;
+    c.last_local_vol_write_us = g_get_monotonic_time();
   }
   return c.client.send_async("system.toggle_mute", "{}");
 }
@@ -634,6 +714,7 @@ void set_brightness_async(double fraction) {
   {
     std::lock_guard<std::mutex> lk(c.mu);
     c.bright = clamped;
+    c.last_local_bright_write_us = g_get_monotonic_time();
   }
   char buf[64];
   std::snprintf(buf, sizeof(buf), "{\"value\":%.4f}", clamped);

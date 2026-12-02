@@ -50,5 +50,7 @@ inline RECT compute_ws_osd_hwnd_rect(const RECT& monitor_rect,
 // Create the (hidden) OSD window and start the desktop-switch poll.
 void ws_osd_init();
 void ws_osd_shutdown();
+// Immediately hide the workspace OSD (used for mutual exclusion with Media OSD).
+void ws_osd_hide();
 
 }  // namespace winome

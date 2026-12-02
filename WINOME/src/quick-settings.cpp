@@ -570,6 +570,7 @@ set_toggle_active_blocked (GtkWidget *widget, gboolean active,
 typedef struct {
   GtkWidget parent_instance;
   double value;
+  gboolean dragging;
 } WinomeQuickSlider;
 
 typedef struct {
@@ -672,6 +673,17 @@ winome_quick_slider_set_value_from_x (WinomeQuickSlider *self, double x)
 }
 
 static void
+on_slider_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED,
+                      double start_x,
+                      double start_y G_GNUC_UNUSED,
+                      gpointer user_data)
+{
+  WinomeQuickSlider *self = WINOME_QUICK_SLIDER (user_data);
+  self->dragging = TRUE;
+  winome_quick_slider_set_value_from_x (self, start_x);
+}
+
+static void
 on_slider_drag_update (GtkGestureDrag *gesture G_GNUC_UNUSED,
                        double offset_x G_GNUC_UNUSED,
                        double offset_y G_GNUC_UNUSED,
@@ -681,6 +693,15 @@ on_slider_drag_update (GtkGestureDrag *gesture G_GNUC_UNUSED,
   gtk_gesture_get_point (GTK_GESTURE (gesture), NULL, &x, &y);
   winome_quick_slider_set_value_from_x (
       WINOME_QUICK_SLIDER (user_data), x);
+}
+
+static void
+on_slider_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
+                    double offset_x G_GNUC_UNUSED,
+                    double offset_y G_GNUC_UNUSED,
+                    gpointer user_data)
+{
+  WINOME_QUICK_SLIDER (user_data)->dragging = FALSE;
 }
 
 static void
@@ -774,11 +795,16 @@ winome_quick_slider_init (WinomeQuickSlider *self)
   GtkGesture *gesture;
 
   self->value = 0.0;
+  self->dragging = FALSE;
 
   gesture = gtk_gesture_drag_new ();
   gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (gesture), 0);
+  g_signal_connect (gesture, "drag-begin",
+                    G_CALLBACK (on_slider_drag_begin), self);
   g_signal_connect (gesture, "drag-update",
                     G_CALLBACK (on_slider_drag_update), self);
+  g_signal_connect (gesture, "drag-end",
+                    G_CALLBACK (on_slider_drag_end), self);
   gtk_widget_add_controller (widget, GTK_EVENT_CONTROLLER (gesture));
 
   gesture = gtk_gesture_click_new ();
@@ -828,6 +854,12 @@ static double
 quick_slider_get_value (GtkWidget *slider)
 {
   return WINOME_QUICK_SLIDER (slider)->value;
+}
+
+static gboolean
+quick_slider_is_dragging (GtkWidget *slider)
+{
+  return slider != NULL && WINOME_QUICK_SLIDER (slider)->dragging;
 }
 
 static void
@@ -4021,8 +4053,12 @@ winome_quick_settings_new (void)
 
   // --- Row 2: brightness slider, full width ---
   {
+    GtkWidget *brightness_button = NULL;
     GtkWidget *row = make_quick_slider ("display-brightness-symbolic",
-                                        &brightness_slider, NULL, NULL);
+                                        &brightness_slider, NULL,
+                                        &brightness_button);
+    if (brightness_button != NULL)
+      gtk_widget_set_can_target (brightness_button, FALSE);
     brightness_row = row;
     gtk_widget_set_visible (brightness_row, FALSE);
     winome_quick_settings_grid_attach (grid, row, 2);
@@ -4520,11 +4556,13 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
   double volume = 0.0;
   bool muted = false;
   if (volume_slider && winome::get_volume (&volume)) {
-    g_signal_handlers_block_by_func (volume_slider,
-        (gpointer) on_volume_changed, NULL);
-    quick_slider_set_value (volume_slider, volume);
-    g_signal_handlers_unblock_by_func (volume_slider,
-        (gpointer) on_volume_changed, NULL);
+    if (!quick_slider_is_dragging (volume_slider)) {
+      g_signal_handlers_block_by_func (volume_slider,
+          (gpointer) on_volume_changed, NULL);
+      quick_slider_set_value (volume_slider, volume);
+      g_signal_handlers_unblock_by_func (volume_slider,
+          (gpointer) on_volume_changed, NULL);
+    }
 
     if (volume_icon) {
       winome::get_mute (&muted);
@@ -4539,7 +4577,8 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
     gtk_widget_set_visible (brightness_row, has_brightness ? TRUE : FALSE);
     layout_changed = true;
   }
-  if (brightness_slider && has_brightness) {
+  if (brightness_slider && has_brightness &&
+      !quick_slider_is_dragging (brightness_slider)) {
     g_signal_handlers_block_by_func (brightness_slider,
         (gpointer) on_brightness_changed, NULL);
     quick_slider_set_value (brightness_slider, brightness);

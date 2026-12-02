@@ -26,6 +26,7 @@
 #include "fonts.h"
 #include "fullscreen-watcher.h"
 #include "host-utils.h"
+#include "media-osd.h"
 #include "monitor-manager.h"
 #include "overview.h"
 #include "st-engine.h"
@@ -457,6 +458,7 @@ on_display_timeout (gpointer user_data)
 static void
 osd_display (int active)
 {
+  media_osd_hide ();
   g_active = active;
   if (g_area != nullptr)
     gtk_widget_queue_draw (g_area);
@@ -596,6 +598,22 @@ ws_osd_init ()
   gtk_window_set_child (GTK_WINDOW (g_window), g_area);
 
   ws::add_change_listener (on_ws_osd_desktop_changed, nullptr);
+}
+
+void
+ws_osd_hide ()
+{
+  if (g_timeout_id != 0) {
+    g_source_remove (g_timeout_id);
+    g_timeout_id = 0;
+  }
+  if (g_fade_source != 0 && g_window != nullptr) {
+    gtk_widget_remove_tick_callback (g_window, g_fade_source);
+    g_fade_source = 0;
+  }
+  g_fade = 0.0;
+  if (g_window != nullptr && gtk_widget_get_visible (g_window))
+    gtk_widget_set_visible (g_window, FALSE);
 }
 
 void

@@ -32,6 +32,7 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "looking-glass.h"
+#include "media-osd.h"
 #include "media-worker-proxy.h"
 #include "native-taskbar.h"
 #include "overview-trigger.h"
@@ -219,6 +220,7 @@ apply_recovery_keep_or_clear (bool force_taskbar_restore, bool clear_files)
     taskbar_visible = winome::NativeTaskbar::force_restore_all (
         force_taskbar_restore ? ABS_ALWAYSONTOP : desired_state);
   }
+  winome::restore_suppressed_shell_windows ();
 
   if (clear_files)
     clear_recovery_file ();
@@ -237,6 +239,7 @@ restore_environment_emergency (void)
   if (g_primary_monitor.right > g_primary_monitor.left)
     SystemParametersInfoW (SPI_SETWORKAREA, 0, &g_primary_monitor, SPIF_SENDCHANGE);
   winome::NativeTaskbar::restore ();
+  winome::restore_suppressed_shell_windows ();
   clear_recovery_file ();
   clear_crash_state_file ();
 }
@@ -1045,8 +1048,9 @@ on_activate (GtkApplication      *app,
   // Multi-monitor workspace manager (Independent / PrimaryOnly / Span).
   winome::ws::init ();
 
-  // Workspace-switch OSD (workspaceSwitcherPopup.js) + event-driven VD sync.
+  // Workspace-switch OSD (workspaceSwitcherPopup.js) + Media OSD (osdWindow.js).
   winome::ws_osd_init ();
+  winome::media_osd_init ();
 
   // Live WinRT notifications + toast banner + SMTC store.
   winome::system_worker_init ();
@@ -1379,6 +1383,30 @@ on_activate (GtkApplication      *app,
       *out_err = "unknown shell.panel action: " + act;
       return false;
     }
+    if (op == "shell.osd") {
+      const std::string kind = get_arg ("kind", "status");
+      if (kind == "volume") {
+        const double lvl = std::atof (get_arg ("level", "0.5").c_str ());
+        const bool muted = (get_arg ("muted", "0") == "1" ||
+                            get_arg ("muted", "0") == "true");
+        marshal_main ([=] { winome::media_osd_show_volume (lvl, muted); });
+      } else if (kind == "mute") {
+        marshal_main ([] { winome::media_osd_show_volume (0.0, true); });
+      } else if (kind == "brightness") {
+        const double lvl = std::atof (get_arg ("level", "0.5").c_str ());
+        marshal_main ([=] { winome::media_osd_show_brightness (lvl); });
+      } else if (kind == "hide") {
+        marshal_main ([] { winome::media_osd_hide (); });
+      } else if (kind != "status") {
+        *out_err = "unknown shell.osd kind: " + kind;
+        return false;
+      }
+      bool vis = false;
+      marshal_main ([&] { vis = winome::media_osd_is_visible (); });
+      *out_data_json = std::string ("{\"visible\":") +
+                       (vis ? "true" : "false") + "}";
+      return true;
+    }
     if (op == "shell.ws") {
       const std::string act = get_arg ("action", "list");
       HMONITOR mon = winome::monitor_manager_active_monitor ();
@@ -1684,6 +1712,7 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome::close_looking_glass ();
   winome::close_end_session_dialog ();
   winome::close_settings_window ();
+  winome::media_osd_shutdown ();
   winome::ws_osd_shutdown ();
   winome::window_theming_shutdown ();
   winome::app_icon_cache_clear ();
