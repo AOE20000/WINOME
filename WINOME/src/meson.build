@@ -91,3 +91,12 @@ executable('winome',
   win_subsystem: 'windows',
   install: true,
 )
+
+# Keep build/src/winome-worker.exe synchronized with build/worker/winome-worker.exe
+# on every incremental ninja build so winome.exe never launches a stale worker.
+custom_target('winome-worker-sync',
+  input: winome_worker,
+  output: 'winome-worker.exe',
+  command: [py, '-c', 'import shutil, sys; shutil.copy2(sys.argv[1], sys.argv[2])', '@INPUT@', '@OUTPUT@'],
+  build_by_default: true,
+)

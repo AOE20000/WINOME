@@ -545,11 +545,14 @@ bool read_pipe_message(HANDLE pipe, HANDLE stop_event, std::string* out) {
         HANDLE waits[2] = {read_ev, stop_event};
         DWORD w = WaitForMultipleObjects(2, waits, FALSE, 2000);
         if (w != WAIT_OBJECT_0) {
-          CancelIo(pipe);
-          CloseHandle(read_ev);
-          return false;
-        }
-        if (!GetOverlappedResult(pipe, &ov, &got, FALSE)) {
+          // ALWAYS wait for cancelled overlapped I/O to settle before stack
+          // `ov` / `buf` unwind and `read_ev` is closed.
+          CancelIoEx(pipe, &ov);
+          if (!GetOverlappedResult(pipe, &ov, &got, TRUE)) {
+            CloseHandle(read_ev);
+            return false;
+          }
+        } else if (!GetOverlappedResult(pipe, &ov, &got, FALSE)) {
           err = GetLastError();
           if (err == ERROR_BROKEN_PIPE)
             break;
@@ -577,7 +580,7 @@ bool read_pipe_message(HANDLE pipe, HANDLE stop_event, std::string* out) {
   return !out->empty();
 }
 
-void write_pipe_reply(HANDLE pipe, const std::string& payload) {
+void write_pipe_reply(HANDLE pipe, HANDLE stop_event, const std::string& payload) {
   std::string framed = payload;
   if (framed.empty() || framed.back() != '\n')
     framed.push_back('\n');
@@ -596,12 +599,15 @@ void write_pipe_reply(HANDLE pipe, const std::string& payload) {
     BOOL ok = WriteFile(pipe, framed.data() + offset, chunk, &written, &ov);
     if (!ok) {
       if (GetLastError() == ERROR_IO_PENDING) {
-        if (WaitForSingleObject(write_ev, 5000) == WAIT_OBJECT_0) {
+        HANDLE waits[2] = {write_ev, stop_event};
+        const DWORD cnt = (stop_event != nullptr) ? 2 : 1;
+        if (WaitForMultipleObjects(cnt, waits, FALSE, 5000) == WAIT_OBJECT_0) {
           if (!GetOverlappedResult(pipe, &ov, &written, FALSE) || written == 0)
             break;
         } else {
-          CancelIo(pipe);
-          break;
+          CancelIoEx(pipe, &ov);
+          if (!GetOverlappedResult(pipe, &ov, &written, TRUE) || written == 0)
+            break;
         }
       } else {
         break;
@@ -796,7 +802,8 @@ void server_thread_main() {
         break;
       DWORD dummy = 0;
       if (!GetOverlappedResult(s.pipe, &s.ov, &dummy, FALSE)) {
-        CancelIo(s.pipe);
+        CancelIoEx(s.pipe, &s.ov);
+        GetOverlappedResult(s.pipe, &s.ov, &dummy, TRUE);
         CloseHandle(s.pipe);
         s.pipe = INVALID_HANDLE_VALUE;
         s.armed = false;
@@ -831,8 +838,15 @@ void server_thread_main() {
         std::lock_guard<std::mutex> lock(g_ipc.mu);
         cbs_copy = g_ipc.cbs;
       }
-      const std::string reply = ipc_dispatch_request_json(req, cbs_copy);
-      write_pipe_reply(s.pipe, reply);
+      std::string reply;
+      try {
+        reply = ipc_dispatch_request_json(req, cbs_copy);
+      } catch (const std::exception& ex) {
+        reply = json_error(std::string("ipc_exception: ") + ex.what());
+      } catch (...) {
+        reply = json_error("ipc_exception");
+      }
+      write_pipe_reply(s.pipe, g_ipc.stop_event, reply);
       // Bounded graceful drain: wait up to 300ms for the client to finish
       // reading and close its handle before DisconnectNamedPipe discards any
       // unread bytes from the kernel pipe buffer (avoids both data loss and
@@ -846,7 +860,7 @@ void server_thread_main() {
           GetLastError() == ERROR_IO_PENDING) {
         HANDLE waits[2] = {s.ev, g_ipc.stop_event};
         if (WaitForMultipleObjects(2, waits, FALSE, 300) != WAIT_OBJECT_0) {
-          CancelIo(s.pipe);
+          CancelIoEx(s.pipe, &drain_ov);
           GetOverlappedResult(s.pipe, &drain_ov, &got_eof, TRUE);
         } else {
           GetOverlappedResult(s.pipe, &drain_ov, &got_eof, FALSE);
@@ -864,7 +878,11 @@ void server_thread_main() {
 
   for (PipeSlot& slot : slots) {
     if (slot.pipe != INVALID_HANDLE_VALUE) {
-      CancelIo(slot.pipe);
+      CancelIoEx(slot.pipe, nullptr);
+      if (slot.pending) {
+        DWORD dummy = 0;
+        GetOverlappedResult(slot.pipe, &slot.ov, &dummy, TRUE);
+      }
       DisconnectNamedPipe(slot.pipe);
       CloseHandle(slot.pipe);
       slot.pipe = INVALID_HANDLE_VALUE;
@@ -997,8 +1015,11 @@ bool ipc_expand_dev_test_steps(const std::string& steps_csv,
   }
   if (preset == "overview-bench") {
     const int g = std::clamp(gap_ms >= 0 ? gap_ms : 450, 50, 5000);
+    // Win -> WINDOW_PICKER -> Win -> APP_GRID -> Esc -> WINDOW_PICKER -> Esc -> HIDDEN
+    // Ensures multi-repeat runs always end cleanly closed without phase inversion.
     *out_steps = {"win_tap_os", "sleep:" + std::to_string(g),
                   "win_tap_os", "sleep:" + std::to_string(g),
+                  "esc_os",     "sleep:" + std::to_string(g),
                   "esc_os"};
     return true;
   }

@@ -1592,4 +1592,9 @@ void close_settings_window() {
     gtk_window_destroy(GTK_WINDOW(g_ui.window));
 }
 
+bool is_settings_window_open() {
+  return g_ui.window != nullptr &&
+         gtk_widget_get_visible(GTK_WIDGET(g_ui.window));
+}
+
 }  // namespace winome

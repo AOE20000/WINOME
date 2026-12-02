@@ -563,6 +563,7 @@ void background_apps_init() {
   }
   g_generation.fetch_add(1, std::memory_order_acq_rel);
   g_last_refresh_us.store(0, std::memory_order_release);
+  g_pending_force.store(false, std::memory_order_release);
   systray_add_listener(on_systray_source_changed, nullptr);
   add_config_listener(on_config_source_changed, nullptr);
   background_apps_refresh_async(true);
@@ -572,6 +573,7 @@ void background_apps_shutdown() {
   if (!g_running.exchange(false, std::memory_order_acq_rel))
     return;
   g_generation.fetch_add(1, std::memory_order_acq_rel);
+  g_pending_force.store(false, std::memory_order_release);
   systray_remove_listener(on_systray_source_changed, nullptr);
   remove_config_listener(on_config_source_changed, nullptr);
   std::lock_guard<std::mutex> lock(g_state_mu);
@@ -590,13 +592,21 @@ void background_apps_refresh_async(bool force) {
   if (!force && last_us > 0 && (now_us - last_us) < 1500LL * 1000LL)
     return;
 
-  if (force)
-    g_pending_force.store(true, std::memory_order_release);
-
   bool expected = false;
   if (!g_in_flight.compare_exchange_strong(expected, true,
                                            std::memory_order_acq_rel)) {
-    return;
+    // Only coalesce a follow-up forced pass when another refresh is actually
+    // already in flight. Re-check CAS after setting g_pending_force so we
+    // never lose a wakeup if the in-flight worker exited concurrently.
+    if (!force)
+      return;
+    g_pending_force.store(true, std::memory_order_release);
+    expected = false;
+    if (!g_in_flight.compare_exchange_strong(expected, true,
+                                             std::memory_order_acq_rel)) {
+      return;
+    }
+    g_pending_force.store(false, std::memory_order_release);
   }
 
   const uint64_t gen = g_generation.load(std::memory_order_acquire);

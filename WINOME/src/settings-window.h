@@ -16,4 +16,7 @@ void open_settings_window_page(const char* page_name);
 // Destroy the settings window if currently open (called during shutdown).
 void close_settings_window();
 
+// Return true if the settings window is currently created and visible.
+bool is_settings_window_open();
+
 }  // namespace winome

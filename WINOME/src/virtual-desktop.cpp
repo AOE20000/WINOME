@@ -571,9 +571,10 @@ struct ComState {
 
     void *created = nullptr;
     HRESULT hr = vcall<HRESULT> (internal, slots.create_desktop, &created);
+    const bool ok = SUCCEEDED (hr) && created != nullptr;
     if (created != nullptr)
       vrelease (created);
-    return SUCCEEDED (hr);
+    return ok;
   }
 
   bool

@@ -496,10 +496,32 @@ bool query_desktops_and_windows_batch(const std::vector<HWND>& hwnds,
   std::string resp;
   if (!ecache().client.request_sync("vd.query_batch", params, &resp, nullptr,
                                     1800)) {
-    if (out_desktops != nullptr) out_desktops->clear();
-    if (out_active_index != nullptr) *out_active_index = -1;
+    // Graceful degradation when explorer worker is restarting or tripped:
+    // fall back to last known cached desktops (or a synthetic single desktop)
+    // so Overview never collapses to desktops=0 active=-1.
+    std::vector<DesktopInfo> fb_desktops;
+    int fb_active = 0;
+    {
+      auto& c = ecache();
+      std::lock_guard<std::mutex> lk(c.mu);
+      if (!c.vd_desktops.empty()) {
+        fb_desktops = c.vd_desktops;
+        fb_active = std::clamp(c.vd_snap.active_index, 0,
+                               static_cast<int>(fb_desktops.size()) - 1);
+      } else if (c.vd_snap.valid && c.vd_snap.count >= 1) {
+        fb_desktops.reserve(static_cast<size_t>(c.vd_snap.count));
+        for (int i = 0; i < c.vd_snap.count; ++i)
+          fb_desktops.push_back(DesktopInfo{i, GUID{}});
+        fb_active = std::clamp(c.vd_snap.active_index, 0, c.vd_snap.count - 1);
+      } else {
+        fb_desktops.push_back(DesktopInfo{0, GUID{}});
+        fb_active = 0;
+      }
+    }
+    if (out_desktops != nullptr) *out_desktops = std::move(fb_desktops);
+    if (out_active_index != nullptr) *out_active_index = fb_active;
     if (out_window_desktops != nullptr)
-      out_window_desktops->assign(hwnds.size(), -1);
+      out_window_desktops->assign(hwnds.size(), fb_active);
     return false;
   }
 
@@ -566,10 +588,15 @@ bool switch_to(int index) {
   bool ok = false;
   (void)worker_json_get_bool(resp, "ok", &ok);
   if (ok) {
-    auto& c = ecache();
-    std::lock_guard<std::mutex> lk(c.mu);
-    if (c.vd_snap.valid && index >= 0 && index < c.vd_snap.count)
-      c.vd_snap.active_index = index;
+    bool has_valid = false;
+    if (worker_json_get_bool(resp, "valid", &has_valid) && has_valid) {
+      apply_vd_snapshot_event(resp);
+    } else {
+      auto& c = ecache();
+      std::lock_guard<std::mutex> lk(c.mu);
+      if (c.vd_snap.valid && index >= 0 && index < c.vd_snap.count)
+        c.vd_snap.active_index = index;
+    }
   }
   return ok;
 }
@@ -693,6 +720,11 @@ bool create_desktop(void) {
   }
   bool ok = false;
   (void)worker_json_get_bool(resp, "ok", &ok);
+  if (ok) {
+    bool has_valid = false;
+    if (worker_json_get_bool(resp, "valid", &has_valid) && has_valid)
+      apply_vd_snapshot_event(resp);
+  }
   return ok;
 }
 
@@ -705,6 +737,11 @@ bool remove_desktop(int index) {
   }
   bool ok = false;
   (void)worker_json_get_bool(resp, "ok", &ok);
+  if (ok) {
+    bool has_valid = false;
+    if (worker_json_get_bool(resp, "valid", &has_valid) && has_valid)
+      apply_vd_snapshot_event(resp);
+  }
   return ok;
 }
 

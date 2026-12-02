@@ -292,16 +292,25 @@ write_crash_minidump (EXCEPTION_POINTERS *info,
     mei.ThreadId = GetCurrentThreadId ();
     mei.ExceptionPointers = info;
     mei.ClientPointers = FALSE;
-    if (write_dump (GetCurrentProcess (), GetCurrentProcessId (), file,
-                    MiniDumpNormal, info ? &mei : nullptr, nullptr, nullptr) &&
-        out_utf8 != nullptr && out_utf8_cap > 1) {
-      int n = WideCharToMultiByte (CP_UTF8, 0, path, -1, out_utf8,
-                                   static_cast<int> (out_utf8_cap),
-                                   nullptr, nullptr);
-      if (n <= 0)
-        out_utf8[0] = '\0';
-    }
+    const BOOL wrote =
+        write_dump (GetCurrentProcess (), GetCurrentProcessId (), file,
+                    MiniDumpNormal, info ? &mei : nullptr, nullptr, nullptr);
+    LARGE_INTEGER dump_size {};
+    const bool non_empty =
+        wrote != FALSE && GetFileSizeEx (file, &dump_size) != FALSE &&
+        dump_size.QuadPart > 0;
     CloseHandle (file);
+    if (non_empty) {
+      if (out_utf8 != nullptr && out_utf8_cap > 1) {
+        int n = WideCharToMultiByte (CP_UTF8, 0, path, -1, out_utf8,
+                                     static_cast<int> (out_utf8_cap),
+                                     nullptr, nullptr);
+        if (n <= 0)
+          out_utf8[0] = '\0';
+      }
+    } else {
+      DeleteFileW (path);
+    }
   }
   FreeLibrary (dbghelp);
 }
@@ -316,6 +325,13 @@ handle_fatal_crash_and_keep_recovery (const char *reason,
 
   char dump_utf8[MAX_PATH * 3] = {};
   write_crash_minidump (info, dump_utf8, sizeof (dump_utf8));
+  std::fprintf (stderr,
+                "[fatal] reason=%s code=0x%08X pid=%lu dump=%s\n",
+                reason != nullptr ? reason : "(unknown)",
+                static_cast<unsigned int> (code),
+                static_cast<unsigned long> (GetCurrentProcessId ()),
+                dump_utf8[0] != '\0' ? dump_utf8 : "(none)");
+  std::fflush (stderr);
   winome::write_crash_state_emergency_file (
       g_crash_state_path, reason, code, GetCurrentProcessId (), dump_utf8,
       winome::is_safe_mode ());
@@ -1317,13 +1333,14 @@ on_activate (GtkApplication      *app,
     if (op == "shell.overview") {
       const std::string act = get_arg ("action", "toggle");
       if (act == "open") {
-        g_idle_add (idle_ipc_overview_open, nullptr);
+        marshal_main ([] { winome::open_overview ("ipc"); });
       } else if (act == "close") {
-        g_idle_add (idle_ipc_overview_close, nullptr);
+        marshal_main ([] { winome::close_overview ("ipc"); });
       } else if (act == "toggle") {
-        g_idle_add (idle_ipc_overview_toggle, nullptr);
+        marshal_main ([] { winome::toggle_overview ("ipc"); });
       } else if (act == "grid") {
         winome::overview_shift_to_app_grid_async ();
+        marshal_main ([] {});
       } else if (act == "refresh") {
         marshal_main ([] { winome::overview_refresh_all_open (); });
       } else if (act == "restack") {
@@ -1405,8 +1422,30 @@ on_activate (GtkApplication      *app,
       const std::string tgt = get_arg ("target", "looking_glass");
       const std::string act = get_arg ("action", "open");
       if (tgt == "settings") {
-        std::string page = get_arg ("page");
-        g_idle_add (idle_open_settings_page, new std::string (page));
+        const std::string page = get_arg ("page");
+        if (act == "close") {
+          marshal_main ([] { winome::close_settings_window (); });
+        } else if (act == "toggle") {
+          marshal_main ([page] {
+            if (winome::is_settings_window_open ()) {
+              winome::close_settings_window ();
+            } else if (page.empty ()) {
+              winome::open_settings_window ();
+            } else {
+              winome::open_settings_window_page (page.c_str ());
+            }
+          });
+        } else if (act == "open") {
+          marshal_main ([page] {
+            if (page.empty ())
+              winome::open_settings_window ();
+            else
+              winome::open_settings_window_page (page.c_str ());
+          });
+        } else {
+          *out_err = "unknown shell.dialog settings action: " + act;
+          return false;
+        }
       } else if (tgt == "looking_glass") {
         if (act == "close")
           marshal_main ([] { winome::close_looking_glass (); });

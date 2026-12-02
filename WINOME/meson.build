@@ -47,7 +47,7 @@ zlib_dep = dependency('zlib')
 cc = meson.get_compiler('cpp')
 
 subdir('st-compat')
+subdir('worker')
 subdir('src')
 subdir('ctl')
-subdir('worker')
 subdir('tests')

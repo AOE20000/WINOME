@@ -5285,6 +5285,53 @@ int main() {
     CHECK(wk_resp.find("\"ok\":true,\"result\":[") != std::string::npos);
   }
 
+  // --- Regression tests for 2026-12-02 test report (N1, P1-1) ---
+  {
+    // P1-1: overview-bench must end with two esc_os (APP_GRID -> PICKER -> HIDDEN)
+    // so multi-repeat runs never invert phase.
+    std::vector<std::string> bench_steps;
+    std::string bench_err;
+    CHECK(winome::ipc_expand_dev_test_steps("", "overview-bench", 450,
+                                            &bench_steps, &bench_err));
+    CHECK(bench_steps.size() == 7);
+    if (bench_steps.size() == 7) {
+      CHECK(bench_steps[0] == "win_tap_os");
+      CHECK(bench_steps[2] == "win_tap_os");
+      CHECK(bench_steps[4] == "esc_os");
+      CHECK(bench_steps[6] == "esc_os");
+    }
+
+    // N1: background_apps_init() must NOT enter an infinite detached-thread
+    // self-triggering refresh loop or leak Win32 Event handles while idle.
+    DWORD handles_before = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handles_before);
+    winome::background_apps_init();
+    // Pump GLib main context for 700ms so any runaway g_idle_add loop would
+    // fire dozens of times and leak >50 Event handles.
+    const auto pump_end =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(700);
+    while (std::chrono::steady_clock::now() < pump_end) {
+      while (g_main_context_iteration(nullptr, FALSE)) {}
+      Sleep(15);
+    }
+    DWORD handles_mid = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handles_mid);
+    // Pump another 500ms after initial refresh settled; handle count must stay flat.
+    const auto pump_end2 =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (std::chrono::steady_clock::now() < pump_end2) {
+      while (g_main_context_iteration(nullptr, FALSE)) {}
+      Sleep(15);
+    }
+    DWORD handles_after = 0;
+    GetProcessHandleCount(GetCurrentProcess(), &handles_after);
+    winome::background_apps_shutdown();
+    const long long delta_steady =
+        static_cast<long long>(handles_after) - static_cast<long long>(handles_mid);
+    CHECK(delta_steady < 20);
+    (void)handles_before;
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

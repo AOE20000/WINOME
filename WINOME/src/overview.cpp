@@ -4865,8 +4865,12 @@ place_overview_locked (bool opening, int switch_dir = 0,
           ? -1
           : (synced_active >= 0 ? synced_active
                                 : ws::active_for_monitor (monitor));
-  if (m_desktop_active < 0)
-    m_desktops.clear ();
+  if (m_desktops.empty () || m_desktop_active < 0) {
+    // Graceful single-desktop fallback when explorer worker / VD COM is
+    // restarting or tripped so overview thumbnails and clicks keep working.
+    m_desktops = {vd::DesktopInfo{0, GUID{}}};
+    m_desktop_active = 0;
+  }
   m_pending_desktop_sync = false;
   m_pending_desktop_target = -1;
   m_last_internal_switch_us = 0;
@@ -10222,11 +10226,17 @@ schedule_dynamic_workspaces_check (guint delay_ms)
       g_timeout_add (delay_ms, dynamic_workspaces_startup_cb, nullptr);
 }
 
+static int g_last_observed_ws_count = 0;
+
 static void
 on_overview_desktop_changed_global (HMONITOR monitor, int count,
                                     int active_index,
                                     void *user_data G_GNUC_UNUSED)
 {
+  const int prev_count = g_last_observed_ws_count;
+  if (count > 0)
+    g_last_observed_ws_count = count;
+
   if (g_suppress_ws_change_rebuild) {
     for (auto &up : g_views) {
       if (up && up->is_open () &&
@@ -10244,8 +10254,14 @@ on_overview_desktop_changed_global (HMONITOR monitor, int count,
       up->on_desktop_changed (monitor, count, active_index);
     }
   }
-  if (!any_handled && g_global_initialized && !g_in_dynamic_ws_sync)
+  // Do not immediately prune when workspace count just increased (explicit user
+  // or CLI desktop creation such as Win+Ctrl+D or `shell.ws create`); otherwise
+  // the newly created empty workspace is deleted 250ms later.
+  const bool explicit_growth = (prev_count > 0 && count > prev_count);
+  if (!any_handled && g_global_initialized && !g_in_dynamic_ws_sync &&
+      !explicit_growth) {
     schedule_dynamic_workspaces_check (250);
+  }
   if (g_global_initialized && has_warm_wallpaper_cache ())
     start_workspace_wallpapers_refresh_async (false, true);
 }
@@ -10914,6 +10930,7 @@ overview_shutdown (void)
   g_focused_view = nullptr;
   g_chrome_owner_view = nullptr;
   g_live_wallpaper_owner = nullptr;
+  g_last_observed_ws_count = 0;
 
   winome_shell_panel_set_overview_progress (0.0);
   winome_shell_panel_set_workspace_scroll_for_monitor (nullptr, -1, -1.0);

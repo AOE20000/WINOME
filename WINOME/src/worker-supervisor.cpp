@@ -88,17 +88,33 @@ std::wstring resolve_worker_executable_path() {
 
   const std::wstring exe_dir = dir_of_w(std::wstring(exe_buf, len));
   const std::wstring sibling = exe_dir + L"\\winome-worker.exe";
-  if (file_exists_w(sibling))
-    return sibling;
+  const bool has_sibling = file_exists_w(sibling);
 
   // Meson dev/test layouts: build/src/winome.exe or build/tests/winome-tests.exe
-  // -> build/worker/winome-worker.exe
+  // -> build/worker/winome-worker.exe. If both exist, prefer the newer binary
+  // so an incremental ninja build can never accidentally launch a stale copy.
   const std::wstring parent = dir_of_w(exe_dir);
+  std::wstring meson_worker;
+  bool has_meson = false;
   if (!parent.empty()) {
-    const std::wstring meson_worker = parent + L"\\worker\\winome-worker.exe";
-    if (file_exists_w(meson_worker))
-      return meson_worker;
+    meson_worker = parent + L"\\worker\\winome-worker.exe";
+    has_meson = file_exists_w(meson_worker);
   }
+
+  if (has_sibling && has_meson) {
+    WIN32_FILE_ATTRIBUTE_DATA sib_attr{};
+    WIN32_FILE_ATTRIBUTE_DATA mes_attr{};
+    if (GetFileAttributesExW(sibling.c_str(), GetFileExInfoStandard, &sib_attr) &&
+        GetFileAttributesExW(meson_worker.c_str(), GetFileExInfoStandard, &mes_attr)) {
+      if (CompareFileTime(&mes_attr.ftLastWriteTime, &sib_attr.ftLastWriteTime) > 0)
+        return meson_worker;
+    }
+    return sibling;
+  }
+  if (has_sibling)
+    return sibling;
+  if (has_meson)
+    return meson_worker;
 
   return sibling;
 }

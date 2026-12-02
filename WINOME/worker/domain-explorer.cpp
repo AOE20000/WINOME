@@ -127,9 +127,11 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
       int64_t idx = 0;
       (void)worker_json_get_int64(params_json, "index", &idx);
       const bool ok = vd::switch_to(static_cast<int>(idx));
-      if (ok)
-        push_vd_snapshot();
-      *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
+      if (ok) {
+        *out_data_json = build_fresh_vd_mutation_reply(true);
+      } else {
+        *out_data_json = "{\"ok\":false}";
+      }
       return true;
     }
     if (op == "vd.pin_window") {
@@ -183,18 +185,22 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
     }
     if (op == "vd.create_desktop") {
       const bool ok = vd::create_desktop();
-      if (ok)
-        push_vd_snapshot();
-      *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
+      if (ok) {
+        *out_data_json = build_fresh_vd_mutation_reply(true);
+      } else {
+        *out_data_json = "{\"ok\":false}";
+      }
       return true;
     }
     if (op == "vd.remove_desktop") {
       int64_t idx = 0;
       (void)worker_json_get_int64(params_json, "index", &idx);
       const bool ok = vd::remove_desktop(static_cast<int>(idx));
-      if (ok)
-        push_vd_snapshot();
-      *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
+      if (ok) {
+        *out_data_json = build_fresh_vd_mutation_reply(true);
+      } else {
+        *out_data_json = "{\"ok\":false}";
+      }
       return true;
     }
     if (op == "vd.query_batch") {
@@ -314,6 +320,35 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
       self->push_systray_snapshot();
   }
 
+  std::string build_fresh_vd_mutation_reply(bool ok) {
+    std::vector<vd::DesktopInfo> dlist;
+    int active = -1;
+    std::vector<int> dummy_wins;
+    const bool queried =
+        vd::query_desktops_and_windows_batch({}, &dlist, &active, &dummy_wins);
+    if (queried && !dlist.empty()) {
+      const int cnt = static_cast<int>(dlist.size());
+      const int act = std::clamp(active, 0, cnt - 1);
+      const std::string desks_json = serialize_desktops_array(dlist);
+      std::string ev_data = "{\"valid\":true,\"count\":" + std::to_string(cnt) +
+                            ",\"active\":" + std::to_string(act) +
+                            ",\"desktops\":" + desks_json + "}";
+      if (!stop_flag_.load(std::memory_order_acquire) && pipe_ != nullptr &&
+          pipe_->is_open()) {
+        pipe_->write_frame(
+            "{\"type\":\"event\",\"event\":\"explorer.vd_snapshot\",\"data\":" +
+                ev_data + "}",
+            1000);
+      }
+      return std::string("{\"ok\":") + (ok ? "true" : "false") +
+             ",\"valid\":true,\"count\":" + std::to_string(cnt) +
+             ",\"active\":" + std::to_string(act) +
+             ",\"desktops\":" + desks_json + "}";
+    }
+    push_vd_snapshot();
+    return std::string("{\"ok\":") + (ok ? "true}" : "false}");
+  }
+
   void push_vd_snapshot() {
     if (stop_flag_.load(std::memory_order_acquire) || pipe_ == nullptr ||
         !pipe_->is_open()) {
@@ -323,10 +358,16 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
     std::vector<vd::DesktopInfo> dlist;
     if (snap.valid)
       dlist = vd::desktops();
+    const int effective_count =
+        !dlist.empty() ? static_cast<int>(dlist.size()) : snap.count;
+    const int effective_active =
+        (effective_count > 0 && snap.active_index >= 0)
+            ? std::min(snap.active_index, effective_count - 1)
+            : snap.active_index;
     std::string data = "{\"valid\":";
     data += snap.valid ? "true" : "false";
-    data += ",\"count\":" + std::to_string(snap.count);
-    data += ",\"active\":" + std::to_string(snap.active_index);
+    data += ",\"count\":" + std::to_string(effective_count);
+    data += ",\"active\":" + std::to_string(effective_active);
     data += ",\"desktops\":" + serialize_desktops_array(dlist);
     data += "}";
     pipe_->write_frame(

@@ -1165,9 +1165,20 @@ on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
     return;
   }
 
-  if (index < 0 || button != GDK_BUTTON_PRIMARY)
+  if (button != GDK_BUTTON_PRIMARY)
     return;
 
+  if (index < 0) {
+    // Claim clicks landing on the dash pill padding so they do not bubble up
+    // to the parent overview click handler and trigger redundant restacks.
+    if (x >= self->pill_x && x < self->pill_x + self->pill_w &&
+        y >= self->pill_y && y < self->pill_y + self->pill_h) {
+      gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    }
+    return;
+  }
+
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
   if (index < (int)self->apps.size ()) {
     activate_app (self, index);
   } else {
