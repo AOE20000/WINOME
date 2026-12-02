@@ -349,63 +349,163 @@ void ensure_loaded() {
 
 }  // namespace
 
-std::string serialize_config(const WinomeConfig& cfg) {
+std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
+  const char* nl = pretty ? "\n" : "";
+  const char* ind = pretty ? "  " : "";
+  const char* sp = pretty ? " " : "";
   std::string out;
   out.reserve(512);
-  out += "{\n";
-  out += "  \"language\": ";
+  out += "{";
+  out += nl;
+  out += ind;
+  out += "\"language\":";
+  out += sp;
   append_escaped_json_string(cfg.language, &out);
-  out += ",\n  \"clock_format\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"clock_format\":";
+  out += sp;
   append_escaped_json_string(cfg.clock_format, &out);
-  out += ",\n  \"clock_show_seconds\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"clock_show_seconds\":";
+  out += sp;
   out += cfg.clock_show_seconds ? "true" : "false";
-  out += ",\n  \"show_battery_percentage\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"show_battery_percentage\":";
+  out += sp;
   out += cfg.show_battery_percentage ? "true" : "false";
-  out += ",\n  \"tray_location\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"tray_location\":";
+  out += sp;
   append_escaped_json_string(cfg.tray_location, &out);
-  out += ",\n  \"hot_corner_enabled\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"hot_corner_enabled\":";
+  out += sp;
   out += cfg.hot_corner_enabled ? "true" : "false";
-  out += ",\n  \"hot_corner_cooldown_ms\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"hot_corner_cooldown_ms\":";
+  out += sp;
   out += std::to_string(cfg.hot_corner_cooldown_ms);
-  out += ",\n  \"win_key_overview\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"win_key_overview\":";
+  out += sp;
   out += cfg.win_key_overview ? "true" : "false";
-  out += ",\n  \"auto_elevate\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"auto_elevate\":";
+  out += sp;
   out += cfg.auto_elevate ? "true" : "false";
-  out += ",\n  \"overview_window_blacklist\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"overview_window_blacklist\":";
+  out += sp;
   out += cfg.overview_window_blacklist ? "true" : "false";
-  out += ",\n  \"live_wallpaper_mode\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"live_wallpaper_mode\":";
+  out += sp;
   append_escaped_json_string(cfg.live_wallpaper_mode, &out);
-  out += ",\n  \"dash_isolate_workspaces\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"dash_isolate_workspaces\":";
+  out += sp;
   out += cfg.dash_isolate_workspaces ? "true" : "false";
-  out += ",\n  \"multi_monitor_panels\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"multi_monitor_panels\":";
+  out += sp;
   out += cfg.multi_monitor_panels ? "true" : "false";
-  out += ",\n  \"multi_monitor_workspace_mode\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"multi_monitor_workspace_mode\":";
+  out += sp;
   append_escaped_json_string(cfg.multi_monitor_workspace_mode, &out);
-  out += ",\n  \"multi_monitor_overview_linked\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"multi_monitor_overview_linked\":";
+  out += sp;
   out += cfg.multi_monitor_overview_linked ? "true" : "false";
-  out += ",\n  \"sync_windows_primary_display\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"sync_windows_primary_display\":";
+  out += sp;
   out += cfg.sync_windows_primary_display ? "true" : "false";
-  out += ",\n  \"end_session_confirm\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"end_session_confirm\":";
+  out += sp;
   out += cfg.end_session_confirm ? "true" : "false";
-  out += ",\n  \"unify_dark_titlebars\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"unify_dark_titlebars\":";
+  out += sp;
   out += cfg.unify_dark_titlebars ? "true" : "false";
-  out += ",\n  \"unify_rounded_corners\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"unify_rounded_corners\":";
+  out += sp;
   out += cfg.unify_rounded_corners ? "true" : "false";
-  out += ",\n  \"developer_mode\": ";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"developer_mode\":";
+  out += sp;
   out += cfg.developer_mode ? "true" : "false";
-  out += ",\n  \"pinned_apps\": [";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"pinned_apps\":";
+  out += sp;
+  out += "[";
   for (size_t i = 0; i < cfg.pinned_apps.size(); ++i) {
-    if (i > 0)
-      out += ", ";
+    if (i > 0) {
+      out += ",";
+      out += sp;
+    }
     append_escaped_json_string(cfg.pinned_apps[i], &out);
   }
-  out += "],\n  \"disabled_plugins\": [";
+  out += "],";
+  out += nl;
+  out += ind;
+  out += "\"disabled_plugins\":";
+  out += sp;
+  out += "[";
   for (size_t i = 0; i < cfg.disabled_plugins.size(); ++i) {
-    if (i > 0)
-      out += ", ";
+    if (i > 0) {
+      out += ",";
+      out += sp;
+    }
     append_escaped_json_string(cfg.disabled_plugins[i], &out);
   }
-  out += "]\n}\n";
+  out += "]";
+  out += nl;
+  out += "}";
+  if (pretty)
+    out += "\n";
   return out;
 }
 

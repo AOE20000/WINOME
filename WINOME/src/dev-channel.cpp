@@ -552,6 +552,56 @@ GtkWidget* find_gtk_widget_recursive(GtkWidget* w,
   return nullptr;
 }
 
+GtkWidget* resolve_gtk_toplevel_at_screen_point(POINT pt) {
+  GListModel* toplevels = gtk_window_get_toplevels();
+  if (toplevels == nullptr)
+    return nullptr;
+  const guint n = g_list_model_get_n_items(toplevels);
+  struct Candidate {
+    GtkWidget* widget;
+    HWND hwnd;
+  };
+  std::vector<Candidate> cands;
+  cands.reserve(n);
+  for (guint i = 0; i < n; ++i) {
+    gpointer obj = g_list_model_get_item(toplevels, i);
+    if (obj == nullptr)
+      continue;
+    GtkWidget* w = GTK_IS_WIDGET(obj) ? GTK_WIDGET(obj) : nullptr;
+    if (w != nullptr && gtk_widget_get_visible(w) && gtk_widget_get_mapped(w)) {
+      HWND hwnd = gtk_widget_hwnd(w);
+      if (hwnd != nullptr && IsWindow(hwnd) && IsWindowVisible(hwnd) && !IsIconic(hwnd)) {
+        DWORD cloaked = 0;
+        (void)DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+        RECT rc{};
+        if (cloaked == 0 && GetWindowRect(hwnd, &rc) && PtInRect(&rc, pt))
+          cands.push_back({w, hwnd});
+      }
+    }
+    g_object_unref(obj);
+  }
+  if (cands.empty())
+    return nullptr;
+
+  if (HWND hit = WindowFromPoint(pt)) {
+    HWND root_hit = GetAncestor(hit, GA_ROOT);
+    if (root_hit == nullptr)
+      root_hit = hit;
+    for (const auto& c : cands) {
+      if (c.hwnd == root_hit || c.hwnd == hit)
+        return c.widget;
+    }
+  }
+
+  for (HWND cur = GetTopWindow(nullptr); cur != nullptr; cur = GetWindow(cur, GW_HWNDNEXT)) {
+    for (const auto& c : cands) {
+      if (c.hwnd == cur)
+        return c.widget;
+    }
+  }
+  return cands.front().widget;
+}
+
 // --- Core Single-Op Executor ------------------------------------------------
 
 bool exec_dev_op_inner(const DevOpRequest& req,
@@ -1032,6 +1082,15 @@ bool exec_dev_op_inner(const DevOpRequest& req,
                   GTK_STYLE_PROVIDER_PRIORITY_USER);
             }
           }
+          if (action == "append") {
+            g_print("[dev] css injected (%zu bytes, total=%zu)\n",
+                    css.size(), g_live_debug_css_text.size());
+          } else if (action == "replace") {
+            g_print("[dev] css replaced (%zu bytes)\n",
+                    g_live_debug_css_text.size());
+          } else {
+            g_print("[dev] css cleared\n");
+          }
           char buf[128];
           std::snprintf(buf, sizeof(buf),
                         "{\"action\":\"%s\",\"%s\":true,\"bytes\":%zu}",
@@ -1052,6 +1111,7 @@ bool exec_dev_op_inner(const DevOpRequest& req,
       *out_err = "GTK is not initialized";
       return false;
     }
+    const bool has_win_arg = req.args.count("window") > 0;
     const std::string win_sel = arg_str(req.args, "window", "0");
     const double req_x = std::atof(arg_str(req.args, "x", "0").c_str());
     const double req_y = std::atof(arg_str(req.args, "y", "0").c_str());
@@ -1059,10 +1119,21 @@ bool exec_dev_op_inner(const DevOpRequest& req,
     std::string res_json;
     std::string err;
     if (!run_on_gtk_main_sync([&] {
-          GtkWidget* root = resolve_gtk_toplevel(win_sel);
-          if (root == nullptr) {
-            err = "GTK window not found: " + win_sel;
-            return;
+          GtkWidget* root = nullptr;
+          if (screen_coords && !has_win_arg) {
+            POINT pt{static_cast<LONG>(std::lround(req_x)),
+                     static_cast<LONG>(std::lround(req_y))};
+            root = resolve_gtk_toplevel_at_screen_point(pt);
+            if (root == nullptr) {
+              res_json = "{\"hit\":false,\"lx\":0.0,\"ly\":0.0,\"chain\":[]}";
+              return;
+            }
+          } else {
+            root = resolve_gtk_toplevel(win_sel);
+            if (root == nullptr) {
+              err = "GTK window not found: " + win_sel;
+              return;
+            }
           }
           double lx = req_x;
           double ly = req_y;
@@ -1135,11 +1206,21 @@ bool exec_dev_op_inner(const DevOpRequest& req,
             res_json += "]}";
           };
 
+          const char* win_nm = gtk_widget_get_name(root);
+          const char* win_tt = GTK_IS_WINDOW(root) ? gtk_window_get_title(GTK_WINDOW(root)) : "";
+          HWND win_hwnd = gtk_widget_hwnd(root);
           char hd[96];
           std::snprintf(hd, sizeof(hd),
-                        "{\"hit\":true,\"lx\":%.1f,\"ly\":%.1f,\"target\":",
+                        "{\"hit\":true,\"lx\":%.1f,\"ly\":%.1f,\"window\":{\"name\":",
                         lx, ly);
           res_json = hd;
+          append_json_str(win_nm ? win_nm : "", &res_json);
+          res_json += ",\"title\":";
+          append_json_str(win_tt ? win_tt : "", &res_json);
+          char hbuf[64];
+          std::snprintf(hbuf, sizeof(hbuf), ",\"hwnd\":\"0x%llX\"},\"target\":",
+                        static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(win_hwnd)));
+          res_json += hbuf;
           append_node_brief(picked, true);
           res_json += ",\"chain\":[";
           for (size_t i = 0; i < chain.size(); ++i) {
@@ -1243,6 +1324,32 @@ bool exec_dev_op_inner(const DevOpRequest& req,
     const std::string fallback_str = to_lower_ascii(arg_str(req.args, "fallback"));
     const bool fallback_mouse =
         (fallback_str == "mouse") || arg_bool(req.args, "fallback", false);
+    static constexpr const char* kSupportedPropsHint =
+        "(writable: visible, opacity, sensitive, text, classes; "
+        "read-only: min_size, measure, bounds, css_name, margins)";
+    if (op == "gtk.prop") {
+      if (prop.empty()) {
+        *out_err = std::string("missing gtk.prop parameter 'prop' ") + kSupportedPropsHint;
+        return false;
+      }
+      if (prop != "visible" && prop != "opacity" && prop != "sensitive" &&
+          prop != "text" && prop != "classes" && prop != "min_size" &&
+          prop != "measure" && prop != "bounds" && prop != "css_name" &&
+          prop != "margins" && prop != "margin_top" && prop != "margin_bottom" &&
+          prop != "margin_start" && prop != "margin_end") {
+        *out_err = "unsupported gtk.prop: " + prop + " " + kSupportedPropsHint;
+        return false;
+      }
+      const bool read_only =
+          (prop == "min_size" || prop == "measure" || prop == "bounds" ||
+           prop == "css_name" || prop == "margins" || prop == "margin_top" ||
+           prop == "margin_bottom" || prop == "margin_start" || prop == "margin_end");
+      if (read_only && has_val) {
+        *out_err = "gtk.prop '" + prop +
+                   "' is read-only (writable: visible, opacity, sensitive, text, classes)";
+        return false;
+      }
+    }
     std::string res_json;
     std::string err;
     bool need_mouse_fallback = false;
@@ -1379,8 +1486,13 @@ bool exec_dev_op_inner(const DevOpRequest& req,
                             gtk_widget_get_margin_start(target),
                             gtk_widget_get_margin_end(target));
               res_json = buf;
+            } else if (prop == "text") {
+              const char* tn = G_OBJECT_TYPE_NAME(target);
+              err = std::string("gtk.prop 'text' unsupported on widget type: ") +
+                    (tn ? tn : "unknown");
             } else {
-              err = "unsupported gtk.prop: " + prop;
+              err = std::string("unsupported gtk.prop: ") + prop + " " +
+                    kSupportedPropsHint;
             }
           }
         })) {
@@ -1699,7 +1811,7 @@ std::string dev_channel_help_json() {
   return R"({"ok":true,"result":{"channel":"dev-universal","requires_developer_mode":true,"ops":{)"
          R"("input":["key.tap key=<name> [hold_ms=25]","key.down key=<name>","key.up key=<name>","key.combo keys=Win+Tab [hold_ms=30]","type text=<utf8>","mouse.pos","mouse.move x=<px> y=<px> [rel=false]","mouse.click [button=left|right|middle] [x=.. y=..] [double=false]","mouse.drag x1=.. y1=.. x2=.. y2=.. [steps=16 duration_ms=240]","mouse.wheel delta=-120 [horiz=false x=.. y=..]"],)"
          R"("window":["win.list","win.fg","win.focus hwnd=0x..","win.move hwnd=0x.. [x=.. y=.. w=.. h=..]","win.state hwnd=0x.. action=minimize|maximize|restore|show|hide|close","win.msg hwnd=0x.. msg=<num> [wparam=0 lparam=0 post=true]"],)"
-         R"("gtk":["gtk.windows","gtk.tree [window=0|<name>|0x<hwnd>] [max_depth=8] [measure=false]","gtk.css [action=replace|append|list|clear] [css=<rules>] [clear=true]","gtk.click [window=0] [name=.. class=.. text=..] [fallback=mouse]","gtk.prop [window=0] [name=.. class=..] prop=visible|opacity|sensitive|text|classes|min_size|bounds|css_name|margins [value=..]","gtk.node_at x=<px> y=<px> [window=0] [screen=false]","gtk.redraw [window=all|0|<name>|0x<hwnd>]"],)"
+         R"JSON("gtk":["gtk.windows","gtk.tree [window=0|<name>|0x<hwnd>] [max_depth=8] [measure=false]","gtk.css [action=replace|append|list|clear] [css=<rules>] [clear=true]","gtk.click [window=0] [name=.. class=.. text=..] [fallback=mouse]","gtk.prop [window=0] [name=.. class=..] prop=visible|opacity|sensitive|text|classes [value=..] | prop=min_size|measure|bounds|css_name|margins (read-only)","gtk.node_at x=<px> y=<px> [window=0|<name>|0x<hwnd> (auto when screen=true)] [screen=false]","gtk.redraw [window=all|0|<name>|0x<hwnd>]"],)JSON"
          R"("shell":["shell.overview action=open|close|toggle|grid|refresh|restack|invalidate_wallpaper|reposition","shell.panel action=reload_theme|close_popovers|inspect","shell.ws action=list|next|prev|switch|create|remove [index=N]","shell.dialog target=settings|looking_glass|run action=open|close|toggle [page=..]","shell.cache action=icon_clear|icon_trim|app_refresh|brightness_invalidate|systray_refresh [keep=64]","shell.config action=get|set|reload [key=.. value=..]","shell.flag name=zorder_trace|hotkey_trace|ipc_trace|frame_overlay value=true|false","shell.fullscreen action=eval","shell.win_tap"],)"
          R"("telemetry":["perf.snapshot","log.tail [count=40 tag=..]","log.clear","sleep ms=<N>"]}}})";
 }

@@ -57,7 +57,7 @@ void add_config_listener(ConfigListener listener, void* user_data);
 void remove_config_listener(ConfigListener listener, void* user_data);
 
 // Pure serialization/parsing helpers exposed for automated unit testing.
-std::string serialize_config(const WinomeConfig& cfg);
+std::string serialize_config(const WinomeConfig& cfg, bool pretty = true);
 bool parse_config(const std::string& json, WinomeConfig* out);
 
 }  // namespace winome

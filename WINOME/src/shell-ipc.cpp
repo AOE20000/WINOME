@@ -581,9 +581,16 @@ bool read_pipe_message(HANDLE pipe, HANDLE stop_event, std::string* out) {
 }
 
 void write_pipe_reply(HANDLE pipe, HANDLE stop_event, const std::string& payload) {
-  std::string framed = payload;
-  if (framed.empty() || framed.back() != '\n')
-    framed.push_back('\n');
+  // IPC replies are newline-delimited frames; sanitize any stray raw line
+  // breaks so multi-line formatting never truncates a client read.
+  std::string framed;
+  framed.reserve(payload.size() + 1);
+  for (char c : payload) {
+    if (c == '\r')
+      continue;
+    framed.push_back(c == '\n' ? ' ' : c);
+  }
+  framed.push_back('\n');
 
   HANDLE write_ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
   if (write_ev == nullptr)
@@ -1221,7 +1228,7 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
   }
   if (req.cmd == "config.get") {
     std::string out = "{\"ok\":true,\"result\":";
-    out += serialize_config(get_config());
+    out += serialize_config(get_config(), false);
     if (!out.empty() && out.back() == '\n')
       out.pop_back();
     out += "}";

@@ -29,6 +29,7 @@
 #include "dev-channel.h"
 #include "end-session-dialog.h"
 #include "explorer-worker-proxy.h"
+#include "fonts.h"
 #include "host-utils.h"
 #include "i18n.h"
 #include "looking-glass.h"
@@ -2100,6 +2101,12 @@ main (int argc, char **argv)
     if (!gsk_dbg.empty ())
       g_setenv ("GSK_DEBUG", gsk_dbg.c_str (), TRUE);
   }
+
+  // Install our isolated FreeType/Fontconfig PangoFontMap as the default
+  // BEFORE g_application_run() -> gtk_init(), so GTK4 does not initialize the
+  // default PangoCairoWin32FontMap (which crawls C:\Windows\Fonts, adding ~5s
+  // and ~300-430MB to startup).
+  (void)winome::bundled_font_map ();
 
   GtkApplication *app;
 

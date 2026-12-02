@@ -1208,6 +1208,14 @@ void test_ipc_dispatch_and_named_pipe_roundtrip() {
   CHECK(cfg_get.find("\"ok\":true") != std::string::npos);
   CHECK(cfg_get.find("\"end_session_confirm\"") != std::string::npos);
   CHECK(cfg_get.find("\"overview_window_blacklist\"") != std::string::npos);
+  CHECK(cfg_get.find('\n') == std::string::npos);
+  CHECK(cfg_get.find('\r') == std::string::npos);
+  {
+    const std::string compact = winome::serialize_config(winome::get_config(), false);
+    CHECK(compact.find('\n') == std::string::npos);
+    winome::WinomeConfig reparsed;
+    CHECK(winome::parse_config(compact, &reparsed));
+  }
   CHECK(winome::ipc_dispatch_request_json("{\"cmd\":\"config.reload\"}", cbs)
             .find("\"ok\":true") != std::string::npos);
   CHECK(g_ipc_sink.cfg_reload == 1);
@@ -4298,6 +4306,8 @@ int main() {
     CHECK(help_json.find("gtk.redraw") != std::string::npos);
     CHECK(help_json.find("fallback=mouse") != std::string::npos);
     CHECK(help_json.find("action=replace|append|list|clear") != std::string::npos);
+    CHECK(help_json.find("(read-only)") != std::string::npos);
+    CHECK(help_json.find("auto when screen=true") != std::string::npos);
 
     winome::DevOpRequest parsed;
     std::string perr;
