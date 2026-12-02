@@ -88,19 +88,7 @@ bool covers_its_monitor(HWND hwnd) {
 // ShowWindow(top, SW_SHOW) when re-displaying its singleton volume/brightness
 // flyout and never re-shows hidden child bridges, so hiding child hosts would
 // leave the native Win11 flyout permanently invisible after WINOME exits.
-void suppress_window(HWND hwnd, bool notify_hw_flyout = false) {
-  if (notify_hw_flyout) {
-    RECT wr{};
-    if (GetWindowRect(hwnd, &wr)) {
-      HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-      MONITORINFO mi{};
-      mi.cbSize = sizeof(mi);
-      if (mon != nullptr && GetMonitorInfoW(mon, &mi) &&
-          is_hardware_osd_flyout_rect(wr, mi.rcMonitor)) {
-        system_proxy_note_hardware_flyout_suppressed();
-      }
-    }
-  }
+void suppress_window(HWND hwnd) {
   ShowWindowAsync(hwnd, SW_HIDE);
 }
 
@@ -150,7 +138,7 @@ void on_window_event(DWORD event, HWND hwnd) {
           window_title(hwnd).empty() &&
           !covers_its_monitor(hwnd) &&
           belongs_to_process(hwnd, L"explorer.exe")) {
-        suppress_window(hwnd, /*notify_hw_flyout=*/true);
+        suppress_window(hwnd);
       }
       break;
     }
@@ -189,13 +177,8 @@ void on_window_event(DWORD event, HWND hwnd) {
 
       // Suppress XAML islands (flyouts, notification center) EXCEPT the
       // fullscreen Alt-Tab/Task View switcher, which must keep working.
-      if (wcscmp(cls, kXamlIslandClass) == 0 && !covers_its_monitor(hwnd)) {
-        const bool is_hw_flyout =
-            (event == EVENT_OBJECT_SHOW) &&
-            window_title(hwnd).empty() &&
-            belongs_to_process(hwnd, L"explorer.exe");
-        suppress_window(hwnd, is_hw_flyout);
-      }
+      if (wcscmp(cls, kXamlIslandClass) == 0 && !covers_its_monitor(hwnd))
+        suppress_window(hwnd);
       break;
     }
     default:

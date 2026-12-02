@@ -166,6 +166,7 @@ class WorkerDomainClient {
 
   WorkerDomainConfig cfg_;
   std::atomic<bool> stop_requested_{false};
+  std::atomic<bool> registered_{false};
   std::atomic<uint64_t> next_req_id_{1};
 
   mutable std::mutex mu_;

@@ -105,8 +105,6 @@ enum class TriggerActionKind {
   ShowDesktopHint,
   ToggleRunDialog,
   UnfocusedEsc,
-  MediaVolumeKey,
-  MediaBrightnessKey,
 };
 
 struct TriggerAction {
@@ -687,11 +685,9 @@ void dispatch_worker_main() {
           break;
         }
         case TriggerActionKind::WorkspaceMove:
-          system_proxy_note_workspace_switch();
           enqueue_desktop_hotkey(act.delta, act.move_fg);
           break;
         case TriggerActionKind::WorkspaceCreate: {
-          system_proxy_note_workspace_switch();
           std::lock_guard<std::mutex> lk(g_hotkey_worker.mu);
           if (!g_hotkey_worker.stop && g_hotkey_worker.queue.size() < 8) {
             HotkeyDesktopTask t{};
@@ -702,7 +698,6 @@ void dispatch_worker_main() {
           break;
         }
         case TriggerActionKind::WorkspaceRemoveCurrent: {
-          system_proxy_note_workspace_switch();
           std::lock_guard<std::mutex> lk(g_hotkey_worker.mu);
           if (!g_hotkey_worker.stop && g_hotkey_worker.queue.size() < 8) {
             HotkeyDesktopTask t{};
@@ -713,7 +708,6 @@ void dispatch_worker_main() {
           break;
         }
         case TriggerActionKind::NotifyVdHint:
-          system_proxy_note_workspace_switch();
           vd::notify_change_hint_async();
           break;
         case TriggerActionKind::ShowDesktopHint:
@@ -727,12 +721,6 @@ void dispatch_worker_main() {
         case TriggerActionKind::UnfocusedEsc:
           g_idle_add_full(G_PRIORITY_HIGH_IDLE, handle_unfocused_esc_idle,
                           nullptr, nullptr);
-          break;
-        case TriggerActionKind::MediaVolumeKey:
-          system_proxy_note_hardware_volume_key();
-          break;
-        case TriggerActionKind::MediaBrightnessKey:
-          system_proxy_note_hardware_brightness_key();
           break;
       }
     }
@@ -836,153 +824,6 @@ void maybe_refresh_keyboard_hook(ULONGLONG now_tick,
   g_kbd_swapping_hook = false;
 }
 
-// Lightweight HID Consumer Control Raw Input observer for hardware brightness
-// keys (HID Usage Page 0x0C: 0x006F Increment / 0x0070 Decrement) and volume
-// keys (0x00E9 / 0x00EA / 0x00E2) that may bypass WH_KEYBOARD_LL or emit no
-// WMI delta at 0%/100% bounds. Loads hid.dll dynamically so winome.exe has no
-// extra static DLL dependency.
-using HidUsage = USHORT;
-using FnHidPGetUsages = LONG(NTAPI*)(int report_type,
-                                     HidUsage usage_page,
-                                     USHORT link_collection,
-                                     HidUsage* usage_list,
-                                     ULONG* usage_length,
-                                     void* preparsed_data,
-                                     char* report,
-                                     ULONG report_length);
-
-FnHidPGetUsages get_hidp_get_usages() {
-  static FnHidPGetUsages fn = []() -> FnHidPGetUsages {
-    HMODULE mod = LoadLibraryW(L"hid.dll");
-    if (mod == nullptr)
-      return nullptr;
-    return reinterpret_cast<FnHidPGetUsages>(
-        reinterpret_cast<void*>(GetProcAddress(mod, "HidP_GetUsages")));
-  }();
-  return fn;
-}
-
-void handle_consumer_raw_input(HRAWINPUT hraw) {
-  FnHidPGetUsages hid_get_usages = get_hidp_get_usages();
-  if (hid_get_usages == nullptr)
-    return;
-
-  UINT size = 0;
-  if (GetRawInputData(hraw, RID_INPUT, nullptr, &size,
-                      sizeof(RAWINPUTHEADER)) != 0 ||
-      size == 0 || size > 4096) {
-    return;
-  }
-  std::vector<BYTE> buf(size);
-  if (GetRawInputData(hraw, RID_INPUT, buf.data(), &size,
-                      sizeof(RAWINPUTHEADER)) != size) {
-    return;
-  }
-  const auto* raw = reinterpret_cast<const RAWINPUT*>(buf.data());
-  if (raw->header.dwType != RIM_TYPEHID ||
-      raw->data.hid.dwSizeHid == 0 || raw->data.hid.dwCount == 0) {
-    return;
-  }
-
-  UINT pp_size = 0;
-  if (GetRawInputDeviceInfoW(raw->header.hDevice, RIDI_PREPARSEDDATA, nullptr,
-                             &pp_size) != 0 ||
-      pp_size == 0 || pp_size > 65536) {
-    return;
-  }
-  std::vector<BYTE> preparsed(pp_size);
-  if (GetRawInputDeviceInfoW(raw->header.hDevice, RIDI_PREPARSEDDATA,
-                             preparsed.data(), &pp_size) == static_cast<UINT>(-1)) {
-    return;
-  }
-
-  constexpr LONG kHidpStatusSuccess = 0x00110000L;
-  constexpr HidUsage kUsagePageConsumer = 0x000C;
-  constexpr HidUsage kUsageBrightnessInc = 0x006F;
-  constexpr HidUsage kUsageBrightnessDec = 0x0070;
-  constexpr HidUsage kUsageMute = 0x00E2;
-  constexpr HidUsage kUsageVolInc = 0x00E9;
-  constexpr HidUsage kUsageVolDec = 0x00EA;
-
-  const DWORD rep_sz = raw->data.hid.dwSizeHid;
-  const DWORD rep_cnt = std::min<DWORD>(raw->data.hid.dwCount, 16);
-  const BYTE* rep_base = raw->data.hid.bRawData;
-  for (DWORD i = 0; i < rep_cnt; ++i) {
-    HidUsage usages[16] = {};
-    ULONG usage_len = 16;
-    const LONG st = hid_get_usages(
-        0 /* HidP_Input */, kUsagePageConsumer, 0, usages, &usage_len,
-        preparsed.data(),
-        reinterpret_cast<char*>(const_cast<BYTE*>(rep_base + i * rep_sz)),
-        rep_sz);
-    if (st != kHidpStatusSuccess)
-      continue;
-    for (ULONG j = 0; j < usage_len; ++j) {
-      if (usages[j] == kUsageBrightnessInc ||
-          usages[j] == kUsageBrightnessDec) {
-        TriggerAction act{};
-        act.kind = TriggerActionKind::MediaBrightnessKey;
-        enqueue_trigger_action(act);
-      } else if (usages[j] == kUsageVolInc || usages[j] == kUsageVolDec ||
-                 usages[j] == kUsageMute) {
-        TriggerAction act{};
-        act.kind = TriggerActionKind::MediaVolumeKey;
-        enqueue_trigger_action(act);
-      }
-    }
-  }
-}
-
-LRESULT CALLBACK raw_input_wndproc(HWND hwnd,
-                                   UINT msg,
-                                   WPARAM wParam,
-                                   LPARAM lParam) {
-  if (msg == WM_INPUT && lParam != 0) {
-    handle_consumer_raw_input(reinterpret_cast<HRAWINPUT>(lParam));
-    return 0;
-  }
-  return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-HWND create_raw_input_sink_window() {
-  static constexpr wchar_t kCls[] = L"WINOME_RawInputConsumerSink";
-  HINSTANCE hinst = GetModuleHandleW(nullptr);
-  WNDCLASSEXW wc{};
-  wc.cbSize = sizeof(wc);
-  wc.lpfnWndProc = raw_input_wndproc;
-  wc.hInstance = hinst;
-  wc.lpszClassName = kCls;
-  RegisterClassExW(&wc);
-
-  HWND hwnd = CreateWindowExW(0, kCls, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
-                              nullptr, hinst, nullptr);
-  if (hwnd == nullptr)
-    return nullptr;
-
-  RAWINPUTDEVICE rid{};
-  rid.usUsagePage = 0x0C;  // HID_USAGE_PAGE_CONSUMER
-  rid.usUsage = 0x01;      // HID_USAGE_CONSUMER_CONTROL
-  rid.dwFlags = RIDEV_INPUTSINK;
-  rid.hwndTarget = hwnd;
-  if (!RegisterRawInputDevices(&rid, 1, sizeof(rid))) {
-    DestroyWindow(hwnd);
-    return nullptr;
-  }
-  return hwnd;
-}
-
-void destroy_raw_input_sink_window(HWND hwnd) {
-  if (hwnd == nullptr)
-    return;
-  RAWINPUTDEVICE rid{};
-  rid.usUsagePage = 0x0C;
-  rid.usUsage = 0x01;
-  rid.dwFlags = RIDEV_REMOVE;
-  rid.hwndTarget = nullptr;
-  RegisterRawInputDevices(&rid, 1, sizeof(rid));
-  DestroyWindow(hwnd);
-}
-
 void trigger_thread_main() {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   MSG dummy;
@@ -1009,7 +850,6 @@ void trigger_thread_main() {
   g_desktop_switch_hook = SetWinEventHook(
       EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr,
       on_desktop_switch_event, 0, 0, WINEVENT_OUTOFCONTEXT);
-  HWND raw_sink = create_raw_input_sink_window();
 
   constexpr DWORD kWatchdogIntervalMs = 2500;
   ULONGLONG last_reinstall_tick = GetTickCount64();
@@ -1042,7 +882,6 @@ void trigger_thread_main() {
     }
   }
 
-  destroy_raw_input_sink_window(raw_sink);
   if (g_desktop_switch_hook != nullptr) {
     UnhookWinEvent(g_desktop_switch_hook);
     g_desktop_switch_hook = nullptr;
@@ -1100,17 +939,6 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
     const bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
     const bool up = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
-
-    // Record shell/workspace/lock-key activity (lock-free atomic store) so
-    // Explorer's Virtual Desktop Banner ("Desktop 2") or Caps/Num/Win flyouts
-    // are never mistaken for a 0%/100% ACPI brightness key press.
-    if (down && (g_win_down || state->vkCode == VK_LWIN ||
-                 state->vkCode == VK_RWIN || state->vkCode == VK_PRIOR ||
-                 state->vkCode == VK_NEXT || state->vkCode == VK_CAPITAL ||
-                 state->vkCode == VK_NUMLOCK || state->vkCode == VK_SCROLL ||
-                 state->vkCode == VK_SNAPSHOT)) {
-      system_proxy_note_shell_hotkey();
-    }
 
     // Fallback recovery: if a previous Win keydown lost its matching keyup
     // (e.g. across secure desktop / UAC / elevated window), clear stale state
@@ -1362,16 +1190,6 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
         act.kind = TriggerActionKind::ShowDesktopHint;
         enqueue_trigger_action(act);
       }
-    } else if (down && !g_win_down &&
-               (state->vkCode == VK_VOLUME_UP ||
-                state->vkCode == VK_VOLUME_DOWN ||
-                state->vkCode == VK_VOLUME_MUTE)) {
-      // Never swallow hardware volume/mute keys: let Windows adjust audio
-      // normally and notify the proxy so our GNOME OSD also displays at
-      // 0%/100% bounds where WASAPI reports no numeric delta.
-      TriggerAction act{};
-      act.kind = TriggerActionKind::MediaVolumeKey;
-      enqueue_trigger_action(act);
     }
   }
   // Everything else (Alt+Tab, Ctrl+Esc, print-screen, ...) is passed through

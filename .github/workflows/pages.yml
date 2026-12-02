@@ -80,6 +80,9 @@ jobs:
             tag="$REF_NAME"
           fi
           if [ -z "$tag" ]; then
+            tag="$(git tag -l 'v*' --sort=-v:refname | head -n 1 || true)"
+          fi
+          if [ -z "$tag" ]; then
             tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
           fi
           if [ -n "$tag" ]; then

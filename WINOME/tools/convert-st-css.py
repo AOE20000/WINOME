@@ -1015,18 +1015,6 @@ label.popup-menu-item.popup-inactive-menu-item:disabled {
 .overview-tile.app-folder.dragging {
   opacity: 0.24;
 }
-.overview-tile.label-expanded {
-  background-color: #38383d;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.36);
-}
-.overview-tile.app-folder.label-expanded {
-  background-color: #424248;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.36);
-}
-.app-folder-dialog .overview-tile.label-expanded {
-  background-color: #46464c;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.38);
-}
 .overview-tile.drop-target,
 .overview-tile.app-folder.drop-target,
 .app-folder-dialog .overview-tile.drop-target {

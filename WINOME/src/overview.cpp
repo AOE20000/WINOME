@@ -4455,7 +4455,10 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
   int grid_ws_x = (mw - grid_ws_w) / 2;
   RECT ws_box_grid = {grid_ws_x, grid_ws_top, grid_ws_x + grid_ws_w,
                       grid_ws_top + grid_ws_h};
-  RECT app_grid_box = {0, ws_box_grid.bottom + spacing, mw, avail_bottom};
+  const int app_grid_top = ws_box_grid.bottom + spacing;
+  const int app_grid_bottom =
+      std::max (app_grid_top + 260 * scale, avail_bottom - spacing / 2);
+  RECT app_grid_box = {0, app_grid_top, mw, std::min (app_grid_bottom, avail_bottom)};
 
   out->ws_box_picker = ws_box_picker;
   out->ws_box_grid = ws_box_grid;

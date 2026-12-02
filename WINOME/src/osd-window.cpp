@@ -828,8 +828,6 @@ on_osd_workspace_changed (HMONITOR monitor,
   HMONITOR check_mon =
       monitor != nullptr ? monitor : monitor_manager_active_monitor ();
   const bool ov_open = overview_is_open_for_monitor (check_mon);
-  if (ov_open)
-    system_proxy_note_workspace_switch ();
 
   auto it = g_last_ws_index_by_mon.find (key);
   int tracked = (it != g_last_ws_index_by_mon.end ()) ? it->second : -1;
@@ -1119,8 +1117,6 @@ osd_show_workspace (HMONITOR monitor, int count, int active)
 {
   if (g_window == nullptr || count <= 0)
     return;
-
-  system_proxy_note_workspace_switch ();
 
   if (g_level_tick != 0) {
     gtk_widget_remove_tick_callback (g_window, g_level_tick);

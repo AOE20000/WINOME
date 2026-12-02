@@ -560,12 +560,17 @@
     releaseMetaEl.textContent = `${d.rel_latest}: ${latestRelease.tag} · ${latestRelease.assetName}${sizeText}`;
   }
 
-  fetch("https://api.github.com/repos/AOE20000/WINOME/releases/latest", {
+  fetch("https://api.github.com/repos/AOE20000/WINOME/releases?per_page=10", {
     headers: { Accept: "application/vnd.github+json" }
   })
     .then((r) => (r.ok ? r.json() : null))
-    .then((rel) => {
-      if (!rel || !rel.tag_name) return;
+    .then((list) => {
+      if (!Array.isArray(list) || list.length === 0) return;
+      const published = list.filter((r) => r && !r.draft && r.tag_name);
+      if (published.length === 0) return;
+      // Pick the newest published release (includes v0.x prereleases, since
+      // /releases/latest returns 404 when all releases are prereleases).
+      const rel = published[0];
       const zip = Array.isArray(rel.assets)
         ? rel.assets.find((a) => /\.zip$/i.test(a.name))
         : null;

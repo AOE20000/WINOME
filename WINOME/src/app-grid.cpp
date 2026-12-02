@@ -1205,7 +1205,6 @@ collapse_tile_label (GtkWidget *tile)
     gtk_label_set_wrap (GTK_LABEL (lbl), FALSE);
     gtk_label_set_ellipsize (GTK_LABEL (lbl), PANGO_ELLIPSIZE_END);
   }
-  gtk_widget_remove_css_class (tile, "label-expanded");
 }
 
 void
@@ -1251,7 +1250,6 @@ attach_tile_hover_label_expand (WinomeAppGrid *self, GtkWidget *tile,
         gtk_label_set_wrap (GTK_LABEL (ctx->lbl), TRUE);
         gtk_label_set_wrap_mode (GTK_LABEL (ctx->lbl), PANGO_WRAP_WORD_CHAR);
         gtk_label_set_lines (GTK_LABEL (ctx->lbl), 4);
-        gtk_widget_add_css_class (ctx->tile, "label-expanded");
         // Raise the slot to the top of its GtkGrid paint order so the expanded
         // title floats cleanly above neighboring rows without moving any cell.
         GtkWidget *slot = gtk_widget_get_parent (ctx->tile);
@@ -3572,7 +3570,10 @@ rebuild_all_pages (WinomeAppGrid *self)
     }
     const int reserve_w =
         (self->total_pages > 1) ? std::max (nav_w + 32, 220) : 48;
-    const int reserve_h = (self->total_pages > 1) ? 48 : 20;
+    // Reserve ample vertical room for page indicators, top/bottom margins, and
+    // downward hover label expansion on the bottom row so nothing clips at the
+    // bottom edge of the App Grid container.
+    const int reserve_h = (self->total_pages > 1) ? 88 : 56;
     int inner_w = std::max (self->avail_w - reserve_w, 360);
     int inner_h = std::max (self->avail_h - reserve_h, 200);
     int max_fit_w =
@@ -3580,10 +3581,11 @@ rebuild_all_pages (WinomeAppGrid *self)
                   dim.icon_size + 24);
     int max_fit_h =
         std::max ((inner_h - (dim.rows - 1) * base_row_gap) / dim.rows,
-                  dim.icon_size + 42);
+                  dim.icon_size + 36);
     int ideal_tile = dim.icon_size + 52;
+    int min_tile = std::min (std::max (dim.icon_size + 36, 76), max_fit_h);
     int tile_size = std::clamp (std::min ({ideal_tile, max_fit_w, max_fit_h}),
-                                std::max (dim.icon_size + 42, 80), 156);
+                                std::max (min_tile, 68), 156);
     int tile_w = tile_size;
     int tile_h = tile_size;
     if (self->async != nullptr) {
@@ -3802,11 +3804,13 @@ winome_app_grid_init (WinomeAppGrid *self)
   gtk_widget_set_hexpand (self->root_overlay, TRUE);
   gtk_widget_set_vexpand (self->root_overlay, TRUE);
 
-  self->content_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  self->content_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 10);
   gtk_widget_set_hexpand (self->content_box, TRUE);
   gtk_widget_set_vexpand (self->content_box, TRUE);
   gtk_widget_set_halign (self->content_box, GTK_ALIGN_FILL);
   gtk_widget_set_valign (self->content_box, GTK_ALIGN_CENTER);
+  gtk_widget_set_margin_top (self->content_box, 4);
+  gtk_widget_set_margin_bottom (self->content_box, 12);
 
   int arrow_size = 24;
   if (StEngine *e = StEngine::get ()) {
@@ -3820,7 +3824,7 @@ winome_app_grid_init (WinomeAppGrid *self)
   gtk_widget_set_hexpand (self->body_row, TRUE);
   gtk_widget_set_halign (self->body_row, GTK_ALIGN_FILL);
   gtk_widget_set_valign (self->body_row, GTK_ALIGN_CENTER);
-  gtk_widget_set_vexpand (self->body_row, TRUE);
+  gtk_widget_set_vexpand (self->body_row, FALSE);
 
   self->prev_btn = gtk_button_new ();
   gtk_widget_set_name (self->prev_btn, "winome-app-nav-arrow");

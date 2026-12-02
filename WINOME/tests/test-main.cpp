@@ -5553,24 +5553,6 @@ int main() {
     CHECK(!winome::is_hardware_osd_flyout_rect(quick_settings_corner, mon_1080));
     CHECK(!winome::is_hardware_osd_flyout_rect(fullscreen_tv, mon_1080));
 
-    // Boundary brightness fallback only fires at 0%/100% with no competing event.
-    CHECK(winome::osd_should_show_boundary_brightness_fallback(
-        true, 1.0, false, false, false, false));
-    CHECK(winome::osd_should_show_boundary_brightness_fallback(
-        true, 0.0, false, false, false, false));
-    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        true, 0.5, false, false, false, false));
-    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        true, 1.0, true, false, false, false));
-    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        true, 1.0, false, true, false, false));
-    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        true, 1.0, false, false, true, false));
-    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        true, 1.0, false, false, false, true));
-    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        false, 1.0, false, false, false, false));
-
     // Rapid workspace move hotkey coalescing.
     CHECK(winome::coalesce_workspace_move_target(0, 4, +3) == 3);
     CHECK(winome::coalesce_workspace_move_target(0, 4, +10) == 3);

@@ -63,8 +63,10 @@ struct Registry {
 };
 
 Registry& global_registry() {
-  static Registry r;
-  return r;
+  // Immortal singleton so static WorkerDomainClient destructors running during
+  // process exit never lock a destroyed mutex (prevents std::terminate on exit).
+  static Registry* r = new Registry();
+  return *r;
 }
 
 }  // namespace
@@ -170,7 +172,10 @@ void WorkerDomainClient::RunSession::cancel_all_rpcs(const std::string& reason) 
 // --- WorkerDomainClient ------------------------------------------------------
 
 WorkerDomainClient::~WorkerDomainClient() {
-  stop();
+  try {
+    stop();
+  } catch (...) {
+  }
 }
 
 bool WorkerDomainClient::start(const WorkerDomainConfig& cfg) {
@@ -191,6 +196,7 @@ bool WorkerDomainClient::start(const WorkerDomainConfig& cfg) {
   }
 
   worker_supervisor_register(cfg_.domain, this);
+  registered_.store(true, std::memory_order_release);
   supervisor_thread_ = std::thread(&WorkerDomainClient::supervisor_loop, this);
   return true;
 }
@@ -213,8 +219,10 @@ void WorkerDomainClient::stop() {
   if (supervisor_thread_.joinable())
     supervisor_thread_.join();
 
-  if (!cfg_.domain.empty())
+  if (registered_.exchange(false, std::memory_order_acq_rel) &&
+      !cfg_.domain.empty()) {
     worker_supervisor_unregister(cfg_.domain, this);
+  }
 
   {
     std::lock_guard<std::mutex> lk(mu_);

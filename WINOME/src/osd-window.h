@@ -121,25 +121,6 @@ inline bool osd_should_suppress_local_write(int64_t now_us,
   return (now_us - last_local_write_us) < window_us;
 }
 
-// Pure decision helper for Win11 hardware OSD flyout boundary fallback:
-// On ACPI EC laptops, WmiMonitorBrightnessEvent does not fire when pressing
-// Fn+Brightness at 0% or 100%, while Explorer still attempts to show its
-// bottom-center hardware OSD flyout. Only fall back to brightness OSD when
-// brightness is at a 0%/100% boundary and no volume/brightness/airplane or
-// workspace-switch/shell-hotkey event already explained the flyout.
-inline bool osd_should_show_boundary_brightness_fallback(
-    bool bright_ok,
-    double bright,
-    bool recent_vol_activity,
-    bool recent_bright_osd,
-    bool recent_air_change,
-    bool recent_ws_or_shell_activity) {
-  if (!bright_ok || recent_vol_activity || recent_bright_osd ||
-      recent_air_change || recent_ws_or_shell_activity)
-    return false;
-  return (bright <= 0.015) || (bright >= 0.985);
-}
-
 // Pure decision helper for workspace-switch OSD tracking:
 // Updates @tracked_index in place and returns true iff the Workspace OSD
 // should be displayed for this transition. Keeping @tracked_index synced to

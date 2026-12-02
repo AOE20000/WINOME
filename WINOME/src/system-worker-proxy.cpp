@@ -61,14 +61,6 @@ struct SystemCache {
   int64_t bright_ready_us = 0;
   int64_t last_local_vol_write_us = 0;
   int64_t last_local_bright_write_us = 0;
-  int64_t last_vol_key_us = 0;
-  int64_t last_vol_osd_us = 0;
-  int64_t last_bright_osd_us = 0;
-  int64_t last_air_change_us = 0;
-  std::atomic<int64_t> last_ws_switch_us{0};
-  std::atomic<int64_t> last_shell_hotkey_us{0};
-  uint64_t vol_osd_seq = 0;
-  uint64_t bright_osd_seq = 0;
 
   bool wifi_ok = false;
   WinomeWifiStatus wifi{};
@@ -273,8 +265,6 @@ void apply_status_event(const std::string& data) {
     const bool prev_muted = c.muted;
     const bool prev_bright_ok = c.bright_ok;
     const double prev_bright = c.bright;
-    const bool prev_air_ok = c.air_ok;
-    const bool prev_air = c.air;
     const bool prev_wifi_conn = c.wifi.connected != FALSE;
     const bool prev_wifi_en = c.wifi.enabled != FALSE;
 
@@ -340,8 +330,6 @@ void apply_status_event(const std::string& data) {
 
     if (!prev_bright_ok && c.bright_ok)
       c.bright_ready_us = now_us;
-    if (!first && prev_air_ok && c.air_ok && c.air != prev_air)
-      c.last_air_change_us = now_us;
 
     const bool vol_changed =
         (c.muted != prev_muted) || (std::abs(c.vol - prev_vol) > 0.002);
@@ -355,17 +343,15 @@ void apply_status_event(const std::string& data) {
     fire_bright = first || ev_bright || (c.bright_ok != prev_bright_ok) ||
                   bright_changed;
 
-    // Trigger GNOME Media OSD on external/hardware changes (never on initial
-    // startup snapshot, never on initial brightness capability discovery, and
-    // suppressed briefly after Quick Settings slider/mute interactions).
+    // Pure state-driven Media OSD (no keyboard/HID hooks): trigger on external
+    // WASAPI volume/mute events and WMI brightness changes, skipping initial
+    // startup snapshots and brief Quick Settings slider writeback windows.
     if (!first && prev_vol_ok && c.vol_ok && (vol_changed || ev_vol) &&
         !winome::osd_should_suppress_local_write(now_us,
                                                  c.last_local_vol_write_us)) {
       show_vol_osd = true;
       vol_osd_level = c.vol;
       vol_osd_muted = c.muted;
-      c.vol_osd_seq += 1;
-      c.last_vol_osd_us = now_us;
     }
     if (!first && prev_bright_ok && c.bright_ok &&
         (bright_changed ||
@@ -374,8 +360,6 @@ void apply_status_event(const std::string& data) {
             now_us, c.last_local_bright_write_us)) {
       show_bright_osd = true;
       bright_osd_level = c.bright;
-      c.bright_osd_seq += 1;
-      c.last_bright_osd_us = now_us;
     }
   }
   if (fire_vol) queue_volume_listeners();
@@ -572,129 +556,6 @@ void system_worker_shutdown() {
     c.bright_cb = nullptr;
   }
   c.client.stop();
-}
-
-void system_proxy_note_hardware_volume_key() {
-  auto& c = cache();
-  uint64_t seq_before = 0;
-  {
-    std::lock_guard<std::mutex> lk(c.mu);
-    c.last_local_vol_write_us = 0;
-    c.last_vol_key_us = g_get_monotonic_time();
-    seq_before = c.vol_osd_seq;
-  }
-  // If WASAPI does not emit a delta within 45ms (e.g. pressing Volume Down at
-  // 0% or Volume Up at 100%), still pop the GNOME OSD with the current level.
-  g_timeout_add(
-      45,
-      +[](gpointer ud) -> gboolean {
-        const uint64_t want_seq = static_cast<uint64_t>(GPOINTER_TO_SIZE(ud));
-        auto& sc = cache();
-        bool show = false;
-        double vol = 0.0;
-        bool muted = false;
-        {
-          std::lock_guard<std::mutex> lk(sc.mu);
-          if (sc.vol_ok && sc.vol_osd_seq == want_seq) {
-            show = true;
-            vol = sc.vol;
-            muted = sc.muted;
-            sc.last_vol_osd_us = g_get_monotonic_time();
-          }
-        }
-        if (show)
-          osd_show_volume(vol, muted);
-        return G_SOURCE_REMOVE;
-      },
-      GSIZE_TO_POINTER(static_cast<gsize>(seq_before)));
-}
-
-void system_proxy_note_hardware_brightness_key() {
-  auto& c = cache();
-  uint64_t seq_before = 0;
-  {
-    std::lock_guard<std::mutex> lk(c.mu);
-    c.last_local_bright_write_us = 0;
-    seq_before = c.bright_osd_seq;
-  }
-  // If WMI does not emit a delta within 45ms (e.g. pressing Brightness Down at
-  // 0% or Brightness Up at 100%), still pop the GNOME OSD with current level.
-  g_timeout_add(
-      45,
-      +[](gpointer ud) -> gboolean {
-        const uint64_t want_seq = static_cast<uint64_t>(GPOINTER_TO_SIZE(ud));
-        auto& sc = cache();
-        bool show = false;
-        double bright = 0.5;
-        {
-          std::lock_guard<std::mutex> lk(sc.mu);
-          if (sc.bright_ok && sc.bright_osd_seq == want_seq) {
-            show = true;
-            bright = sc.bright;
-            sc.last_bright_osd_us = g_get_monotonic_time();
-          }
-        }
-        if (show)
-          osd_show_brightness(bright);
-        return G_SOURCE_REMOVE;
-      },
-      GSIZE_TO_POINTER(static_cast<gsize>(seq_before)));
-}
-
-void system_proxy_note_workspace_switch() {
-  cache().last_ws_switch_us.store(g_get_monotonic_time(),
-                                  std::memory_order_release);
-}
-
-void system_proxy_note_shell_hotkey() {
-  cache().last_shell_hotkey_us.store(g_get_monotonic_time(),
-                                     std::memory_order_release);
-}
-
-void system_proxy_note_hardware_flyout_suppressed() {
-  // Wait 65ms so VK_VOLUME_* / WASAPI / WmiMonitorBrightnessEvent / HID
-  // brightness / workspace-switch handlers take precedence; if none fired and
-  // brightness is at 0% or 100%, this suppressed bottom-center hardware OSD
-  // pill was an ACPI boundary Fn+BrightnessUp/Down press.
-  g_timeout_add(
-      65,
-      +[](gpointer) -> gboolean {
-        auto& sc = cache();
-        const int64_t now_us = g_get_monotonic_time();
-        const int64_t ws_us =
-            sc.last_ws_switch_us.load(std::memory_order_acquire);
-        const int64_t hotkey_us =
-            sc.last_shell_hotkey_us.load(std::memory_order_acquire);
-        const bool recent_ws_or_shell =
-            (osd_active_mode() == OsdMode::Workspace) ||
-            (ws_us > 0 && (now_us - ws_us) < 1500000) ||
-            (hotkey_us > 0 && (now_us - hotkey_us) < 1000000);
-        bool show = false;
-        double bright = 0.5;
-        {
-          std::lock_guard<std::mutex> lk(sc.mu);
-          const bool recent_vol =
-              (sc.last_vol_key_us > 0 && (now_us - sc.last_vol_key_us) < 300000) ||
-              (sc.last_vol_osd_us > 0 && (now_us - sc.last_vol_osd_us) < 300000);
-          const bool recent_bright =
-              (sc.last_bright_osd_us > 0 && (now_us - sc.last_bright_osd_us) < 180000) ||
-              osd_should_suppress_local_write(now_us, sc.last_local_bright_write_us);
-          const bool recent_air =
-              sc.last_air_change_us > 0 && (now_us - sc.last_air_change_us) < 400000;
-          if (osd_should_show_boundary_brightness_fallback(
-                  sc.bright_ok, sc.bright, recent_vol, recent_bright,
-                  recent_air, recent_ws_or_shell)) {
-            show = true;
-            bright = sc.bright;
-            sc.last_bright_osd_us = now_us;
-            sc.bright_osd_seq += 1;
-          }
-        }
-        if (show)
-          osd_show_brightness(bright);
-        return G_SOURCE_REMOVE;
-      },
-      nullptr);
 }
 
 // --- system-status.h proxy implementation (0ms non-blocking reads) -----------
