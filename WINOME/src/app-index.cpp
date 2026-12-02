@@ -2246,6 +2246,42 @@ rebuild_id_index_locked (void)
   }
 }
 
+bool
+app_entries_equal (const std::vector<AppEntry> &a,
+                   const std::vector<AppEntry> &b)
+{
+  if (a.size () != b.size ())
+    return false;
+  for (size_t i = 0; i < a.size (); ++i) {
+    if (a[i].id != b[i].id || a[i].name != b[i].name ||
+        a[i].launch_path != b[i].launch_path ||
+        a[i].target_exe != b[i].target_exe ||
+        a[i].icon_path != b[i].icon_path ||
+        a[i].icon_index != b[i].icon_index ||
+        a[i].aumid != b[i].aumid ||
+        a[i].is_uwp != b[i].is_uwp ||
+        a[i].folder_name != b[i].folder_name) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool
+pinned_items_equal (const std::vector<StartMenuPinnedItem> &a,
+                    const std::vector<StartMenuPinnedItem> &b)
+{
+  if (a.size () != b.size ())
+    return false;
+  for (size_t i = 0; i < a.size (); ++i) {
+    if (a[i].kind != b[i].kind || a[i].value != b[i].value ||
+        !pinned_items_equal (a[i].children, b[i].children)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 #ifdef WINOME_NO_GLIB
 void
 app_index_set_on_snapshot_changed (void (*cb) (void *), void *user_data)
@@ -2269,11 +2305,16 @@ app_index_apply_remote_snapshot (std::vector<AppEntry> entries,
                                  std::vector<StartMenuPinnedItem> pinned)
 {
   std::lock_guard<std::mutex> lock (g_index_mu);
-  g_entries = std::move (entries);
-  g_pinned_layout = std::move (pinned);
-  rebuild_id_index_locked ();
-  g_index_populated = true;
-  g_index_revision.fetch_add (1, std::memory_order_release);
+  const bool changed = !g_index_populated ||
+                       !app_entries_equal (g_entries, entries) ||
+                       !pinned_items_equal (g_pinned_layout, pinned);
+  if (changed) {
+    g_entries = std::move (entries);
+    g_pinned_layout = std::move (pinned);
+    rebuild_id_index_locked ();
+    g_index_populated = true;
+    g_index_revision.fetch_add (1, std::memory_order_release);
+  }
 }
 
 void
@@ -2325,11 +2366,16 @@ app_index_refresh_async (void (*on_ready) (void *), void *user_data)
         load_windows_start_menu_pinned ();
     {
       std::lock_guard<std::mutex> lock (g_index_mu);
-      g_entries = std::move (fresh);
-      g_pinned_layout = std::move (fresh_pinned);
-      rebuild_id_index_locked ();
-      g_index_populated = true;
-      g_index_revision.fetch_add (1, std::memory_order_release);
+      const bool changed = !g_index_populated ||
+                           !app_entries_equal (g_entries, fresh) ||
+                           !pinned_items_equal (g_pinned_layout, fresh_pinned);
+      if (changed) {
+        g_entries = std::move (fresh);
+        g_pinned_layout = std::move (fresh_pinned);
+        rebuild_id_index_locked ();
+        g_index_populated = true;
+        g_index_revision.fetch_add (1, std::memory_order_release);
+      }
     }
     g_refresh_running.store (false);
 #ifdef WINOME_NO_GLIB

@@ -4627,8 +4627,8 @@ ensure_app_grid_synced (bool refresh_running = false)
     return;
   app_grid_clip_set_bounds (m_app_grid_clip, m_grid_w, m_grid_h);
   gtk_widget_set_size_request (m_app_grid, m_grid_w, m_grid_h);
-  app_grid_set_query (m_app_grid, "");
   app_grid_rebuild (m_app_grid, m_grid_w, m_grid_h, refresh_running);
+  app_grid_set_query (m_app_grid, "");
 }
 
 void
@@ -10209,7 +10209,9 @@ overview_idle_trim_cb (gpointer user_data G_GNUC_UNUSED)
 {
   g_idle_trim_timer = 0;
   if (!overview_any_open ()) {
-    app_icon_cache_trim (64);
+    // Keep up to 512 decoded app icons warm in RAM so reopening the App Grid
+    // never forces full icon re-decoding over IPC on systems with many apps.
+    app_icon_cache_trim (512);
     for (auto &up : g_views) {
       if (up && up->m_app_grid_clip != nullptr) {
         WinomeAppGridClip *clip = WINOME_APP_GRID_CLIP (up->m_app_grid_clip);
@@ -10509,6 +10511,14 @@ on_app_index_ready (void *user_data G_GNUC_UNUSED)
   int mw = mi.rcMonitor.right - mi.rcMonitor.left;
   int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
   int scale = std::max (gtk_widget_get_scale_factor (v->m_window), 1);
+  if (!gtk_widget_get_realized (v->m_window)) {
+    for (const MonitorDescriptor &md : enumerate_monitors ()) {
+      if (md.hmonitor == monitor && md.dpi_x >= 96) {
+        scale = std::max (1, static_cast<int> ((md.dpi_x + 48) / 96));
+        break;
+      }
+    }
+  }
   int est_w = std::max (std::min (mw / scale - 32, 1820), 400);
   int est_h = std::max ((int)(mh / scale * 0.58), 260);
   if (!overview_active () && !gtk_widget_get_visible (v->m_window)) {

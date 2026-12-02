@@ -3,6 +3,7 @@
 // Automated unit tests for WINOME core modules.
 
 #include "app-grid.h"
+#include "app-grid-layout.h"
 #include "app-index.h"
 #include "background-apps.h"
 #include "config.h"
@@ -106,6 +107,8 @@ struct ScopedTempConfigDir {
     if (!dir.empty()) {
       DeleteFileW((dir + L"\\config.json").c_str());
       DeleteFileW((dir + L"\\config.json.tmp").c_str());
+      DeleteFileW((dir + L"\\app-grid-layout.json").c_str());
+      DeleteFileW((dir + L"\\app-grid-layout.json.tmp").c_str());
       RemoveDirectoryW(dir.c_str());
     }
   }
@@ -871,6 +874,134 @@ void test_app_grid_pagination() {
     winome::app_grid_close_menu(grid);
     g_object_unref(grid);
   }
+}
+
+void test_app_grid_independent_layout_and_dnd() {
+  auto make_app = [](const std::string& id, const std::string& name) {
+    winome::AppEntry e;
+    e.id = id;
+    e.name = name;
+    e.name_lower = winome::app_utf8_tolower(name);
+    return e;
+  };
+
+  std::vector<winome::AppEntry> apps = {
+      make_app("app-a", "Alpha"),
+      make_app("app-b", "Beta"),
+      make_app("app-c", "Charlie"),
+      make_app("app-d", "Delta"),
+      make_app("app-e", "Echo"),
+  };
+
+  // 1. Seed initial independent layout with page_size = 3 -> 2 pages ([a,b,c], [d,e]).
+  winome::AppGridLayout layout = winome::seed_app_grid_layout(apps, {}, 3);
+  CHECK(layout.pages.size() == 2);
+  CHECK(layout.pages[0].size() == 3);
+  CHECK(layout.pages[1].size() == 2);
+  CHECK(layout.folders.empty());
+
+  // 2. Reconciliation is idempotent when app list is unchanged.
+  CHECK(!winome::reconcile_app_grid_layout(&layout, apps, 3));
+
+  // 3. Intra-page reorder: move index 2 -> 0 on page 0.
+  CHECK(winome::app_grid_layout_move_slot(&layout, 0, 2, 0, 0, 3));
+  CHECK(layout.pages[0][0].id == "app-c");
+  CHECK(layout.pages[0][1].id == "app-a");
+  CHECK(layout.pages[0][2].id == "app-b");
+  // No-op drops return false.
+  CHECK(!winome::app_grid_layout_move_slot(&layout, 0, 1, 0, 1, 3));
+  CHECK(!winome::app_grid_layout_move_slot(&layout, 0, 1, 0, 2, 3));
+
+  // 4. Cross-page move with overflow cascade: move page 1 idx 0 ("app-d") -> page 0 idx 0.
+  // Page 0 overflows its 3rd item ("app-b") onto start of page 1!
+  CHECK(winome::app_grid_layout_move_slot(&layout, 1, 0, 0, 0, 3));
+  CHECK(layout.pages.size() == 2);
+  CHECK(layout.pages[0].size() == 3 && layout.pages[0][0].id == "app-d");
+  CHECK(layout.pages[1].size() == 2 && layout.pages[1][0].id == "app-b");
+
+  // 5. Drag onto a new trailing page (page 2).
+  CHECK(winome::app_grid_layout_move_slot(&layout, 1, 1, 2, 0, 3));
+  CHECK(layout.pages.size() == 3);
+  CHECK(layout.pages[2].size() == 1 && layout.pages[2][0].id == "app-e");
+
+  // 6. Create folder by dragging app-e onto app-d -> replaces app-d in-place,
+  //    removes app-e from page 2, prunes empty page 2!
+  std::string fid;
+  CHECK(winome::app_grid_layout_create_folder(&layout, "app-e", "app-d",
+                                              "工作工具", &fid));
+  CHECK(!fid.empty());
+  CHECK(layout.pages.size() == 2);
+  CHECK(layout.pages[0][0].is_folder && layout.pages[0][0].id == fid);
+  const auto* f0 = winome::app_grid_layout_find_folder(layout, fid);
+  CHECK(f0 != nullptr && f0->name == "工作工具" && f0->apps.size() == 2 &&
+        f0->apps[0] == "app-d" && f0->apps[1] == "app-e");
+
+  // 7. Add app-b to the folder, reorder inside folder, and rename folder.
+  CHECK(winome::app_grid_layout_add_to_folder(&layout, "app-b", fid));
+  CHECK(layout.pages.size() == 1); // page 1 emptied and pruned!
+  CHECK(winome::app_grid_layout_find_folder(layout, fid)->apps.size() == 3);
+  CHECK(winome::app_grid_layout_reorder_in_folder(&layout, fid, 2, 0));
+  CHECK(winome::app_grid_layout_find_folder(layout, fid)->apps[0] == "app-b");
+  CHECK(!winome::app_grid_layout_rename_folder(&layout, fid, "   "));
+  CHECK(winome::app_grid_layout_rename_folder(&layout, fid, "常用 \"办公\""));
+  CHECK(winome::app_grid_layout_find_folder(layout, fid)->name ==
+        "常用 \"办公\"");
+
+  // 8. Serialize / parse JSON roundtrip + independent disk persistence.
+  std::string json = winome::serialize_app_grid_layout(layout);
+  winome::AppGridLayout parsed;
+  CHECK(winome::parse_app_grid_layout(json, &parsed));
+  CHECK(parsed.pages.size() == layout.pages.size());
+  CHECK(parsed.folders.size() == 1);
+  CHECK(parsed.folders[0].name == "常用 \"办公\"");
+  CHECK(parsed.folders[0].apps == layout.folders[0].apps);
+  CHECK(winome::save_app_grid_layout(layout));
+  winome::AppGridLayout loaded;
+  CHECK(winome::load_app_grid_layout(&loaded));
+  CHECK(loaded.folders.size() == 1 && loaded.folders[0].name == "常用 \"办公\"");
+
+  // 9. Remove from folder: 3 -> 2 keeps folder; 2 -> 1 dissolves folder in-place!
+  CHECK(winome::app_grid_layout_remove_from_folder(&layout, fid, "app-b", -1,
+                                                   -1, 3));
+  CHECK(winome::app_grid_layout_find_folder(layout, fid) != nullptr);
+  CHECK(winome::app_grid_layout_find_folder(layout, fid)->apps.size() == 2);
+  CHECK(winome::app_grid_layout_remove_from_folder(&layout, fid, "app-e", -1,
+                                                   -1, 3));
+  CHECK(winome::app_grid_layout_find_folder(layout, fid) == nullptr);
+  int p_d = -1, i_d = -1;
+  CHECK(winome::app_grid_layout_find_slot(layout, false, "app-d", &p_d, &i_d));
+
+  // 10. Ungroup folder restores all children in-place and cascades overflow.
+  std::string fid2;
+  CHECK(winome::app_grid_layout_create_folder(&layout, "app-a", "app-c",
+                                              "Temp", &fid2));
+  CHECK(winome::app_grid_layout_ungroup_folder(&layout, fid2, 3));
+  CHECK(winome::app_grid_layout_find_folder(layout, fid2) == nullptr);
+  auto resolved = winome::resolve_app_grid_pages(layout, apps);
+  size_t total_resolved = 0;
+  for (const auto& pg : resolved)
+    total_resolved += pg.size();
+  CHECK(total_resolved == apps.size());
+
+  // 11. Reconcile newly installed & uninstalled apps cleanly.
+  apps.push_back(make_app("app-f", "Zeta"));
+  apps.erase(apps.begin()); // remove app-a
+  CHECK(winome::reconcile_app_grid_layout(&layout, apps, 3));
+  int p_f = -1, i_f = -1, p_a = -1, i_a = -1;
+  CHECK(winome::app_grid_layout_find_slot(layout, false, "app-f", &p_f, &i_f));
+  CHECK(!winome::app_grid_layout_find_slot(layout, false, "app-a", &p_a, &i_a));
+
+  // 12. Drag zone classification (app allows OnIcon merge; folder forbids nested folders).
+  CHECK(winome::classify_tile_drag_zone(10.0, 100.0, false) ==
+        winome::AppGridDragZone::InsertBefore);
+  CHECK(winome::classify_tile_drag_zone(50.0, 100.0, false) ==
+        winome::AppGridDragZone::OnIcon);
+  CHECK(winome::classify_tile_drag_zone(90.0, 100.0, false) ==
+        winome::AppGridDragZone::InsertAfter);
+  CHECK(winome::classify_tile_drag_zone(40.0, 100.0, true) ==
+        winome::AppGridDragZone::InsertBefore);
+  CHECK(winome::classify_tile_drag_zone(60.0, 100.0, true) ==
+        winome::AppGridDragZone::InsertAfter);
 }
 
 void test_dash_favorites_and_thumbs_summary() {
@@ -3833,6 +3964,7 @@ int main() {
   test_virtual_desktop_profiles();
   test_app_index_and_lru_cache();
   test_app_grid_pagination();
+  test_app_grid_independent_layout_and_dnd();
   test_app_grid_and_running_window_matching();
   test_dash_favorites_and_thumbs_summary();
   test_st_engine_theme_metrics();

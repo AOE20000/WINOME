@@ -1002,7 +1002,8 @@ label.popup-menu-item.popup-inactive-menu-item:disabled {
 }
 
 /* App Grid tiles & navigation arrows: forced highlight while AppMenu is open,
-   crisp 5px running dot, and circular hoverable page arrows. */
+   crisp 5px running dot, drag-and-drop drop targets & edge hints, and circular
+   hoverable page arrows matching upstream _app-grid.scss. */
 .overview-tile.checked {
   color: #fafafb;
   background-color: #35353a;
@@ -1010,9 +1011,33 @@ label.popup-menu-item.popup-inactive-menu-item:disabled {
 .overview-tile.checked:hover {
   background-color: #46464c;
 }
+.overview-tile.dragging,
+.overview-tile.app-folder.dragging {
+  opacity: 0.24;
+}
+.overview-tile.drop-target,
+.overview-tile.app-folder.drop-target,
+.app-folder-dialog .overview-tile.drop-target {
+  background-color: rgba(53, 132, 228, 0.24);
+  box-shadow: inset 0 0 0 2px rgba(53, 132, 228, 0.85);
+}
+.app-grid-drag-ghost {
+  border-radius: 24px;
+  padding: 12px;
+  background-color: rgba(45, 45, 50, 0.92);
+  color: #fafafb;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+.app-grid-drop-indicator {
+  min-width: 4px;
+  border-radius: 999px;
+  background-color: #3584e4;
+  box-shadow: 0 0 10px rgba(53, 132, 228, 0.75);
+}
 .app-grid-running-dot {
   min-width: 5px;
   min-height: 5px;
+  margin-bottom: 4px;
   border-radius: 999px;
   background-color: #fafafb;
 }
@@ -1024,6 +1049,28 @@ label.popup-menu-item.popup-inactive-menu-item:disabled {
   border-radius: 999px;
   transition-property: background-color, opacity;
   transition-duration: 150ms;
+}
+.page-navigation-hint {
+  min-width: 56px;
+  opacity: 0.0;
+  transition-property: opacity, background-color;
+  transition-duration: 180ms;
+}
+.page-navigation-hint.previous {
+  background-image: linear-gradient(to right, rgba(255, 255, 255, 0.08), transparent);
+  border-radius: 0 24px 24px 0;
+}
+.page-navigation-hint.next {
+  background-image: linear-gradient(to left, rgba(255, 255, 255, 0.08), transparent);
+  border-radius: 24px 0 0 24px;
+}
+.page-navigation-hint.dnd {
+  opacity: 1.0;
+  background-color: rgba(255, 255, 255, 0.07);
+}
+.page-navigation-hint.dnd.active-edge {
+  background-color: rgba(53, 132, 228, 0.24);
+  box-shadow: inset 0 0 0 2px rgba(53, 132, 228, 0.72);
 }
 
 /* Match upstream Message.expand()/unexpand() 180-degree chevron rotation. */
@@ -1386,7 +1433,7 @@ window#winomeAppFolderWindow {
 .app-folder-dialog {
   min-width: 0;
   min-height: 0;
-  border-radius: 56px;
+  border-radius: 64px;
   background-color: #38383b;
   color: #fafafb;
   box-shadow: inset 0 0 0 1px rgba(250, 250, 251, 0.1);
@@ -1398,11 +1445,45 @@ window#winomeAppFolderWindow {
   font-weight: 800;
   font-size: 1.65em;
 }
+.app-folder-dialog .folder-name-container .folder-name-entry {
+  min-width: 12em;
+  min-height: 36px;
+  padding: 4px 16px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.12);
+  color: #fafafb;
+  font-weight: 800;
+  font-size: 1.45em;
+  border: none;
+  outline: none;
+  box-shadow: inset 0 0 0 2px rgba(53, 132, 228, 0.85);
+}
+.app-folder-dialog .folder-name-container .folder-name-entry > text {
+  color: #fafafb;
+  caret-color: #fafafb;
+}
 .app-folder-dialog .icon-button {
   border-radius: 999px;
   padding: 8px;
   min-width: 20px;
   min-height: 20px;
+}
+.app-folder-dialog .page-indicators {
+  margin-bottom: 18px;
+}
+.app-folder-dialog .page-navigation-arrow {
+  min-width: 20px;
+  min-height: 20px;
+  padding: 12px;
+  margin: 4px;
+  background-color: transparent;
+  color: #fafafb;
+}
+.app-folder-dialog .page-navigation-arrow:hover {
+  background-color: rgba(255, 255, 255, 0.10);
+}
+.app-folder-dialog .page-navigation-arrow:active {
+  background-color: rgba(255, 255, 255, 0.16);
 }
 .app-folder-dialog .overview-tile {
   border-radius: 24px;
