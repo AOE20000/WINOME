@@ -181,6 +181,117 @@ winome_app_icon_set_texture (GtkWidget *widget, GdkTexture *texture)
   }
 }
 
+// Fixed-size grid cell wrapper matching GNOME IconGridLayout: always reports
+// exact (slot_w x slot_h) to GtkGrid while allowing its child tile button to
+// expand downward independently on hover without shifting any sibling or row.
+struct WinomeAppTileSlot {
+  GtkWidget parent_instance;
+  GtkWidget *child;
+  int slot_w;
+  int slot_h;
+};
+
+struct WinomeAppTileSlotClass {
+  GtkWidgetClass parent_class;
+};
+
+#define WINOME_TYPE_APP_TILE_SLOT (winome_app_tile_slot_get_type ())
+#define WINOME_APP_TILE_SLOT(obj) \
+  (G_TYPE_CHECK_INSTANCE_CAST ((obj), WINOME_TYPE_APP_TILE_SLOT, WinomeAppTileSlot))
+#define WINOME_IS_APP_TILE_SLOT(obj) \
+  (G_TYPE_CHECK_INSTANCE_TYPE ((obj), WINOME_TYPE_APP_TILE_SLOT))
+
+G_DEFINE_TYPE (WinomeAppTileSlot, winome_app_tile_slot, GTK_TYPE_WIDGET)
+
+void
+winome_app_tile_slot_measure (GtkWidget *widget, GtkOrientation orientation,
+                              int for_size G_GNUC_UNUSED, int *minimum,
+                              int *natural, int *minimum_baseline,
+                              int *natural_baseline)
+{
+  WinomeAppTileSlot *self = WINOME_APP_TILE_SLOT (widget);
+  int sz = (orientation == GTK_ORIENTATION_HORIZONTAL) ? self->slot_w
+                                                       : self->slot_h;
+  if (sz < 1)
+    sz = 1;
+  if (minimum != nullptr)
+    *minimum = sz;
+  if (natural != nullptr)
+    *natural = sz;
+  if (minimum_baseline != nullptr)
+    *minimum_baseline = -1;
+  if (natural_baseline != nullptr)
+    *natural_baseline = -1;
+}
+
+void
+winome_app_tile_slot_size_allocate (GtkWidget *widget, int width, int height,
+                                    int baseline)
+{
+  WinomeAppTileSlot *self = WINOME_APP_TILE_SLOT (widget);
+  if (self->child == nullptr || !gtk_widget_should_layout (self->child))
+    return;
+  int cmin_h = 0, cnat_h = 0;
+  gtk_widget_measure (self->child, GTK_ORIENTATION_VERTICAL, width, &cmin_h,
+                      &cnat_h, nullptr, nullptr);
+  int alloc_h = std::clamp (std::max ({height, cmin_h, cnat_h}), height,
+                            height + 96);
+  GtkAllocation alloc{0, 0, width, alloc_h};
+  gtk_widget_size_allocate (self->child, &alloc, baseline);
+}
+
+void
+winome_app_tile_slot_dispose (GObject *object)
+{
+  WinomeAppTileSlot *self = WINOME_APP_TILE_SLOT (object);
+  g_clear_pointer (&self->child, gtk_widget_unparent);
+  G_OBJECT_CLASS (winome_app_tile_slot_parent_class)->dispose (object);
+}
+
+void
+winome_app_tile_slot_init (WinomeAppTileSlot *self)
+{
+  self->child = nullptr;
+  self->slot_w = 128;
+  self->slot_h = 128;
+  gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
+}
+
+void
+winome_app_tile_slot_class_init (WinomeAppTileSlotClass *klass)
+{
+  G_OBJECT_CLASS (klass)->dispose = winome_app_tile_slot_dispose;
+  GtkWidgetClass *wclass = GTK_WIDGET_CLASS (klass);
+  wclass->measure = winome_app_tile_slot_measure;
+  wclass->size_allocate = winome_app_tile_slot_size_allocate;
+}
+
+GtkWidget *
+winome_app_tile_slot_new (GtkWidget *child, int slot_w, int slot_h)
+{
+  auto *slot = static_cast<WinomeAppTileSlot *> (
+      g_object_new (WINOME_TYPE_APP_TILE_SLOT, nullptr));
+  slot->slot_w = std::max (slot_w, 1);
+  slot->slot_h = std::max (slot_h, 1);
+  slot->child = child;
+  gtk_widget_set_halign (GTK_WIDGET (slot), GTK_ALIGN_CENTER);
+  gtk_widget_set_valign (GTK_WIDGET (slot), GTK_ALIGN_CENTER);
+  if (child != nullptr) {
+    gtk_widget_set_halign (child, GTK_ALIGN_FILL);
+    gtk_widget_set_valign (child, GTK_ALIGN_START);
+    gtk_widget_set_parent (child, GTK_WIDGET (slot));
+  }
+  return GTK_WIDGET (slot);
+}
+
+GtkWidget *
+unwrap_tile_btn (GtkWidget *w)
+{
+  if (w != nullptr && WINOME_IS_APP_TILE_SLOT (w))
+    return WINOME_APP_TILE_SLOT (w)->child;
+  return w;
+}
+
 struct PendingIconJob {
   AppEntry entry;
   int page = 0;
@@ -1083,34 +1194,82 @@ on_tile_key_pressed (GtkEventControllerKey *ctrl, guint keyval,
 }
 
 void
-attach_tile_hover_label_expand (GtkWidget *tile, GtkWidget *lbl)
+collapse_tile_label (GtkWidget *tile)
+{
+  if (tile == nullptr || !GTK_IS_WIDGET (tile))
+    return;
+  auto *lbl =
+      GTK_WIDGET (g_object_get_data (G_OBJECT (tile), "winome-tile-label"));
+  if (lbl != nullptr && GTK_IS_LABEL (lbl)) {
+    gtk_label_set_lines (GTK_LABEL (lbl), 1);
+    gtk_label_set_wrap (GTK_LABEL (lbl), FALSE);
+    gtk_label_set_ellipsize (GTK_LABEL (lbl), PANGO_ELLIPSIZE_END);
+  }
+  gtk_widget_remove_css_class (tile, "label-expanded");
+}
+
+void
+attach_tile_hover_label_expand (WinomeAppGrid *self, GtkWidget *tile,
+                                GtkWidget *lbl)
 {
   if (tile == nullptr || lbl == nullptr)
     return;
+  g_object_set_data (G_OBJECT (tile), "winome-tile-label", lbl);
+  struct HoverExpandCtx {
+    WinomeAppGrid *self = nullptr;
+    GtkWidget *tile = nullptr;
+    GtkWidget *lbl = nullptr;
+  };
+  auto *hctx = new HoverExpandCtx{self, tile, lbl};
+  g_object_set_data_full (
+      G_OBJECT (tile), "winome-hover-expand-ctx", hctx,
+      [] (gpointer p) { delete static_cast<HoverExpandCtx *> (p); });
+
   GtkEventController *motion = gtk_event_controller_motion_new ();
   g_signal_connect (
       motion, "enter",
       G_CALLBACK (+[] (GtkEventControllerMotion *m G_GNUC_UNUSED,
                        double x G_GNUC_UNUSED, double y G_GNUC_UNUSED,
                        gpointer ud) {
-        GtkWidget *w = GTK_WIDGET (ud);
-        if (w != nullptr && GTK_IS_LABEL (w)) {
-          gtk_label_set_wrap (GTK_LABEL (w), TRUE);
-          gtk_label_set_wrap_mode (GTK_LABEL (w), PANGO_WRAP_WORD_CHAR);
-          gtk_label_set_lines (GTK_LABEL (w), 2);
+        auto *ctx = static_cast<HoverExpandCtx *> (ud);
+        if (ctx == nullptr || ctx->tile == nullptr || ctx->lbl == nullptr ||
+            !GTK_IS_LABEL (ctx->lbl)) {
+          return;
+        }
+        if (ctx->self != nullptr &&
+            ((ctx->self->main_drag != nullptr && ctx->self->main_drag->active) ||
+             (ctx->self->folder_drag != nullptr &&
+              ctx->self->folder_drag->active))) {
+          return;
+        }
+        // Match upstream AppDisplay._updateMultiline (appDisplay.js:1899):
+        // only expand when the single-line label is actually truncated.
+        PangoLayout *lo = gtk_label_get_layout (GTK_LABEL (ctx->lbl));
+        if (lo == nullptr || !pango_layout_is_ellipsized (lo))
+          return;
+        gtk_label_set_ellipsize (GTK_LABEL (ctx->lbl), PANGO_ELLIPSIZE_NONE);
+        gtk_label_set_wrap (GTK_LABEL (ctx->lbl), TRUE);
+        gtk_label_set_wrap_mode (GTK_LABEL (ctx->lbl), PANGO_WRAP_WORD_CHAR);
+        gtk_label_set_lines (GTK_LABEL (ctx->lbl), 4);
+        gtk_widget_add_css_class (ctx->tile, "label-expanded");
+        // Raise the slot to the top of its GtkGrid paint order so the expanded
+        // title floats cleanly above neighboring rows without moving any cell.
+        GtkWidget *slot = gtk_widget_get_parent (ctx->tile);
+        if (slot != nullptr && WINOME_IS_APP_TILE_SLOT (slot)) {
+          GtkWidget *grid = gtk_widget_get_parent (slot);
+          if (grid != nullptr && GTK_IS_GRID (grid))
+            gtk_widget_insert_before (slot, grid, nullptr);
         }
       }),
-      lbl);
+      hctx);
   g_signal_connect (
       motion, "leave",
       G_CALLBACK (+[] (GtkEventControllerMotion *m G_GNUC_UNUSED, gpointer ud) {
-        GtkWidget *w = GTK_WIDGET (ud);
-        if (w != nullptr && GTK_IS_LABEL (w)) {
-          gtk_label_set_lines (GTK_LABEL (w), 1);
-          gtk_label_set_wrap (GTK_LABEL (w), FALSE);
-        }
+        auto *ctx = static_cast<HoverExpandCtx *> (ud);
+        if (ctx != nullptr)
+          collapse_tile_label (ctx->tile);
       }),
-      lbl);
+      hctx);
   gtk_widget_add_controller (tile, motion);
 }
 
@@ -1412,7 +1571,11 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
   gtk_widget_add_css_class (content, "overview-icon");
   gtk_widget_add_css_class (content, "overview-icon-with-label");
   gtk_widget_set_halign (content, GTK_ALIGN_CENTER);
-  gtk_widget_set_valign (content, GTK_ALIGN_CENTER);
+  // Anchor from top so hovering/expanding a long multi-line label grows ONLY
+  // downward while keeping the icon locked at its exact resting Y pixel.
+  gtk_widget_set_valign (content, GTK_ALIGN_START);
+  int top_pad = std::max ((tile_h - 24 - icon_size - label_spacing - 20) / 2, 0);
+  gtk_widget_set_margin_top (content, top_pad);
   gtk_widget_set_margin_bottom (content, 8);
 
   GtkWidget *icon_w = winome_app_icon_new (icon_size);
@@ -1445,7 +1608,7 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
   gtk_overlay_add_overlay (GTK_OVERLAY (overlay), dot);
 
   gtk_button_set_child (GTK_BUTTON (btn), overlay);
-  attach_tile_hover_label_expand (btn, lbl);
+  attach_tile_hover_label_expand (self, btn, lbl);
 
   auto *ctx =
       new TileActionCtx{self, entry, page_idx, slot_idx, in_folder_id};
@@ -1471,7 +1634,7 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
   g_signal_connect (keys, "key-pressed", G_CALLBACK (on_tile_key_pressed), ctx);
   gtk_widget_add_controller (btn, keys);
 
-  return btn;
+  return winome_app_tile_slot_new (btn, tile_w, tile_h);
 }
 
 GtkWidget *
@@ -1756,8 +1919,9 @@ folder_exit_rename_mode (WinomeAppGrid *self, bool commit)
         GtkWidget *grid = gtk_widget_get_first_child (page_frame);
         if (grid == nullptr)
           continue;
-        for (GtkWidget *tile = gtk_widget_get_first_child (grid);
-             tile != nullptr; tile = gtk_widget_get_next_sibling (tile)) {
+        for (GtkWidget *cell = gtk_widget_get_first_child (grid);
+             cell != nullptr; cell = gtk_widget_get_next_sibling (cell)) {
+          GtkWidget *tile = unwrap_tile_btn (cell);
           auto *fctx = static_cast<FolderTileCtx *> (
               g_object_get_data (G_OBJECT (tile), "winome-folder-action"));
           if (fctx != nullptr && fctx->item.id == self->open_folder_id &&
@@ -1989,15 +2153,16 @@ on_folder_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
   GtkWidget *grid = get_active_folder_page_grid (self);
   if (grid == nullptr)
     return;
-  for (GtkWidget *tile = gtk_widget_get_first_child (grid); tile != nullptr;
-       tile = gtk_widget_get_next_sibling (tile)) {
+  for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+       cell = gtk_widget_get_next_sibling (cell)) {
     double tx = 0, ty = 0, tw = 0, th = 0;
-    if (!widget_bounds_in_ancestor (tile, self->folder_overlay, &tx, &ty, &tw,
+    if (!widget_bounds_in_ancestor (cell, self->folder_overlay, &tx, &ty, &tw,
                                     &th)) {
       continue;
     }
     if (start_x >= tx && start_x <= tx + tw && start_y >= ty &&
         start_y <= ty + th) {
+      GtkWidget *tile = unwrap_tile_btn (cell);
       auto *tctx = static_cast<TileActionCtx *> (
           g_object_get_data (G_OBJECT (tile), "winome-tile-action"));
       if (tctx == nullptr)
@@ -2037,8 +2202,10 @@ on_folder_drag_update (GtkGestureDrag *gesture, double offset_x,
     d->active = true;
     app_grid_close_menu (GTK_WIDGET (self));
     gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-    if (d->src_tile != nullptr)
+    if (d->src_tile != nullptr) {
+      collapse_tile_label (d->src_tile);
       gtk_widget_add_css_class (d->src_tile, "dragging");
+    }
     AppGridItem ghost_item;
     ghost_item.kind = AppGridItemKind::App;
     ghost_item.id = d->entry.id;
@@ -2103,13 +2270,14 @@ on_folder_drag_update (GtkGestureDrag *gesture, double offset_x,
   if (grid != nullptr) {
     int last_idx = -1;
     double last_r = 0.0, last_y = 0.0, last_h = 80.0;
-    for (GtkWidget *tile = gtk_widget_get_first_child (grid); tile != nullptr;
-         tile = gtk_widget_get_next_sibling (tile)) {
+    for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+         cell = gtk_widget_get_next_sibling (cell)) {
       double tx = 0, ty = 0, tw = 0, th = 0;
-      if (!widget_bounds_in_ancestor (tile, self->folder_overlay, &tx, &ty, &tw,
+      if (!widget_bounds_in_ancestor (cell, self->folder_overlay, &tx, &ty, &tw,
                                       &th)) {
         continue;
       }
+      GtkWidget *tile = unwrap_tile_btn (cell);
       auto *tctx = static_cast<TileActionCtx *> (
           g_object_get_data (G_OBJECT (tile), "winome-tile-action"));
       if (tctx == nullptr)
@@ -2671,7 +2839,11 @@ build_folder_tile (WinomeAppGrid *self, const AppGridItem &folder,
   gtk_widget_add_css_class (content, "overview-icon");
   gtk_widget_add_css_class (content, "overview-icon-with-label");
   gtk_widget_set_halign (content, GTK_ALIGN_CENTER);
-  gtk_widget_set_valign (content, GTK_ALIGN_CENTER);
+  // Anchor from top so hovering/expanding a long multi-line label grows ONLY
+  // downward while keeping the icon locked at its exact resting Y pixel.
+  gtk_widget_set_valign (content, GTK_ALIGN_START);
+  int top_pad = std::max ((tile_h - 24 - icon_size - label_spacing - 20) / 2, 0);
+  gtk_widget_set_margin_top (content, top_pad);
   gtk_widget_set_margin_bottom (content, 8);
 
   GtkWidget *preview_frame = gtk_grid_new ();
@@ -2729,7 +2901,7 @@ build_folder_tile (WinomeAppGrid *self, const AppGridItem &folder,
   gtk_overlay_add_overlay (GTK_OVERLAY (overlay), dot);
 
   gtk_button_set_child (GTK_BUTTON (btn), overlay);
-  attach_tile_hover_label_expand (btn, lbl);
+  attach_tile_hover_label_expand (self, btn, lbl);
 
   auto *fctx = new FolderTileCtx{self, folder, page_idx, slot_idx};
   g_object_set_data_full (
@@ -2746,7 +2918,7 @@ build_folder_tile (WinomeAppGrid *self, const AppGridItem &folder,
                     fctx);
   gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (rclick));
 
-  return btn;
+  return winome_app_tile_slot_new (btn, tile_w, tile_h);
 }
 
 // --- Main App Grid Drag-and-Drop (reorder, folder merge/add, edge page flip) -
@@ -2885,15 +3057,16 @@ on_main_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
   GtkWidget *grid = get_active_main_page_grid (self);
   if (grid == nullptr)
     return;
-  for (GtkWidget *tile = gtk_widget_get_first_child (grid); tile != nullptr;
-       tile = gtk_widget_get_next_sibling (tile)) {
+  for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+       cell = gtk_widget_get_next_sibling (cell)) {
     double tx = 0, ty = 0, tw = 0, th = 0;
-    if (!widget_bounds_in_ancestor (tile, self->root_overlay, &tx, &ty, &tw,
+    if (!widget_bounds_in_ancestor (cell, self->root_overlay, &tx, &ty, &tw,
                                     &th)) {
       continue;
     }
     if (start_x >= tx && start_x <= tx + tw && start_y >= ty &&
         start_y <= ty + th) {
+      GtkWidget *tile = unwrap_tile_btn (cell);
       MainDragState *d = self->main_drag;
       if (auto *tctx = static_cast<TileActionCtx *> (
               g_object_get_data (G_OBJECT (tile), "winome-tile-action"))) {
@@ -2948,8 +3121,10 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
     d->active = true;
     app_grid_close_menu (GTK_WIDGET (self));
     gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-    if (d->src_tile != nullptr)
+    if (d->src_tile != nullptr) {
+      collapse_tile_label (d->src_tile);
       gtk_widget_add_css_class (d->src_tile, "dragging");
+    }
 
     int icon_sz =
         (self->async != nullptr && self->async->built_icon_size > 0)
@@ -3013,11 +3188,11 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
   int count_on_page = 0;
   double last_r = 0.0, last_y = 0.0, last_h = 96.0;
   if (grid != nullptr) {
-    for (GtkWidget *tile = gtk_widget_get_first_child (grid); tile != nullptr;
-         tile = gtk_widget_get_next_sibling (tile)) {
+    for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+         cell = gtk_widget_get_next_sibling (cell)) {
       ++count_on_page;
       double tx = 0, ty = 0, tw = 0, th = 0;
-      if (!widget_bounds_in_ancestor (tile, self->root_overlay, &tx, &ty, &tw,
+      if (!widget_bounds_in_ancestor (cell, self->root_overlay, &tx, &ty, &tw,
                                       &th)) {
         continue;
       }
@@ -3030,6 +3205,7 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
         continue;
       }
 
+      GtkWidget *tile = unwrap_tile_btn (cell);
       bool target_is_folder = false;
       std::string tid;
       int tslot = -1;
@@ -3186,8 +3362,9 @@ update_tile_dots_in_grid (GtkWidget *grid,
       grid = inner;
   }
   bool any_changed = false;
-  for (GtkWidget *tile = gtk_widget_get_first_child (grid); tile != nullptr;
-       tile = gtk_widget_get_next_sibling (tile)) {
+  for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+       cell = gtk_widget_get_next_sibling (cell)) {
+    GtkWidget *tile = unwrap_tile_btn (cell);
     auto *dot = GTK_WIDGET (
         g_object_get_data (G_OBJECT (tile), "winome-running-dot"));
     if (dot == nullptr)
@@ -3669,7 +3846,7 @@ winome_app_grid_init (WinomeAppGrid *self)
   gtk_stack_set_transition_duration (GTK_STACK (self->pages_stack), 250);
   gtk_stack_set_hhomogeneous (GTK_STACK (self->pages_stack), FALSE);
   gtk_stack_set_vhomogeneous (GTK_STACK (self->pages_stack), FALSE);
-  gtk_widget_set_overflow (self->pages_stack, GTK_OVERFLOW_HIDDEN);
+  gtk_widget_set_overflow (self->pages_stack, GTK_OVERFLOW_VISIBLE);
   gtk_widget_set_halign (self->pages_stack, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (self->pages_stack, GTK_ALIGN_CENTER);
   gtk_box_append (GTK_BOX (self->center_box), self->pages_stack);
