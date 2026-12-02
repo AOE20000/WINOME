@@ -589,13 +589,34 @@ bool switch_to(int index) {
   (void)worker_json_get_bool(resp, "ok", &ok);
   if (ok) {
     bool has_valid = false;
-    if (worker_json_get_bool(resp, "valid", &has_valid) && has_valid) {
+    bool has_desktops = false;
+    {
+      std::string d_raw;
+      has_desktops = worker_json_get_raw(resp, "desktops", &d_raw);
+    }
+    if (worker_json_get_bool(resp, "valid", &has_valid) && has_valid &&
+        has_desktops) {
       apply_vd_snapshot_event(resp);
     } else {
-      auto& c = ecache();
-      std::lock_guard<std::mutex> lk(c.mu);
-      if (c.vd_snap.valid && index >= 0 && index < c.vd_snap.count)
-        c.vd_snap.active_index = index;
+      bool changed = false;
+      {
+        auto& c = ecache();
+        std::lock_guard<std::mutex> lk(c.mu);
+        int64_t cnt = c.vd_snap.count;
+        int64_t act = index;
+        (void)worker_json_get_int64(resp, "count", &cnt);
+        (void)worker_json_get_int64(resp, "active", &act);
+        if (c.vd_snap.valid && cnt > 0) {
+          const int clamped = std::clamp(static_cast<int>(act), 0,
+                                         static_cast<int>(cnt) - 1);
+          changed = (c.vd_snap.active_index != clamped ||
+                     c.vd_snap.count != static_cast<int>(cnt));
+          c.vd_snap.count = static_cast<int>(cnt);
+          c.vd_snap.active_index = clamped;
+        }
+      }
+      if (changed)
+        queue_vd_listeners();
     }
   }
   return ok;

@@ -128,7 +128,17 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
       (void)worker_json_get_int64(params_json, "index", &idx);
       const bool ok = vd::switch_to(static_cast<int>(idx));
       if (ok) {
-        *out_data_json = build_fresh_vd_mutation_reply(true);
+        // Fast path: vd::switch_to() already updated the cached active index
+        // and scheduled debounced reconciliation. Avoid an extra synchronous
+        // COM query_desktops_and_windows_batch() round-trip on every switch so
+        // rapid Win+PgUp/PgDn switching never stalls behind serial COM queries.
+        const auto snap = vd::cached_snapshot();
+        const int cnt = std::max(1, snap.count);
+        const int act = std::clamp(static_cast<int>(idx), 0, cnt - 1);
+        *out_data_json = "{\"ok\":true,\"valid\":" +
+                         std::string(snap.valid ? "true" : "false") +
+                         ",\"count\":" + std::to_string(cnt) +
+                         ",\"active\":" + std::to_string(act) + "}";
       } else {
         *out_data_json = "{\"ok\":false}";
       }
@@ -327,6 +337,10 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
     const bool queried =
         vd::query_desktops_and_windows_batch({}, &dlist, &active, &dummy_wins);
     if (queried && !dlist.empty()) {
+      {
+        std::lock_guard<std::mutex> lk(vd_cache_mu_);
+        cached_desktops_ = dlist;
+      }
       const int cnt = static_cast<int>(dlist.size());
       const int act = std::clamp(active, 0, cnt - 1);
       const std::string desks_json = serialize_desktops_array(dlist);
@@ -356,8 +370,25 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
     }
     const auto snap = vd::cached_snapshot();
     std::vector<vd::DesktopInfo> dlist;
-    if (snap.valid)
-      dlist = vd::desktops();
+    if (snap.valid) {
+      bool need_query = false;
+      {
+        std::lock_guard<std::mutex> lk(vd_cache_mu_);
+        if (!cached_desktops_.empty() &&
+            static_cast<int>(cached_desktops_.size()) == snap.count) {
+          dlist = cached_desktops_;
+        } else {
+          need_query = true;
+        }
+      }
+      if (need_query) {
+        dlist = vd::desktops();
+        if (!dlist.empty()) {
+          std::lock_guard<std::mutex> lk(vd_cache_mu_);
+          cached_desktops_ = dlist;
+        }
+      }
+    }
     const int effective_count =
         !dlist.empty() ? static_cast<int>(dlist.size()) : snap.count;
     const int effective_active =
@@ -441,6 +472,8 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
   std::atomic<bool> stop_flag_{false};
 
   std::mutex shm_mu_;
+  std::mutex vd_cache_mu_;
+  std::vector<vd::DesktopInfo> cached_desktops_;
   WorkerShmDoubleBuffer tray_shm_;
   std::string tray_shm_name_utf8_;
 };

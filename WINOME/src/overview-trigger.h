@@ -288,6 +288,19 @@ void sync_overview_active_state(bool active);
 void set_overview_change_callback(OverviewStateCallback callback,
                                   void *user_data);
 
+// Pure helper: computes clamped workspace target index from @cur + @summed_delta
+// when rapid consecutive workspace-switch hotkeys are coalesced.
+inline int coalesce_workspace_move_target(int cur, int count, int summed_delta) {
+  if (count <= 0 || cur < 0)
+    return -1;
+  const int target = cur + summed_delta;
+  if (target < 0)
+    return 0;
+  if (target >= count)
+    return count - 1;
+  return target;
+}
+
 // Developer-mode automated testing helpers:
 // - simulate_bare_win_tap(): directly enqueues a BareWinUp action into the
 //   real trigger state machine (deterministic, bypasses OS input queue).

@@ -64,6 +64,7 @@
 #include "workspace-manager.h"
 #include "i18n.h"
 #include "live-wallpaper.h"
+#include "osd-window.h"
 #include "wallpaper-resolver.h"
 #include "perf-metrics.h"
 #include "overview-layout.h"
@@ -9949,7 +9950,12 @@ zorder_drifted (const std::vector<HWND> &panels,
     return false;
 
   std::vector<HWND> chain;
-  chain.reserve (panels.size () + overviews.size () + 6);
+  chain.reserve (panels.size () + overviews.size () + 7);
+
+  HWND osd_h = static_cast<HWND> (winome::osd_hwnd ());
+  const bool has_osd = is_visible_hwnd (osd_h);
+  if (has_osd)
+    chain.push_back (osd_h);
 
   HWND panel_popover =
       static_cast<HWND> (winome_shell_panel_top_popover_hwnd ());
@@ -9983,7 +9989,8 @@ zorder_drifted (const std::vector<HWND> &panels,
     for (HWND prev = GetWindow (panels[0], GW_HWNDPREV); prev != nullptr;
          prev = GetWindow (prev, GW_HWNDPREV)) {
       if (is_popup_menu_window (prev) || is_any_panel_hwnd (prev) ||
-          is_any_overview_view_hwnd (prev))
+          is_any_overview_view_hwnd (prev) ||
+          (osd_h != nullptr && prev == osd_h))
         continue;
       if (IsWindowVisible (prev) && !is_cloaked (prev)) {
         wchar_t cls[128] = L"";
@@ -10025,25 +10032,36 @@ restack_locked (void)
     return;
   winome::sanitize_gdk_gl_backing_windows ();
 
+  HWND osd_h = static_cast<HWND> (winome::osd_hwnd ());
+  const bool has_osd = is_visible_hwnd (osd_h);
+  if (has_osd) {
+    ensure_hwnd_topmost (osd_h);
+    SetWindowPos (osd_h, HWND_TOPMOST, 0, 0, 0, 0,
+                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+  }
+
   HWND panel_popover =
       static_cast<HWND> (winome_shell_panel_top_popover_hwnd ());
   HWND ov_popup = !overviews.empty () ? find_owned_overview_popup_hwnd () : nullptr;
   HWND top_popover = (panel_popover != nullptr) ? panel_popover : ov_popup;
 
-  if (panel_popover == nullptr && ov_popup != nullptr) {
-    ensure_hwnd_topmost (ov_popup);
-    SetWindowPos (ov_popup, HWND_TOPMOST, 0, 0, 0, 0,
+  if (top_popover != nullptr) {
+    ensure_hwnd_topmost (top_popover);
+    SetWindowPos (top_popover, has_osd ? osd_h : HWND_TOPMOST,
+                  0, 0, 0, 0,
                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
   }
 
   HWND foreign_popup =
-      (top_popover == nullptr && !panels.empty ())
+      (top_popover == nullptr && !has_osd && !panels.empty ())
           ? find_lowest_popup_menu_above_panel (panels[0])
           : nullptr;
   HWND prev_hwnd = (top_popover != nullptr)
                        ? top_popover
-                       : (foreign_popup != nullptr ? foreign_popup
-                                                   : HWND_TOPMOST);
+                       : (has_osd
+                              ? osd_h
+                              : (foreign_popup != nullptr ? foreign_popup
+                                                          : HWND_TOPMOST));
 
   for (HWND p : panels) {
     if (prev_hwnd == HWND_TOPMOST)

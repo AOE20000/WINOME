@@ -560,6 +560,17 @@ void hotkey_worker_main() {
         break;
       task = g_hotkey_worker.queue.front();
       g_hotkey_worker.queue.pop();
+      // Coalesce consecutive plain workspace-switch taps queued while an
+      // earlier Explorer desktop switch was in flight so rapid Win+PgUp/PgDn
+      // jumps directly to the net target instead of building serial backlog.
+      if (task.op == HotkeyDesktopOp::Move && !task.move_fg) {
+        while (!g_hotkey_worker.queue.empty() &&
+               g_hotkey_worker.queue.front().op == HotkeyDesktopOp::Move &&
+               !g_hotkey_worker.queue.front().move_fg) {
+          task.delta += g_hotkey_worker.queue.front().delta;
+          g_hotkey_worker.queue.pop();
+        }
+      }
     }
 
     HWND fg = GetForegroundWindow();
@@ -590,11 +601,8 @@ void hotkey_worker_main() {
 
     const int count = ws::count_for_monitor(target_mon);
     const int cur = ws::active_for_monitor(target_mon);
-    if (count <= 0 || cur < 0)
-      continue;
-
-    const int target = std::clamp(cur + task.delta, 0, count - 1);
-    if (target == cur)
+    const int target = coalesce_workspace_move_target(cur, count, task.delta);
+    if (target < 0 || target == cur)
       continue;
 
     if (task.move_fg && is_eligible_window_for_move(fg))

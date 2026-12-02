@@ -1,28 +1,28 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 WINOME contributors
 //
-// Port of gnome-shell js/ui/osdWindow.js + js/ui/barLevel.js +
-// data/theme/gnome-shell-sass/widgets/_osd.scss.
+// Unified GNOME Shell OSD window:
+//   - Media mode (osdWindow.js + barLevel.js + _osd.scss):
+//     32px symbolic icon + optional bold heading + 160x6px animated BarLevel,
+//     HIDE_TIMEOUT = 1500ms, floats above Overview and elevated windows.
+//   - Workspace mode (workspaceSwitcherPopup.js + _workspace-switcher.scss):
+//     32px indicator units with active/inactive dots, DISPLAY_TIMEOUT = 600ms,
+//     suppressed when Overview is open on the target monitor, floats above
+//     normal and elevated windows.
 //
-// Upstream styling:
-//   .osd-window { @extend %osd_panel; @extend %heading;
-//     spacing: $base_padding * 2 (12px);
-//     padding: $base_padding * 2 $base_padding * 3 (12px 18px);
-//     & > * { spacing: $base_margin * 2 (8px); }
-//     margin-bottom: 4em (~60px);
-//     StIcon { icon-size: $large_icon_size (32px); }
-//     .level { min-width: 160px; -barlevel-height: 6px;
-//              -barlevel-background-color: transparentize($osd_fg_color, 0.9);
-//              -barlevel-active-background-color: $osd_fg_color;
-//              margin-right: $base_padding (6px); } }
+// Both modes share a single transparent DComp capsule window (#winomeOsdWindow)
+// with one Win32 subclass enforcing WS_EX_TOPMOST / HWND_TOPMOST + locked rect
+// + zero focus steal + rate-limited async virtual-desktop pinning.
 
-#include "media-osd.h"
+#include "osd-window.h"
 #include "fonts.h"
+#include "host-utils.h"
 #include "monitor-manager.h"
+#include "overview.h"
 #include "st-engine.h"
+#include "system-worker-proxy.h"
 #include "virtual-desktop.h"
 #include "workspace-manager.h"
-#include "ws-osd.h"
 
 #include <gtk/gtk.h>
 #include <gdk/win32/gdkwin32.h>
@@ -32,15 +32,16 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <memory>
 #include <string>
+#include <unordered_map>
 
 namespace winome {
 
 namespace {
 
-// Fallback defaults matching compiled gnome-shell-dark.css (_osd.scss).
+// Fallback defaults matching compiled gnome-shell-dark.css (_osd.scss and
+// _workspace-switcher.scss), overridden dynamically via StEngine when loaded.
 constexpr double kPaddingY = 12.0;      // $base_padding * 2
 constexpr double kPaddingX = 18.0;      // $base_padding * 3
 constexpr double kSpacing = 12.0;       // $base_padding * 2
@@ -49,6 +50,9 @@ constexpr double kIconSize = 32.0;      // $large_icon_size
 constexpr double kBarMinWidth = 160.0;  // .osd-window .level min-width
 constexpr double kBarHeight = 6.0;      // $osd_levelbar_height
 constexpr double kRightMargin = 6.0;    // $base_padding
+constexpr double kWsUnit = 32.0;        // $ws_indicator_height
+constexpr double kWsDotActive = 32.0 / 3.0;
+constexpr double kWsDotInactive = 32.0 / 6.0;
 constexpr double kMarginBottom = 60.0;  // 4em @ 11pt
 constexpr double kShadowPad = 8.0;      // transparent gutter for elevation shadow
 
@@ -56,18 +60,20 @@ constexpr double kOsdBgR = 0x2e / 255.0;
 constexpr double kOsdBgG = 0x2e / 255.0;
 constexpr double kOsdBgB = 0x33 / 255.0;
 
-struct MediaOsdMetrics {
+struct UnifiedOsdMetrics {
   double padding_x = kPaddingX;
   double padding_y = kPaddingY;
   double spacing = kSpacing;
-  double icon_size = kIconSize;
-  double bar_min_width = kBarMinWidth;
-  double bar_height = kBarHeight;
-  double right_margin = kRightMargin;
   double margin_bottom = kMarginBottom;
   double bg_r = kOsdBgR;
   double bg_g = kOsdBgG;
   double bg_b = kOsdBgB;
+
+  // Media mode tokens (.osd-window).
+  double icon_size = kIconSize;
+  double bar_min_width = kBarMinWidth;
+  double bar_height = kBarHeight;
+  double right_margin = kRightMargin;
   double track_r = 1.0;
   double track_g = 1.0;
   double track_b = 1.0;
@@ -76,13 +82,22 @@ struct MediaOsdMetrics {
   double fill_g = 1.0;
   double fill_b = 1.0;
   double fill_a = 1.0;
+
+  // Workspace mode tokens (.workspace-switcher / .ws-switcher-indicator).
+  double ws_padding_x = kPaddingX;
+  double ws_padding_y = kPaddingY;
+  double ws_spacing = kSpacing;
+  double ws_unit = kWsUnit;
+  double ws_dot_active = kWsDotActive;
+  double ws_dot_inactive = kWsDotInactive;
+
   bool resolved = false;
 };
 
-MediaOsdMetrics g_metrics;
+UnifiedOsdMetrics g_metrics;
 
-const MediaOsdMetrics&
-media_osd_metrics ()
+const UnifiedOsdMetrics&
+osd_metrics ()
 {
   if (g_metrics.resolved)
     return g_metrics;
@@ -143,18 +158,40 @@ media_osd_metrics ()
     }
   }
 
+  StEngine::Node ws_panel (*e, nullptr, "", "workspace-switcher", "");
+  if (ws_panel.lookup_length ("spacing", &v) && v > 0.0)
+    g_metrics.ws_spacing = v;
+  if (ws_panel.lookup_length ("padding-top", &v) && v > 0.0)
+    g_metrics.ws_padding_y = v;
+  if (ws_panel.lookup_length ("padding-left", &v) && v > 0.0)
+    g_metrics.ws_padding_x = v;
+
+  StEngine::Node ind (*e, nullptr, "", "ws-switcher-indicator", "");
+  if (ind.lookup_length ("border-radius", &v) && v > 0.0)
+    g_metrics.ws_unit = v;
+  if (ind.lookup_length ("padding-top", &v) && v > 0.0)
+    g_metrics.ws_dot_inactive = 2.0 * v;
+
+  StEngine::Node ind_act (*e, nullptr, "", "ws-switcher-indicator", "active");
+  if (ind_act.lookup_length ("padding-top", &v) && v > 0.0)
+    g_metrics.ws_dot_active = 2.0 * v;
+
   return g_metrics;
 }
 
 GtkWidget* g_window = nullptr;
 GtkWidget* g_bg_area = nullptr;
-GtkWidget* g_content_box = nullptr;
+GtkWidget* g_media_box = nullptr;
 GtkWidget* g_icon_image = nullptr;
 GtkWidget* g_vbox = nullptr;
 GtkWidget* g_label = nullptr;
 GtkWidget* g_bar_area = nullptr;
+GtkWidget* g_ws_area = nullptr;
 HWND g_hwnd = nullptr;
 
+OsdMode g_mode = OsdMode::None;
+
+// Media mode state.
 std::string g_cur_icon;
 std::string g_cur_label;
 bool g_show_level = true;
@@ -163,6 +200,12 @@ double g_level_from = 0.0;
 double g_level_to = 0.0;
 double g_level_max = 1.0;
 
+// Workspace mode state.
+int g_ws_count = 0;
+int g_ws_active = -1;
+std::unordered_map<HMONITOR, int> g_last_ws_index_by_mon;
+
+// Shared animation / window state.
 double g_fade = 0.0;
 double g_fade_from = 0.0;
 double g_fade_to = 0.0;
@@ -181,25 +224,26 @@ RECT g_want_rect = {0, 0, 0, 0};
 int g_last_w = -1;
 int g_last_h = -1;
 bool g_css_loaded = false;
+gint64 g_last_pin_attempt_us = 0;
 
-constexpr wchar_t kMediaOsdOrigProcProp[] = L"WINOME_MediaOsdOrigProc";
+constexpr wchar_t kOsdOrigProcProp[] = L"WINOME_UnifiedOsdOrigProc";
 
 void
-ensure_media_osd_css ()
+ensure_osd_css ()
 {
   if (g_css_loaded)
     return;
   g_css_loaded = true;
 
   static const char* kCss = R"(
-#winomeMediaOsdWindow {
+#winomeOsdWindow {
   background-color: transparent;
   background-image: none;
   box-shadow: none;
   color: #ffffff;
 }
-#winomeMediaOsdWindow image,
-#winomeMediaOsdWindow label {
+#winomeOsdWindow image,
+#winomeOsdWindow label {
   color: #ffffff;
   -gtk-icon-style: symbolic;
 }
@@ -230,6 +274,7 @@ draw_capsule_path (cairo_t* cr, double x, double y, double w, double h)
   cairo_close_path (cr);
 }
 
+// Shared %osd_panel capsule backdrop + 3-layer elevation shadow.
 void
 draw_osd_backdrop (GtkDrawingArea* area G_GNUC_UNUSED,
                    cairo_t* cr,
@@ -241,10 +286,10 @@ draw_osd_backdrop (GtkDrawingArea* area G_GNUC_UNUSED,
   cairo_paint (cr);
   cairo_set_operator (cr, CAIRO_OPERATOR_OVER);
 
-  if (g_fade <= 0.001 || width <= 0 || height <= 0)
+  if (g_fade <= 0.001 || width <= 0 || height <= 0 || g_mode == OsdMode::None)
     return;
 
-  const MediaOsdMetrics& m = media_osd_metrics ();
+  const UnifiedOsdMetrics& m = osd_metrics ();
   const double x = kShadowPad;
   const double y = kShadowPad;
   const double w = static_cast<double> (width) - 2.0 * kShadowPad;
@@ -252,7 +297,6 @@ draw_osd_backdrop (GtkDrawingArea* area G_GNUC_UNUSED,
   if (w <= 4.0 || h <= 4.0)
     return;
 
-  // Soft 3-layer elevation shadow matching ws-osd.cpp / GNOME Shell %osd_panel.
   struct ShadowLayer {
     double spread;
     double dy;
@@ -270,7 +314,6 @@ draw_osd_backdrop (GtkDrawingArea* area G_GNUC_UNUSED,
     cairo_fill (cr);
   }
 
-  // %osd_panel fill (#2e2e33) + subtle 1px inner border.
   draw_capsule_path (cr, x, y, w, h);
   cairo_set_source_rgba (cr, m.bg_r, m.bg_g, m.bg_b, 0.96 * g_fade);
   cairo_fill (cr);
@@ -281,7 +324,7 @@ draw_osd_backdrop (GtkDrawingArea* area G_GNUC_UNUSED,
   cairo_stroke (cr);
 }
 
-// Port of gnome-shell js/ui/barLevel.js vfunc_repaint().
+// Media mode: port of gnome-shell js/ui/barLevel.js vfunc_repaint().
 void
 draw_bar_level (GtkDrawingArea* area G_GNUC_UNUSED,
                 cairo_t* cr,
@@ -293,23 +336,20 @@ draw_bar_level (GtkDrawingArea* area G_GNUC_UNUSED,
   cairo_paint (cr);
   cairo_set_operator (cr, CAIRO_OPERATOR_OVER);
 
-  if (width <= 0 || height <= 0 || g_fade <= 0.001)
+  if (width <= 0 || height <= 0 || g_fade <= 0.001 || g_mode != OsdMode::Media)
     return;
 
-  const MediaOsdMetrics& m = media_osd_metrics ();
+  const UnifiedOsdMetrics& m = osd_metrics ();
   const double bar_h = std::min (m.bar_height, static_cast<double> (height));
   const double bar_y = (static_cast<double> (height) - bar_h) * 0.5;
   const double w = static_cast<double> (width);
   const double r = std::min (bar_h * 0.5, w * 0.5);
 
-  // Full background trough pill.
   draw_capsule_path (cr, 0.0, bar_y, w, bar_h);
   cairo_set_source_rgba (cr, m.track_r, m.track_g, m.track_b, m.track_a);
   cairo_fill (cr);
 
-  // Active level fill pill (matches barLevel.js arcs + overdrive handling).
-  const double end_x =
-      osd_bar_fill_end_x (w, bar_h, g_level_cur, g_level_max);
+  const double end_x = osd_bar_fill_end_x (w, bar_h, g_level_cur, g_level_max);
   if (end_x > 0.0) {
     const double fill_w = std::clamp (end_x + r, 2.0 * r, w);
     draw_capsule_path (cr, 0.0, bar_y, fill_w, bar_h);
@@ -318,23 +358,56 @@ draw_bar_level (GtkDrawingArea* area G_GNUC_UNUSED,
   }
 }
 
+// Workspace mode: port of gnome-shell workspaceSwitcherPopup.js indicator dots.
+void
+draw_ws_dots (GtkDrawingArea* area G_GNUC_UNUSED,
+              cairo_t* cr,
+              int width,
+              int height,
+              gpointer user_data G_GNUC_UNUSED)
+{
+  cairo_set_operator (cr, CAIRO_OPERATOR_CLEAR);
+  cairo_paint (cr);
+  cairo_set_operator (cr, CAIRO_OPERATOR_OVER);
+
+  if (g_mode != OsdMode::Workspace || g_ws_count <= 0 ||
+      width <= 0 || height <= 0 || g_fade <= 0.001) {
+    return;
+  }
+
+  const UnifiedOsdMetrics& m = osd_metrics ();
+  double x = kShadowPad + m.ws_padding_x + m.ws_unit * 0.5;
+  const double cy = static_cast<double> (height) * 0.5;
+  for (int i = 0; i < g_ws_count; ++i) {
+    const bool active = (i == g_ws_active);
+    const double rad = (active ? m.ws_dot_active : m.ws_dot_inactive) * 0.5;
+    const double alpha = (active ? 1.0 : 0.5) * g_fade;
+    cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, alpha);
+    cairo_arc (cr, x, cy, rad, 0.0, 2.0 * G_PI);
+    cairo_fill (cr);
+    x += m.ws_unit + m.ws_spacing;
+  }
+}
+
 void
 sync_visual_opacity ()
 {
-  if (g_content_box != nullptr)
-    gtk_widget_set_opacity (g_content_box, g_fade);
+  const double op = std::clamp (g_fade, 0.0, 1.0);
+  if (g_media_box != nullptr)
+    gtk_widget_set_opacity (g_media_box, op);
   if (g_bg_area != nullptr)
     gtk_widget_queue_draw (g_bg_area);
-  if (g_bar_area != nullptr)
+  if (g_mode == OsdMode::Media && g_bar_area != nullptr)
     gtk_widget_queue_draw (g_bar_area);
+  if (g_mode == OsdMode::Workspace && g_ws_area != nullptr)
+    gtk_widget_queue_draw (g_ws_area);
 }
 
 gboolean
-on_fade_tick (GtkWidget* widget, GdkFrameClock* clock, gpointer user_data)
+on_fade_tick (GtkWidget* widget G_GNUC_UNUSED,
+              GdkFrameClock* clock,
+              gpointer user_data G_GNUC_UNUSED)
 {
-  (void)widget;
-  (void)user_data;
-
   const gint64 now = clock != nullptr ? gdk_frame_clock_get_frame_time (clock)
                                       : g_get_monotonic_time ();
   const double elapsed_ms = static_cast<double> (now - g_fade_start_us) / 1000.0;
@@ -349,8 +422,11 @@ on_fade_tick (GtkWidget* widget, GdkFrameClock* clock, gpointer user_data)
 
   if (t >= 1.0) {
     g_fade_tick = 0;
-    if (g_fade_to <= 0.0 && g_window != nullptr)
-      gtk_widget_set_visible (g_window, FALSE);
+    if (g_fade_to <= 0.0) {
+      g_mode = OsdMode::None;
+      if (g_window != nullptr)
+        gtk_widget_set_visible (g_window, FALSE);
+    }
     return G_SOURCE_REMOVE;
   }
   return G_SOURCE_CONTINUE;
@@ -370,15 +446,17 @@ fade_to (double target)
   if (dist < 0.01) {
     g_fade = target;
     sync_visual_opacity ();
-    if (target <= 0.0)
+    if (target <= 0.0) {
+      g_mode = OsdMode::None;
       gtk_widget_set_visible (g_window, FALSE);
+    }
     return;
   }
 
   g_fade_from = g_fade;
   g_fade_to = target;
   g_fade_duration_ms = static_cast<guint> (
-      std::max (16, static_cast<int> (kMediaOsdFadeTimeMs * dist + 0.5)));
+      std::max (16, static_cast<int> (kOsdFadeTimeMs * dist + 0.5)));
   GdkFrameClock* clock = gtk_widget_get_frame_clock (g_window);
   g_fade_start_us = clock != nullptr ? gdk_frame_clock_get_frame_time (clock)
                                      : g_get_monotonic_time ();
@@ -387,15 +465,14 @@ fade_to (double target)
 }
 
 gboolean
-on_level_tick (GtkWidget* widget, GdkFrameClock* clock, gpointer user_data)
+on_level_tick (GtkWidget* widget G_GNUC_UNUSED,
+               GdkFrameClock* clock,
+               gpointer user_data G_GNUC_UNUSED)
 {
-  (void)widget;
-  (void)user_data;
-
   const gint64 now = clock != nullptr ? gdk_frame_clock_get_frame_time (clock)
                                       : g_get_monotonic_time ();
   const double elapsed_ms = static_cast<double> (now - g_level_start_us) / 1000.0;
-  double t = elapsed_ms / static_cast<double> (kMediaOsdLevelAnimTimeMs);
+  double t = elapsed_ms / static_cast<double> (kOsdLevelAnimTimeMs);
   if (t >= 1.0)
     t = 1.0;
 
@@ -419,7 +496,8 @@ animate_level_to (double target, bool animate)
   }
 
   const double clamped = std::clamp (target, 0.0, std::max (g_level_max, 1.0));
-  if (!animate || g_window == nullptr || std::fabs (clamped - g_level_cur) < 0.002) {
+  if (!animate || g_window == nullptr ||
+      std::fabs (clamped - g_level_cur) < 0.002) {
     g_level_cur = clamped;
     g_level_from = clamped;
     g_level_to = clamped;
@@ -437,31 +515,56 @@ animate_level_to (double target, bool animate)
       gtk_widget_add_tick_callback (g_window, on_level_tick, nullptr, nullptr);
 }
 
+// Single Win32 subclass enforcing WS_EX_TOPMOST + HWND_TOPMOST + locked
+// bottom-center rect + zero focus steal across BOTH Media and Workspace modes,
+// so the OSD reliably floats above Overview and Administrator windows.
 LRESULT CALLBACK
-media_osd_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+osd_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
   WNDPROC orig = reinterpret_cast<WNDPROC> (
-      GetPropW (hwnd, kMediaOsdOrigProcProp));
+      GetPropW (hwnd, kOsdOrigProcProp));
+  if (msg == WM_ERASEBKGND)
+    return 1;
   if (msg == WM_MOUSEACTIVATE)
     return MA_NOACTIVATE;
+  if (msg == WM_STYLECHANGING && wParam == static_cast<WPARAM> (GWL_EXSTYLE) &&
+      lParam != 0) {
+    auto* ss = reinterpret_cast<STYLESTRUCT*> (lParam);
+    ss->styleNew = static_cast<DWORD> (
+        (static_cast<LONG_PTR> (ss->styleNew) | WS_EX_TOPMOST |
+         WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT) &
+        ~WS_EX_APPWINDOW);
+  }
+  if (msg == WM_GETMINMAXINFO && lParam != 0 &&
+      g_want_rect.right > g_want_rect.left &&
+      g_want_rect.bottom > g_want_rect.top) {
+    auto* mmi = reinterpret_cast<MINMAXINFO*> (lParam);
+    const LONG want_w = g_want_rect.right - g_want_rect.left;
+    const LONG want_h = g_want_rect.bottom - g_want_rect.top;
+    mmi->ptMinTrackSize = POINT{want_w, want_h};
+    mmi->ptMaxTrackSize = POINT{want_w, want_h};
+    return 0;
+  }
   if (msg == WM_WINDOWPOSCHANGING && lParam != 0) {
     auto* wp = reinterpret_cast<WINDOWPOS*> (lParam);
-    const int want_w = g_want_rect.right - g_want_rect.left;
-    const int want_h = g_want_rect.bottom - g_want_rect.top;
-    if (want_w > 0 && want_h > 0) {
-      wp->x = g_want_rect.left;
-      wp->y = g_want_rect.top;
-      wp->cx = want_w;
-      wp->cy = want_h;
-      wp->hwndInsertAfter = HWND_TOPMOST;
-      wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
-      wp->flags |= SWP_NOACTIVATE;
+    wp->flags |= SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if ((wp->flags & SWP_HIDEWINDOW) == 0) {
+      const int want_w = g_want_rect.right - g_want_rect.left;
+      const int want_h = g_want_rect.bottom - g_want_rect.top;
+      if (want_w > 0 && want_h > 0) {
+        wp->x = g_want_rect.left;
+        wp->y = g_want_rect.top;
+        wp->cx = want_w;
+        wp->cy = want_h;
+        wp->hwndInsertAfter = HWND_TOPMOST;
+        wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+      }
     }
   } else if (msg == WM_NCDESTROY) {
-    RemovePropW (hwnd, kMediaOsdOrigProcProp);
+    RemovePropW (hwnd, kOsdOrigProcProp);
     if (orig != nullptr) {
       if (GetWindowLongPtrW (hwnd, GWLP_WNDPROC) ==
-          reinterpret_cast<LONG_PTR> (media_osd_subclass_wndproc)) {
+          reinterpret_cast<LONG_PTR> (osd_subclass_wndproc)) {
         SetWindowLongPtrW (hwnd, GWLP_WNDPROC,
                            reinterpret_cast<LONG_PTR> (orig));
       }
@@ -478,14 +581,14 @@ ensure_osd_subclass (HWND hwnd)
 {
   if (hwnd == nullptr || !IsWindow (hwnd))
     return;
-  if (GetPropW (hwnd, kMediaOsdOrigProcProp) != nullptr)
+  if (GetPropW (hwnd, kOsdOrigProcProp) != nullptr)
     return;
   WNDPROC cur = reinterpret_cast<WNDPROC> (
       GetWindowLongPtrW (hwnd, GWLP_WNDPROC));
-  if (cur != nullptr && cur != media_osd_subclass_wndproc) {
-    SetPropW (hwnd, kMediaOsdOrigProcProp, reinterpret_cast<HANDLE> (cur));
+  if (cur != nullptr && cur != osd_subclass_wndproc) {
+    SetPropW (hwnd, kOsdOrigProcProp, reinterpret_cast<HANDLE> (cur));
     SetWindowLongPtrW (hwnd, GWLP_WNDPROC,
-                       reinterpret_cast<LONG_PTR> (media_osd_subclass_wndproc));
+                       reinterpret_cast<LONG_PTR> (osd_subclass_wndproc));
   }
 }
 
@@ -495,36 +598,59 @@ unsubclass_osd_hwnd (HWND hwnd)
   if (hwnd == nullptr || !IsWindow (hwnd))
     return;
   WNDPROC orig = reinterpret_cast<WNDPROC> (
-      GetPropW (hwnd, kMediaOsdOrigProcProp));
+      GetPropW (hwnd, kOsdOrigProcProp));
   WNDPROC cur = reinterpret_cast<WNDPROC> (
       GetWindowLongPtrW (hwnd, GWLP_WNDPROC));
-  if (orig != nullptr && cur == media_osd_subclass_wndproc)
+  if (orig != nullptr && cur == osd_subclass_wndproc)
     SetWindowLongPtrW (hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR> (orig));
-  RemovePropW (hwnd, kMediaOsdOrigProcProp);
+  RemovePropW (hwnd, kOsdOrigProcProp);
+}
+
+void
+measure_active_mode_size (int* out_w, int* out_h)
+{
+  const UnifiedOsdMetrics& m = osd_metrics ();
+  if (g_mode == OsdMode::Workspace) {
+    const int n = std::max (g_ws_count, 1);
+    *out_w = static_cast<int> (
+        2.0 * (m.ws_padding_x + kShadowPad) + n * m.ws_unit +
+        (n - 1) * m.ws_spacing + 0.5);
+    *out_h = static_cast<int> (
+        2.0 * (m.ws_padding_y + kShadowPad) + m.ws_unit + 0.5);
+    return;
+  }
+
+  int nat_w = 0;
+  int nat_h = 0;
+  if (g_media_box != nullptr) {
+    gtk_widget_measure (g_media_box, GTK_ORIENTATION_HORIZONTAL, -1,
+                        nullptr, &nat_w, nullptr, nullptr);
+    gtk_widget_measure (g_media_box, GTK_ORIENTATION_VERTICAL, nat_w,
+                        nullptr, &nat_h, nullptr, nullptr);
+  }
+  const int min_h = static_cast<int> (
+      std::ceil (2.0 * (m.padding_y + kShadowPad) + m.icon_size));
+  const int min_w = static_cast<int> (
+      std::ceil (2.0 * (m.padding_x + kShadowPad) + m.icon_size));
+  *out_w = std::max (nat_w, min_w);
+  *out_h = std::max (nat_h, min_h);
 }
 
 void
 osd_present (bool ensure_visible = true)
 {
-  if (g_window == nullptr || g_content_box == nullptr)
+  if (g_window == nullptr || g_mode == OsdMode::None)
     return;
 
-  const MediaOsdMetrics& m = media_osd_metrics ();
-  int nat_w = 0;
-  int nat_h = 0;
-  gtk_widget_measure (g_content_box, GTK_ORIENTATION_HORIZONTAL, -1,
-                      nullptr, &nat_w, nullptr, nullptr);
-  gtk_widget_measure (g_content_box, GTK_ORIENTATION_VERTICAL, nat_w,
-                      nullptr, &nat_h, nullptr, nullptr);
-
-  const int min_h = static_cast<int> (
-      std::ceil (2.0 * (m.padding_y + kShadowPad) + m.icon_size));
-  const int w = std::max (nat_w, static_cast<int> (
-      std::ceil (2.0 * (m.padding_x + kShadowPad) + m.icon_size)));
-  const int h = std::max (nat_h, min_h);
+  const UnifiedOsdMetrics& m = osd_metrics ();
+  int w = 1;
+  int h = 1;
+  measure_active_mode_size (&w, &h);
 
   if (w != g_last_w || h != g_last_h) {
     gtk_widget_set_size_request (g_bg_area, w, h);
+    if (g_ws_area != nullptr)
+      gtk_widget_set_size_request (g_ws_area, w, h);
     gtk_window_set_default_size (GTK_WINDOW (g_window), w, h);
     gtk_widget_queue_resize (g_window);
     g_last_w = w;
@@ -545,29 +671,38 @@ osd_present (bool ensure_visible = true)
     return;
 
   const int scale = std::max (1, gtk_widget_get_scale_factor (g_window));
-  const RECT want = compute_ws_osd_hwnd_rect (
+  const RECT want = compute_osd_hwnd_rect (
       mi.rcMonitor, w, h, m.margin_bottom, kShadowPad, scale);
   g_want_rect = want;
 
-  vd::pin_window_async (g_hwnd);
+  // Never block the GTK main thread with synchronous VD COM calls: pin once on
+  // realize, and only re-issue a rate-limited async pin if Windows shell-cloaks
+  // the overlay across a virtual desktop transition.
   DWORD cloaked = 0;
   DwmGetWindowAttribute (g_hwnd, DWMWA_CLOAKED, &cloaked, sizeof (cloaked));
   if ((cloaked & 0x2u /* DWM_CLOAKED_SHELL */) != 0) {
-    int target_vd = 0;
-    if (ws::effective_mode () != ws::MultiMonitorWorkspaceMode::Independent) {
-      const auto snap = vd::cached_snapshot ();
-      target_vd = snap.valid ? snap.active_index : vd::current_index ();
-    }
-    if (target_vd >= 0) {
-      vd::move_window_to_desktop (g_hwnd, target_vd);
+    const gint64 now_us = g_get_monotonic_time ();
+    if ((now_us - g_last_pin_attempt_us) > 500000) {
+      g_last_pin_attempt_us = now_us;
       vd::pin_window_async (g_hwnd);
     }
+  }
+
+  // Ensure WS_EX_TOPMOST is intact before promoting above Overview / Admin
+  // windows. Always issue SetWindowPos(HWND_TOPMOST) when presenting so the
+  // unified OSD can never remain buried behind an elevated window or Overview.
+  LONG_PTR ex = GetWindowLongPtrW (g_hwnd, GWL_EXSTYLE);
+  if ((ex & WS_EX_TOPMOST) == 0) {
+    SetWindowLongPtrW (g_hwnd, GWL_EXSTYLE,
+                       (ex | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+                        WS_EX_NOACTIVATE | WS_EX_TRANSPARENT) &
+                           ~WS_EX_APPWINDOW);
   }
 
   RECT cur_rect{};
   const bool has_cur = GetWindowRect (g_hwnd, &cur_rect) != FALSE;
   const bool need_show = ensure_visible && !IsWindowVisible (g_hwnd);
-  if (!has_cur || !EqualRect (&cur_rect, &want) || need_show) {
+  if (ensure_visible || !has_cur || !EqualRect (&cur_rect, &want) || need_show) {
     UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
     if (ensure_visible)
       flags |= SWP_SHOWWINDOW;
@@ -582,6 +717,15 @@ on_hide_timeout (gpointer user_data G_GNUC_UNUSED)
   g_hide_timeout = 0;
   fade_to (0.0);
   return G_SOURCE_REMOVE;
+}
+
+void
+arm_hide_timeout (int timeout_ms)
+{
+  if (g_hide_timeout != 0)
+    g_source_remove (g_hide_timeout);
+  g_hide_timeout = g_timeout_add (static_cast<guint> (timeout_ms),
+                                  on_hide_timeout, nullptr);
 }
 
 void
@@ -604,7 +748,10 @@ on_osd_realize (GtkWidget* widget, gpointer user_data G_GNUC_UNUSED)
   ex |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
   ex &= ~WS_EX_APPWINDOW;
   SetWindowLongPtrW (g_hwnd, GWL_EXSTYLE, ex);
+  harden_shell_overlay_hwnd (g_hwnd);
   ensure_osd_subclass (g_hwnd);
+  g_last_pin_attempt_us = g_get_monotonic_time ();
+  vd::pin_window_async (g_hwnd);
 
   constexpr DWORD kDwmNcPolicyAttr = 2;
   constexpr DWORD kDwmNcDisabled = 1;
@@ -624,8 +771,10 @@ gboolean
 osd_post_map_idle (gpointer user_data G_GNUC_UNUSED)
 {
   g_map_idle = 0;
-  if (g_window != nullptr && gtk_widget_get_visible (g_window))
+  if (g_window != nullptr && gtk_widget_get_visible (g_window) &&
+      g_mode != OsdMode::None) {
     osd_present (true);
+  }
   return G_SOURCE_REMOVE;
 }
 
@@ -638,7 +787,43 @@ on_osd_map (GtkWidget* widget G_GNUC_UNUSED, gpointer user_data G_GNUC_UNUSED)
                                 nullptr, nullptr);
 }
 
-struct AsyncOsdPayload {
+// Workspace-switch observer driving Workspace mode on the unified OSD.
+void
+on_osd_workspace_changed (HMONITOR monitor,
+                          int count,
+                          int cur,
+                          void* user_data G_GNUC_UNUSED)
+{
+  HMONITOR key = monitor;
+  if (count <= 1) {
+    g_last_ws_index_by_mon[key] = cur;
+    return;
+  }
+
+  // Upstream GNOME Shell suppresses the workspace switcher popup when the
+  // Overview is open (overview handles workspace switching visually).
+  HMONITOR check_mon =
+      monitor != nullptr ? monitor : monitor_manager_active_monitor ();
+  if (overview_is_open_for_monitor (check_mon)) {
+    system_proxy_note_workspace_switch ();
+    g_last_ws_index_by_mon[key] = -1;
+    return;
+  }
+
+  if (cur < 0)
+    return;
+  auto it = g_last_ws_index_by_mon.find (key);
+  if (it == g_last_ws_index_by_mon.end () || it->second < 0) {
+    g_last_ws_index_by_mon[key] = cur;
+    return;
+  }
+  if (cur != it->second) {
+    it->second = cur;
+    osd_show_workspace (monitor, count, cur);
+  }
+}
+
+struct AsyncMediaPayload {
   bool is_volume = true;
   double level = 0.0;
   bool muted = false;
@@ -647,17 +832,17 @@ struct AsyncOsdPayload {
 }  // namespace
 
 void
-media_osd_init ()
+osd_init ()
 {
   if (g_window != nullptr)
     return;
 
-  ensure_media_osd_css ();
-  const MediaOsdMetrics& m = media_osd_metrics ();
+  ensure_osd_css ();
+  const UnifiedOsdMetrics& m = osd_metrics ();
 
   g_window = gtk_window_new ();
-  gtk_window_set_title (GTK_WINDOW (g_window), "WINOME Media OSD");
-  gtk_widget_set_name (g_window, "winomeMediaOsdWindow");
+  gtk_window_set_title (GTK_WINDOW (g_window), "WINOME OSD");
+  gtk_widget_set_name (g_window, "winomeOsdWindow");
   gtk_window_set_decorated (GTK_WINDOW (g_window), FALSE);
   gtk_window_set_resizable (GTK_WINDOW (g_window), FALSE);
   gtk_widget_set_focusable (g_window, FALSE);
@@ -673,23 +858,25 @@ media_osd_init ()
                                   draw_osd_backdrop, nullptr, nullptr);
   gtk_overlay_set_child (GTK_OVERLAY (overlay), g_bg_area);
 
-  g_content_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL,
-                               static_cast<int> (m.spacing + 0.5));
-  gtk_widget_set_halign (g_content_box, GTK_ALIGN_CENTER);
-  gtk_widget_set_valign (g_content_box, GTK_ALIGN_CENTER);
+  // Media mode overlay content (icon + optional label + BarLevel).
+  g_media_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL,
+                             static_cast<int> (m.spacing + 0.5));
+  gtk_widget_set_halign (g_media_box, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign (g_media_box, GTK_ALIGN_CENTER);
   const int pad_x = static_cast<int> (m.padding_x + kShadowPad + 0.5);
   const int pad_y = static_cast<int> (m.padding_y + kShadowPad + 0.5);
-  gtk_widget_set_margin_start (g_content_box, pad_x);
-  gtk_widget_set_margin_end (g_content_box, pad_x);
-  gtk_widget_set_margin_top (g_content_box, pad_y);
-  gtk_widget_set_margin_bottom (g_content_box, pad_y);
-  gtk_widget_set_opacity (g_content_box, 0.0);
+  gtk_widget_set_margin_start (g_media_box, pad_x);
+  gtk_widget_set_margin_end (g_media_box, pad_x);
+  gtk_widget_set_margin_top (g_media_box, pad_y);
+  gtk_widget_set_margin_bottom (g_media_box, pad_y);
+  gtk_widget_set_opacity (g_media_box, 0.0);
+  gtk_widget_set_visible (g_media_box, FALSE);
 
   g_icon_image = gtk_image_new_from_icon_name ("audio-volume-high-symbolic");
   gtk_image_set_pixel_size (GTK_IMAGE (g_icon_image),
                             static_cast<int> (m.icon_size + 0.5));
   gtk_widget_set_valign (g_icon_image, GTK_ALIGN_CENTER);
-  gtk_box_append (GTK_BOX (g_content_box), g_icon_image);
+  gtk_box_append (GTK_BOX (g_media_box), g_icon_image);
 
   g_vbox = gtk_box_new (GTK_ORIENTATION_VERTICAL,
                         static_cast<int> (kVBoxSpacing + 0.5));
@@ -717,15 +904,26 @@ media_osd_init ()
                                   draw_bar_level, nullptr, nullptr);
   gtk_box_append (GTK_BOX (g_vbox), g_bar_area);
 
-  gtk_box_append (GTK_BOX (g_content_box), g_vbox);
-  gtk_overlay_add_overlay (GTK_OVERLAY (overlay), g_content_box);
+  gtk_box_append (GTK_BOX (g_media_box), g_vbox);
+  gtk_overlay_add_overlay (GTK_OVERLAY (overlay), g_media_box);
+
+  // Workspace mode overlay content (indicator dots).
+  g_ws_area = gtk_drawing_area_new ();
+  gtk_drawing_area_set_draw_func (GTK_DRAWING_AREA (g_ws_area),
+                                  draw_ws_dots, nullptr, nullptr);
+  gtk_widget_set_visible (g_ws_area, FALSE);
+  gtk_overlay_add_overlay (GTK_OVERLAY (overlay), g_ws_area);
 
   gtk_window_set_child (GTK_WINDOW (g_window), overlay);
+
+  ws::add_change_listener (on_osd_workspace_changed, nullptr);
 }
 
 void
-media_osd_shutdown ()
+osd_shutdown ()
 {
+  ws::remove_change_listener (on_osd_workspace_changed, nullptr);
+  g_last_ws_index_by_mon.clear ();
   if (g_map_idle != 0) {
     g_source_remove (g_map_idle);
     g_map_idle = 0;
@@ -748,13 +946,15 @@ media_osd_shutdown ()
     gtk_window_destroy (GTK_WINDOW (g_window));
     g_window = nullptr;
     g_bg_area = nullptr;
-    g_content_box = nullptr;
+    g_media_box = nullptr;
     g_icon_image = nullptr;
     g_vbox = nullptr;
     g_label = nullptr;
     g_bar_area = nullptr;
+    g_ws_area = nullptr;
     g_hwnd = nullptr;
   }
+  g_mode = OsdMode::None;
   g_osd_monitor = nullptr;
   g_want_rect = RECT{0, 0, 0, 0};
   g_last_w = -1;
@@ -763,7 +963,7 @@ media_osd_shutdown ()
 }
 
 void
-media_osd_hide ()
+osd_hide ()
 {
   if (g_hide_timeout != 0) {
     g_source_remove (g_hide_timeout);
@@ -778,12 +978,13 @@ media_osd_hide ()
     g_level_tick = 0;
   }
   g_fade = 0.0;
+  g_mode = OsdMode::None;
   if (g_window != nullptr && gtk_widget_get_visible (g_window))
     gtk_widget_set_visible (g_window, FALSE);
 }
 
 void
-media_osd_show (const char* icon_name,
+osd_show_media (const char* icon_name,
                 const char* label,
                 double level,
                 double max_level)
@@ -791,11 +992,13 @@ media_osd_show (const char* icon_name,
   if (g_window == nullptr)
     return;
 
-  // Mutual exclusion with workspace-switch OSD so capsules never overlap.
-  ws_osd_hide ();
-
-  const bool already_visible =
+  const bool already_media =
+      (g_mode == OsdMode::Media) &&
       gtk_widget_get_visible (g_window) != FALSE && g_fade > 0.15;
+
+  g_mode = OsdMode::Media;
+  gtk_widget_set_visible (g_ws_area, FALSE);
+  gtk_widget_set_visible (g_media_box, TRUE);
 
   const std::string icon_str =
       (icon_name != nullptr && icon_name[0] != '\0')
@@ -820,72 +1023,112 @@ media_osd_show (const char* icon_name,
   gtk_widget_set_visible (g_vbox, (has_label || g_show_level) ? TRUE : FALSE);
 
   if (g_show_level)
-    animate_level_to (level, already_visible);
+    animate_level_to (level, already_media);
 
   g_osd_monitor = monitor_manager_active_monitor ();
   osd_present (false);
   if (!gtk_widget_get_visible (g_window))
     gtk_widget_set_visible (g_window, TRUE);
   osd_present (true);
+  sync_visual_opacity ();
 
   fade_to (1.0);
-
-  if (g_hide_timeout != 0)
-    g_source_remove (g_hide_timeout);
-  g_hide_timeout =
-      g_timeout_add (kMediaOsdHideTimeoutMs, on_hide_timeout, nullptr);
+  arm_hide_timeout (kMediaOsdHideTimeoutMs);
 }
 
 void
-media_osd_show_volume (double level, bool muted)
+osd_show_volume (double level, bool muted)
 {
   const char* icon = osd_volume_icon_name (level, muted);
   const double bar_val = osd_effective_volume_level (level, muted, 1.0);
-  media_osd_show (icon, nullptr, bar_val, 1.0);
+  osd_show_media (icon, nullptr, bar_val, 1.0);
 }
 
 void
-media_osd_show_brightness (double level)
+osd_show_brightness (double level)
 {
-  media_osd_show ("display-brightness-symbolic", nullptr,
+  osd_show_media ("display-brightness-symbolic", nullptr,
                   std::clamp (level, 0.0, 1.0), 1.0);
 }
 
 void
-media_osd_show_volume_async (double level, bool muted)
+osd_show_volume_async (double level, bool muted)
 {
-  auto* p = new AsyncOsdPayload{true, level, muted};
+  auto* p = new AsyncMediaPayload{true, level, muted};
   g_idle_add_full (
       G_PRIORITY_HIGH_IDLE,
       +[] (gpointer ud) -> gboolean {
-        std::unique_ptr<AsyncOsdPayload> payload (
-            static_cast<AsyncOsdPayload*> (ud));
-        media_osd_show_volume (payload->level, payload->muted);
+        std::unique_ptr<AsyncMediaPayload> payload (
+            static_cast<AsyncMediaPayload*> (ud));
+        osd_show_volume (payload->level, payload->muted);
         return G_SOURCE_REMOVE;
       },
       p, nullptr);
 }
 
 void
-media_osd_show_brightness_async (double level)
+osd_show_brightness_async (double level)
 {
-  auto* p = new AsyncOsdPayload{false, level, false};
+  auto* p = new AsyncMediaPayload{false, level, false};
   g_idle_add_full (
       G_PRIORITY_HIGH_IDLE,
       +[] (gpointer ud) -> gboolean {
-        std::unique_ptr<AsyncOsdPayload> payload (
-            static_cast<AsyncOsdPayload*> (ud));
-        media_osd_show_brightness (payload->level);
+        std::unique_ptr<AsyncMediaPayload> payload (
+            static_cast<AsyncMediaPayload*> (ud));
+        osd_show_brightness (payload->level);
         return G_SOURCE_REMOVE;
       },
       p, nullptr);
 }
 
+void
+osd_show_workspace (HMONITOR monitor, int count, int active)
+{
+  if (g_window == nullptr || count <= 0)
+    return;
+
+  system_proxy_note_workspace_switch ();
+
+  if (g_level_tick != 0) {
+    gtk_widget_remove_tick_callback (g_window, g_level_tick);
+    g_level_tick = 0;
+  }
+
+  g_mode = OsdMode::Workspace;
+  g_ws_count = count;
+  g_ws_active = std::clamp (active, 0, count - 1);
+  g_osd_monitor = monitor;
+
+  gtk_widget_set_visible (g_media_box, FALSE);
+  gtk_widget_set_visible (g_ws_area, TRUE);
+
+  osd_present (false);
+  if (!gtk_widget_get_visible (g_window))
+    gtk_widget_set_visible (g_window, TRUE);
+  osd_present (true);
+  sync_visual_opacity ();
+
+  fade_to (1.0);
+  arm_hide_timeout (kWorkspaceOsdHideTimeoutMs);
+}
+
 bool
-media_osd_is_visible ()
+osd_is_visible ()
 {
   return g_window != nullptr && gtk_widget_get_visible (g_window) != FALSE &&
-         g_fade > 0.01;
+         g_mode != OsdMode::None && g_fade > 0.01;
+}
+
+OsdMode
+osd_active_mode ()
+{
+  return osd_is_visible () ? g_mode : OsdMode::None;
+}
+
+void*
+osd_hwnd ()
+{
+  return static_cast<void*> (g_hwnd);
 }
 
 }  // namespace winome

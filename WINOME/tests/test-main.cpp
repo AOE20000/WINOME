@@ -16,7 +16,7 @@
 #include "hot-corner.h"
 #include "i18n.h"
 #include "live-wallpaper.h"
-#include "media-osd.h"
+#include "osd-window.h"
 #include "wallpaper-resolver.h"
 #include "monitor-manager.h"
 #include "native-taskbar.h"
@@ -47,7 +47,6 @@
 #include "worker-protocol.h"
 #include "worker-shm.h"
 #include "worker-supervisor.h"
-#include "ws-osd.h"
 
 #include <cmath>
 #include <zlib.h>
@@ -5429,6 +5428,14 @@ int main() {
         true, 1.0, false, false, false, true));
     CHECK(!winome::osd_should_show_boundary_brightness_fallback(
         false, 1.0, false, false, false, false));
+
+    // Rapid workspace move hotkey coalescing.
+    CHECK(winome::coalesce_workspace_move_target(0, 4, +3) == 3);
+    CHECK(winome::coalesce_workspace_move_target(0, 4, +10) == 3);
+    CHECK(winome::coalesce_workspace_move_target(2, 4, -5) == 0);
+    CHECK(winome::coalesce_workspace_move_target(1, 4, 0) == 1);
+    CHECK(winome::coalesce_workspace_move_target(-1, 4, +1) == -1);
+    CHECK(winome::coalesce_workspace_move_target(0, 0, +1) == -1);
 
     // 5. Brightness read (LCD / WMI / DXVA2) & clean watcher teardown.
     double cur_b = -1.0;

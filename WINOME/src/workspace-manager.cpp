@@ -622,11 +622,7 @@ bool switch_to(HMONITOR mon, int target_index) {
     return false;
   }
 
-  if (vd::switch_to(target_index)) {
-    vd::notify_change_hint_async();
-    return true;
-  }
-  return false;
+  return vd::switch_to(target_index);
 }
 
 bool create_workspace(HMONITOR mon) {

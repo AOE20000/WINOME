@@ -8,7 +8,7 @@
 #include "system-worker-proxy.h"
 
 #include "i18n.h"
-#include "media-osd.h"
+#include "osd-window.h"
 #include "perf-metrics.h"
 #include "power-modes.h"
 #include "system-status.h"
@@ -16,7 +16,6 @@
 #include "winrt-bridge.h"
 #include "worker-protocol.h"
 #include "worker-supervisor.h"
-#include "ws-osd.h"
 
 #include <glib.h>
 #include <windows.h>
@@ -383,9 +382,9 @@ void apply_status_event(const std::string& data) {
   if (fire_wifi) queue_wifi_listeners();
   if (fire_bright) queue_brightness_cb();
   if (show_vol_osd)
-    winome::media_osd_show_volume_async(vol_osd_level, vol_osd_muted);
+    winome::osd_show_volume_async(vol_osd_level, vol_osd_muted);
   if (show_bright_osd)
-    winome::media_osd_show_brightness_async(bright_osd_level);
+    winome::osd_show_brightness_async(bright_osd_level);
 }
 
 void apply_notifications_event(const std::string& data) {
@@ -604,7 +603,7 @@ void system_proxy_note_hardware_volume_key() {
           }
         }
         if (show)
-          media_osd_show_volume(vol, muted);
+          osd_show_volume(vol, muted);
         return G_SOURCE_REMOVE;
       },
       GSIZE_TO_POINTER(static_cast<gsize>(seq_before)));
@@ -636,7 +635,7 @@ void system_proxy_note_hardware_brightness_key() {
           }
         }
         if (show)
-          media_osd_show_brightness(bright);
+          osd_show_brightness(bright);
         return G_SOURCE_REMOVE;
       },
       GSIZE_TO_POINTER(static_cast<gsize>(seq_before)));
@@ -667,7 +666,7 @@ void system_proxy_note_hardware_flyout_suppressed() {
         const int64_t hotkey_us =
             sc.last_shell_hotkey_us.load(std::memory_order_acquire);
         const bool recent_ws_or_shell =
-            ws_osd_is_visible() ||
+            (osd_active_mode() == OsdMode::Workspace) ||
             (ws_us > 0 && (now_us - ws_us) < 1500000) ||
             (hotkey_us > 0 && (now_us - hotkey_us) < 1000000);
         bool show = false;
@@ -692,7 +691,7 @@ void system_proxy_note_hardware_flyout_suppressed() {
           }
         }
         if (show)
-          media_osd_show_brightness(bright);
+          osd_show_brightness(bright);
         return G_SOURCE_REMOVE;
       },
       nullptr);

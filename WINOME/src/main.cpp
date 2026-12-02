@@ -32,9 +32,9 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "looking-glass.h"
-#include "media-osd.h"
 #include "media-worker-proxy.h"
 #include "native-taskbar.h"
+#include "osd-window.h"
 #include "overview-trigger.h"
 #include "overview.h"
 #include "perf-metrics.h"
@@ -57,7 +57,6 @@
 #include "wifi-networks.h"
 #include "window-theming.h"
 #include "winome-version.h"
-#include "ws-osd.h"
 #include "virtual-desktop.h"
 #include "winrt-bridge.h"
 
@@ -1048,9 +1047,8 @@ on_activate (GtkApplication      *app,
   // Multi-monitor workspace manager (Independent / PrimaryOnly / Span).
   winome::ws::init ();
 
-  // Workspace-switch OSD (workspaceSwitcherPopup.js) + Media OSD (osdWindow.js).
-  winome::ws_osd_init ();
-  winome::media_osd_init ();
+  // Unified GNOME OSD window (volume/mute/brightness + workspace switcher).
+  winome::osd_init ();
 
   // Live WinRT notifications + toast banner + SMTC store.
   winome::system_worker_init ();
@@ -1389,22 +1387,36 @@ on_activate (GtkApplication      *app,
         const double lvl = std::atof (get_arg ("level", "0.5").c_str ());
         const bool muted = (get_arg ("muted", "0") == "1" ||
                             get_arg ("muted", "0") == "true");
-        marshal_main ([=] { winome::media_osd_show_volume (lvl, muted); });
+        marshal_main ([=] { winome::osd_show_volume (lvl, muted); });
       } else if (kind == "mute") {
-        marshal_main ([] { winome::media_osd_show_volume (0.0, true); });
+        marshal_main ([] { winome::osd_show_volume (0.0, true); });
       } else if (kind == "brightness") {
         const double lvl = std::atof (get_arg ("level", "0.5").c_str ());
-        marshal_main ([=] { winome::media_osd_show_brightness (lvl); });
+        marshal_main ([=] { winome::osd_show_brightness (lvl); });
+      } else if (kind == "workspace") {
+        const int cnt = std::max (1, std::atoi (get_arg ("count", "3").c_str ()));
+        const int act = std::clamp (std::atoi (get_arg ("active", "0").c_str ()),
+                                    0, cnt - 1);
+        marshal_main ([=] { winome::osd_show_workspace (nullptr, cnt, act); });
       } else if (kind == "hide") {
-        marshal_main ([] { winome::media_osd_hide (); });
+        marshal_main ([] { winome::osd_hide (); });
       } else if (kind != "status") {
         *out_err = "unknown shell.osd kind: " + kind;
         return false;
       }
       bool vis = false;
-      marshal_main ([&] { vis = winome::media_osd_is_visible (); });
+      winome::OsdMode mode = winome::OsdMode::None;
+      marshal_main ([&] {
+        vis = winome::osd_is_visible ();
+        mode = winome::osd_active_mode ();
+      });
+      const char *mode_str =
+          mode == winome::OsdMode::Media
+              ? "media"
+              : (mode == winome::OsdMode::Workspace ? "workspace" : "none");
       *out_data_json = std::string ("{\"visible\":") +
-                       (vis ? "true" : "false") + "}";
+                       (vis ? "true" : "false") +
+                       ",\"mode\":\"" + mode_str + "\"}";
       return true;
     }
     if (op == "shell.ws") {
@@ -1712,8 +1724,7 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome::close_looking_glass ();
   winome::close_end_session_dialog ();
   winome::close_settings_window ();
-  winome::media_osd_shutdown ();
-  winome::ws_osd_shutdown ();
+  winome::osd_shutdown ();
   winome::window_theming_shutdown ();
   winome::app_icon_cache_clear ();
   winome::overview_shutdown ();
