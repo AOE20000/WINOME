@@ -679,9 +679,11 @@ void dispatch_worker_main() {
           break;
         }
         case TriggerActionKind::WorkspaceMove:
+          system_proxy_note_workspace_switch();
           enqueue_desktop_hotkey(act.delta, act.move_fg);
           break;
         case TriggerActionKind::WorkspaceCreate: {
+          system_proxy_note_workspace_switch();
           std::lock_guard<std::mutex> lk(g_hotkey_worker.mu);
           if (!g_hotkey_worker.stop && g_hotkey_worker.queue.size() < 8) {
             HotkeyDesktopTask t{};
@@ -692,6 +694,7 @@ void dispatch_worker_main() {
           break;
         }
         case TriggerActionKind::WorkspaceRemoveCurrent: {
+          system_proxy_note_workspace_switch();
           std::lock_guard<std::mutex> lk(g_hotkey_worker.mu);
           if (!g_hotkey_worker.stop && g_hotkey_worker.queue.size() < 8) {
             HotkeyDesktopTask t{};
@@ -702,6 +705,7 @@ void dispatch_worker_main() {
           break;
         }
         case TriggerActionKind::NotifyVdHint:
+          system_proxy_note_workspace_switch();
           vd::notify_change_hint_async();
           break;
         case TriggerActionKind::ShowDesktopHint:
@@ -1088,6 +1092,17 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
     const bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
     const bool up = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+
+    // Record shell/workspace/lock-key activity (lock-free atomic store) so
+    // Explorer's Virtual Desktop Banner ("Desktop 2") or Caps/Num/Win flyouts
+    // are never mistaken for a 0%/100% ACPI brightness key press.
+    if (down && (g_win_down || state->vkCode == VK_LWIN ||
+                 state->vkCode == VK_RWIN || state->vkCode == VK_PRIOR ||
+                 state->vkCode == VK_NEXT || state->vkCode == VK_CAPITAL ||
+                 state->vkCode == VK_NUMLOCK || state->vkCode == VK_SCROLL ||
+                 state->vkCode == VK_SNAPSHOT)) {
+      system_proxy_note_shell_hotkey();
+    }
 
     // Fallback recovery: if a previous Win keydown lost its matching keyup
     // (e.g. across secure desktop / UAC / elevated window), clear stale state

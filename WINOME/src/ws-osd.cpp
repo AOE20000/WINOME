@@ -30,6 +30,7 @@
 #include "monitor-manager.h"
 #include "overview.h"
 #include "st-engine.h"
+#include "system-worker-proxy.h"
 #include "virtual-desktop.h"
 #include "workspace-manager.h"
 
@@ -458,6 +459,7 @@ on_display_timeout (gpointer user_data)
 static void
 osd_display (int active)
 {
+  system_proxy_note_workspace_switch ();
   media_osd_hide ();
   g_active = active;
   if (g_area != nullptr)
@@ -498,6 +500,7 @@ on_ws_osd_desktop_changed (HMONITOR monitor, int count, int cur,
   HMONITOR check_mon =
       monitor != nullptr ? monitor : winome::monitor_manager_active_monitor ();
   if (overview_is_open_for_monitor (check_mon)) {
+    system_proxy_note_workspace_switch ();
     g_last_index_by_mon[key] = -1;  // resync after overview closes
     return;
   }
@@ -614,6 +617,13 @@ ws_osd_hide ()
   g_fade = 0.0;
   if (g_window != nullptr && gtk_widget_get_visible (g_window))
     gtk_widget_set_visible (g_window, FALSE);
+}
+
+bool
+ws_osd_is_visible ()
+{
+  return g_window != nullptr && gtk_widget_get_visible (g_window) != FALSE &&
+         g_fade > 0.01;
 }
 
 void

@@ -16,6 +16,7 @@
 #include "winrt-bridge.h"
 #include "worker-protocol.h"
 #include "worker-supervisor.h"
+#include "ws-osd.h"
 
 #include <glib.h>
 #include <windows.h>
@@ -65,6 +66,8 @@ struct SystemCache {
   int64_t last_vol_osd_us = 0;
   int64_t last_bright_osd_us = 0;
   int64_t last_air_change_us = 0;
+  std::atomic<int64_t> last_ws_switch_us{0};
+  std::atomic<int64_t> last_shell_hotkey_us{0};
   uint64_t vol_osd_seq = 0;
   uint64_t bright_osd_seq = 0;
 
@@ -639,16 +642,34 @@ void system_proxy_note_hardware_brightness_key() {
       GSIZE_TO_POINTER(static_cast<gsize>(seq_before)));
 }
 
+void system_proxy_note_workspace_switch() {
+  cache().last_ws_switch_us.store(g_get_monotonic_time(),
+                                  std::memory_order_release);
+}
+
+void system_proxy_note_shell_hotkey() {
+  cache().last_shell_hotkey_us.store(g_get_monotonic_time(),
+                                     std::memory_order_release);
+}
+
 void system_proxy_note_hardware_flyout_suppressed() {
   // Wait 65ms so VK_VOLUME_* / WASAPI / WmiMonitorBrightnessEvent / HID
-  // brightness handlers take precedence; if none fired and brightness is at
-  // 0% or 100%, this suppressed bottom-center hardware OSD pill was an ACPI
-  // boundary Fn+BrightnessUp/Down press.
+  // brightness / workspace-switch handlers take precedence; if none fired and
+  // brightness is at 0% or 100%, this suppressed bottom-center hardware OSD
+  // pill was an ACPI boundary Fn+BrightnessUp/Down press.
   g_timeout_add(
       65,
       +[](gpointer) -> gboolean {
         auto& sc = cache();
         const int64_t now_us = g_get_monotonic_time();
+        const int64_t ws_us =
+            sc.last_ws_switch_us.load(std::memory_order_acquire);
+        const int64_t hotkey_us =
+            sc.last_shell_hotkey_us.load(std::memory_order_acquire);
+        const bool recent_ws_or_shell =
+            ws_osd_is_visible() ||
+            (ws_us > 0 && (now_us - ws_us) < 1500000) ||
+            (hotkey_us > 0 && (now_us - hotkey_us) < 1000000);
         bool show = false;
         double bright = 0.5;
         {
@@ -662,7 +683,8 @@ void system_proxy_note_hardware_flyout_suppressed() {
           const bool recent_air =
               sc.last_air_change_us > 0 && (now_us - sc.last_air_change_us) < 400000;
           if (osd_should_show_boundary_brightness_fallback(
-                  sc.bright_ok, sc.bright, recent_vol, recent_bright, recent_air)) {
+                  sc.bright_ok, sc.bright, recent_vol, recent_bright,
+                  recent_air, recent_ws_or_shell)) {
             show = true;
             bright = sc.bright;
             sc.last_bright_osd_us = now_us;

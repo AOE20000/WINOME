@@ -52,5 +52,7 @@ void ws_osd_init();
 void ws_osd_shutdown();
 // Immediately hide the workspace OSD (used for mutual exclusion with Media OSD).
 void ws_osd_hide();
+// Whether the workspace OSD is currently visible.
+bool ws_osd_is_visible();
 
 }  // namespace winome

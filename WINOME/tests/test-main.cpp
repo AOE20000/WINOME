@@ -5414,19 +5414,21 @@ int main() {
 
     // Boundary brightness fallback only fires at 0%/100% with no competing event.
     CHECK(winome::osd_should_show_boundary_brightness_fallback(
-        true, 1.0, false, false, false));
+        true, 1.0, false, false, false, false));
     CHECK(winome::osd_should_show_boundary_brightness_fallback(
-        true, 0.0, false, false, false));
+        true, 0.0, false, false, false, false));
     CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        true, 0.5, false, false, false));
+        true, 0.5, false, false, false, false));
     CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        true, 1.0, true, false, false));
+        true, 1.0, true, false, false, false));
     CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        true, 1.0, false, true, false));
+        true, 1.0, false, true, false, false));
     CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        true, 1.0, false, false, true));
+        true, 1.0, false, false, true, false));
     CHECK(!winome::osd_should_show_boundary_brightness_fallback(
-        false, 1.0, false, false, false));
+        true, 1.0, false, false, false, true));
+    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
+        false, 1.0, false, false, false, false));
 
     // 5. Brightness read (LCD / WMI / DXVA2) & clean watcher teardown.
     double cur_b = -1.0;

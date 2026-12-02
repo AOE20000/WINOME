@@ -30,7 +30,13 @@ void system_proxy_note_hardware_brightness_key();
 // flyout: on ACPI EC laptops where Fn+Brightness at 0%/100% emits neither a
 // HID report nor a WmiMonitorBrightnessEvent, falls back to displaying the
 // GNOME brightness OSD when brightness is at 0%/100% and no volume/airplane
-// event explains the flyout.
+// or workspace-switch/shell-hotkey event explains the flyout.
 void system_proxy_note_hardware_flyout_suppressed();
+
+// Lock-free timestamps noting a recent workspace switch or Win/lock-key shell
+// hotkey so Explorer's Virtual Desktop Banner ("Desktop 2") or lock/shell
+// toasts are never mistaken for a 0%/100% brightness key press.
+void system_proxy_note_workspace_switch();
+void system_proxy_note_shell_hotkey();
 
 }  // namespace winome
