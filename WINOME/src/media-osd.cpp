@@ -180,8 +180,39 @@ HMONITOR g_osd_monitor = nullptr;
 RECT g_want_rect = {0, 0, 0, 0};
 int g_last_w = -1;
 int g_last_h = -1;
+bool g_css_loaded = false;
 
 constexpr wchar_t kMediaOsdOrigProcProp[] = L"WINOME_MediaOsdOrigProc";
+
+void
+ensure_media_osd_css ()
+{
+  if (g_css_loaded)
+    return;
+  g_css_loaded = true;
+
+  static const char* kCss = R"(
+#winomeMediaOsdWindow {
+  background-color: transparent;
+  background-image: none;
+  box-shadow: none;
+  color: #ffffff;
+}
+#winomeMediaOsdWindow image,
+#winomeMediaOsdWindow label {
+  color: #ffffff;
+  -gtk-icon-style: symbolic;
+}
+)";
+  GtkCssProvider* p = gtk_css_provider_new ();
+  gtk_css_provider_load_from_string (p, kCss);
+  if (GdkDisplay* disp = gdk_display_get_default ()) {
+    gtk_style_context_add_provider_for_display (
+        disp, GTK_STYLE_PROVIDER (p),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+  }
+  g_object_unref (p);
+}
 
 double
 ease_out_quad (double t)
@@ -621,6 +652,7 @@ media_osd_init ()
   if (g_window != nullptr)
     return;
 
+  ensure_media_osd_css ();
   const MediaOsdMetrics& m = media_osd_metrics ();
 
   g_window = gtk_window_new ();

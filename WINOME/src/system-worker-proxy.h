@@ -21,4 +21,16 @@ void system_worker_shutdown();
 // volume OSD displays even at 0%/100% bounds where WASAPI emits no delta.
 void system_proxy_note_hardware_volume_key();
 
+// Called when a HID Consumer Control brightness key (0x006F / 0x0070) is
+// pressed: clears Quick Settings suppression and ensures the GNOME brightness
+// OSD displays even at 0%/100% bounds where WMI emits no delta.
+void system_proxy_note_hardware_brightness_key();
+
+// Called when win-event-hook suppresses Explorer's bottom-center hardware OSD
+// flyout: on ACPI EC laptops where Fn+Brightness at 0%/100% emits neither a
+// HID report nor a WmiMonitorBrightnessEvent, falls back to displaying the
+// GNOME brightness OSD when brightness is at 0%/100% and no volume/airplane
+// event explains the flyout.
+void system_proxy_note_hardware_flyout_suppressed();
+
 }  // namespace winome

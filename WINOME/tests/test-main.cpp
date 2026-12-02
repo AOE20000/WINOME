@@ -5396,13 +5396,37 @@ int main() {
     CHECK(winome::osd_should_suppress_local_write(1200000, 1000000));
     CHECK(!winome::osd_should_suppress_local_write(1700000, 1000000));
 
-    // 4. Win11 XAML Islands child window classification (restored on exit).
+    // 4. Win11 XAML Islands child window classification & hardware OSD rect.
     CHECK(winome::is_xaml_island_child_class(
         L"Windows.UI.Composition.DesktopWindowContentBridge"));
     CHECK(winome::is_xaml_island_child_class(
         L"windows.ui.input.inputsite.windowclass"));
     CHECK(!winome::is_xaml_island_child_class(L"XamlExplorerHostIslandWindow"));
     CHECK(!winome::is_xaml_island_child_class(nullptr));
+
+    const RECT mon_1080 = {0, 0, 1920, 1080};
+    const RECT osd_pill = {840, 930, 1080, 1000};
+    const RECT quick_settings_corner = {1520, 560, 1900, 1040};
+    const RECT fullscreen_tv = {0, 0, 1920, 1080};
+    CHECK(winome::is_hardware_osd_flyout_rect(osd_pill, mon_1080));
+    CHECK(!winome::is_hardware_osd_flyout_rect(quick_settings_corner, mon_1080));
+    CHECK(!winome::is_hardware_osd_flyout_rect(fullscreen_tv, mon_1080));
+
+    // Boundary brightness fallback only fires at 0%/100% with no competing event.
+    CHECK(winome::osd_should_show_boundary_brightness_fallback(
+        true, 1.0, false, false, false));
+    CHECK(winome::osd_should_show_boundary_brightness_fallback(
+        true, 0.0, false, false, false));
+    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
+        true, 0.5, false, false, false));
+    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
+        true, 1.0, true, false, false));
+    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
+        true, 1.0, false, true, false));
+    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
+        true, 1.0, false, false, true));
+    CHECK(!winome::osd_should_show_boundary_brightness_fallback(
+        false, 1.0, false, false, false));
 
     // 5. Brightness read (LCD / WMI / DXVA2) & clean watcher teardown.
     double cur_b = -1.0;

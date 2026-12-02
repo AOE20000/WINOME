@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <windows.h>
+
+#include <cmath>
 #include <cwchar>
 
 namespace winome {
@@ -28,6 +31,26 @@ inline bool is_xaml_island_child_class(const wchar_t* cls) {
     return false;
   return _wcsicmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0 ||
          _wcsicmp(cls, L"Windows.UI.Input.InputSite.WindowClass") == 0;
+}
+
+// Pure geometry helper: returns true when @win_rc matches the compact
+// bottom-center Win11 hardware OSD flyout pill on @mon_rc (excluding
+// fullscreen Task View and bottom-right Quick Settings / Notification Center).
+inline bool is_hardware_osd_flyout_rect(const RECT& win_rc, const RECT& mon_rc) {
+  const int mw = mon_rc.right - mon_rc.left;
+  const int mh = mon_rc.bottom - mon_rc.top;
+  const int ww = win_rc.right - win_rc.left;
+  const int wh = win_rc.bottom - win_rc.top;
+  if (mw <= 0 || mh <= 0 || ww < 80 || wh < 24)
+    return false;
+  if (ww > static_cast<int>(mw * 0.45) || wh > static_cast<int>(mh * 0.25))
+    return false;
+  const double win_cx = 0.5 * (win_rc.left + win_rc.right);
+  const double win_cy = 0.5 * (win_rc.top + win_rc.bottom);
+  const double mon_cx = 0.5 * (mon_rc.left + mon_rc.right);
+  const bool horiz_centered = std::fabs(win_cx - mon_cx) <= mw * 0.15;
+  const bool in_lower_half = win_cy >= mon_rc.top + mh * 0.55;
+  return horiz_centered && in_lower_half;
 }
 
 }  // namespace winome

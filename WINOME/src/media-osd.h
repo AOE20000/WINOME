@@ -71,6 +71,23 @@ inline bool osd_should_suppress_local_write(int64_t now_us,
   return (now_us - last_local_write_us) < window_us;
 }
 
+// Pure decision helper for Win11 hardware OSD flyout boundary fallback:
+// On ACPI EC laptops, WmiMonitorBrightnessEvent does not fire when pressing
+// Fn+Brightness at 0% or 100%, while Explorer still attempts to show its
+// bottom-center hardware OSD flyout. Only fall back to brightness OSD when
+// brightness is at a 0%/100% boundary and no volume/brightness/airplane event
+// already explained the flyout.
+inline bool osd_should_show_boundary_brightness_fallback(
+    bool bright_ok,
+    double bright,
+    bool recent_vol_activity,
+    bool recent_bright_osd,
+    bool recent_air_change) {
+  if (!bright_ok || recent_vol_activity || recent_bright_osd || recent_air_change)
+    return false;
+  return (bright <= 0.015) || (bright >= 0.985);
+}
+
 // Initialize / shut down the Media OSD window (must be called on GTK main thread).
 void media_osd_init();
 void media_osd_shutdown();
