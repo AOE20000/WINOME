@@ -547,12 +547,23 @@ bool query_desktops_and_windows_batch(const std::vector<HWND>& hwnds,
   }
 
   if (ok) {
-    auto& c = ecache();
-    std::lock_guard<std::mutex> lk(c.mu);
-    c.vd_snap.valid = !dlist.empty();
-    c.vd_snap.count = std::max(1, static_cast<int>(dlist.size()));
-    c.vd_snap.active_index = static_cast<int>(active);
-    c.vd_desktops = dlist;
+    bool changed = false;
+    {
+      auto& c = ecache();
+      std::lock_guard<std::mutex> lk(c.mu);
+      const bool new_valid = !dlist.empty();
+      const int new_count = std::max(1, static_cast<int>(dlist.size()));
+      const int new_active = static_cast<int>(active);
+      changed = (c.vd_snap.valid != new_valid ||
+                 c.vd_snap.count != new_count ||
+                 c.vd_snap.active_index != new_active);
+      c.vd_snap.valid = new_valid;
+      c.vd_snap.count = new_count;
+      c.vd_snap.active_index = new_active;
+      c.vd_desktops = dlist;
+    }
+    if (changed)
+      queue_vd_listeners();
   }
 
   if (out_desktops != nullptr) *out_desktops = std::move(dlist);

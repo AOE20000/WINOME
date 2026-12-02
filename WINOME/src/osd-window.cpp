@@ -218,12 +218,14 @@ guint g_level_tick = 0;
 
 guint g_hide_timeout = 0;
 guint g_map_idle = 0;
+guint g_uncloak_retry_timer = 0;
 
 HMONITOR g_osd_monitor = nullptr;
 RECT g_want_rect = {0, 0, 0, 0};
 int g_last_w = -1;
 int g_last_h = -1;
 bool g_css_loaded = false;
+bool g_pinned_after_map = false;
 gint64 g_last_pin_attempt_us = 0;
 
 constexpr wchar_t kOsdOrigProcProp[] = L"WINOME_UnifiedOsdOrigProc";
@@ -458,8 +460,8 @@ fade_to (double target)
   g_fade_duration_ms = static_cast<guint> (
       std::max (16, static_cast<int> (kOsdFadeTimeMs * dist + 0.5)));
   GdkFrameClock* clock = gtk_widget_get_frame_clock (g_window);
-  g_fade_start_us = clock != nullptr ? gdk_frame_clock_get_frame_time (clock)
-                                     : g_get_monotonic_time ();
+  const gint64 ft = clock != nullptr ? gdk_frame_clock_get_frame_time (clock) : 0;
+  g_fade_start_us = ft > 0 ? ft : g_get_monotonic_time ();
   g_fade_tick =
       gtk_widget_add_tick_callback (g_window, on_fade_tick, nullptr, nullptr);
 }
@@ -675,9 +677,10 @@ osd_present (bool ensure_visible = true)
       mi.rcMonitor, w, h, m.margin_bottom, kShadowPad, scale);
   g_want_rect = want;
 
-  // Never block the GTK main thread with synchronous VD COM calls: pin once on
-  // realize, and only re-issue a rate-limited async pin if Windows shell-cloaks
-  // the overlay across a virtual desktop transition.
+  // Never block the GTK main thread with synchronous VD COM calls: pin once
+  // after first map (when Explorer has registered IApplicationView), and if
+  // Windows shell-cloaked the window across a desktop transition, issue an
+  // async pin + short non-blocking re-present once uncloaked.
   DWORD cloaked = 0;
   DwmGetWindowAttribute (g_hwnd, DWMWA_CLOAKED, &cloaked, sizeof (cloaked));
   if ((cloaked & 0x2u /* DWM_CLOAKED_SHELL */) != 0) {
@@ -685,6 +688,25 @@ osd_present (bool ensure_visible = true)
     if ((now_us - g_last_pin_attempt_us) > 500000) {
       g_last_pin_attempt_us = now_us;
       vd::pin_window_async (g_hwnd);
+    }
+    if (ensure_visible && g_uncloak_retry_timer == 0) {
+      g_uncloak_retry_timer = g_timeout_add (
+          45,
+          +[] (gpointer) -> gboolean {
+            g_uncloak_retry_timer = 0;
+            if (g_window != nullptr && gtk_widget_get_visible (g_window) &&
+                g_mode != OsdMode::None && g_hwnd != nullptr &&
+                IsWindow (g_hwnd)) {
+              SetWindowPos (g_hwnd, HWND_TOPMOST, g_want_rect.left,
+                            g_want_rect.top,
+                            g_want_rect.right - g_want_rect.left,
+                            g_want_rect.bottom - g_want_rect.top,
+                            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+              sync_visual_opacity ();
+            }
+            return G_SOURCE_REMOVE;
+          },
+          nullptr);
     }
   }
 
@@ -774,6 +796,14 @@ osd_post_map_idle (gpointer user_data G_GNUC_UNUSED)
   if (g_window != nullptr && gtk_widget_get_visible (g_window) &&
       g_mode != OsdMode::None) {
     osd_present (true);
+    // Explorer creates IApplicationView only once a toplevel window is mapped;
+    // pinning here (in addition to realize) ensures PinView succeeds on the
+    // very first OSD show so subsequent switches never leave the window cloaked.
+    if (!g_pinned_after_map && g_hwnd != nullptr && IsWindow (g_hwnd)) {
+      g_pinned_after_map = true;
+      g_last_pin_attempt_us = g_get_monotonic_time ();
+      vd::pin_window_async (g_hwnd);
+    }
   }
   return G_SOURCE_REMOVE;
 }
@@ -795,32 +825,19 @@ on_osd_workspace_changed (HMONITOR monitor,
                           void* user_data G_GNUC_UNUSED)
 {
   HMONITOR key = monitor;
-  if (count <= 1) {
-    g_last_ws_index_by_mon[key] = cur;
-    return;
-  }
-
-  // Upstream GNOME Shell suppresses the workspace switcher popup when the
-  // Overview is open (overview handles workspace switching visually).
   HMONITOR check_mon =
       monitor != nullptr ? monitor : monitor_manager_active_monitor ();
-  if (overview_is_open_for_monitor (check_mon)) {
+  const bool ov_open = overview_is_open_for_monitor (check_mon);
+  if (ov_open)
     system_proxy_note_workspace_switch ();
-    g_last_ws_index_by_mon[key] = -1;
-    return;
-  }
 
-  if (cur < 0)
-    return;
   auto it = g_last_ws_index_by_mon.find (key);
-  if (it == g_last_ws_index_by_mon.end () || it->second < 0) {
-    g_last_ws_index_by_mon[key] = cur;
-    return;
-  }
-  if (cur != it->second) {
-    it->second = cur;
+  int tracked = (it != g_last_ws_index_by_mon.end ()) ? it->second : -1;
+  const bool should_show =
+      osd_evaluate_workspace_transition (&tracked, count, cur, ov_open);
+  g_last_ws_index_by_mon[key] = tracked;
+  if (should_show)
     osd_show_workspace (monitor, count, cur);
-  }
 }
 
 struct AsyncMediaPayload {
@@ -916,6 +933,17 @@ osd_init ()
 
   gtk_window_set_child (GTK_WINDOW (g_window), overlay);
 
+  // Seed initial workspace index if the VD snapshot is already ready so the
+  // very first switch is never swallowed as an initial sync event.
+  const auto snap = vd::cached_snapshot ();
+  if (snap.valid && snap.active_index >= 0) {
+    HMONITOR seed_key =
+        (ws::effective_mode () == ws::MultiMonitorWorkspaceMode::PrimaryOnly)
+            ? monitor_manager_primary_monitor ()
+            : nullptr;
+    g_last_ws_index_by_mon[seed_key] = snap.active_index;
+  }
+
   ws::add_change_listener (on_osd_workspace_changed, nullptr);
 }
 
@@ -924,6 +952,10 @@ osd_shutdown ()
 {
   ws::remove_change_listener (on_osd_workspace_changed, nullptr);
   g_last_ws_index_by_mon.clear ();
+  if (g_uncloak_retry_timer != 0) {
+    g_source_remove (g_uncloak_retry_timer);
+    g_uncloak_retry_timer = 0;
+  }
   if (g_map_idle != 0) {
     g_source_remove (g_map_idle);
     g_map_idle = 0;
@@ -960,6 +992,7 @@ osd_shutdown ()
   g_last_w = -1;
   g_last_h = -1;
   g_fade = 0.0;
+  g_pinned_after_map = false;
 }
 
 void

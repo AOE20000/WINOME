@@ -5437,6 +5437,25 @@ int main() {
     CHECK(winome::coalesce_workspace_move_target(-1, 4, +1) == -1);
     CHECK(winome::coalesce_workspace_move_target(0, 0, +1) == -1);
 
+    // First workspace switch after startup / after closing Overview must show.
+    {
+      int tracked = -1;
+      // Initial startup snapshot seeds tracked index without showing OSD.
+      CHECK(!winome::osd_evaluate_workspace_transition(&tracked, 2, 0, false));
+      CHECK(tracked == 0);
+      // Very first switch outside Overview shows immediately.
+      CHECK(winome::osd_evaluate_workspace_transition(&tracked, 2, 1, false));
+      CHECK(tracked == 1);
+      // Switch inside Overview suppresses OSD while keeping tracked index synced.
+      CHECK(!winome::osd_evaluate_workspace_transition(&tracked, 2, 0, true));
+      CHECK(tracked == 0);
+      // Very first switch after closing Overview shows immediately (not swallowed).
+      CHECK(winome::osd_evaluate_workspace_transition(&tracked, 2, 1, false));
+      CHECK(tracked == 1);
+      // Redundant duplicate notification for same workspace does not re-show.
+      CHECK(!winome::osd_evaluate_workspace_transition(&tracked, 2, 1, false));
+    }
+
     // 5. Brightness read (LCD / WMI / DXVA2) & clean watcher teardown.
     double cur_b = -1.0;
     const bool got_b = winome::get_brightness(&cur_b);

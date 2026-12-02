@@ -140,6 +140,26 @@ inline bool osd_should_show_boundary_brightness_fallback(
   return (bright <= 0.015) || (bright >= 0.985);
 }
 
+// Pure decision helper for workspace-switch OSD tracking:
+// Updates @tracked_index in place and returns true iff the Workspace OSD
+// should be displayed for this transition. Keeping @tracked_index synced to
+// @cur while Overview is open (never resetting it to -1) ensures the very
+// first workspace switch after closing Overview displays the OSD immediately.
+inline bool osd_evaluate_workspace_transition(int* tracked_index,
+                                              int count,
+                                              int cur,
+                                              bool overview_open) {
+  if (tracked_index == nullptr || cur < 0)
+    return false;
+  const int prev = *tracked_index;
+  *tracked_index = cur;
+  if (count <= 1 || overview_open)
+    return false;
+  if (prev < 0)
+    return false;
+  return cur != prev;
+}
+
 // Lifecycle (GTK main thread).
 void osd_init();
 void osd_shutdown();
