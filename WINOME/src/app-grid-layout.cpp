@@ -300,13 +300,13 @@ cascade_page_overflow (AppGridLayout *layout, int start_page, int page_size)
     return;
   int p = std::max (start_page, 0);
   while (p < static_cast<int> (layout->pages.size ())) {
-    auto &pg = layout->pages[p];
-    if (static_cast<int> (pg.size ()) <= page_size) {
+    if (static_cast<int> (layout->pages[p].size ()) <= page_size) {
       ++p;
       continue;
     }
     if (p + 1 >= static_cast<int> (layout->pages.size ()))
       layout->pages.emplace_back ();
+    auto &pg = layout->pages[p];
     auto &next_pg = layout->pages[p + 1];
     std::vector<AppGridSlot> overflow (pg.begin () + page_size, pg.end ());
     pg.erase (pg.begin () + page_size, pg.end ());
@@ -873,6 +873,24 @@ reconcile_app_grid_layout (AppGridLayout *layout,
   if (layout->pages.empty ())
     layout->pages.emplace_back ();
   return changed;
+}
+
+bool
+app_grid_layout_enforce_page_size (AppGridLayout *layout, int page_size)
+{
+  if (layout == nullptr || page_size <= 0)
+    return false;
+  bool any_overflow = false;
+  for (const auto &pg : layout->pages) {
+    if (static_cast<int> (pg.size ()) > page_size) {
+      any_overflow = true;
+      break;
+    }
+  }
+  if (!any_overflow)
+    return false;
+  cascade_page_overflow (layout, 0, page_size);
+  return true;
 }
 
 std::vector<std::vector<AppGridItem>>

@@ -850,22 +850,46 @@ void test_app_grid_pagination() {
     // Repeated unchanged rebuild must hit structure cache cleanly.
     winome::app_grid_rebuild(grid, 1000, 560);
     // Guard against GTK4 "min height > natural height" and horizontal/vertical
-    // box overflow beyond the 1320x620 App Grid budget.
-    winome::app_grid_rebuild(grid, 1320, 620);
-    {
+    // box overflow across desktop (1080p), compact, and HiDPI App Grid budgets.
+    struct GridBudget {
+      int w;
+      int h;
+    };
+    const GridBudget budgets[] = {
+        {1820, 665},
+        {1320, 620},
+        {1248, 410},
+        {928, 280},
+    };
+    for (const GridBudget& b : budgets) {
+      winome::app_grid_rebuild(grid, b.w, b.h);
       int min_w = 0, nat_w = 0, mw_b = -1, nw_b = -1;
       gtk_widget_measure(grid, GTK_ORIENTATION_HORIZONTAL, -1,
                          &min_w, &nat_w, &mw_b, &nw_b);
       CHECK(nat_w >= min_w);
-      CHECK(min_w <= 1320);
-      CHECK(nat_w <= 1320);
+      CHECK(min_w <= b.w);
+      CHECK(nat_w <= b.w);
+
+      int min_h = 0, nat_h = 0, mh_b = -1, nh_b = -1;
+      gtk_widget_measure(grid, GTK_ORIENTATION_VERTICAL, b.w,
+                         &min_h, &nat_h, &mh_b, &nh_b);
+      if (min_h > b.h || nat_h > b.h) {
+        std::fprintf(stderr,
+                     "[diag-grid] budget=%dx%d min_w=%d nat_w=%d min_h=%d nat_h=%d\n",
+                     b.w, b.h, min_w, nat_w, min_h, nat_h);
+      }
+      CHECK(nat_h >= min_h);
+      CHECK(min_h <= b.h);
+      CHECK(nat_h <= b.h);
     }
+    winome::app_grid_rebuild(grid, 1320, 620);
     for (const char* q : {"", "a", "nonexistent_zzzz"}) {
       winome::app_grid_set_query(grid, q);
       int min_h = 0, nat_h = 0, min_b = -1, nat_b = -1;
       gtk_widget_measure(grid, GTK_ORIENTATION_VERTICAL, 1320,
                          &min_h, &nat_h, &min_b, &nat_b);
       CHECK(nat_h >= min_h);
+      CHECK(min_h <= 620);
     }
     winome::app_grid_set_query(grid, "");
     winome::app_grid_next_page(grid);

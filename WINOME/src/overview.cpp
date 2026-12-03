@@ -4457,7 +4457,7 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
                       grid_ws_top + grid_ws_h};
   const int app_grid_top = ws_box_grid.bottom + spacing;
   const int app_grid_bottom =
-      std::max (app_grid_top + 260 * scale, avail_bottom - spacing / 2);
+      std::max (app_grid_top + 180 * scale, avail_bottom - spacing / 2);
   RECT app_grid_box = {0, app_grid_top, mw, std::min (app_grid_bottom, avail_bottom)};
 
   out->ws_box_picker = ws_box_picker;
@@ -4928,9 +4928,9 @@ place_overview_locked (bool opening, int switch_dir = 0,
   gtk_widget_set_name (m_root, "overviewGroup");
 
   int scale = gtk_widget_get_scale_factor (m_window);
-  m_grid_w = std::max (std::min (w / scale - 32, 1820), 400);
+  m_grid_w = std::max (std::min (w / scale - 32, 1820), 320);
   m_grid_h = std::max (
-      (int)(geo.app_grid_box.bottom - geo.app_grid_box.top) / scale, 260);
+      (int)(geo.app_grid_box.bottom - geo.app_grid_box.top) / scale, 180);
   m_grid_x = (w / scale - m_grid_w) / 2;
   m_grid_y = (int)geo.app_grid_box.top / scale;
   if (m_app_grid != nullptr) {
@@ -10522,8 +10522,8 @@ on_app_index_ready (void *user_data G_GNUC_UNUSED)
       }
     }
   }
-  int est_w = std::max (std::min (mw / scale - 32, 1820), 400);
-  int est_h = std::max ((int)(mh / scale * 0.58), 260);
+  int est_w = std::max (std::min (mw / scale - 32, 1820), 320);
+  int est_h = std::max ((int)(mh / scale * 0.58), 180);
   if (!overview_active () && !gtk_widget_get_visible (v->m_window)) {
     int panel_h = winome_shell_panel_height ();
     HWND panel_hwnd = v->panel_hwnd_for_view ();
@@ -10537,7 +10537,7 @@ on_app_index_ready (void *user_data G_GNUC_UNUSED)
       est_h = std::max (
           static_cast<int> (geo.app_grid_box.bottom - geo.app_grid_box.top) /
               scale,
-          260);
+          180);
     }
   }
   app_grid_clip_set_bounds (v->m_app_grid_clip, est_w, est_h);

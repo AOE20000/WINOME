@@ -1037,7 +1037,8 @@ label.popup-menu-item.popup-inactive-menu-item:disabled {
 .app-grid-running-dot {
   min-width: 5px;
   min-height: 5px;
-  margin-bottom: 4px;
+  margin-bottom: 0;
+  transform: translateY(6px);
   border-radius: 999px;
   background-color: #fafafb;
 }

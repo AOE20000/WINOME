@@ -189,6 +189,8 @@ struct WinomeAppTileSlot {
   GtkWidget *child;
   int slot_w;
   int slot_h;
+  int max_down_overflow;
+  int max_up_overflow;
 };
 
 struct WinomeAppTileSlotClass {
@@ -236,7 +238,12 @@ winome_app_tile_slot_size_allocate (GtkWidget *widget, int width, int height,
                       &cnat_h, nullptr, nullptr);
   int alloc_h = std::clamp (std::max ({height, cmin_h, cnat_h}), height,
                             height + 96);
-  GtkAllocation alloc{0, 0, width, alloc_h};
+  int extra = alloc_h - height;
+  int y_off = 0;
+  if (extra > self->max_down_overflow && self->max_up_overflow > 0) {
+    y_off = -std::min (extra - self->max_down_overflow, self->max_up_overflow);
+  }
+  GtkAllocation alloc{0, y_off, width, alloc_h};
   gtk_widget_size_allocate (self->child, &alloc, baseline);
 }
 
@@ -254,6 +261,8 @@ winome_app_tile_slot_init (WinomeAppTileSlot *self)
   self->child = nullptr;
   self->slot_w = 128;
   self->slot_h = 128;
+  self->max_down_overflow = 96;
+  self->max_up_overflow = 0;
   gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
 }
 
@@ -273,6 +282,8 @@ winome_app_tile_slot_new (GtkWidget *child, int slot_w, int slot_h)
       g_object_new (WINOME_TYPE_APP_TILE_SLOT, nullptr));
   slot->slot_w = std::max (slot_w, 1);
   slot->slot_h = std::max (slot_h, 1);
+  slot->max_down_overflow = 96;
+  slot->max_up_overflow = 0;
   slot->child = child;
   gtk_widget_set_halign (GTK_WIDGET (slot), GTK_ALIGN_CENTER);
   gtk_widget_set_valign (GTK_WIDGET (slot), GTK_ALIGN_CENTER);
@@ -282,6 +293,18 @@ winome_app_tile_slot_new (GtkWidget *child, int slot_w, int slot_h)
     gtk_widget_set_parent (child, GTK_WIDGET (slot));
   }
   return GTK_WIDGET (slot);
+}
+
+void
+winome_app_tile_slot_set_overflow_limits (GtkWidget *slot_w,
+                                          int max_down_overflow,
+                                          int max_up_overflow)
+{
+  if (slot_w == nullptr || !WINOME_IS_APP_TILE_SLOT (slot_w))
+    return;
+  WinomeAppTileSlot *slot = WINOME_APP_TILE_SLOT (slot_w);
+  slot->max_down_overflow = std::max (max_down_overflow, 0);
+  slot->max_up_overflow = std::max (max_up_overflow, 0);
 }
 
 GtkWidget *
@@ -1571,10 +1594,13 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
   gtk_widget_set_halign (content, GTK_ALIGN_CENTER);
   // Anchor from top so hovering/expanding a long multi-line label grows ONLY
   // downward while keeping the icon locked at its exact resting Y pixel.
+  // Match GNOME BaseIcon inside .overview-tile (padding: 12px): no extra
+  // content margin_bottom (running dot sits in the 12px bottom padding via
+  // CSS translateY(6px), matching upstream _app-grid.scss offset-y: 6px).
   gtk_widget_set_valign (content, GTK_ALIGN_START);
   int top_pad = std::max ((tile_h - 24 - icon_size - label_spacing - 20) / 2, 0);
   gtk_widget_set_margin_top (content, top_pad);
-  gtk_widget_set_margin_bottom (content, 8);
+  gtk_widget_set_margin_bottom (content, 0);
 
   GtkWidget *icon_w = winome_app_icon_new (icon_size);
   if (GdkTexture *tex = app_icon_cache_lookup (entry.id, load_px)) {
@@ -2615,6 +2641,7 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   gtk_stack_set_transition_duration (GTK_STACK (fstack), 220);
   gtk_stack_set_hhomogeneous (GTK_STACK (fstack), FALSE);
   gtk_stack_set_vhomogeneous (GTK_STACK (fstack), FALSE);
+  gtk_widget_set_overflow (fstack, GTK_OVERFLOW_VISIBLE);
   gtk_widget_set_hexpand (fstack, TRUE);
   gtk_widget_set_vexpand (fstack, TRUE);
   gtk_widget_set_halign (fstack, GTK_ALIGN_CENTER);
@@ -2626,23 +2653,40 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   self->folder_page =
       std::clamp (initial_page, 0, self->folder_total_pages - 1);
 
+  int label_spacing = lookup_icon_label_spacing ();
+  int lbl_line_h = 20;
+  {
+    GtkWidget *probe = gtk_label_new ("Ag");
+    gtk_label_set_lines (GTK_LABEL (probe), 1);
+    gtk_label_set_ellipsize (GTK_LABEL (probe), PANGO_ELLIPSIZE_END);
+    int pm = 0, pn = 0;
+    gtk_widget_measure (probe, GTK_ORIENTATION_VERTICAL, -1, &pm, &pn, nullptr,
+                        nullptr);
+    g_object_ref_sink (probe);
+    g_object_unref (probe);
+    lbl_line_h = std::max ({pm, pn, 18});
+  }
+  const int folder_tile_chrome_h = 24 + label_spacing + lbl_line_h + 2;
   const int spacing_col = std::clamp (dlg_size / 26, 14, 28);
   const int spacing_row = std::clamp (dlg_size / 28, 12, 24);
   const int side_reserve = (self->folder_total_pages > 1) ? 136 : 84;
   const int vert_reserve = (self->folder_total_pages > 1) ? 168 : 136;
   int max_tile_w = (dlg_size - side_reserve - 2 * spacing_col) / kFolderCols;
   int max_tile_h = (dlg_size - vert_reserve - 2 * spacing_row) / kFolderRows;
-  int max_tile = std::clamp (std::min (max_tile_w, max_tile_h), 96, 152);
-  int icon_size = std::clamp (max_tile - 50, 56, 88);
+  int max_tile = std::clamp (std::min (max_tile_w, max_tile_h), 84, 152);
+  // Guarantee icon_size + tile_chrome_h <= max_tile so folder tiles never
+  // overflow their fixed slot at rest.
+  int icon_size = std::clamp (max_tile - folder_tile_chrome_h, 32, 88);
   self->folder_tile_size = max_tile;
   self->folder_icon_size = icon_size;
   int load_px =
       (self->async != nullptr && self->async->built_load_px > 0)
           ? self->async->built_load_px
           : std::clamp (icon_size * std::max (scale, 2), 96, 256);
-  int label_spacing = lookup_icon_label_spacing ();
   const int fgrid_w = kFolderCols * max_tile + (kFolderCols - 1) * spacing_col;
   const int fgrid_h = kFolderRows * max_tile + (kFolderRows - 1) * spacing_row;
+  const int folder_bottom_clearance =
+      std::max ((dlg_size - vert_reserve - fgrid_h) / 2 + 24, 16);
 
   self->running_windows = app_index_enumerate_running_windows ();
   for (int p = 0; p < self->folder_total_pages; ++p) {
@@ -2672,6 +2716,10 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
       GtkWidget *tile = build_app_tile (self, child, icon_size, load_px,
                                         self->page, i, max_tile, max_tile,
                                         label_spacing, running, folder.id);
+      if (r == kFolderRows - 1) {
+        winome_app_tile_slot_set_overflow_limits (
+            tile, folder_bottom_clearance, std::max (fgrid_h - max_tile, 0));
+      }
       gtk_grid_attach (GTK_GRID (grid), tile, c, r, 1, 1);
     }
     gtk_box_append (GTK_BOX (page_frame), grid);
@@ -2839,10 +2887,13 @@ build_folder_tile (WinomeAppGrid *self, const AppGridItem &folder,
   gtk_widget_set_halign (content, GTK_ALIGN_CENTER);
   // Anchor from top so hovering/expanding a long multi-line label grows ONLY
   // downward while keeping the icon locked at its exact resting Y pixel.
+  // Match GNOME BaseIcon inside .overview-tile (padding: 12px): no extra
+  // content margin_bottom (running dot sits in the 12px bottom padding via
+  // CSS translateY(6px), matching upstream _app-grid.scss offset-y: 6px).
   gtk_widget_set_valign (content, GTK_ALIGN_START);
   int top_pad = std::max ((tile_h - 24 - icon_size - label_spacing - 20) / 2, 0);
   gtk_widget_set_margin_top (content, top_pad);
-  gtk_widget_set_margin_bottom (content, 8);
+  gtk_widget_set_margin_bottom (content, 0);
 
   GtkWidget *preview_frame = gtk_grid_new ();
   gtk_grid_set_column_spacing (GTK_GRID (preview_frame), 6);
@@ -3522,6 +3573,13 @@ rebuild_all_pages (WinomeAppGrid *self)
       }
     }
   } else {
+    // Match GNOME IconGridLayout._updatePages / _relocateSurplusItems
+    // (iconGrid.js:433-436, 508-524): never render more than dim.page_size
+    // items on a single page when viewport dimensions reduce cols*rows.
+    if (app_grid_layout_enforce_page_size (&self->layout, dim.page_size)) {
+      self->resolved_pages =
+          resolve_app_grid_pages (self->layout, self->all_apps);
+    }
     render_pages = self->resolved_pages;
   }
 
@@ -3532,138 +3590,9 @@ rebuild_all_pages (WinomeAppGrid *self)
   gtk_widget_set_visible (self->empty_label, empty);
   gtk_widget_set_visible (self->pages_stack, !empty);
 
-  if (empty) {
-    gtk_label_set_text (GTK_LABEL (self->empty_label),
-                        tr ("No results.", "未找到匹配的应用"));
-  } else {
-    int base_col_gap = 12;
-    int base_row_gap = 12;
-    int max_col_gap = 36;
-    int max_row_gap = 36;
-    if (StEngine *e = StEngine::get ()) {
-      StEngine::Node grid_node (*e, nullptr, "", "icon-grid", "");
-      double v = 0.0;
-      if (grid_node.lookup_length ("column-spacing", &v) && v > 0.0)
-        base_col_gap = (int)(v + 0.5);
-      if (grid_node.lookup_length ("row-spacing", &v) && v > 0.0)
-        base_row_gap = (int)(v + 0.5);
-      if (grid_node.lookup_length ("max-column-spacing", &v) && v > 0.0)
-        max_col_gap = (int)(v + 0.5);
-      if (grid_node.lookup_length ("max-row-spacing", &v) && v > 0.0)
-        max_row_gap = (int)(v + 0.5);
-    }
-
-    int nav_w = 0;
-    if (self->total_pages > 1) {
-      int prev_min = 0, prev_nat = 0, next_min = 0, next_nat = 0;
-      if (self->prev_btn != nullptr) {
-        gtk_widget_set_visible (self->prev_btn, TRUE);
-        gtk_widget_measure (self->prev_btn, GTK_ORIENTATION_HORIZONTAL, -1,
-                            &prev_min, &prev_nat, nullptr, nullptr);
-      }
-      if (self->next_btn != nullptr) {
-        gtk_widget_set_visible (self->next_btn, TRUE);
-        gtk_widget_measure (self->next_btn, GTK_ORIENTATION_HORIZONTAL, -1,
-                            &next_min, &next_nat, nullptr, nullptr);
-      }
-      nav_w = std::max (prev_min, prev_nat) + std::max (next_min, next_nat);
-    }
-    const int reserve_w =
-        (self->total_pages > 1) ? std::max (nav_w + 32, 220) : 48;
-    // Reserve ample vertical room for page indicators, top/bottom margins, and
-    // downward hover label expansion on the bottom row so nothing clips at the
-    // bottom edge of the App Grid container.
-    const int reserve_h = (self->total_pages > 1) ? 88 : 56;
-    int inner_w = std::max (self->avail_w - reserve_w, 360);
-    int inner_h = std::max (self->avail_h - reserve_h, 200);
-    int max_fit_w =
-        std::max ((inner_w - (dim.cols - 1) * base_col_gap) / dim.cols,
-                  dim.icon_size + 24);
-    int max_fit_h =
-        std::max ((inner_h - (dim.rows - 1) * base_row_gap) / dim.rows,
-                  dim.icon_size + 36);
-    int ideal_tile = dim.icon_size + 52;
-    int min_tile = std::min (std::max (dim.icon_size + 36, 76), max_fit_h);
-    int tile_size = std::clamp (std::min ({ideal_tile, max_fit_w, max_fit_h}),
-                                std::max (min_tile, 68), 156);
-    int tile_w = tile_size;
-    int tile_h = tile_size;
-    if (self->async != nullptr) {
-      self->async->built_tile_size = tile_size;
-      self->async->built_icon_size = dim.icon_size;
-    }
-
-    int col_spacing =
-        dim.cols > 1
-            ? std::clamp ((inner_w - dim.cols * tile_w) / (dim.cols - 1),
-                          base_col_gap,
-                          std::max ({base_col_gap, max_col_gap, 68}))
-            : base_col_gap;
-    int row_spacing =
-        dim.rows > 1
-            ? std::clamp ((inner_h - dim.rows * tile_h) / (dim.rows - 1),
-                          base_row_gap, std::max (base_row_gap, max_row_gap))
-            : base_row_gap;
-    int label_spacing = lookup_icon_label_spacing ();
-    const int grid_full_w =
-        dim.cols * tile_w + std::max (0, dim.cols - 1) * col_spacing;
-    const int grid_full_h =
-        dim.rows * tile_h + std::max (0, dim.rows - 1) * row_spacing;
-
-    for (int p = 0; p < self->total_pages; ++p) {
-      const auto &pg_items = render_pages[p];
-      GtkWidget *page_frame = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-      gtk_widget_set_size_request (page_frame, grid_full_w, grid_full_h);
-      gtk_widget_set_halign (page_frame, GTK_ALIGN_CENTER);
-      gtk_widget_set_valign (page_frame, GTK_ALIGN_CENTER);
-
-      GtkWidget *page_grid = gtk_grid_new ();
-      gtk_widget_add_css_class (page_grid, "icon-grid");
-      gtk_grid_set_column_spacing (GTK_GRID (page_grid), col_spacing);
-      gtk_grid_set_row_spacing (GTK_GRID (page_grid), row_spacing);
-      gtk_grid_set_column_homogeneous (GTK_GRID (page_grid), TRUE);
-      gtk_grid_set_row_homogeneous (GTK_GRID (page_grid), TRUE);
-      gtk_widget_set_halign (page_grid, GTK_ALIGN_START);
-      gtk_widget_set_valign (page_grid, GTK_ALIGN_START);
-
-      for (int idx = 0; idx < static_cast<int> (pg_items.size ()); ++idx) {
-        int r = idx / dim.cols;
-        int c = idx % dim.cols;
-        const AppGridItem &item = pg_items[idx];
-        GtkWidget *tile = nullptr;
-        if (item.kind == AppGridItemKind::Folder) {
-          bool any_running = false;
-          for (const AppEntry &child : item.children) {
-            if (!match_entry_running_windows (child, self->running_windows)
-                     .empty ()) {
-              any_running = true;
-              break;
-            }
-          }
-          tile = build_folder_tile (self, item, dim.icon_size, load_px, p, idx,
-                                    tile_w, tile_h, label_spacing, any_running);
-        } else {
-          bool running =
-              !match_entry_running_windows (item.app, self->running_windows)
-                   .empty ();
-          tile = build_app_tile (self, item.app, dim.icon_size, load_px, p, idx,
-                                 tile_w, tile_h, label_spacing, running);
-        }
-        gtk_grid_attach (GTK_GRID (page_grid), tile, c, r, 1, 1);
-      }
-
-      gtk_box_append (GTK_BOX (page_frame), page_grid);
-      std::string page_name = "page-" + std::to_string (p);
-      gtk_stack_add_named (GTK_STACK (self->pages_stack), page_frame,
-                           page_name.c_str ());
-    }
-
-    std::string active_name = "page-" + std::to_string (self->page);
-    gtk_stack_set_visible_child_full (GTK_STACK (self->pages_stack),
-                                      active_name.c_str (),
-                                      GTK_STACK_TRANSITION_TYPE_NONE);
-  }
-
+  // Build page indicators BEFORE measuring scroll_h so the grid subtracts the
+  // exact live PageIndicators height (matching GNOME BaseAppView._box).
+  int measured_indicators_h = 0;
   if (self->total_pages > 1) {
     int dot_size = 10;
     if (StEngine *e = StEngine::get ()) {
@@ -3691,7 +3620,249 @@ rebuild_all_pages (WinomeAppGrid *self)
       gtk_box_append (GTK_BOX (self->indicators_box), dot_btn);
       self->page_dots.push_back (dot_btn);
     }
+    gtk_widget_set_visible (self->indicators_box, TRUE);
+    int ind_min = 0, ind_nat = 0;
+    gtk_widget_measure (self->indicators_box, GTK_ORIENTATION_VERTICAL, -1,
+                        &ind_min, &ind_nat, nullptr, nullptr);
+    const int ind_margins =
+        gtk_widget_get_margin_top (self->indicators_box) +
+        gtk_widget_get_margin_bottom (self->indicators_box);
+    measured_indicators_h = std::max ({ind_min, ind_nat, 16}) + ind_margins;
+  } else {
+    gtk_widget_set_visible (self->indicators_box, FALSE);
   }
+
+  if (empty) {
+    gtk_label_set_text (GTK_LABEL (self->empty_label),
+                        tr ("No results.", "未找到匹配的应用"));
+  } else {
+    int base_col_gap = 12;
+    int base_row_gap = 12;
+    int max_col_gap = 36;
+    int max_row_gap = 36;
+    int page_pad_top = 24;
+    int page_pad_bottom = 24;
+    int page_pad_left = 18;
+    int page_pad_right = 18;
+    int tile_pad_v = 24;
+    if (StEngine *e = StEngine::get ()) {
+      StEngine::Node grid_node (*e, nullptr, "", "icon-grid", "");
+      double v = 0.0;
+      if (grid_node.lookup_length ("column-spacing", &v) && v > 0.0)
+        base_col_gap = (int)(v + 0.5);
+      if (grid_node.lookup_length ("row-spacing", &v) && v > 0.0)
+        base_row_gap = (int)(v + 0.5);
+      if (grid_node.lookup_length ("max-column-spacing", &v) && v > 0.0)
+        max_col_gap = (int)(v + 0.5);
+      if (grid_node.lookup_length ("max-row-spacing", &v) && v > 0.0)
+        max_row_gap = (int)(v + 0.5);
+      if (grid_node.lookup_length ("page-padding-top", &v) && v >= 0.0)
+        page_pad_top = (int)(v + 0.5);
+      if (grid_node.lookup_length ("page-padding-bottom", &v) && v >= 0.0)
+        page_pad_bottom = (int)(v + 0.5);
+      if (grid_node.lookup_length ("page-padding-left", &v) && v >= 0.0)
+        page_pad_left = (int)(v + 0.5);
+      if (grid_node.lookup_length ("page-padding-right", &v) && v >= 0.0)
+        page_pad_right = (int)(v + 0.5);
+
+      StEngine::Node tile_node (*e, nullptr, "", "overview-tile", "");
+      double pt = 0.0;
+      if (tile_node.lookup_length ("padding", &pt) && pt > 0.0)
+        tile_pad_v = (int)(pt * 2.0 + 0.5);
+    }
+
+    int nav_w = 0;
+    if (self->total_pages > 1) {
+      int prev_min = 0, prev_nat = 0, next_min = 0, next_nat = 0;
+      if (self->prev_btn != nullptr) {
+        gtk_widget_set_visible (self->prev_btn, TRUE);
+        gtk_widget_measure (self->prev_btn, GTK_ORIENTATION_HORIZONTAL, -1,
+                            &prev_min, &prev_nat, nullptr, nullptr);
+      }
+      if (self->next_btn != nullptr) {
+        gtk_widget_set_visible (self->next_btn, TRUE);
+        gtk_widget_measure (self->next_btn, GTK_ORIENTATION_HORIZONTAL, -1,
+                            &next_min, &next_nat, nullptr, nullptr);
+      }
+      nav_w = std::max (prev_min, prev_nat) + std::max (next_min, next_nat);
+    }
+
+    // Match upstream BaseAppView + IconGridLayout._findBestIconSize()
+    // (appDisplay.js:587-613, iconGrid.js:360-400, 572-647):
+    // 1. Reserve actual PageIndicators height at the bottom so scroll viewport
+    //    (body_row) receives the remaining height.
+    // 2. Measure actual 1-line label height so resting tile height NEVER
+    //    exceeds tile_h (eliminating resting overflow & bottom clipping).
+    // 3. Step icon_size down along the ladder whenever rows * tile_h +
+    //    row_spacing * (rows - 1) + page-padding-top/bottom exceeds scroll_h.
+    int label_spacing = lookup_icon_label_spacing ();
+    int lbl_line_h = 20;
+    {
+      GtkWidget *probe = gtk_label_new ("Ag");
+      gtk_label_set_lines (GTK_LABEL (probe), 1);
+      gtk_label_set_ellipsize (GTK_LABEL (probe), PANGO_ELLIPSIZE_END);
+      int pm = 0, pn = 0;
+      gtk_widget_measure (probe, GTK_ORIENTATION_VERTICAL, -1, &pm, &pn,
+                          nullptr, nullptr);
+      g_object_ref_sink (probe);
+      g_object_unref (probe);
+      lbl_line_h = std::max ({pm, pn, 18});
+    }
+    const int tile_chrome_h = tile_pad_v + label_spacing + lbl_line_h + 2;
+
+    const int indicators_h = measured_indicators_h;
+    const int scroll_h = std::max (self->avail_h - indicators_h, 140);
+    // Keep upstream 24px page-padding-top/bottom on desktop viewports; scale
+    // gently on ultra-compact / HiDPI viewports so the grid always fits.
+    if (scroll_h < 360) {
+      const int max_pad = std::max (scroll_h / 16, 6);
+      page_pad_top = std::min (page_pad_top, max_pad);
+      page_pad_bottom = std::min (page_pad_bottom, max_pad);
+    }
+
+    const int body_spacing = (self->total_pages > 1) ? 32 : 0;
+    const int reserve_w = nav_w + body_spacing + page_pad_left + page_pad_right;
+    const int inner_w = std::max (self->avail_w - reserve_w, 240);
+    const int inner_h =
+        std::max (scroll_h - page_pad_top - page_pad_bottom, 120);
+
+    // Step icon_size down strictly like IconGridLayout._findBestIconSize() so
+    // every square tile fits comfortably inside (inner_w x inner_h) without
+    // ever squeezing a tile smaller than its resting icon + label + padding.
+    constexpr int kIconLadder[] = {96, 80, 72, 64, 56, 48, 40, 32, 24, 16};
+    int chosen_icon = 16;
+    int chosen_tile = 16 + tile_chrome_h;
+    int eff_row_gap = base_row_gap;
+    int eff_col_gap = base_col_gap;
+    bool fitted = false;
+    for (int sz : kIconLadder) {
+      if (sz > dim.icon_size)
+        continue;
+      const int req_tile = sz + tile_chrome_h;
+      const int used_w = req_tile * dim.cols + (dim.cols - 1) * base_col_gap;
+      const int used_h = req_tile * dim.rows + (dim.rows - 1) * base_row_gap;
+      if (used_w <= inner_w && used_h <= inner_h) {
+        chosen_icon = sz;
+        chosen_tile = req_tile;
+        fitted = true;
+        break;
+      }
+    }
+    if (!fitted) {
+      // Ultra-compact fallback: tighten gaps before shrinking tile below chrome.
+      eff_row_gap = std::min (base_row_gap, 8);
+      eff_col_gap = std::min (base_col_gap, 8);
+      int fit_w = (inner_w - (dim.cols - 1) * eff_col_gap) / dim.cols;
+      int fit_h = (inner_h - (dim.rows - 1) * eff_row_gap) / dim.rows;
+      chosen_tile = std::max (std::min (fit_w, fit_h), 56);
+      chosen_icon = std::clamp (chosen_tile - tile_chrome_h, 16, dim.icon_size);
+    }
+
+    int icon_size = chosen_icon;
+    int tile_size = std::clamp (chosen_tile, 56, 156);
+    int tile_w = tile_size;
+    int tile_h = tile_size;
+    if (icon_size != dim.icon_size) {
+      load_px = std::clamp (icon_size * std::max (scale, 2), 96, 256);
+      if (self->async != nullptr)
+        self->async->built_load_px = load_px;
+    }
+    if (self->async != nullptr) {
+      self->async->built_tile_size = tile_size;
+      self->async->built_icon_size = icon_size;
+    }
+
+    // Match IconGridLayout._calculateSpacing (iconGrid.js:572-647):
+    // expand spacing up to max-column-spacing / max-row-spacing, and center any
+    // remaining vertical slack evenly above & below the page frame.
+    int col_spacing =
+        dim.cols > 1
+            ? std::clamp ((inner_w - dim.cols * tile_w) / (dim.cols - 1),
+                          eff_col_gap,
+                          std::max ({eff_col_gap, max_col_gap, 68}))
+            : eff_col_gap;
+    int row_spacing =
+        dim.rows > 1
+            ? std::clamp ((inner_h - dim.rows * tile_h) / (dim.rows - 1),
+                          eff_row_gap, std::max (eff_row_gap, max_row_gap))
+            : eff_row_gap;
+    // Never let grid_full_h + page_pad_top + page_pad_bottom exceed scroll_h
+    // even on ultra-compact viewports.
+    if (dim.rows > 1 &&
+        dim.rows * tile_h + (dim.rows - 1) * row_spacing > inner_h) {
+      row_spacing = std::max ((inner_h - dim.rows * tile_h) / (dim.rows - 1), 4);
+    }
+    const int grid_full_w =
+        dim.cols * tile_w + std::max (0, dim.cols - 1) * col_spacing;
+    const int grid_full_h =
+        dim.rows * tile_h + std::max (0, dim.rows - 1) * row_spacing;
+    // Actual vertical clearance below the bottom row inside body_row (strictly
+    // above PageIndicators and WinomeAppGrid's GTK_OVERFLOW_HIDDEN clip edge).
+    const int bottom_slack =
+        std::max ((scroll_h - grid_full_h) / 2, page_pad_bottom);
+    const int last_row_max_down = std::max (bottom_slack - 2, 0);
+    const int last_row_max_up = std::max (grid_full_h - tile_h, 0);
+
+    for (int p = 0; p < self->total_pages; ++p) {
+      const auto &pg_items = render_pages[p];
+      GtkWidget *page_frame = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+      gtk_widget_set_size_request (page_frame, grid_full_w, grid_full_h);
+      gtk_widget_set_margin_top (page_frame, page_pad_top);
+      gtk_widget_set_margin_bottom (page_frame, page_pad_bottom);
+      gtk_widget_set_halign (page_frame, GTK_ALIGN_CENTER);
+      gtk_widget_set_valign (page_frame, GTK_ALIGN_CENTER);
+
+      GtkWidget *page_grid = gtk_grid_new ();
+      gtk_widget_add_css_class (page_grid, "icon-grid");
+      gtk_grid_set_column_spacing (GTK_GRID (page_grid), col_spacing);
+      gtk_grid_set_row_spacing (GTK_GRID (page_grid), row_spacing);
+      gtk_grid_set_column_homogeneous (GTK_GRID (page_grid), TRUE);
+      gtk_grid_set_row_homogeneous (GTK_GRID (page_grid), TRUE);
+      gtk_widget_set_halign (page_grid, GTK_ALIGN_START);
+      gtk_widget_set_valign (page_grid, GTK_ALIGN_START);
+
+      for (int idx = 0; idx < static_cast<int> (pg_items.size ()); ++idx) {
+        int r = idx / dim.cols;
+        int c = idx % dim.cols;
+        const AppGridItem &item = pg_items[idx];
+        GtkWidget *tile = nullptr;
+        if (item.kind == AppGridItemKind::Folder) {
+          bool any_running = false;
+          for (const AppEntry &child : item.children) {
+            if (!match_entry_running_windows (child, self->running_windows)
+                     .empty ()) {
+              any_running = true;
+              break;
+            }
+          }
+          tile = build_folder_tile (self, item, icon_size, load_px, p, idx,
+                                    tile_w, tile_h, label_spacing, any_running);
+        } else {
+          bool running =
+              !match_entry_running_windows (item.app, self->running_windows)
+                   .empty ();
+          tile = build_app_tile (self, item.app, icon_size, load_px, p, idx,
+                                 tile_w, tile_h, label_spacing, running);
+        }
+        if (r == dim.rows - 1) {
+          winome_app_tile_slot_set_overflow_limits (tile, last_row_max_down,
+                                                    last_row_max_up);
+        }
+        gtk_grid_attach (GTK_GRID (page_grid), tile, c, r, 1, 1);
+      }
+
+      gtk_box_append (GTK_BOX (page_frame), page_grid);
+      std::string page_name = "page-" + std::to_string (p);
+      gtk_stack_add_named (GTK_STACK (self->pages_stack), page_frame,
+                           page_name.c_str ());
+    }
+
+    std::string active_name = "page-" + std::to_string (self->page);
+    gtk_stack_set_visible_child_full (GTK_STACK (self->pages_stack),
+                                      active_name.c_str (),
+                                      GTK_STACK_TRANSITION_TYPE_NONE);
+  }
+
   update_page_controls (self);
   ++self->visual_version;
   if (self->async != nullptr) {
@@ -3804,13 +3975,14 @@ winome_app_grid_init (WinomeAppGrid *self)
   gtk_widget_set_hexpand (self->root_overlay, TRUE);
   gtk_widget_set_vexpand (self->root_overlay, TRUE);
 
-  self->content_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 10);
+  // Match upstream BaseAppView._box (appDisplay.js:606-613):
+  // vertical box filling the App Grid band with scrollContainer (body_row)
+  // expanding to take all space above bottom-pinned PageIndicators.
+  self->content_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_set_hexpand (self->content_box, TRUE);
   gtk_widget_set_vexpand (self->content_box, TRUE);
   gtk_widget_set_halign (self->content_box, GTK_ALIGN_FILL);
-  gtk_widget_set_valign (self->content_box, GTK_ALIGN_CENTER);
-  gtk_widget_set_margin_top (self->content_box, 4);
-  gtk_widget_set_margin_bottom (self->content_box, 12);
+  gtk_widget_set_valign (self->content_box, GTK_ALIGN_FILL);
 
   int arrow_size = 24;
   if (StEngine *e = StEngine::get ()) {
@@ -3822,9 +3994,9 @@ winome_app_grid_init (WinomeAppGrid *self)
 
   self->body_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 16);
   gtk_widget_set_hexpand (self->body_row, TRUE);
+  gtk_widget_set_vexpand (self->body_row, TRUE);
   gtk_widget_set_halign (self->body_row, GTK_ALIGN_FILL);
-  gtk_widget_set_valign (self->body_row, GTK_ALIGN_CENTER);
-  gtk_widget_set_vexpand (self->body_row, FALSE);
+  gtk_widget_set_valign (self->body_row, GTK_ALIGN_FILL);
 
   self->prev_btn = gtk_button_new ();
   gtk_widget_set_name (self->prev_btn, "winome-app-nav-arrow");
@@ -3843,6 +4015,7 @@ winome_app_grid_init (WinomeAppGrid *self)
   gtk_widget_set_halign (self->center_box, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (self->center_box, GTK_ALIGN_CENTER);
   gtk_widget_set_hexpand (self->center_box, TRUE);
+  gtk_widget_set_vexpand (self->center_box, TRUE);
 
   self->pages_stack = gtk_stack_new ();
   gtk_stack_set_transition_type (GTK_STACK (self->pages_stack),
@@ -3882,6 +4055,9 @@ winome_app_grid_init (WinomeAppGrid *self)
   self->indicators_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_add_css_class (self->indicators_box, "page-indicators");
   gtk_widget_set_halign (self->indicators_box, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign (self->indicators_box, GTK_ALIGN_END);
+  gtk_widget_set_vexpand (self->indicators_box, FALSE);
+  gtk_widget_set_margin_bottom (self->indicators_box, 4);
   gtk_box_append (GTK_BOX (self->content_box), self->indicators_box);
 
   gtk_overlay_set_child (GTK_OVERLAY (self->root_overlay), self->content_box);
@@ -3995,8 +4171,11 @@ AppGridDimensions
 compute_app_grid_dimensions (int avail_w, int avail_h)
 {
   AppGridDimensions d;
-  int inner_w = std::max (avail_w - 144, 320);
-  int inner_h = std::max (avail_h - 36, 220);
+  // Reserve upstream .icon-grid page-padding-top/bottom (24+24=48px) plus
+  // PageIndicators height (~20px) so icon_size selection stays aligned with
+  // rebuild_all_pages() and IconGridLayout._findBestIconSize().
+  int inner_w = std::max (avail_w - 144, 240);
+  int inner_h = std::max (avail_h - 68, 160);
 
   if (avail_w < avail_h && inner_w < 700) {
     d.cols = 4;
@@ -4019,10 +4198,10 @@ compute_app_grid_dimensions (int avail_w, int avail_h)
   int max_cell_w = (inner_w - (d.cols - 1) * kMinGap) / d.cols;
   int max_cell_h = (inner_h - (d.rows - 1) * kMinGap) / d.rows;
 
-  constexpr int kCandidates[] = {96, 80, 72, 64, 56, 48};
-  d.icon_size = 48;
+  constexpr int kCandidates[] = {96, 80, 72, 64, 56, 48, 32};
+  d.icon_size = 32;
   for (int sz : kCandidates) {
-    if (sz + 24 <= max_cell_w && sz + 56 <= max_cell_h) {
+    if (sz + 24 <= max_cell_w && sz + 52 <= max_cell_h) {
       d.icon_size = sz;
       break;
     }
@@ -4081,8 +4260,8 @@ app_grid_rebuild (GtkWidget *grid, int avail_w, int avail_h,
                   bool refresh_running)
 {
   WinomeAppGrid *self = WINOME_APP_GRID (grid);
-  int eff_w = std::max (avail_w, 400);
-  int eff_h = std::max (avail_h, 300);
+  int eff_w = std::max (avail_w, 320);
+  int eff_h = std::max (avail_h, 180);
   int scale = std::max (gtk_widget_get_scale_factor (grid), 1);
   uint64_t rev = app_index_revision ();
 

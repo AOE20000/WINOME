@@ -119,6 +119,11 @@ bool app_grid_layout_ungroup_folder (AppGridLayout *layout,
                                      const std::string &folder_id,
                                      int page_size);
 
+// Match GNOME IconGridLayout._updatePages / _relocateSurplusItems:
+// cascade any page exceeding page_size onto subsequent pages so no rendered
+// page can ever grow extra rows beyond rows_per_page.
+bool app_grid_layout_enforce_page_size (AppGridLayout *layout, int page_size);
+
 // Classify drag cursor x-position within a tile (matching GNOME iconGrid.js SIDE_AREA_FRACTION = 0.25).
 AppGridDragZone classify_tile_drag_zone (double local_x,
                                          double tile_w,
