@@ -747,7 +747,7 @@ struct PipeSlot {
   bool pending = false;
 };
 
-void server_thread_main() {
+void server_thread_main(HANDLE stop_ev, HANDLE ready_ev) {
   PipeSecurity pipe_sec;
   PipeSlot slots[2]{};
   slots[0].ev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -759,8 +759,8 @@ void server_thread_main() {
       CloseHandle(slots[1].ev);
     capability_set(SubsystemId::IpcServer, CapabilityState::Tripped,
                    "Failed to create IPC overlapped event");
-    if (g_ipc.ready_event != nullptr)
-      SetEvent(g_ipc.ready_event);
+    if (ready_ev != nullptr)
+      SetEvent(ready_ev);
     return;
   }
 
@@ -778,7 +778,7 @@ void server_thread_main() {
       if (s.pipe == INVALID_HANDLE_VALUE) {
         capability_record_failure(SubsystemId::IpcServer,
                                   "CreateNamedPipeW failed");
-        if (WaitForSingleObject(g_ipc.stop_event, 500) == WAIT_OBJECT_0)
+        if (WaitForSingleObject(stop_ev, 500) == WAIT_OBJECT_0)
           break;
         continue;
       }
@@ -788,7 +788,7 @@ void server_thread_main() {
       if (!start_connect(s.pipe, s.ev, &s.ov, &s.pending)) {
         CloseHandle(s.pipe);
         s.pipe = INVALID_HANDLE_VALUE;
-        if (WaitForSingleObject(g_ipc.stop_event, 50) == WAIT_OBJECT_0)
+        if (WaitForSingleObject(stop_ev, 50) == WAIT_OBJECT_0)
           break;
         continue;
       }
@@ -798,12 +798,12 @@ void server_thread_main() {
     capability_set(SubsystemId::IpcServer, CapabilityState::Active);
     if (!signaled_ready) {
       signaled_ready = true;
-      if (g_ipc.ready_event != nullptr)
-        SetEvent(g_ipc.ready_event);
+      if (ready_ev != nullptr)
+        SetEvent(ready_ev);
     }
 
     if (s.pending) {
-      HANDLE waits[2] = {s.ev, g_ipc.stop_event};
+      HANDLE waits[2] = {s.ev, stop_ev};
       DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
       if (w != WAIT_OBJECT_0)
         break;
@@ -839,7 +839,7 @@ void server_thread_main() {
     }
 
     std::string req;
-    if (read_pipe_message(s.pipe, g_ipc.stop_event, &req)) {
+    if (read_pipe_message(s.pipe, stop_ev, &req)) {
       IpcCallbacks cbs_copy;
       {
         std::lock_guard<std::mutex> lock(g_ipc.mu);
@@ -853,7 +853,7 @@ void server_thread_main() {
       } catch (...) {
         reply = json_error("ipc_exception");
       }
-      write_pipe_reply(s.pipe, g_ipc.stop_event, reply);
+      write_pipe_reply(s.pipe, stop_ev, reply);
       // Bounded graceful drain: wait up to 300ms for the client to finish
       // reading and close its handle before DisconnectNamedPipe discards any
       // unread bytes from the kernel pipe buffer (avoids both data loss and
@@ -865,7 +865,7 @@ void server_thread_main() {
       DWORD got_eof = 0;
       if (!ReadFile(s.pipe, &eof_byte, 1, &got_eof, &drain_ov) &&
           GetLastError() == ERROR_IO_PENDING) {
-        HANDLE waits[2] = {s.ev, g_ipc.stop_event};
+        HANDLE waits[2] = {s.ev, stop_ev};
         if (WaitForMultipleObjects(2, waits, FALSE, 300) != WAIT_OBJECT_0) {
           CancelIoEx(s.pipe, &drain_ov);
           GetOverlappedResult(s.pipe, &drain_ov, &got_eof, TRUE);
@@ -1775,8 +1775,9 @@ bool ipc_server_start(const IpcCallbacks& cbs) {
       return false;
     }
     ready_ev = g_ipc.ready_event;
+    HANDLE stop_ev = g_ipc.stop_event;
     g_ipc.running.store(true, std::memory_order_release);
-    g_ipc.thread = std::thread(server_thread_main);
+    g_ipc.thread = std::thread(server_thread_main, stop_ev, ready_ev);
   }
   if (ready_ev != nullptr)
     WaitForSingleObject(ready_ev, 1000);

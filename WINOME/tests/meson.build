@@ -76,7 +76,12 @@ winome_tests = executable('winome-tests',
   cpp_args: ['-DUNICODE', '-D_UNICODE'],
 )
 
-test('unit-tests', winome_tests, depends: [winome_mock_plugin, winome_worker])
+test('unit-tests', winome_tests,
+  depends: [winome_mock_plugin, winome_worker],
+  # Spawns GTK4/fontconfig + live mock plugin + 4 worker domains; slower CI VMs
+  # running css-converter concurrently can exceed Meson's 30s default timeout.
+  timeout: 120,
+)
 
 python3 = find_program('python3', 'python')
 test('css-converter', python3,

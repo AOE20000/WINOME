@@ -3950,6 +3950,7 @@ void test_popover_occupies_top_band() {
 }
 
 int main() {
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   ScopedTempConfigDir temp_dir;
   test_config_roundtrip();
   test_config_sanitization_and_unknown_keys();
