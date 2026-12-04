@@ -8,12 +8,13 @@
 
 | 路径 | 说明 |
 |------|------|
-| `src/` | 宿主进程与各 UI / Win32 集成模块（产出 `winome.exe`） |
+| `src/` | GTK4 薄外壳与 UI / 钩子 / 代理模块（产出 `winome.exe`，与底层后端保持 DLL 导入防火墙隔离） |
+| `worker/` | 零 GTK 多域进程外后端（产出 `winome-worker.exe`，承接 `system` / `explorer` / `media` 三域） |
 | `ctl/` | 非提权 Named Pipe 控制与开发者调试 CLI（产出 `winome-ctl.exe`） |
 | `src/theme/` | 上游 `gnome-shell-dark.css` 真源、Cantarell 字体、13 个内置 GNOME symbolic SVG 图标、日历/工作区占位 SVG 及 GResource 配置 |
 | `st-compat/` | 提取自 GNOME Shell / libcroco 的 St CSS 解析与属性求值引擎（去 Clutter/Cogl） |
-| `tools/` | St → GTK4 样式转换器（`convert-st-css.py`）、`st-css-eval` 及覆盖率/类名自检脚本 |
-| `tests/` | 单元测试（`test-main.cpp`）与 CSS 转换器回归测试（`test-css-converter.py`） |
+| `tools/` | St → GTK4 样式转换器（`convert-st-css.py`）、`st-css-eval` 及覆盖率/类名/版本同步自检脚本 |
+| `tests/` | 单元测试（`test-main.cpp`）、Mock 插件与 CSS 转换器回归测试（`test-css-converter.py`） |
 | `meson.build` / `meson.options` | Meson 构建配置 |
 | `LICENSE` / `THIRD-PARTY-NOTICES` | 许可证与上游第三方声明 |
 

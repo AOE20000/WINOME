@@ -8,6 +8,7 @@
 #include "config.h"
 #include "host-utils.h"
 #include "monitor-manager.h"
+#include "native-taskbar.h"
 
 #include <dwmapi.h>
 #include <glib.h>
@@ -15,8 +16,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -44,10 +48,17 @@ struct RuntimeState {
   int monitor_count = 1;
   HMONITOR last_primary_monitor = nullptr;
   IndependentWorkspaceModel model;
+  std::vector<vd::DesktopInfo> cached_native_desktops;
+  bool parking_desktop_ready = false;
   std::unordered_set<HWND> auto_pinned_secondary;
   std::vector<ListenerEntry> listeners;
   guint primary_only_sync_timer = 0;
   std::atomic<bool> internal_vd_op{false};
+  std::mutex move_queue_mu;
+  std::condition_variable move_queue_cv;
+  std::deque<std::vector<BatchMoveIntent>> move_queue;
+  bool move_worker_stop = false;
+  std::thread move_worker_thread;
 };
 
 RuntimeState g_ws;
@@ -128,6 +139,9 @@ HMONITOR monitor_of_window(HWND hwnd) {
 
 struct EnumLiveCtx {
   bool use_blacklist = true;
+  bool filter_untracked_shell_cloaked = false;
+  HWND fg_hwnd = nullptr;
+  std::unordered_set<uintptr_t> tracked_hwnds;
   std::vector<LiveWindowSnapshot>* out = nullptr;
 };
 
@@ -137,24 +151,51 @@ BOOL CALLBACK enum_live_windows_proc(HWND hwnd, LPARAM lp) {
   RECT rect{};
   if (!is_manageable_user_window(hwnd, ctx->use_blacklist, &cloaked, &rect))
     return TRUE;
+  const bool shell_cloaked = (cloaked & 0x2u /* DWM_CLOAKED_SHELL */) != 0;
+  const uintptr_t key = hwnd_key(hwnd);
+  if (shell_cloaked && ctx->filter_untracked_shell_cloaked &&
+      ctx->tracked_hwnds.find(key) == ctx->tracked_hwnds.end()) {
+    // Ignore untracked shell-cloaked UWP/system windows (e.g. suspended
+    // Settings/TextInputHost) so they never occupy a phantom inactive
+    // workspace and force a 3rd dynamic workspace.
+    return TRUE;
+  }
   HMONITOR mon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
   if (mon == nullptr)
     mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
   if (mon == nullptr)
     return TRUE;
   LiveWindowSnapshot snap{};
-  snap.hwnd = hwnd_key(hwnd);
+  snap.hwnd = key;
   snap.monitor = mon_key(mon);
-  snap.on_parking_desktop = (cloaked & 0x2u /* DWM_CLOAKED_SHELL */) != 0;
+  snap.on_parking_desktop = shell_cloaked;
+  snap.is_foreground = (hwnd == ctx->fg_hwnd);
   ctx->out->push_back(snap);
   return TRUE;
 }
 
-std::vector<LiveWindowSnapshot> enumerate_live_windows() {
+std::vector<LiveWindowSnapshot> enumerate_live_windows(
+    bool filter_untracked_shell_cloaked = true) {
   std::vector<LiveWindowSnapshot> out;
-  EnumLiveCtx ctx{get_config().overview_window_blacklist, &out};
+  EnumLiveCtx ctx{};
+  ctx.use_blacklist = get_config().overview_window_blacklist;
+  ctx.filter_untracked_shell_cloaked = filter_untracked_shell_cloaked;
+  ctx.fg_hwnd = GetForegroundWindow();
+  ctx.out = &out;
+  if (filter_untracked_shell_cloaked) {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    ctx.tracked_hwnds = g_ws.model.tracked_hwnds_snapshot();
+  }
   EnumWindows(enum_live_windows_proc, reinterpret_cast<LPARAM>(&ctx));
   return out;
+}
+
+void schedule_post_switch_taskbar_rehide() {
+  // Never block the GTK UI thread on synchronous SHAppBarMessage during
+  // workspace switches (especially while Explorer is busy changing wallpaper):
+  // immediately post ShowWindowAsync(SW_HIDE) and wake keeper_thread_ for an
+  // off-thread auto-hide + short bounce-back burst.
+  NativeTaskbar::request_rehide_async(nullptr, true, false);
 }
 
 gboolean dispatch_change_idle(gpointer data) {
@@ -203,17 +244,71 @@ void execute_batch_moves(const std::vector<BatchMoveIntent>& intents) {
   }
 }
 
-bool ensure_parking_desktop_ready() {
+void move_worker_loop() {
+  for (;;) {
+    std::vector<BatchMoveIntent> batch;
+    {
+      std::unique_lock<std::mutex> lk(g_ws.move_queue_mu);
+      g_ws.move_queue_cv.wait(lk, []() {
+        return g_ws.move_worker_stop || !g_ws.move_queue.empty();
+      });
+      if (g_ws.move_queue.empty()) {
+        if (g_ws.move_worker_stop)
+          break;
+        continue;
+      }
+      batch = std::move(g_ws.move_queue.front());
+      g_ws.move_queue.pop_front();
+    }
+    execute_batch_moves(batch);
+  }
+}
+
+void enqueue_batch_moves_async(std::vector<BatchMoveIntent> intents) {
+  if (intents.empty())
+    return;
+  {
+    std::lock_guard<std::mutex> lk(g_ws.move_queue_mu);
+    if (!g_ws.move_worker_thread.joinable()) {
+      g_ws.move_worker_stop = false;
+      g_ws.move_worker_thread = std::thread(move_worker_loop);
+    }
+    g_ws.move_queue.push_back(std::move(intents));
+  }
+  g_ws.move_queue_cv.notify_one();
+}
+
+void stop_move_worker_and_drain() {
+  std::thread worker;
+  {
+    std::lock_guard<std::mutex> lk(g_ws.move_queue_mu);
+    g_ws.move_worker_stop = true;
+    g_ws.move_queue.clear();
+    worker = std::move(g_ws.move_worker_thread);
+  }
+  g_ws.move_queue_cv.notify_all();
+  if (worker.joinable())
+    worker.join();
+}
+
+bool ensure_parking_desktop_ready(bool force_check = false) {
+  if (!force_check) {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    if (g_ws.parking_desktop_ready)
+      return true;
+  }
   if (!vd::available())
     return false;
-  int n = vd::count();
+  std::vector<vd::DesktopInfo> native = vd::desktops();
+  int n = static_cast<int>(native.size());
   if (n < 2) {
     g_ws.internal_vd_op.store(true, std::memory_order_release);
     const bool created = vd::create_desktop();
     g_ws.internal_vd_op.store(false, std::memory_order_release);
     if (!created)
       return false;
-    n = vd::count();
+    native = vd::desktops();
+    n = static_cast<int>(native.size());
   }
   if (n < 2)
     return false;
@@ -221,6 +316,11 @@ bool ensure_parking_desktop_ready() {
     g_ws.internal_vd_op.store(true, std::memory_order_release);
     vd::switch_to(0);
     g_ws.internal_vd_op.store(false, std::memory_order_release);
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    g_ws.cached_native_desktops = std::move(native);
+    g_ws.parking_desktop_ready = true;
   }
   return true;
 }
@@ -294,18 +394,53 @@ void stop_primary_only_timer_locked() {
   }
 }
 
+bool is_windows_slideshow_configured() {
+  DWORD bg_type = 0;
+  DWORD sz = sizeof(bg_type);
+  if (RegGetValueW(
+          HKEY_CURRENT_USER,
+          L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+          L"BackgroundType", RRF_RT_REG_DWORD, nullptr, &bg_type, &sz) ==
+      ERROR_SUCCESS) {
+    return bg_type == 2;
+  }
+  return false;
+}
+
+std::atomic<bool> g_deferred_transition_queued{false};
+
+void apply_mode_transition();
+
+gboolean deferred_mode_transition_cb(gpointer G_GNUC_UNUSED data) {
+  g_deferred_transition_queued.store(false, std::memory_order_release);
+  bool ready = false;
+  {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    ready = g_ws.initialized;
+  }
+  if (ready)
+    apply_mode_transition();
+  return G_SOURCE_REMOVE;
+}
+
 void apply_mode_transition() {
   const auto monitors = enumerate_monitors();
   const int mon_count = static_cast<int>(monitors.size());
   const MultiMonitorWorkspaceMode desired_cfg =
       parse_workspace_mode(get_config().multi_monitor_workspace_mode);
-  MultiMonitorWorkspaceMode target =
-      (mon_count >= 2 && vd::available())
-          ? desired_cfg
-          : MultiMonitorWorkspaceMode::Span;
+  const bool slideshow_mode = is_windows_slideshow_configured();
+  MultiMonitorWorkspaceMode target = resolve_effective_workspace_mode(
+      desired_cfg, mon_count, vd::available(), slideshow_mode);
 
+  bool already_indep_ready = false;
+  {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    already_indep_ready =
+        (g_ws.active_mode == MultiMonitorWorkspaceMode::Independent &&
+         g_ws.parking_desktop_ready);
+  }
   if (target == MultiMonitorWorkspaceMode::Independent &&
-      !ensure_parking_desktop_ready()) {
+      !already_indep_ready && !ensure_parking_desktop_ready(true)) {
     g_print("[ws] independent mode fallback -> span (parking desktop unavailable)\n");
     target = MultiMonitorWorkspaceMode::Span;
   }
@@ -357,8 +492,9 @@ void apply_mode_transition() {
 
   if (target == MultiMonitorWorkspaceMode::Independent) {
     const auto live = enumerate_live_windows();
+    const uint64_t now_ms = GetTickCount64();
     std::lock_guard<std::mutex> lk(g_ws.mu);
-    g_ws.model.reconcile(live);
+    g_ws.model.reconcile(live, now_ms);
   } else if (target == MultiMonitorWorkspaceMode::PrimaryOnly) {
     sync_primary_only_secondary_pins();
   }
@@ -407,6 +543,10 @@ void on_native_vd_changed(int count, int active_index, void* data) {
   }
 
   if (mode == MultiMonitorWorkspaceMode::Independent) {
+    if (count < 2) {
+      std::lock_guard<std::mutex> lk(g_ws.mu);
+      g_ws.parking_desktop_ready = false;
+    }
     if (active_index != IndependentWorkspaceModel::kLiveDesktop) {
       HWND fg = GetForegroundWindow();
       WindowPlacement wp{};
@@ -418,7 +558,8 @@ void on_native_vd_changed(int count, int active_index, void* data) {
         std::lock_guard<std::mutex> lk(g_ws.mu);
         found = (fg != nullptr) && g_ws.model.find_window(hwnd_key(fg), &wp);
         if (found) {
-          moves = g_ws.model.switch_monitor(wp.monitor, wp.workspace);
+          moves = g_ws.model.switch_monitor(wp.monitor, wp.workspace,
+                                            GetTickCount64());
           const auto st = g_ws.model.state_for(wp.monitor);
           new_count = st.count;
           new_active = st.active;
@@ -449,6 +590,19 @@ void on_native_vd_changed(int count, int active_index, void* data) {
     emit_change(monitor_manager_primary_monitor(), count, active_index);
     sync_primary_only_secondary_pins();
     return;
+  }
+
+  // Span mode: if VD COM just came online and single-/multi-monitor policy now
+  // wants Independent (e.g. startup raced before VD connect, or Slideshow is
+  // active on single-monitor), promote asynchronously outside the VD callback.
+  {
+    const MultiMonitorWorkspaceMode desired = resolve_effective_workspace_mode(
+        parse_workspace_mode(get_config().multi_monitor_workspace_mode),
+        g_ws.monitor_count, true, is_windows_slideshow_configured());
+    if (desired != MultiMonitorWorkspaceMode::Span &&
+        !g_deferred_transition_queued.exchange(true, std::memory_order_acq_rel)) {
+      g_idle_add(deferred_mode_transition_cb, nullptr);
+    }
   }
 
   // Span mode: notify all monitors (monitor == nullptr).
@@ -485,6 +639,8 @@ void shutdown() {
       return;
     g_ws.initialized = false;
     stop_primary_only_timer_locked();
+    g_ws.parking_desktop_ready = false;
+    g_ws.cached_native_desktops.clear();
     was_indep = (g_ws.active_mode == MultiMonitorWorkspaceMode::Independent);
     if (was_indep) {
       restore_moves = g_ws.model.build_restore_all_to_live_moves();
@@ -499,6 +655,7 @@ void shutdown() {
 
   remove_config_listener(on_ws_config_changed, nullptr);
   vd::remove_change_listener(on_native_vd_changed, nullptr);
+  stop_move_worker_and_drain();
 
   if (!restore_moves.empty()) {
     g_print("[ws] shutdown: restoring %zu parked windows to desktop 0\n",
@@ -521,12 +678,89 @@ void on_monitors_changed() {
     apply_mode_transition();
 }
 
+void on_wallpaper_mode_changed() {
+  bool ready = false;
+  int mon_count = 1;
+  MultiMonitorWorkspaceMode cur_mode = MultiMonitorWorkspaceMode::Span;
+  {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    ready = g_ws.initialized;
+    mon_count = std::max(g_ws.monitor_count, 1);
+    cur_mode = g_ws.active_mode;
+  }
+  if (!ready)
+    return;
+  // Fast zero-COM path: on normal slideshow ticks the mode is unchanged, so
+  // never trigger synchronous VD probes or EnumWindows during wallpaper swaps.
+  const MultiMonitorWorkspaceMode desired = resolve_effective_workspace_mode(
+      parse_workspace_mode(get_config().multi_monitor_workspace_mode),
+      mon_count, vd::cached_snapshot().valid || cur_mode == MultiMonitorWorkspaceMode::Independent,
+      is_windows_slideshow_configured());
+  if (desired != cur_mode)
+    apply_mode_transition();
+}
+
 MultiMonitorWorkspaceMode effective_mode() {
   return g_ws.active_mode_atomic.load(std::memory_order_acquire);
 }
 
 bool is_independent_active() {
   return effective_mode() == MultiMonitorWorkspaceMode::Independent;
+}
+
+bool has_parked_windows() {
+  std::lock_guard<std::mutex> lk(g_ws.mu);
+  if (g_ws.active_mode != MultiMonitorWorkspaceMode::Independent)
+    return false;
+  return !g_ws.model.build_restore_all_to_live_moves().empty();
+}
+
+void rescue_parked_windows_on_recovery() {
+  if (!vd::available())
+    return;
+  const int desktop_count = vd::count();
+  if (desktop_count < 2)
+    return;
+  std::vector<HWND> all_windows;
+  EnumWindows(
+      [](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* out = reinterpret_cast<std::vector<HWND>*>(lp);
+        if (hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd))
+          return TRUE;
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((style & WS_CHILD) != 0 || (ex & WS_EX_TOOLWINDOW) != 0)
+          return TRUE;
+        if (GetWindow(hwnd, GW_OWNER) != nullptr &&
+            (ex & WS_EX_APPWINDOW) == 0) {
+          return TRUE;
+        }
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == 0 || pid == GetCurrentProcessId())
+          return TRUE;
+        if (is_overview_default_blacklisted_hwnd(hwnd, true))
+          return TRUE;
+        out->push_back(hwnd);
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&all_windows));
+  if (all_windows.empty())
+    return;
+  constexpr int kLive = IndependentWorkspaceModel::kLiveDesktop;
+  constexpr int kPark = IndependentWorkspaceModel::kParkingDesktop;
+  std::vector<vd::WindowMoveOp> stranded;
+  for (HWND h : all_windows) {
+    if (vd::window_desktop_index(h) == kPark)
+      stranded.push_back(vd::WindowMoveOp{h, kLive});
+  }
+  if (!stranded.empty()) {
+    g_print("[ws] recovery: rescuing %zu stranded windows from parking desktop\n",
+            stranded.size());
+    vd::move_windows_batch(stranded);
+  }
+  if (vd::current_index() == kPark)
+    vd::switch_to(kLive);
 }
 
 int count_for_monitor(HMONITOR mon) {
@@ -567,13 +801,24 @@ std::vector<vd::DesktopInfo> desktops_for_monitor(HMONITOR mon) {
   mon = resolve_monitor(mon);
   if (mode == MultiMonitorWorkspaceMode::Independent) {
     const int n = count_for_monitor(mon);
+    std::vector<vd::DesktopInfo> native;
+    {
+      std::lock_guard<std::mutex> lk(g_ws.mu);
+      native = g_ws.cached_native_desktops;
+    }
     std::vector<vd::DesktopInfo> out;
     out.reserve(static_cast<size_t>(n));
     for (int i = 0; i < n; ++i) {
       vd::DesktopInfo di{};
       di.index = i;
-      di.id.Data1 = static_cast<unsigned long>(i + 1);
-      di.id.Data2 = static_cast<unsigned short>(mon_key(mon) & 0xFFFFu);
+      if (static_cast<size_t>(i) < native.size()) {
+        // Reuse cached real Windows virtual desktop GUIDs (zero main-thread COM
+        // RPCs) so per-desktop wallpaper entries resolve without stalling UI.
+        di.id = native[static_cast<size_t>(i)].id;
+      } else {
+        di.id.Data1 = static_cast<unsigned long>(i + 1);
+        di.id.Data2 = static_cast<unsigned short>(mon_key(mon) & 0xFFFFu);
+      }
       out.push_back(di);
     }
     return out;
@@ -595,24 +840,27 @@ bool switch_to(HMONITOR mon, int target_index) {
     if (!ensure_parking_desktop_ready())
       return false;
     const auto live = enumerate_live_windows();
+    const uint64_t now_ms = GetTickCount64();
     std::vector<BatchMoveIntent> moves;
     MonitorWorkspaceState st{};
     int old_active = 0;
     {
       std::lock_guard<std::mutex> lk(g_ws.mu);
-      g_ws.model.reconcile(live);
+      g_ws.model.reconcile(live, now_ms);
       g_ws.model.ensure_monitor(mon_key(mon));
       old_active = g_ws.model.state_for(mon_key(mon)).active;
-      moves = g_ws.model.switch_monitor(mon_key(mon), target_index);
+      moves = g_ws.model.switch_monitor(mon_key(mon), target_index, now_ms);
       g_ws.model.sync_dynamic(mon_key(mon));
       st = g_ws.model.state_for(mon_key(mon));
     }
     if (st.active == old_active && moves.empty())
       return false;
-    execute_batch_moves(moves);
+    const size_t move_count = moves.size();
+    enqueue_batch_moves_async(std::move(moves));
+    schedule_post_switch_taskbar_rehide();
     g_print("[ws] independent switch mon=%p %d -> %d (count=%d moves=%zu)\n",
             static_cast<void*>(mon), old_active, st.active, st.count,
-            moves.size());
+            move_count);
     emit_change(mon, st.count, st.active);
     return true;
   }
@@ -725,8 +973,9 @@ bool move_window_to_workspace(HWND hwnd, HMONITOR mon, int target_index) {
       WindowPlacement wp{};
       if (g_ws.model.find_window(hwnd_key(hwnd), &wp))
         prev_mon = reinterpret_cast<HMONITOR>(wp.monitor);
-      g_ws.model.reconcile(live);
-      moves = g_ws.model.move_window(hwnd_key(hwnd), mon_key(mon), target_index);
+      g_ws.model.reconcile(live, GetTickCount64());
+      moves = g_ws.model.move_window(hwnd_key(hwnd), mon_key(mon), target_index,
+                                     GetTickCount64());
       st = g_ws.model.state_for(mon_key(mon));
       if (prev_mon != nullptr && prev_mon != mon) {
         g_ws.model.sync_dynamic(mon_key(prev_mon));
@@ -868,7 +1117,7 @@ bool sync_dynamic_workspaces(HMONITOR mon) {
     MonitorWorkspaceState st{};
     {
       std::lock_guard<std::mutex> lk(g_ws.mu);
-      g_ws.model.reconcile(live);
+      g_ws.model.reconcile(live, GetTickCount64());
       changed = g_ws.model.sync_dynamic(mon_key(mon));
       st = g_ws.model.state_for(mon_key(mon));
     }

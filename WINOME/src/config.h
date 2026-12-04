@@ -29,6 +29,8 @@ struct WinomeConfig {
   bool end_session_confirm = true;
   bool unify_dark_titlebars = false;
   bool unify_rounded_corners = false;
+  bool follow_windows_accent = false;
+  std::string shell_theme_mode = "dark";  // "dark", "light", "auto"
   bool developer_mode = false;
   std::vector<std::string> pinned_apps;
   std::vector<std::string> disabled_plugins;

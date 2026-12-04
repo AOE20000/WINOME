@@ -35,12 +35,15 @@ enum class TaskbarRehideAction {
 struct TaskbarRehideTracker {
   static constexpr uint64_t kRapidWindowMs = 10000;
   static constexpr int kMaxRapidRehides = 3;
+  static constexpr uint64_t kMinRevertGapMs = 400;
+  static constexpr uint64_t kCloakFallbackExpiryMs = 30000;
   static constexpr uint64_t kWorkareaSettleCooldownMs = 300;
   static constexpr uint64_t kAutohideCloakCooldownMs = 5000;
 
   uint64_t window_start_ms = 0;
   uint64_t last_transition_ms = 0;
   uint64_t autohide_cooldown_until_ms = 0;
+  uint64_t cloak_fallback_until_ms = 0;
   int rapid_count = 0;
   bool cloak_fallback = false;
 
@@ -48,14 +51,33 @@ struct TaskbarRehideTracker {
     window_start_ms = 0;
     last_transition_ms = 0;
     autohide_cooldown_until_ms = 0;
+    cloak_fallback_until_ms = 0;
     rapid_count = 0;
     cloak_fallback = false;
   }
 
   TaskbarRehideAction on_visible_detected(uint64_t now_ms) {
+    if (cloak_fallback && cloak_fallback_until_ms != 0 &&
+        now_ms >= cloak_fallback_until_ms) {
+      // Auto-recover from CloakOnly after cooldown so taskbar suppression
+      // never stays permanently degraded after a transient Explorer burst.
+      cloak_fallback = false;
+      cloak_fallback_until_ms = 0;
+      window_start_ms = 0;
+      rapid_count = 0;
+    }
+    const uint64_t prev_transition_ms = last_transition_ms;
     last_transition_ms = now_ms;
     if (cloak_fallback)
       return TaskbarRehideAction::CloakOnly;
+    // Events arriving within kMinRevertGapMs of an already-dispatched
+    // ShowWindowAsync(SW_HIDE) belong to the same Explorer show burst (e.g.
+    // Shell_TrayWnd + XAML child notifications on wallpaper/theme switch)
+    // before Explorer processes SW_HIDE — do not count them as distinct reverts.
+    if (prev_transition_ms != 0 && now_ms >= prev_transition_ms &&
+        (now_ms - prev_transition_ms) < kMinRevertGapMs) {
+      return TaskbarRehideAction::ApplyHide;
+    }
     if (window_start_ms == 0 || now_ms < window_start_ms ||
         (now_ms - window_start_ms) > kRapidWindowMs) {
       window_start_ms = now_ms;
@@ -66,14 +88,22 @@ struct TaskbarRehideTracker {
     if (rapid_count > kMaxRapidRehides) {
       cloak_fallback = true;
       autohide_cooldown_until_ms = now_ms + kAutohideCloakCooldownMs;
+      cloak_fallback_until_ms = now_ms + kCloakFallbackExpiryMs;
       return TaskbarRehideAction::CloakOnly;
     }
     return TaskbarRehideAction::ApplyHide;
   }
 
   TaskbarRehideAction on_uncloaked_detected(uint64_t now_ms) {
-    last_transition_ms = now_ms;
+    if (cloak_fallback && cloak_fallback_until_ms != 0 &&
+        now_ms >= cloak_fallback_until_ms) {
+      cloak_fallback = false;
+      cloak_fallback_until_ms = 0;
+      window_start_ms = 0;
+      rapid_count = 0;
+    }
     if (cloak_fallback) {
+      last_transition_ms = now_ms;
       autohide_cooldown_until_ms = now_ms + kAutohideCloakCooldownMs;
       return TaskbarRehideAction::CloakOnly;
     }
@@ -122,8 +152,15 @@ class NativeTaskbar {
   // Immediately re-suppresses the native taskbar after Explorer restarts
   // (e.g. TaskbarCreated broadcast).
   static void on_explorer_restarted();
+  // Non-blocking re-hide request safe to call from the GTK UI thread or
+  // WinEvent hooks: immediately posts ShowWindowAsync(SW_HIDE) and wakes the
+  // background keeper thread to assert ABM_SETSTATE(ABS_AUTOHIDE) off-thread
+  // (never blocking the caller on synchronous SHAppBarMessage).
+  static void request_rehide_async(HWND specific_hwnd = nullptr,
+                                   bool burst = false,
+                                   bool reset_cloak_fallback = false);
   // Re-suppresses a taskbar that became visible while NativeTaskbar owns hiding.
-  static void rehide_now(HWND specific_hwnd = nullptr);
+  static void rehide_now(HWND specific_hwnd = nullptr, bool count_rapid = true);
   // Immediately re-cloaks a taskbar uncloaked by Explorer (EVENT_OBJECT_UNCLOAKED).
   static void on_uncloaked(HWND hwnd);
   static bool is_cloak_fallback_active();
@@ -132,7 +169,9 @@ class NativeTaskbar {
  private:
   static std::vector<HWND> find_taskbars(HWND* out_primary = nullptr);
   static bool set_visibility(HWND hwnd, bool visible, int restore_state);
-  static void suppress_visible_taskbar(HWND hwnd, bool count_rapid);
+  static void suppress_visible_taskbar(HWND hwnd, bool count_rapid,
+                                       bool allow_sync_appbar = true);
+  static void wake_keeper_for_rehide(bool burst);
   static void keeper_loop();
 
   // Set to true while we are suppressing the taskbar. Guarded by the state
@@ -142,12 +181,14 @@ class NativeTaskbar {
   static inline std::atomic<uint64_t> suspend_until_tick_{0};
   static inline std::atomic_bool primary_cloaked_{false};
   static inline std::atomic_bool cloak_fallback_active_{false};
+  static inline std::atomic_int burst_passes_pending_{0};
 
-  // Keeper thread lifecycle: the thread is parked on stop_event_ and wakes up
-  // every kRehideIntervalMs to re-apply the hidden state. restore() signals
-  // the event to wind the thread down before showing the taskbar again.
+  // Keeper thread lifecycle: the thread waits on stop_event_ and rehide_event_,
+  // waking immediately on async re-hide requests or every kRehideIntervalMs to
+  // re-apply the hidden state. restore() signals stop_event_ to wind down.
   static std::thread keeper_thread_;
   static HANDLE stop_event_;
+  static HANDLE rehide_event_;
   static std::mutex rehide_mu_;
   static TaskbarRehideTracker rehide_tracker_;
 };

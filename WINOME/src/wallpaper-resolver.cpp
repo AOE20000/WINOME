@@ -20,6 +20,7 @@ constexpr wchar_t kVirtualDesktopsKey[] =
 constexpr wchar_t kWallpapersKey[] =
     L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers";
 constexpr wchar_t kDesktopColorsKey[] = L"Control Panel\\Colors";
+constexpr wchar_t kDesktopControlKey[] = L"Control Panel\\Desktop";
 
 constexpr CLSID kClsidDesktopWallpaper = {
     0xC2CF3110, 0x460E, 0x4FC1,
@@ -125,18 +126,52 @@ std::wstring query_spi_wallpaper_long() {
   return {};
 }
 
-std::wstring query_transcoded_wallpaper_path() {
+std::wstring query_themes_dir() {
   PWSTR appdata = nullptr;
   std::wstring out;
   if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr,
                                      &appdata)) &&
       appdata != nullptr) {
-    out = std::wstring(appdata) +
-          L"\\Microsoft\\Windows\\Themes\\TranscodedWallpaper";
+    out = std::wstring(appdata) + L"\\Microsoft\\Windows\\Themes";
   }
   if (appdata != nullptr)
     CoTaskMemFree(appdata);
   return out;
+}
+
+std::wstring query_transcoded_wallpaper_path() {
+  std::wstring dir = query_themes_dir();
+  if (dir.empty())
+    return {};
+  return dir + L"\\TranscodedWallpaper";
+}
+
+int wallpaper_fit_to_dwpos(WallpaperFit fit) {
+  switch (fit) {
+    case WallpaperFit::Center:  return 0;  // DWPOS_CENTER
+    case WallpaperFit::Tile:    return 1;  // DWPOS_TILE
+    case WallpaperFit::Stretch: return 2;  // DWPOS_STRETCH
+    case WallpaperFit::Fit:     return 3;  // DWPOS_FIT
+    case WallpaperFit::Span:    return 5;  // DWPOS_SPAN
+    case WallpaperFit::Fill:
+    default:                    return 4;  // DWPOS_FILL
+  }
+}
+
+std::wstring query_cached_wallpaper_path(const RECT& monitor_rect,
+                                         WallpaperFit fit) {
+  const LONG mw = monitor_rect.right - monitor_rect.left;
+  const LONG mh = monitor_rect.bottom - monitor_rect.top;
+  if (mw <= 0 || mh <= 0)
+    return {};
+  std::wstring dir = query_themes_dir();
+  if (dir.empty())
+    return {};
+  wchar_t suffix[96]{};
+  std::swprintf(suffix, sizeof(suffix) / sizeof(suffix[0]),
+                L"\\CachedFiles\\CachedImage_%ld_%ld_POS%d.jpg",
+                mw, mh, wallpaper_fit_to_dwpos(fit));
+  return dir + suffix;
 }
 
 void query_desktop_wallpaper_com(const RECT& monitor_rect,
@@ -144,7 +179,9 @@ void query_desktop_wallpaper_com(const RECT& monitor_rect,
                                  std::wstring* out_monitor_id,
                                  bool* out_slideshow_active,
                                  bool* out_has_bg_color,
-                                 uint32_t* out_bg_rgb) {
+                                 uint32_t* out_bg_rgb,
+                                 bool* out_has_fit,
+                                 WallpaperFit* out_fit) {
   if (out_monitor_path != nullptr)
     out_monitor_path->clear();
   if (out_monitor_id != nullptr)
@@ -153,6 +190,8 @@ void query_desktop_wallpaper_com(const RECT& monitor_rect,
     *out_slideshow_active = false;
   if (out_has_bg_color != nullptr)
     *out_has_bg_color = false;
+  if (out_has_fit != nullptr)
+    *out_has_fit = false;
 
   ScopedComInit com;
   IDesktopWallpaper* dw = nullptr;
@@ -167,6 +206,22 @@ void query_desktop_wallpaper_com(const RECT& monitor_rect,
     DESKTOP_SLIDESHOW_STATE st{};
     if (SUCCEEDED(dw->GetStatus(&st)))
       *out_slideshow_active = (st & DSS_SLIDESHOW) != 0;
+  }
+
+  if (out_has_fit != nullptr && out_fit != nullptr) {
+    DESKTOP_WALLPAPER_POSITION pos = DWPOS_FILL;
+    if (SUCCEEDED(dw->GetPosition(&pos))) {
+      *out_has_fit = true;
+      switch (pos) {
+        case DWPOS_CENTER:  *out_fit = WallpaperFit::Center;  break;
+        case DWPOS_TILE:    *out_fit = WallpaperFit::Tile;    break;
+        case DWPOS_STRETCH: *out_fit = WallpaperFit::Stretch; break;
+        case DWPOS_FIT:     *out_fit = WallpaperFit::Fit;     break;
+        case DWPOS_SPAN:    *out_fit = WallpaperFit::Span;    break;
+        case DWPOS_FILL:
+        default:            *out_fit = WallpaperFit::Fill;    break;
+      }
+    }
   }
 
   if (out_has_bg_color != nullptr && out_bg_rgb != nullptr) {
@@ -291,8 +346,28 @@ uint32_t parse_desktop_color_rgb(const wchar_t* rgb_text, DWORD sys_color_bgr) {
   return (r << 16) | (g << 8) | b;
 }
 
+WallpaperFit parse_wallpaper_fit_from_registry(const wchar_t* wallpaper_style,
+                                               const wchar_t* tile_wallpaper) {
+  const std::wstring tile =
+      tile_wallpaper != nullptr ? trim_wide(tile_wallpaper) : L"";
+  if (tile == L"1")
+    return WallpaperFit::Tile;
+  const std::wstring style =
+      wallpaper_style != nullptr ? trim_wide(wallpaper_style) : L"";
+  if (style == L"0")
+    return WallpaperFit::Center;
+  if (style == L"2")
+    return WallpaperFit::Stretch;
+  if (style == L"6")
+    return WallpaperFit::Fit;
+  if (style == L"22")
+    return WallpaperFit::Span;
+  return WallpaperFit::Fill;
+}
+
 ResolvedWallpaper select_wallpaper_from_probe(const WallpaperProbeInputs& in) {
   ResolvedWallpaper out{};
+  out.fit = in.fit;
   out.color_rgb = in.solid_color_rgb;
 
   auto pick_image = [&](const std::wstring& p, bool per_desk) {
@@ -301,6 +376,37 @@ ResolvedWallpaper select_wallpaper_from_probe(const WallpaperProbeInputs& in) {
     out.per_desktop = per_desk;
     return out;
   };
+
+  // On single-monitor setups (not Solid Color and not distinct per-desktop
+  // static pictures), Windows Explorer writes TranscodedWallpaper first and
+  // then pre-composes the exact monitor-sized desktop bitmap into
+  // Themes\CachedFiles\CachedImage_<W>_<H>_POS<pos>.jpg (~2-2.5s later).
+  // Require strict cached_image_mtime >= transcoded_mtime (never a backwards
+  // tolerance): if CachedImage is even 1ms older than TranscodedWallpaper, it
+  // still holds the PREVIOUS wallpaper while TranscodedWallpaper holds the NEW
+  // wallpaper. During that ~2.5s transition window, prefer TranscodedWallpaper
+  // directly (overview-layout.cpp matches Explorer's 1/3 Fill crop) so lagging
+  // IDesktopWallpaper::GetWallpaper() never leaves Overview stuck on wallpaper 1.
+  const bool eligible_single_mon_composed =
+      in.single_monitor && in.background_type != 1 &&
+      (!in.any_distinct_per_desktop || in.slideshow_active ||
+       in.background_type == 2 || in.background_type == 3);
+  if (eligible_single_mon_composed && in.cached_image_exists &&
+      !in.cached_image_path.empty()) {
+    if (!in.transcoded_exists || in.cached_image_mtime >= in.transcoded_mtime) {
+      out.kind = WallpaperKind::Image;
+      out.path = in.cached_image_path;
+      out.fit = WallpaperFit::Fill;  // already composed at exact monitor WxH
+      out.per_desktop = false;
+      return out;
+    }
+    if (!in.transcoded_path.empty()) {
+      out.kind = WallpaperKind::Image;
+      out.path = in.transcoded_path;
+      out.per_desktop = false;
+      return out;
+    }
+  }
 
   auto pick_slideshow_or_spotlight = [&](std::wstring* chosen_path) -> bool {
     constexpr uint64_t kTwoSecondsTicks = 20000000ULL;
@@ -330,6 +436,12 @@ ResolvedWallpaper select_wallpaper_from_probe(const WallpaperProbeInputs& in) {
   };
 
   auto fallback_active_image = [&]() -> bool {
+    if ((in.background_type == 2 || in.slideshow_active) &&
+        in.monitor_path_exists && !in.monitor_path.empty()) {
+      out.kind = WallpaperKind::Image;
+      out.path = in.monitor_path;
+      return true;
+    }
     if (in.background_type == 2 || in.background_type == 3 ||
         in.slideshow_active) {
       std::wstring dynamic_path;
@@ -365,12 +477,16 @@ ResolvedWallpaper select_wallpaper_from_probe(const WallpaperProbeInputs& in) {
   };
 
   if (!in.is_active_desktop) {
-    // Inactive desktop: honor explicit per-desktop wallpaper when set and either
-    // Picture mode is active or the desktop overrides the active desktop's
-    // registry Wallpaper entry (so stale Slideshow/Spotlight leftovers in
-    // VirtualDesktops\Desktops\{GUID}\Wallpaper don't shadow live imagery).
+    // Inactive desktop: honor explicit per-desktop wallpaper when set and
+    // Windows is not in Slideshow (2) or Spotlight (3) mode (so stale
+    // VirtualDesktops\Desktops\{GUID}\Wallpaper entries never override a live
+    // slideshow or spotlight background).
+    const bool slideshow_or_spotlight =
+        in.slideshow_active || in.background_type == 2 ||
+        in.background_type == 3;
     const bool has_distinct_per_desktop =
         in.per_desktop_exists && !in.per_desktop_path.empty() &&
+        !slideshow_or_spotlight &&
         (in.background_type == 0 ||
          in.per_desktop_path != in.active_per_desktop_path ||
          (!in.monitor_path_exists && !in.spi_path_exists));
@@ -399,13 +515,17 @@ ResolvedWallpaper select_wallpaper_from_probe(const WallpaperProbeInputs& in) {
   }
 
   // In Slideshow (2) or Spotlight (3), IDesktopWallpaper::GetWallpaper(monitorID)
-  // is authoritative when available unless it matches a stale SPI_GETDESKWALLPAPER
-  // while CurrentWallpaperPath / TranscodedWallpaper has a newer timestamp.
-  if (in.slideshow_active || in.background_type == 3 ||
-      (in.background_type == 2 && !in.any_distinct_per_desktop)) {
+  // is authoritative when available. Avoid flip-flopping between the original
+  // slideshow image file (whose mtime is old) and TranscodedWallpaper (whose
+  // mtime is always "now"), which causes visible crop/image jumps when
+  // SPI_GETDESKWALLPAPER catches up asynchronously. Only allow the newer-mtime
+  // TranscodedWallpaper override for Windows Spotlight (BackgroundType == 3).
+  if (in.slideshow_active || in.background_type == 2 ||
+      in.background_type == 3) {
     constexpr uint64_t kTwoSecondsTicks = 20000000ULL;
     if (in.monitor_path_exists && !in.monitor_path.empty()) {
       const bool monitor_matches_stale_spi =
+          in.background_type == 3 && !in.slideshow_active &&
           in.spi_path_exists && in.monitor_path == in.spi_path;
       if (monitor_matches_stale_spi) {
         std::wstring newer_path;
@@ -482,12 +602,30 @@ std::vector<ResolvedWallpaper> resolve_workspace_wallpapers(
 
   bool has_com_bg = false;
   uint32_t com_bg_rgb = 0;
+  bool has_com_fit = false;
+  WallpaperFit com_fit = WallpaperFit::Fill;
   std::wstring com_monitor_id;
   query_desktop_wallpaper_com(monitor_rect, &shared.monitor_path,
                               &com_monitor_id, &shared.slideshow_active,
-                              &has_com_bg, &com_bg_rgb);
+                              &has_com_bg, &com_bg_rgb, &has_com_fit, &com_fit);
+  if (has_com_fit) {
+    shared.fit = com_fit;
+  } else {
+    std::wstring style_str, tile_str;
+    reg_read_string_hkcu(kDesktopControlKey, L"WallpaperStyle", &style_str);
+    reg_read_string_hkcu(kDesktopControlKey, L"TileWallpaper", &tile_str);
+    shared.fit =
+        parse_wallpaper_fit_from_registry(style_str.c_str(), tile_str.c_str());
+  }
   shared.monitor_path_exists =
       file_exists_non_empty(shared.monitor_path, &shared.monitor_mtime);
+  shared.single_monitor = (GetSystemMetrics(SM_CMONITORS) <= 1);
+  if (shared.single_monitor) {
+    shared.cached_image_path =
+        query_cached_wallpaper_path(monitor_rect, shared.fit);
+    shared.cached_image_exists = file_exists_non_empty(
+        shared.cached_image_path, &shared.cached_image_mtime);
+  }
   if (out_monitor_id != nullptr) {
     if (!com_monitor_id.empty()) {
       *out_monitor_id = com_monitor_id;

@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace winome {
 
@@ -17,6 +18,8 @@ struct RecoverySnapshot {
   bool valid = false;
   int32_t taskbar_state = 2;  // ABS_ALWAYSONTOP by default
   RECT primary_work{};
+  std::vector<RECT> extra_works;
+  bool parked_workspaces = false;
 };
 
 struct CrashState {

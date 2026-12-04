@@ -18,19 +18,26 @@
 namespace winome {
 namespace {
 
+constexpr DWORD kDwmUseImmersiveDarkModePre20H1 = 19;
 constexpr DWORD kDwmUseImmersiveDarkMode = 20;
 constexpr DWORD kDwmWindowCornerPreference = 33;
+constexpr DWORD kDwmBorderColor = 34;
 constexpr DWORD kDwmCornerDefault = 0;
 constexpr DWORD kDwmCornerRound = 2;
+constexpr COLORREF kDwmColorDefault = 0xFFFFFFFFu;
 
 constexpr uint8_t kFlagDark = 1u << 0;
 constexpr uint8_t kFlagCorners = 1u << 1;
+constexpr uint8_t kFlagBorder = 1u << 2;
 
 struct EnumApplyParams {
   bool dark = false;
   bool reset_dark = false;
   bool corners = false;
   bool reset_corners = false;
+  bool border = false;
+  bool reset_border = false;
+  COLORREF border_color = kDwmColorDefault;
 };
 
 struct ThemingState {
@@ -39,12 +46,65 @@ struct ThemingState {
   HWINEVENTHOOK fg_hook = nullptr;
   bool dark_enabled = false;
   bool corners_enabled = false;
+  bool border_enabled = false;
+  COLORREF border_color = kDwmColorDefault;
   bool prev_dark_enabled = false;
   bool prev_corners_enabled = false;
+  bool prev_border_enabled = false;
+  COLORREF prev_border_color = kDwmColorDefault;
   std::unordered_map<HWND, uint8_t> applied_flags;
 };
 
 ThemingState g_theming;
+
+bool query_system_apps_light_theme() {
+  DWORD val = 0;
+  DWORD sz = sizeof(val);
+  if (RegGetValueW(HKEY_CURRENT_USER,
+                   L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                   L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr,
+                   &val, &sz) == ERROR_SUCCESS) {
+    return val != 0;
+  }
+  return false;
+}
+
+bool query_windows_accent_colorref(COLORREF* out_color) {
+  if (out_color == nullptr)
+    return false;
+  DWORD abgr = 0;
+  DWORD sz = sizeof(abgr);
+  if (RegGetValueW(HKEY_CURRENT_USER,
+                   L"Software\\Microsoft\\Windows\\DWM",
+                   L"AccentColor", RRF_RT_REG_DWORD, nullptr,
+                   &abgr, &sz) == ERROR_SUCCESS && abgr != 0) {
+    // DWM AccentColor registry DWORD is 0xAABBGGRR; COLORREF is 0x00BBGGRR.
+    *out_color = static_cast<COLORREF>(abgr & 0x00FFFFFFu);
+    return true;
+  }
+  DWORD argb = 0;
+  BOOL opaque = FALSE;
+  if (SUCCEEDED(DwmGetColorizationColor(&argb, &opaque))) {
+    const BYTE r = static_cast<BYTE>((argb >> 16) & 0xFFu);
+    const BYTE g = static_cast<BYTE>((argb >> 8) & 0xFFu);
+    const BYTE b = static_cast<BYTE>(argb & 0xFFu);
+    *out_color = RGB(r, g, b);
+    return true;
+  }
+  return false;
+}
+
+HRESULT set_dwm_immersive_dark_mode(HWND hwnd, BOOL val) {
+  HRESULT hr = DwmSetWindowAttribute(hwnd, kDwmUseImmersiveDarkMode,
+                                     &val, sizeof(val));
+  if (FAILED(hr)) {
+    // Windows 10 1903/1909 (pre-20H1) used attribute 19 before Microsoft
+    // stabilized DWMWA_USE_IMMERSIVE_DARK_MODE at 20.
+    hr = DwmSetWindowAttribute(hwnd, kDwmUseImmersiveDarkModePre20H1,
+                               &val, sizeof(val));
+  }
+  return hr;
+}
 
 bool starts_with_insensitive(const wchar_t* s, const wchar_t* prefix) {
   if (s == nullptr || prefix == nullptr)
@@ -60,13 +120,17 @@ bool equals_insensitive(const wchar_t* a, const wchar_t* b) {
 }
 
 void apply_dwm_to_hwnd(HWND hwnd, bool set_dark, bool reset_dark,
-                       bool set_corners, bool reset_corners) {
+                       bool set_corners, bool reset_corners,
+                       bool set_border, bool reset_border,
+                       COLORREF border_color) {
   if (hwnd == nullptr || !IsWindow(hwnd))
     return;
 
   const uint8_t want_mask =
-      (set_dark ? kFlagDark : 0u) | (set_corners ? kFlagCorners : 0u);
-  const bool any_reset = reset_dark || reset_corners;
+      (set_dark ? kFlagDark : 0u) |
+      (set_corners ? kFlagCorners : 0u) |
+      (set_border ? kFlagBorder : 0u);
+  const bool any_reset = reset_dark || reset_corners || reset_border;
 
   // Fast path: if we already applied the exact requested flags to this HWND
   // and nothing is being reset, skip Win32 style queries and DWM RPCs.
@@ -93,8 +157,7 @@ void apply_dwm_to_hwnd(HWND hwnd, bool set_dark, bool reset_dark,
   bool touched = false;
   if (set_dark || reset_dark) {
     BOOL val = set_dark ? TRUE : FALSE;
-    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, kDwmUseImmersiveDarkMode,
-                                        &val, sizeof(val)))) {
+    if (SUCCEEDED(set_dwm_immersive_dark_mode(hwnd, val))) {
       touched = true;
       if (set_dark)
         next_mask |= kFlagDark;
@@ -107,6 +170,15 @@ void apply_dwm_to_hwnd(HWND hwnd, bool set_dark, bool reset_dark,
       touched = true;
       if (set_corners)
         next_mask |= kFlagCorners;
+    }
+  }
+  if (set_border || reset_border) {
+    COLORREF col = set_border ? border_color : kDwmColorDefault;
+    if (SUCCEEDED(DwmSetWindowAttribute(hwnd, kDwmBorderColor,
+                                        &col, sizeof(col)))) {
+      touched = true;
+      if (set_border)
+        next_mask |= kFlagBorder;
     }
   }
 
@@ -131,9 +203,14 @@ void apply_dwm_to_hwnd(HWND hwnd, bool set_dark, bool reset_dark,
 
 BOOL CALLBACK enum_apply_proc(HWND hwnd, LPARAM lparam) {
   const auto* p = reinterpret_cast<const EnumApplyParams*>(lparam);
-  if (p == nullptr || (!p->dark && !p->reset_dark && !p->corners && !p->reset_corners))
+  if (p == nullptr ||
+      (!p->dark && !p->reset_dark &&
+       !p->corners && !p->reset_corners &&
+       !p->border && !p->reset_border)) {
     return TRUE;
-  apply_dwm_to_hwnd(hwnd, p->dark, p->reset_dark, p->corners, p->reset_corners);
+  }
+  apply_dwm_to_hwnd(hwnd, p->dark, p->reset_dark, p->corners, p->reset_corners,
+                    p->border, p->reset_border, p->border_color);
   return TRUE;
 }
 
@@ -148,14 +225,19 @@ void CALLBACK on_theming_win_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
     return;
   bool dark = false;
   bool corners = false;
+  bool border = false;
+  COLORREF border_color = kDwmColorDefault;
   {
     std::lock_guard<std::mutex> lock(g_theming.mu);
     dark = g_theming.dark_enabled;
     corners = g_theming.corners_enabled;
+    border = g_theming.border_enabled;
+    border_color = g_theming.border_color;
   }
-  if (!dark && !corners)
+  if (!dark && !corners && !border)
     return;
-  apply_dwm_to_hwnd(hwnd, dark, false, corners, false);
+  apply_dwm_to_hwnd(hwnd, dark, false, corners, false, border, false,
+                    border_color);
 }
 
 void ensure_hooks_for_state() {
@@ -164,7 +246,8 @@ void ensure_hooks_for_state() {
   HWINEVENTHOOK to_unhook_fg = nullptr;
   {
     std::lock_guard<std::mutex> lock(g_theming.mu);
-    need_hooks = g_theming.dark_enabled || g_theming.corners_enabled;
+    need_hooks = g_theming.dark_enabled || g_theming.corners_enabled ||
+                 g_theming.border_enabled;
     if (!need_hooks) {
       to_unhook_show = g_theming.show_hook;
       to_unhook_fg = g_theming.fg_hook;
@@ -233,38 +316,89 @@ bool should_apply_dwm_theming_to_hwnd_info(const wchar_t* class_name,
   return true;
 }
 
+bool resolve_window_theming_dark_mode(bool unify_dark_titlebars,
+                                      const std::string& shell_theme_mode,
+                                      bool system_apps_light) {
+  if (!unify_dark_titlebars)
+    return false;
+  if (shell_theme_mode == "light")
+    return false;
+  if (shell_theme_mode == "auto")
+    return !system_apps_light;
+  return true;
+}
+
 void window_theming_sync_all(bool force_reapply) {
   const WinomeConfig& cfg = get_config();
   const bool allow_theming = !is_safe_mode();
-  const bool want_dark = allow_theming && cfg.unify_dark_titlebars;
+  const bool system_apps_light =
+      (cfg.shell_theme_mode == "auto") ? query_system_apps_light_theme() : false;
+  const bool want_dark =
+      allow_theming &&
+      resolve_window_theming_dark_mode(cfg.unify_dark_titlebars,
+                                       cfg.shell_theme_mode,
+                                       system_apps_light);
   const bool want_corners = allow_theming && cfg.unify_rounded_corners;
+  COLORREF accent_border = kDwmColorDefault;
+  const bool want_border =
+      allow_theming && cfg.follow_windows_accent &&
+      (cfg.unify_dark_titlebars || cfg.unify_rounded_corners) &&
+      query_windows_accent_colorref(&accent_border);
+
   bool reset_dark = false;
   bool reset_corners = false;
+  bool reset_border = false;
+  bool state_changed = false;
+  bool has_applied_cache = false;
   {
     std::lock_guard<std::mutex> lock(g_theming.mu);
     g_theming.prev_dark_enabled = g_theming.dark_enabled;
     g_theming.prev_corners_enabled = g_theming.corners_enabled;
+    g_theming.prev_border_enabled = g_theming.border_enabled;
+    g_theming.prev_border_color = g_theming.border_color;
     g_theming.dark_enabled = want_dark;
     g_theming.corners_enabled = want_corners;
+    g_theming.border_enabled = want_border;
+    g_theming.border_color = want_border ? accent_border : kDwmColorDefault;
     reset_dark = !g_theming.dark_enabled && g_theming.prev_dark_enabled;
     reset_corners = !g_theming.corners_enabled && g_theming.prev_corners_enabled;
-    if (force_reapply && (want_dark || want_corners))
+    reset_border = !g_theming.border_enabled && g_theming.prev_border_enabled;
+    const bool border_color_changed =
+        want_border && g_theming.prev_border_enabled &&
+        (g_theming.border_color != g_theming.prev_border_color);
+    state_changed =
+        (g_theming.dark_enabled != g_theming.prev_dark_enabled) ||
+        (g_theming.corners_enabled != g_theming.prev_corners_enabled) ||
+        (g_theming.border_enabled != g_theming.prev_border_enabled) ||
+        border_color_changed;
+    if ((force_reapply || state_changed) &&
+        (want_dark || want_corners || want_border)) {
       g_theming.applied_flags.clear();
+    }
+    has_applied_cache = !g_theming.applied_flags.empty();
   }
 
   ensure_hooks_for_state();
 
-  if (want_dark || want_corners) {
-    EnumApplyParams params{want_dark, reset_dark, want_corners, reset_corners};
+  if (!force_reapply && !state_changed && !reset_dark && !reset_corners &&
+      !reset_border && has_applied_cache) {
+    return;
+  }
+
+  if (want_dark || want_corners || want_border) {
+    EnumApplyParams params{want_dark, reset_dark, want_corners, reset_corners,
+                           want_border, reset_border, accent_border};
     EnumWindows(enum_apply_proc, reinterpret_cast<LPARAM>(&params));
-  } else if (reset_dark || reset_corners) {
+  } else if (reset_dark || reset_corners || reset_border) {
     std::unordered_map<HWND, uint8_t> snapshot;
     {
       std::lock_guard<std::mutex> lock(g_theming.mu);
       snapshot.swap(g_theming.applied_flags);
     }
-    for (const auto& kv : snapshot)
-      apply_dwm_to_hwnd(kv.first, false, reset_dark, false, reset_corners);
+    for (const auto& kv : snapshot) {
+      apply_dwm_to_hwnd(kv.first, false, reset_dark, false, reset_corners,
+                        false, reset_border, kDwmColorDefault);
+    }
   }
 }
 
@@ -279,6 +413,7 @@ void window_theming_shutdown() {
   HWINEVENTHOOK to_unhook_fg = nullptr;
   bool reset_dark = false;
   bool reset_corners = false;
+  bool reset_border = false;
   std::unordered_map<HWND, uint8_t> snapshot;
   {
     std::lock_guard<std::mutex> lock(g_theming.mu);
@@ -288,17 +423,22 @@ void window_theming_shutdown() {
     g_theming.fg_hook = nullptr;
     reset_dark = g_theming.dark_enabled;
     reset_corners = g_theming.corners_enabled;
+    reset_border = g_theming.border_enabled;
     g_theming.dark_enabled = false;
     g_theming.corners_enabled = false;
+    g_theming.border_enabled = false;
+    g_theming.border_color = kDwmColorDefault;
     snapshot.swap(g_theming.applied_flags);
   }
   if (to_unhook_show != nullptr)
     UnhookWinEvent(to_unhook_show);
   if (to_unhook_fg != nullptr)
     UnhookWinEvent(to_unhook_fg);
-  if (reset_dark || reset_corners) {
-    for (const auto& kv : snapshot)
-      apply_dwm_to_hwnd(kv.first, false, reset_dark, false, reset_corners);
+  if (reset_dark || reset_corners || reset_border) {
+    for (const auto& kv : snapshot) {
+      apply_dwm_to_hwnd(kv.first, false, reset_dark, false, reset_corners,
+                        false, reset_border, kDwmColorDefault);
+    }
   }
 }
 

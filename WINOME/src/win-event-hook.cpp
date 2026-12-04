@@ -186,12 +186,17 @@ void on_window_event(DWORD event, HWND hwnd) {
   }
 }
 
+std::atomic<bool> g_session_locked{false};
+
 void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
                              LONG id_object, LONG id_child, DWORD thread,
                              DWORD time) {
   (void)hook;
   (void)thread;
   (void)time;
+
+  if (g_session_locked.load(std::memory_order_acquire))
+    return;
 
   // Only react to whole-window events; child-level events are irrelevant to
   // the shell surfaces we hide.
@@ -238,6 +243,10 @@ void hook_thread_main() {
 }
 
 }  // namespace
+
+void win_event_hook_set_session_locked(bool locked) {
+  g_session_locked.store(locked, std::memory_order_release);
+}
 
 void start_win_event_hook() {
   if (!g_hook_thread.joinable())

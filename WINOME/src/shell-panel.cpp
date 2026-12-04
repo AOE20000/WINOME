@@ -3345,7 +3345,164 @@ create_quick_settings (PanelStatus *st)
 // --- CSS --------------------------------------------------------------------
 
 static GtkCssProvider *g_theme_provider = nullptr;
+static GtkCssProvider *g_dynamic_theme_provider = nullptr;
 static GtkCssProvider *g_dev_css_provider = nullptr;
+static bool g_accent_override_active = false;
+static GdkRGBA g_accent_override_rgba = {0.208f, 0.518f, 0.894f, 1.0f};
+
+bool
+winome_shell_query_windows_accent_rgb (uint32_t *out_rgb)
+{
+  if (out_rgb == nullptr)
+    return false;
+  DWORD abgr = 0;
+  DWORD sz = sizeof (abgr);
+  if (RegGetValueW (HKEY_CURRENT_USER,
+                    L"Software\\Microsoft\\Windows\\DWM",
+                    L"AccentColor", RRF_RT_REG_DWORD, nullptr,
+                    &abgr, &sz) == ERROR_SUCCESS) {
+    const uint32_t r = abgr & 0xFFu;
+    const uint32_t g = (abgr >> 8) & 0xFFu;
+    const uint32_t b = (abgr >> 16) & 0xFFu;
+    *out_rgb = (r << 16) | (g << 8) | b;
+    return true;
+  }
+  DWORD argb = 0;
+  BOOL opaque = FALSE;
+  if (SUCCEEDED (DwmGetColorizationColor (&argb, &opaque))) {
+    *out_rgb = argb & 0x00FFFFFFu;
+    return true;
+  }
+  return false;
+}
+
+static bool
+query_windows_light_shell_preference (void)
+{
+  DWORD val = 0;
+  DWORD sz = sizeof (val);
+  if (RegGetValueW (HKEY_CURRENT_USER,
+                    L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                    L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr,
+                    &val, &sz) == ERROR_SUCCESS) {
+    return val != 0;
+  }
+  if (RegGetValueW (HKEY_CURRENT_USER,
+                    L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                    L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr,
+                    &val, &sz) == ERROR_SUCCESS) {
+    return val != 0;
+  }
+  return false;
+}
+
+static std::string
+build_light_shell_overlay_css (void)
+{
+  return
+      ".popup-menu-content,\n"
+      ".quick-settings,\n"
+      ".datemenu-popover,\n"
+      ".modal-dialog,\n"
+      ".osd-window {\n"
+      "  background-color: #fafafa;\n"
+      "  color: #1e1e22;\n"
+      "  border-color: rgba(0, 0, 0, 0.14);\n"
+      "}\n"
+      ".quick-toggle,\n"
+      ".quick-menu-toggle .quick-toggle-menu-button,\n"
+      ".icon-button,\n"
+      ".message,\n"
+      ".events-button,\n"
+      ".world-clocks-button,\n"
+      ".weather-button,\n"
+      ".datemenu-today-button {\n"
+      "  background-color: rgba(0, 0, 0, 0.06);\n"
+      "  color: #1e1e22;\n"
+      "}\n"
+      ".quick-toggle:hover,\n"
+      ".quick-menu-toggle .quick-toggle-menu-button:hover,\n"
+      ".icon-button:hover,\n"
+      ".popup-menu-item:hover {\n"
+      "  background-color: rgba(0, 0, 0, 0.11);\n"
+      "  color: #111114;\n"
+      "}\n"
+      ".popup-menu-item,\n"
+      ".calendar .calendar-day,\n"
+      ".calendar .calendar-month-label,\n"
+      ".calendar .calendar-day-heading {\n"
+      "  color: #1e1e22;\n"
+      "}\n"
+      ".quick-toggle-subtitle,\n"
+      ".message .message-body,\n"
+      ".calendar .calendar-other-month {\n"
+      "  color: rgba(30, 30, 34, 0.65);\n"
+      "}\n";
+}
+
+bool
+winome_shell_active_accent_rgba (GdkRGBA *out)
+{
+  if (!g_accent_override_active)
+    return false;
+  if (out != nullptr)
+    *out = g_accent_override_rgba;
+  return true;
+}
+
+bool
+winome_shell_sync_dynamic_theme (void)
+{
+  const auto &cfg = winome::get_config ();
+  std::string css;
+
+  const bool use_light =
+      (cfg.shell_theme_mode == "light") ||
+      (cfg.shell_theme_mode == "auto" && query_windows_light_shell_preference ());
+  if (use_light)
+    css += build_light_shell_overlay_css ();
+
+  uint32_t accent_rgb = 0;
+  bool next_accent_active = false;
+  GdkRGBA next_accent_rgba{};
+  if (cfg.follow_windows_accent &&
+      winome_shell_query_windows_accent_rgb (&accent_rgb)) {
+    next_accent_active = true;
+    next_accent_rgba = GdkRGBA{
+        static_cast<float> ((accent_rgb >> 16) & 0xFFu) / 255.0f,
+        static_cast<float> ((accent_rgb >> 8) & 0xFFu) / 255.0f,
+        static_cast<float> (accent_rgb & 0xFFu) / 255.0f,
+        1.0f,
+    };
+    css += winome_shell_build_accent_override_css (accent_rgb);
+  }
+
+  static bool s_synced_once = false;
+  static std::string s_last_css;
+  static bool s_last_accent_active = false;
+  static uint32_t s_last_accent_rgb = 0;
+
+  const bool changed = !s_synced_once || css != s_last_css ||
+                       next_accent_active != s_last_accent_active ||
+                       (next_accent_active && accent_rgb != s_last_accent_rgb);
+
+  g_accent_override_active = next_accent_active;
+  if (next_accent_active)
+    g_accent_override_rgba = next_accent_rgba;
+
+  if (!changed)
+    return false;
+
+  s_synced_once = true;
+  s_last_css = css;
+  s_last_accent_active = next_accent_active;
+  s_last_accent_rgb = accent_rgb;
+
+  if (g_dynamic_theme_provider != nullptr)
+    gtk_css_provider_load_from_string (g_dynamic_theme_provider, css.c_str ());
+  winome_quick_settings_invalidate_theme_cache ();
+  return true;
+}
 
 static void
 load_optional_dev_css (GtkCssProvider *provider)
@@ -3406,6 +3563,15 @@ load_css (GtkWidget *panel G_GNUC_UNUSED)
       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
   }
 
+  if (g_dynamic_theme_provider == nullptr) {
+    g_dynamic_theme_provider = gtk_css_provider_new ();
+    winome_shell_sync_dynamic_theme ();
+    gtk_style_context_add_provider_for_display (
+      display,
+      GTK_STYLE_PROVIDER (g_dynamic_theme_provider),
+      GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
+  }
+
   if (g_dev_css_provider == nullptr) {
     g_dev_css_provider = gtk_css_provider_new ();
     load_optional_dev_css (g_dev_css_provider);
@@ -3423,6 +3589,7 @@ winome_shell_reload_theme (void)
     gtk_css_provider_load_from_resource (g_theme_provider,
                                          "/org/winome/theme/gnome-shell-gtk4.css");
   }
+  winome_shell_sync_dynamic_theme ();
   if (g_dev_css_provider != nullptr)
     load_optional_dev_css (g_dev_css_provider);
   bool st_ok = true;
@@ -3509,6 +3676,7 @@ on_panel_config_changed (void *data)
     gtk_widget_set_visible (st->tray_button, show_top_tray ? TRUE : FALSE);
   }
   reschedule_clock_timer (st);
+  winome_shell_sync_dynamic_theme ();
   refresh_status (data);
   if (st->quick_settings != nullptr)
     winome_quick_settings_refresh (st->quick_settings);

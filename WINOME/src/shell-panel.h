@@ -8,6 +8,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -179,6 +181,79 @@ void winome_shell_panel_sync_popover_size (GtkWidget *widget);
 
 // Reload GNOME theme stylesheet, optional developer user-debug.css, and StEngine.
 bool winome_shell_reload_theme (void);
+
+// Sync dynamic Windows accent color and light/dark shell overlay CSS with
+// current WinomeConfig and Windows Personalize/DWM registry state.
+// Returns true if the effective dynamic CSS or accent override changed.
+bool winome_shell_sync_dynamic_theme (void);
+
+// Query the active Windows system accent color (0x00RRGGBB). Returns true on
+// success (reads HKCU\Software\Microsoft\Windows\DWM\AccentColor with
+// DwmGetColorizationColor fallback).
+bool winome_shell_query_windows_accent_rgb (uint32_t *out_rgb);
+
+// Populate @out with the active accent RGBA when config.follow_windows_accent
+// is enabled; returns false when default GNOME blue should be used.
+bool winome_shell_active_accent_rgba (GdkRGBA *out);
+
+// Pure helper (unit-tested): generate GTK4 accent override CSS for @rgb.
+inline std::string
+winome_shell_build_accent_override_css (uint32_t rgb)
+{
+  const int r = static_cast<int> ((rgb >> 16) & 0xFFu);
+  const int g = static_cast<int> ((rgb >> 8) & 0xFFu);
+  const int b = static_cast<int> (rgb & 0xFFu);
+  auto shift = [] (int c, int delta) -> int {
+    return std::clamp (c + delta, 0, 255);
+  };
+  const int hr = shift (r, 18), hg = shift (g, 18), hb = shift (b, 18);
+  const int ar = shift (r, -16), ag = shift (g, -16), ab = shift (b, -16);
+  // WCAG relative luminance to guarantee legible label contrast on accent pills.
+  const double luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
+  const char *fg = (luma > 0.62) ? "#1c1c1f" : "#ffffff";
+
+  char css[1536];
+  std::snprintf (
+      css, sizeof (css),
+      ".quick-toggle:checked,\n"
+      ".quick-menu-toggle .quick-toggle-menu-button:checked,\n"
+      "switch.toggle-switch:checked,\n"
+      ".calendar .calendar-today {\n"
+      "  background-color: rgb(%d, %d, %d);\n"
+      "  color: %s;\n"
+      "}\n"
+      ".quick-toggle:checked:hover,\n"
+      ".quick-menu-toggle .quick-toggle-menu-button:checked:hover,\n"
+      "switch.toggle-switch:checked:hover {\n"
+      "  background-color: rgb(%d, %d, %d);\n"
+      "  color: %s;\n"
+      "}\n"
+      ".quick-toggle:checked:active,\n"
+      ".quick-menu-toggle .quick-toggle-menu-button:checked:active {\n"
+      "  background-color: rgb(%d, %d, %d);\n"
+      "  color: %s;\n"
+      "}\n"
+      ".workspace-thumbnail-indicator {\n"
+      "  border-color: rgb(%d, %d, %d);\n"
+      "}\n"
+      ".app-grid-drop-indicator {\n"
+      "  background-color: rgb(%d, %d, %d);\n"
+      "  box-shadow: 0 0 10px rgba(%d, %d, %d, 0.75);\n"
+      "}\n"
+      ".overview-tile.drop-target,\n"
+      ".overview-tile.app-folder.drop-target,\n"
+      ".app-folder-dialog .overview-tile.drop-target {\n"
+      "  background-color: rgba(%d, %d, %d, 0.24);\n"
+      "  box-shadow: inset 0 0 0 2px rgba(%d, %d, %d, 0.85);\n"
+      "}\n",
+      r, g, b, fg,
+      hr, hg, hb, fg,
+      ar, ag, ab, fg,
+      r, g, b,
+      r, g, b, r, g, b,
+      r, g, b, r, g, b);
+  return css;
+}
 
 // Lockstep panel overview backdrop (#000000 <-> #222226) and #panelActivities
 // highlight transition driven directly by overview.cpp's anim_tick [0..1].

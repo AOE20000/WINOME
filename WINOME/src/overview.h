@@ -48,6 +48,7 @@ int overview_is_open();
 // Per-monitor and aggregate overview open queries (main thread).
 bool overview_is_open_for_monitor(HMONITOR monitor);
 bool overview_any_open();
+bool overview_is_animating();
 bool overview_is_hwnd(HWND hwnd);
 
 // Handle GNOME layered Escape dismissal on the active/preferred open monitor

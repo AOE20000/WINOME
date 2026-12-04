@@ -477,13 +477,66 @@ LRESULT CALLBACK crash_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
 std::string serialize_recovery_snapshot(const RecoverySnapshot& snap) {
   char buf[256];
   std::snprintf(buf, sizeof(buf),
-                "{\"version\":1,\"taskbar_state\":%d,"
-                "\"work\":[%ld,%ld,%ld,%ld]}\n",
+                "{\"version\":2,\"taskbar_state\":%d,"
+                "\"work\":[%ld,%ld,%ld,%ld]",
                 static_cast<int>(snap.taskbar_state),
                 snap.primary_work.left, snap.primary_work.top,
                 snap.primary_work.right, snap.primary_work.bottom);
-  return buf;
+  std::string out = buf;
+  if (!snap.extra_works.empty()) {
+    out += ",\"extra_works\":[";
+    bool first = true;
+    for (const RECT& r : snap.extra_works) {
+      if (r.right <= r.left || r.bottom <= r.top)
+        continue;
+      if (!first)
+        out += ',';
+      first = false;
+      char rbuf[128];
+      std::snprintf(rbuf, sizeof(rbuf), "[%ld,%ld,%ld,%ld]",
+                    r.left, r.top, r.right, r.bottom);
+      out += rbuf;
+    }
+    out += ']';
+  }
+  if (snap.parked_workspaces)
+    out += ",\"parked_ws\":true";
+  out += "}\n";
+  return out;
 }
+
+namespace {
+
+bool parse_rect_array(const std::string& raw, size_t* pos, RECT* out_rc) {
+  if (pos == nullptr || out_rc == nullptr)
+    return false;
+  skip_ws(raw, pos);
+  if (*pos >= raw.size() || raw[*pos] != '[')
+    return false;
+  ++(*pos);
+  int64_t vals[4]{};
+  for (int i = 0; i < 4; ++i) {
+    if (!parse_json_int64(raw, pos, &vals[i]))
+      return false;
+    skip_ws(raw, pos);
+    if (i < 3) {
+      if (*pos >= raw.size() || raw[*pos] != ',')
+        return false;
+      ++(*pos);
+    }
+  }
+  skip_ws(raw, pos);
+  if (*pos >= raw.size() || raw[*pos] != ']')
+    return false;
+  ++(*pos);
+  out_rc->left = static_cast<LONG>(vals[0]);
+  out_rc->top = static_cast<LONG>(vals[1]);
+  out_rc->right = static_cast<LONG>(vals[2]);
+  out_rc->bottom = static_cast<LONG>(vals[3]);
+  return true;
+}
+
+}  // namespace
 
 bool parse_recovery_snapshot(const std::string& raw, RecoverySnapshot* out) {
   if (out == nullptr || raw.empty())
@@ -498,6 +551,8 @@ bool parse_recovery_snapshot(const std::string& raw, RecoverySnapshot* out) {
     out->valid = true;
     out->taskbar_state = 2;  // ABS_ALWAYSONTOP
     out->primary_work = rc;
+    out->extra_works.clear();
+    out->parked_workspaces = false;
     return true;
   }
 
@@ -527,41 +582,46 @@ bool parse_recovery_snapshot(const std::string& raw, RecoverySnapshot* out) {
       ok = parse_json_int64(raw, &pos, &v);
       parsed.taskbar_state = static_cast<int32_t>(v);
     } else if (key == "work") {
+      RECT rc{};
+      ok = parse_rect_array(raw, &pos, &rc);
+      if (ok) {
+        parsed.primary_work = rc;
+        has_work = (rc.right > rc.left && rc.bottom > rc.top);
+      }
+    } else if (key == "extra_works") {
       skip_ws(raw, &pos);
       if (pos >= raw.size() || raw[pos] != '[') {
         ok = false;
       } else {
         ++pos;
-        int64_t vals[4]{};
-        for (int i = 0; i < 4; ++i) {
-          if (!parse_json_int64(raw, &pos, &vals[i])) {
-            ok = false;
-            break;
-          }
-          skip_ws(raw, &pos);
-          if (i < 3) {
-            if (pos >= raw.size() || raw[pos] != ',') {
+        skip_ws(raw, &pos);
+        if (pos < raw.size() && raw[pos] == ']') {
+          ++pos;
+        } else {
+          for (;;) {
+            RECT r{};
+            if (!parse_rect_array(raw, &pos, &r)) {
               ok = false;
               break;
             }
-            ++pos;
-          }
-        }
-        if (ok) {
-          skip_ws(raw, &pos);
-          if (pos >= raw.size() || raw[pos] != ']') {
+            if (r.right > r.left && r.bottom > r.top)
+              parsed.extra_works.push_back(r);
+            skip_ws(raw, &pos);
+            if (pos < raw.size() && raw[pos] == ',') {
+              ++pos;
+              continue;
+            }
+            if (pos < raw.size() && raw[pos] == ']') {
+              ++pos;
+              break;
+            }
             ok = false;
-          } else {
-            ++pos;
-            parsed.primary_work.left = static_cast<LONG>(vals[0]);
-            parsed.primary_work.top = static_cast<LONG>(vals[1]);
-            parsed.primary_work.right = static_cast<LONG>(vals[2]);
-            parsed.primary_work.bottom = static_cast<LONG>(vals[3]);
-            has_work = (parsed.primary_work.right > parsed.primary_work.left &&
-                        parsed.primary_work.bottom > parsed.primary_work.top);
+            break;
           }
         }
       }
+    } else if (key == "parked_ws") {
+      ok = parse_json_bool(raw, &pos, &parsed.parked_workspaces);
     } else {
       ok = skip_json_val(raw, &pos);
     }

@@ -23,8 +23,18 @@ enum class WallpaperKind {
   SolidColor,
 };
 
+enum class WallpaperFit {
+  Fill = 0,
+  Fit,
+  Stretch,
+  Tile,
+  Center,
+  Span,
+};
+
 struct ResolvedWallpaper {
   WallpaperKind kind = WallpaperKind::SolidColor;
+  WallpaperFit fit = WallpaperFit::Fill;
   std::wstring path;       // Full file path when kind == Image
   uint32_t color_rgb = 0;  // 0x00RRGGBB solid/fallback desktop color
   bool per_desktop = false;
@@ -32,6 +42,7 @@ struct ResolvedWallpaper {
 
 struct WallpaperProbeInputs {
   int background_type = -1;  // -1 unknown, 0 picture, 1 solid, 2 slideshow, 3 spotlight
+  WallpaperFit fit = WallpaperFit::Fill;
   bool slideshow_active = false;
   bool is_active_desktop = true;
   std::wstring per_desktop_path;
@@ -50,6 +61,10 @@ struct WallpaperProbeInputs {
   std::wstring transcoded_path;
   bool transcoded_exists = false;
   uint64_t transcoded_mtime = 0;
+  std::wstring cached_image_path;
+  bool cached_image_exists = false;
+  uint64_t cached_image_mtime = 0;
+  bool single_monitor = true;
   uint32_t solid_color_rgb = 0;
 };
 
@@ -57,6 +72,8 @@ struct WallpaperProbeInputs {
 std::wstring format_guid_braced_upper(const GUID& guid);
 bool is_non_null_guid(const GUID& guid);
 uint32_t parse_desktop_color_rgb(const wchar_t* rgb_text, DWORD sys_color_bgr);
+WallpaperFit parse_wallpaper_fit_from_registry(const wchar_t* wallpaper_style,
+                                               const wchar_t* tile_wallpaper);
 ResolvedWallpaper select_wallpaper_from_probe(const WallpaperProbeInputs& in);
 
 // Live Win32 batch probe for a monitor and its list of virtual desktop GUIDs.

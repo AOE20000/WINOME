@@ -240,9 +240,12 @@ flowchart LR
 
 ## 4. 阶段执行回顾与版本里程碑
 
-1. **先稳后扩原则**：项目按 **P0（合规与系统自愈）→ P1（控制闭环与托盘）→ P2（通知与 DateMenu）→ P3（多屏与事件驱动）→ P4（Activities 概览完全体）→ P5（测试、CI 与便携打包）** 顺序依次收口交付。
-2. **关键架构收敛点**：在 P1 阶段放弃了外置 WinRT 辅助进程草案，改用进程内动态 `combase.dll` + 裸 vtable 桥接，既保留纯 UCRT64 工具链体验又消除跨进程通信开销；同步重写 `fonts.{h,cpp}` 完成 `GPL-2.0-only` 合规闭环。
+1. **先稳后扩原则**：项目按 **P0（合规与系统自愈）→ P1（控制闭环与托盘）→ P2（通知与 DateMenu）→ P3（多屏与事件驱动）→ P4（Activities 概览完全体）→ P5（测试、CI 与便携打包）** 顺序依次收口交付，随后在 v0.4 周期推进多域进程外 Worker 隔离（Plan 2B）与 GNOME 视觉/交互细节对齐。
+2. **关键架构演进节点**：
+   - **P1 阶段**：通过进程内动态 `combase.dll` + 裸 vtable 桥接完成 WinRT 能力落地，并重写 `fonts.{h,cpp}` 完成 `GPL-2.0-only` 合规闭环；
+   - **v0.4.0 阶段（Plan 2B）**：演进为 **GTK4 薄外壳（`winome.exe`）+ 零 GTK 三域进程外后端（`winome-worker.exe`：`system` / `explorer` / `media`）**，通过 Overlapped Named Pipe + 双缓冲共享内存隔离所有高抖动原生后端，并建立宿主/Worker DLL 导入防火墙门禁。
 3. **版本演进里程碑**：
-   - **v0.1 原型基线**：验证了单屏顶栏、St CSS 转换管线与早期概览框架；
-   - **v0.2–v0.8 演进期**：依次完成合规与崩溃自愈（P0）、硬件控制/托盘/通知（P1–P2）、多屏与事件驱动底座（P3）；
-   - **当前发布基线**：已完整落地 P0–P5 全部能力、Looking Glass 调试台、进程外插件体系及自包含便携包，后续演进规划参见 [long-term-plan.md](long-term-plan.md)。
+   - **v0.1 – v0.2**：完成单屏顶栏、St CSS 管线、合规与崩溃自愈、硬件控制/托盘/通知、多屏独立工作区引擎与事件驱动底座；
+   - **v0.3.1 – v0.3.2**：落地控制中心「后台应用（Background Apps）」折叠栏、Developer Mode 通用调试通道（`dev.*` / `test.*`）、Looking Glass 与统一构建版本号校验（`check-version-sync.sh`）；
+   - **v0.4.0 – v0.4.1**：完成零 GTK 三域进程外 Worker 隔离、统一置顶 `osd-window`（工作区 + 纯状态驱动媒体/音量/WMI 亮度 OSD）、以及完全对齐上游 `IconGrid` 的 GNOME 级应用网格（独立排布、完整拖拽建文件夹、分页文件夹弹窗、悬停标签防拉伸与底部防裁切）；
+   - **v0.4.1 之后（当前工作树）**：补齐 `recovery.dat` v2 多屏工作区与停泊窗口自愈、6 种 Windows 壁纸适配模式与 Explorer 1/3 裁切 / `CachedImage` 零跳变管线、单屏幻灯片壁纸自动升格 `Independent` 工作区（含异步 FIFO 队列与 800ms DWM cloak 宽限期）、动态系统主题色/明暗模式跟随（`follow_windows_accent` / `shell_theme_mode`，概览动画期间零阻塞延迟同步）、Win10/Win11 多版本 VD COM ABI 适配与非阻塞异步任务栏抑制；后续演进规划参见 [long-term-plan.md](long-term-plan.md)。

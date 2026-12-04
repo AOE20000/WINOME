@@ -45,6 +45,8 @@ struct SettingsUi {
   GtkWidget* multimon_switch = nullptr;
   GtkWidget* dark_titlebars_switch = nullptr;
   GtkWidget* rounded_corners_switch = nullptr;
+  GtkWidget* follow_accent_switch = nullptr;
+  GtkWidget* shell_theme_drop = nullptr;
 
   // Behavior controls
   GtkWidget* hot_corner_switch = nullptr;
@@ -401,6 +403,18 @@ void sync_ui_from_config() {
     gtk_switch_set_active(GTK_SWITCH(g_ui.rounded_corners_switch),
                           cfg.unify_rounded_corners ? TRUE : FALSE);
   }
+  if (g_ui.follow_accent_switch != nullptr) {
+    gtk_switch_set_active(GTK_SWITCH(g_ui.follow_accent_switch),
+                          cfg.follow_windows_accent ? TRUE : FALSE);
+  }
+  if (g_ui.shell_theme_drop != nullptr) {
+    guint sel = 0;
+    if (cfg.shell_theme_mode == "light")
+      sel = 1;
+    else if (cfg.shell_theme_mode == "auto")
+      sel = 2;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(g_ui.shell_theme_drop), sel);
+  }
   if (g_ui.hot_corner_switch != nullptr) {
     gtk_switch_set_active(GTK_SWITCH(g_ui.hot_corner_switch),
                           cfg.hot_corner_enabled ? TRUE : FALSE);
@@ -539,6 +553,25 @@ gboolean on_multimon_set(GtkSwitch* sw G_GNUC_UNUSED, gboolean state, gpointer u
   cfg.multi_monitor_panels = state != FALSE;
   update_config(cfg);
   return FALSE;
+}
+
+gboolean on_follow_accent_set(GtkSwitch* sw G_GNUC_UNUSED, gboolean state, gpointer ud G_GNUC_UNUSED) {
+  if (g_ui.syncing)
+    return FALSE;
+  WinomeConfig cfg = get_config();
+  cfg.follow_windows_accent = state != FALSE;
+  update_config(cfg);
+  return FALSE;
+}
+
+void on_shell_theme_changed(GObject* obj, GParamSpec* pspec G_GNUC_UNUSED,
+                            gpointer ud G_GNUC_UNUSED) {
+  if (g_ui.syncing)
+    return;
+  WinomeConfig cfg = get_config();
+  guint sel = gtk_drop_down_get_selected(GTK_DROP_DOWN(obj));
+  cfg.shell_theme_mode = (sel == 1) ? "light" : (sel == 2 ? "auto" : "dark");
+  update_config(cfg);
 }
 
 gboolean on_hot_corner_set(GtkSwitch* sw G_GNUC_UNUSED, gboolean state, gpointer ud G_GNUC_UNUSED) {
@@ -993,6 +1026,8 @@ void on_window_destroy(GtkWidget* widget G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSE
   g_ui.multimon_switch = nullptr;
   g_ui.dark_titlebars_switch = nullptr;
   g_ui.rounded_corners_switch = nullptr;
+  g_ui.follow_accent_switch = nullptr;
+  g_ui.shell_theme_drop = nullptr;
   g_ui.hot_corner_switch = nullptr;
   g_ui.hot_cooldown_spin = nullptr;
   g_ui.win_key_switch = nullptr;
@@ -1126,6 +1161,33 @@ GtkWidget* build_appearance_page() {
                g_ui.rounded_corners_switch),
       true);
 
+  g_ui.follow_accent_switch = gtk_switch_new();
+  g_signal_connect(g_ui.follow_accent_switch, "state-set",
+                   G_CALLBACK(on_follow_accent_set), nullptr);
+  append_row_to_card(
+      win_card,
+      make_row(tr("Follow Windows Accent Color", "跟随 Windows 系统强调色"),
+               tr("Sync Quick Settings toggles, sliders, drop highlights, and optional window borders with Windows DWM accent",
+                  "将控制中心按钮、滑块高亮、拖拽指示器及可选窗口边框与 Windows 系统强调色实时同步"),
+               g_ui.follow_accent_switch),
+      true);
+
+  const char* const theme_modes[] = {
+      tr("Dark (GNOME Default)", "深色（GNOME 默认）"),
+      tr("Light", "浅色"),
+      tr("Auto (Follow Windows)", "自动（跟随 Windows 系统明暗）"),
+      nullptr};
+  g_ui.shell_theme_drop = gtk_drop_down_new_from_strings(theme_modes);
+  g_signal_connect(g_ui.shell_theme_drop, "notify::selected",
+                   G_CALLBACK(on_shell_theme_changed), nullptr);
+  append_row_to_card(
+      win_card,
+      make_row(tr("Shell Theme Appearance", "Shell 主题外观"),
+               tr("Choose dark, light, or automatic Windows system theme for shell popovers, dialogs, and titlebars",
+                  "为弹出菜单、对话框、浮动条与外部窗口标题栏选择深色、浅色或自动跟随 Windows 明暗模式"),
+               g_ui.shell_theme_drop),
+      true);
+
   gtk_box_append(GTK_BOX(page), win_card);
   return page;
 }
@@ -1216,18 +1278,19 @@ GtkWidget* build_behavior_page() {
       true);
 
   const char* const ws_modes[] = {
-      tr("Independent per Display (WINOME)", "每显示器独立工作区（WINOME 引擎）"),
+      tr("Built-in Software Workspaces (Recommended / Slideshow-Safe)",
+         "内置软件工作区（推荐 · 单/多屏均兼容幻灯片壁纸）"),
       tr("Primary Display Only (GNOME Default)", "仅主显示器使用工作区（GNOME 默认）"),
-      tr("Workspaces Span Displays", "工作区跨越所有显示器（全局同步）"),
+      tr("Native Windows Virtual Desktops (Span)", "原生 Windows 虚拟桌面（全局同步）"),
       nullptr};
   g_ui.ws_mode_drop = gtk_drop_down_new_from_strings(ws_modes);
   g_signal_connect(g_ui.ws_mode_drop, "notify::selected",
                    G_CALLBACK(on_ws_mode_changed), nullptr);
   append_row_to_card(
       trig_card,
-      make_row(tr("Multi-Monitor Workspaces", "多显示器工作区模式"),
-               tr("Switch each display independently (built-in engine), keep secondary displays fixed (GNOME default), or switch all displays together",
-                  "独立切换每块显示器的工作区（1屏切换不影响2屏），或采用 GNOME 默认（仅主屏切换、副屏固定）及全局同步切换"),
+      make_row(tr("Workspace Engine", "工作区引擎模式"),
+               tr("WINOME built-in engine stays on Desktop 0 (prevents Win11 Slideshow revert & enables per-display workspaces); single-monitor Slideshow also auto-uses it",
+                  "WINOME 内置引擎常驻原生桌面 0，避免 Win11 切工作区导致幻灯片壁纸回退，并支持多屏独立切换；单屏开启幻灯片时亦会自动启用"),
                g_ui.ws_mode_drop),
       true);
 

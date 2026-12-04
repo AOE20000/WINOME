@@ -60,6 +60,7 @@ struct LiveWindowSnapshot {
   uintptr_t hwnd = 0;
   uintptr_t monitor = 0;
   bool on_parking_desktop = false;  // true if currently cloaked/on Desktop 1
+  bool is_foreground = false;       // true if currently the OS foreground window
 };
 
 struct BatchMoveIntent {
@@ -81,6 +82,10 @@ class IndependentWorkspaceModel {
  public:
   static constexpr int kLiveDesktop = 0;
   static constexpr int kParkingDesktop = 1;
+  // Grace period after issuing a native MoveViewToDesktop batch so transient
+  // pre-cloak DWMWA_CLOAKED == 0 reads never steal parked windows into the
+  // newly active workspace during rapid back-and-forth switches.
+  static constexpr uint64_t kMoveGraceMs = 800;
 
   void ensure_monitor(uintptr_t mon) {
     if (mon == 0)
@@ -102,7 +107,8 @@ class IndependentWorkspaceModel {
   //   - Visible (unparked) windows dragged to a different monitor automatically
   //     adopt the destination monitor's active workspace.
   //   - Parked windows stay assigned to their recorded (monitor, workspace).
-  void reconcile(const std::vector<LiveWindowSnapshot>& live_windows) {
+  void reconcile(const std::vector<LiveWindowSnapshot>& live_windows,
+                 uint64_t now_ms = 0) {
     std::unordered_set<uintptr_t> alive;
     alive.reserve(live_windows.size());
     for (const auto& w : live_windows) {
@@ -121,15 +127,24 @@ class IndependentWorkspaceModel {
           monitors_[w.monitor].count = ws + 1;
         windows_[w.hwnd] = WindowPlacement{w.monitor, ws};
       } else {
-        if (!w.on_parking_desktop && it->second.monitor != w.monitor) {
+        auto git = move_grace_until_ms_.find(w.hwnd);
+        const bool in_move_grace =
+            (now_ms > 0 && git != move_grace_until_ms_.end() &&
+             now_ms < git->second);
+        if (!w.on_parking_desktop && it->second.monitor != w.monitor &&
+            !in_move_grace) {
           // User dragged this live window onto another monitor.
           it->second.monitor = w.monitor;
           it->second.workspace = ms.active;
         } else if (!w.on_parking_desktop && it->second.workspace != ms.active &&
-                   sticky_.find(w.hwnd) == sticky_.end()) {
-          // Window appeared on Live Stage while assigned elsewhere (e.g.
-          // restored by user/app onto active workspace).
-          it->second.workspace = ms.active;
+                   sticky_.find(w.hwnd) == sticky_.end() && !in_move_grace) {
+          // In live runtime (now_ms > 0), only pull a parked window onto the
+          // active workspace if it actually became the foreground window (e.g.
+          // user clicked its tray icon or notification). Never reassign based
+          // on a transient background DWMWA_CLOAKED == 0 sample during rapid
+          // workspace switching.
+          if (now_ms == 0 || w.is_foreground)
+            it->second.workspace = ms.active;
         }
       }
     }
@@ -137,6 +152,7 @@ class IndependentWorkspaceModel {
     for (auto it = windows_.begin(); it != windows_.end();) {
       if (alive.find(it->first) == alive.end()) {
         sticky_.erase(it->first);
+        move_grace_until_ms_.erase(it->first);
         it = windows_.erase(it);
       } else {
         ++it;
@@ -151,6 +167,14 @@ class IndependentWorkspaceModel {
 
   bool is_sticky(uintptr_t hwnd) const {
     return sticky_.find(hwnd) != sticky_.end();
+  }
+
+  std::unordered_set<uintptr_t> tracked_hwnds_snapshot() const {
+    std::unordered_set<uintptr_t> out;
+    out.reserve(windows_.size());
+    for (const auto& kv : windows_)
+      out.insert(kv.first);
+    return out;
   }
 
   int window_workspace(uintptr_t hwnd, uintptr_t fallback_mon = 0) const {
@@ -174,7 +198,8 @@ class IndependentWorkspaceModel {
   // Switch ONLY @mon from its current workspace to @target_ws.
   // Returns the exact batch of native desktop moves required (only touching
   // windows owned by @mon). Other monitors are untouched.
-  std::vector<BatchMoveIntent> switch_monitor(uintptr_t mon, int target_ws) {
+  std::vector<BatchMoveIntent> switch_monitor(uintptr_t mon, int target_ws,
+                                              uint64_t now_ms = 0) {
     std::vector<BatchMoveIntent> moves;
     if (mon == 0)
       return moves;
@@ -194,8 +219,12 @@ class IndependentWorkspaceModel {
         continue;
       if (kv.second.workspace == old_ws) {
         moves.push_back(BatchMoveIntent{kv.first, kParkingDesktop});
+        if (now_ms > 0)
+          move_grace_until_ms_[kv.first] = now_ms + kMoveGraceMs;
       } else if (kv.second.workspace == target_ws) {
         moves.push_back(BatchMoveIntent{kv.first, kLiveDesktop});
+        if (now_ms > 0)
+          move_grace_until_ms_[kv.first] = now_ms + kMoveGraceMs;
       }
     }
     return moves;
@@ -205,7 +234,8 @@ class IndependentWorkspaceModel {
   // if @target_ws == ms.count). Returns the native move (0 or 1) if needed.
   std::vector<BatchMoveIntent> move_window(uintptr_t hwnd,
                                            uintptr_t mon,
-                                           int target_ws) {
+                                           int target_ws,
+                                           uint64_t now_ms = 0) {
     std::vector<BatchMoveIntent> moves;
     if (hwnd == 0 || mon == 0 || target_ws < 0)
       return moves;
@@ -221,6 +251,8 @@ class IndependentWorkspaceModel {
     if (sticky_.find(hwnd) == sticky_.end()) {
       moves.push_back(BatchMoveIntent{
           hwnd, target_ws == ms.active ? kLiveDesktop : kParkingDesktop});
+      if (now_ms > 0)
+        move_grace_until_ms_[hwnd] = now_ms + kMoveGraceMs;
     }
     sync_dynamic(mon);
     if (prev_mon != 0 && prev_mon != mon)
@@ -285,6 +317,8 @@ class IndependentWorkspaceModel {
 
     std::vector<int> counts(static_cast<size_t>(ms.count), 0);
     for (const auto& kv : windows_) {
+      if (sticky_.find(kv.first) != sticky_.end())
+        continue;
       if (kv.second.monitor == mon && kv.second.workspace >= 0 &&
           kv.second.workspace < ms.count) {
         ++counts[static_cast<size_t>(kv.second.workspace)];
@@ -351,12 +385,14 @@ class IndependentWorkspaceModel {
     monitors_.clear();
     windows_.clear();
     sticky_.clear();
+    move_grace_until_ms_.clear();
   }
 
  private:
   std::unordered_map<uintptr_t, MonitorWorkspaceState> monitors_;
   std::unordered_map<uintptr_t, WindowPlacement> windows_;
   std::unordered_set<uintptr_t> sticky_;
+  std::unordered_map<uintptr_t, uint64_t> move_grace_until_ms_;
 };
 
 // --- Runtime WorkspaceManager API -------------------------------------------
@@ -375,10 +411,43 @@ void shutdown();
 // Refresh monitor topology & reconcile auto-pin / independent state.
 void on_monitors_changed();
 
-// Effective active mode (automatically degrades to Span on single-monitor or
-// when Windows virtual desktop COM services are unavailable).
+// Effective active mode:
+// - Independent (software workspaces staying on native Desktop 0 and parking
+//   inactive windows on Desktop 1) works on BOTH single- and multi-monitor
+//   setups so workspace switching never invokes Windows 11's SwitchDesktop.
+// - On single-monitor setups, when Windows Desktop Slideshow (BackgroundType=2)
+//   is configured, Span/PrimaryOnly automatically promote to Independent so
+//   Explorer never reverts Slideshow to a stale static wallpaper.
+inline MultiMonitorWorkspaceMode resolve_effective_workspace_mode(
+    MultiMonitorWorkspaceMode configured,
+    int monitor_count,
+    bool vd_available,
+    bool windows_slideshow_configured) {
+  if (!vd_available)
+    return MultiMonitorWorkspaceMode::Span;
+  if (configured == MultiMonitorWorkspaceMode::Independent)
+    return MultiMonitorWorkspaceMode::Independent;
+  if (monitor_count <= 1) {
+    return windows_slideshow_configured
+               ? MultiMonitorWorkspaceMode::Independent
+               : MultiMonitorWorkspaceMode::Span;
+  }
+  return configured;
+}
+
 MultiMonitorWorkspaceMode effective_mode();
 bool is_independent_active();
+
+// Re-evaluates workspace mode after Windows wallpaper/slideshow settings change
+// (e.g., enabling Slideshow on a single-monitor setup promotes to Independent).
+void on_wallpaper_mode_changed();
+
+// True when Independent mode currently holds any windows parked on Desktop 1.
+bool has_parked_windows();
+
+// Crash/startup recovery helper: moves any stranded user windows from native
+// Desktop 1 (kParkingDesktop) back to Desktop 0 and switches to Desktop 0.
+void rescue_parked_windows_on_recovery();
 
 // Query workspaces for a specific monitor (nullptr -> active monitor).
 int count_for_monitor(HMONITOR mon);

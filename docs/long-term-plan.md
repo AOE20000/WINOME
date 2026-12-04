@@ -17,8 +17,8 @@ flowchart LR
 
 | 阶段 | 核心定位 | UI 真源（`upstream/`） | 底层依赖策略 | 进程与许可证边界 |
 |---|---|---|---|---|
-| **第一阶段** | 复刻 GNOME Shell 外观并嫁接 Windows 原生桌面能力 | `gnome-shell/`、`Cantarell/` | 单进程原生 Win32 + WinRT 桥接，零注入 | `winome.exe`（`GPL-2.0-only`） |
-| **第二阶段** | 消除剩余轮询与启动/渲染冗余，建立多进程复用性能基线 | 性能与渲染基线对照 [architecture.md](architecture.md) | 纯事件驱动替换定时轮询、fontmap/纹理与释放优化、LTO/PGO | 沿用并巩固 `winome.exe`（`GPL-2.0-only`） |
+| **第一阶段** | 复刻 GNOME Shell 外观并嫁接 Windows 原生桌面能力 | `gnome-shell/`、`Cantarell/` | 原生 Win32 + WinRT 桥接，零注入 | `winome.exe` + `winome-worker.exe`（`GPL-2.0-only`） |
+| **第二阶段** | 多域进程外隔离、消除轮询与启动/渲染冗余，建立多进程复用性能基线 | 性能与渲染基线对照 [architecture.md](architecture.md) | 零 GTK 三域 Worker + 纯事件驱动、隔离 fontmap、离线壁纸转换与 LTO | 沿用并巩固 `winome.exe` + `winome-worker.exe`（`GPL-2.0-only`） |
 | **第三阶段** | 移植 GNOME Files 体验并彻底避开 Explorer/Shell 卡顿链 | `nautilus/` | `NtQueryDirectoryFile` + 异步 `ReadDirectoryChangesW` + `xdgmime` + Go VFS 借鉴 | 建议独立进程 + IPC（可选 `GPL-3.0-or-later`） |
 | **第四阶段** | 移植 GNOME Settings UI 并对接开源 Windows 系统后端 | `gnome-control-center/`（`51.beta`） | 复用 WINOME 现有原生模块 + 按面板对照/调用开源 Windows 项目 | 独立进程或兼容模块集成（规避 `GPL-3.0`/`AGPL-3.0` 直接链接） |
 
@@ -44,15 +44,14 @@ flowchart LR
 
 > 在把文件管理器与设置中心接入桌面生态前，先完成性能收口与资源瘦身，避免多组件上线后放大空闲功耗、启动延迟或内存占用。
 
-**已有基线**（详见 [architecture.md](architecture.md) 第 7 节）：
-- 已落地 `gtk_widget_add_tick_callback` 帧时钟动画、`400ms` z-order 漂移门控、图标/纯透明帧重绘守卫与 OpenGL（`GskGLRenderer` / `ngl`）硬件绘制；
-- 当前内存基线：`release` + LTO 构建约 `30MB`，`test` 构建约 `450MB`（主要源于 Pango fontmap 启动枚举全系统约 290 族字体，约 `6s` 后驻留稳定）。
+**已完成基线（v0.3.1 – v0.4.1+ 已落地）**（详见 [architecture.md](architecture.md) 第 7 节）：
+- **零 GTK 三域进程外 Worker 隔离（v0.4.0）**：`system` / `explorer` / `media` 三域迁出至 `winome-worker.exe`，配备 96MB Job Object、2s 心跳自愈、共享内存双缓冲与 Plan 2B DLL 导入防火墙；
+- **事件驱动与渲染收口**：热角（`WH_MOUSE_LL`）、全屏/工作区（`EVENT_SYSTEM_MINIMIZEEND` + `SPI_SETWORKAREA`）、虚拟桌面观察者与壁纸/主题注册表监听均已事件化；默认采用 `GDK_WIN32_FORCE_DCOMP=1` + `GSK_RENDERER=cairo` + `GSK_DEBUG=full-redraw` 达成 60fps 无黑框合成，`gtk_init` 前预装隔离 Fontconfig 与 CJK 回退链，后台低优线程预建 `CAIRO_FORMAT_RGB24` 壁纸表面并在概览动画期间延迟主题 CSS/重绘；
+- **双向 IPC、熔断与测试基线**：`\\.\pipe\WINOME_Shell_IPC`（User-SID + Medium-IL DACL）+ `winome-ctl` + `SubsystemId` 熔断健康度 + `winome-tests` 自动化回归均已就绪。
 
-**核心优化方向**：
-1. **剩余轮询转事件驱动，压低空闲 CPU 唤醒**：针对 [architecture.md](architecture.md) 中仍采用定时器的路径——左上角热角（`src/hot-corner.cpp` 的 `100ms` 鼠标轮询）、全屏与置顶监视（`src/fullscreen-watcher.cpp` 的 `400ms` 周期）及概览外桌面切换跟随（`400ms` 轮询）——尽可能收敛到 `SetWinEventHook`、`WH_MOUSE_LL` 或桌面事件回调，减少后台空转唤醒。
-2. **启动路径、字体枚举与纹理内存治理**：优化 Pango fontmap 启动全量枚举造成的冷启动延迟与开发态高峰值；规范 `app-index.cpp`（96 条上限 `GdkTexture` LRU 缓存）与概览 DWM 实时缩略图生命周期，在概览关闭或切屏后及时回收离屏/不可见纹理与显存占用。
-3. **GTK4 / GSK 渲染帧耗时与多高刷屏调优**：针对概览开合、工作区横向滑屏与弹出浮层建立帧时间/掉帧监控基线，定位引发容器重复 relayout 或 GSK 渲染节点失效的热点；在 `release` + LTO 基础上评估 PGO 与按需延迟加载，确保后续接入第三、四阶段组件时不再成倍复制系统监听与缓存开销。
-4. **跨版本 ABI 探针与自动化回归体系（长期防退化）**：针对依赖未文档化接口的模块（VD COM、Systray、`IPolicyConfig` 等）建立启动探测与**单项功能熔断降级**机制，防止 Windows 大版本更新导致整壳崩溃；扩充 [WINOME/tests/](../WINOME/tests/)，建设长跑内存泄漏、唤醒统计与多 Windows Build 自动化冒烟/UI 回归基线。
+**第二阶段剩余收口方向**：
+1. **高刷多屏与 PGO 调优**：在 120Hz+/多异构 DPI 环境下持续完善帧时间监控、LTO + PGO 评估与按需延迟加载，确保后续接入第三、四阶段独立进程时不重复复制系统监听与缓存。
+2. **跨版本长跑回归自动化**：扩充 `winome-ctl test` / CI 多 Build 自动化冒烟与长跑内存/句柄泄漏基线。
 
 ---
 

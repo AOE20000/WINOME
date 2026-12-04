@@ -31,6 +31,24 @@ struct VtableProfile {
   bool can_manage_desktops = false;
 };
 
+// Multi-version Windows COM ABI profile for IVirtualDesktopManagerInternal /
+// IVirtualDesktop (covering Windows 10 1809-22H2, Windows 11 21H2 / unpatched
+// 22H2, patched 22H2 / 23H2, and 24H2+).
+struct ComAbiProfile {
+  const char *name = "unknown";
+  GUID iid_internal{};
+  GUID iid_desktop{};
+  bool has_hmonitor_param = false;
+  int move_view_to_desktop = 4;
+  int get_current_desktop = 6;
+  int get_desktops = 7;
+  int switch_desktop = 9;
+  int create_desktop = -1;
+  int move_desktop = -1;
+  int remove_desktop = -1;
+  bool can_manage_desktops = false;
+};
+
 // Tracks exponential backoff and self-healing recovery after transient
 // Explorer/COM failures so a momentary restart does not permanently disable
 // virtual desktops for the rest of the session.
@@ -49,6 +67,20 @@ struct VdReconnectPolicy {
 // vtable slot indices (22621/23H2 vs 26100+ 24H2). Unrecognized builds return
 // can_manage_desktops = false so create/remove are safely disabled.
 VtableProfile vtable_slots_for_build (uint32_t build_number);
+
+// Pure helper returning ordered candidate COM ABI profiles to probe via
+// IServiceProvider::QueryService for @build_number (primary first, compatible
+// fallbacks next).
+std::vector<ComAbiProfile> com_abi_candidates_for_build (uint32_t build_number);
+
+// Pure policy helper (unit-tested): decides whether WINOME should restore an
+// active Windows Desktop Slideshow after a virtual desktop switch when
+// Explorer's per-desktop Wallpaper handling unexpectedly drops DSS_SLIDESHOW
+// or snaps the displayed image back to a stale cached wallpaper path.
+bool should_restore_slideshow_after_switch (bool had_slideshow_snapshot,
+                                            int background_type,
+                                            bool post_switch_slideshow_active,
+                                            bool wallpaper_path_reverted = false);
 
 // Queries the true Windows build number via ntdll!RtlGetVersion (0 on failure).
 uint32_t windows_build_number (void);

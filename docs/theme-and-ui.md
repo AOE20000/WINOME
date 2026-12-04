@@ -128,7 +128,12 @@ GTK4 没有内置动画框架（无 `GtkAnimation`），而上游广泛依赖 `C
   - **EndSession 60 秒确认弹窗**（`src/end-session-dialog.{h,cpp}`）：复用 `.modal-dialog`、`.modal-dialog-content-box`、`.message-dialog-content`、`.message-dialog-title`、`.message-dialog-description` 与 `.modal-dialog-button-box`，内置 1s 倒计时更新、`Esc` 取消、工作区居中置顶及中/英文单复数格式；
   - **Settings 外观统一与诊断页**（`src/settings-window.cpp`、`src/window-theming.{h,cpp}`）：外观页提供零注入可选开关（`unify_dark_titlebars`、`unify_rounded_corners`），行为页提供 `end_session_confirm`、`developer_mode`（「Open Console」直开控制台）开关与快捷键一览（含 `Alt+F2`），`Diagnostics` 标签页展示实时遥测、`--safe-mode` 提示与 `SubsystemId` 健康熔断状态。
 - **阶段 2–4 新增运维与扩展界面**：
-  - **纯 Win32 崩溃后操作窗口**（`src/crash-dialog.{h,cpp}`）：零 GTK4/OpenGL 依赖的原生 Win32 弹窗，异常退出后立即恢复任务栏并提供安全/正常重启及日志目录入口；
+  - **纯 Win32 崩溃后操作窗口**（`src/crash-dialog.{h,cpp}`）：零 GTK4/OpenGL 依赖的原生 Win32 弹窗，异常退出后立即恢复任务栏、多屏工作区与停泊窗口，并提供安全/正常重启、一键导出排障包及日志目录入口；
   - **Looking Glass 开发者控制台**（`src/looking-glass.{h,cpp}`，`#LookingGlassDialog`）：无全局调试热键，仅经设置页或 `Alt+F2 -> lg` 打开；包含 Command、Logs（按 `tag` 过滤含 `plugin:<id>`）、Inspector（GTK Inspector / `StEngine` 选择器实时探针 / `%LOCALAPPDATA%\WINOME\user-debug.css` 热重载）、Windows（实况 Z-Order 与强制重排）与 Plugins & Flags 5 页交互；
   - **GNOME `Alt+F2` 运行弹窗**（`src/run-dialog.{h,cpp}`）：复用 `.modal-dialog.run-dialog` 样式与上/下键 32 条历史、Tab PATH 前缀补全、`Ctrl+Enter` 终端执行；
   - **声明式插件 UI 槽位**：顶栏 `right_box` 新增 `#panelPlugins` 动态复用 `.panel-button`，快速设置内通过 `WinomeQuickSettingsGrid` 的 `winome_quick_settings_grid_detach()` 与 `create_toggle_capsule()` 动态增删 `.quick-toggle` 卡片。
+- **v0.4.0 – 当前版本视觉与交互演进**：
+  - **GNOME 级应用网格重构（`src/app-grid.cpp`）**：完全对齐上游 `IconGrid` 瓦片尺寸、内边距、溢出级联与底部防裁切；支持完整拖拽排序与合建文件夹、独立分页 `.app-folder-dialog` 弹窗、固定瓦片槽位隔离悬停标签展开（彻底消除网格抖动拉伸）及零重载结构缓存。
+  - **统一置顶 OSD（`src/osd-window.{h,cpp}`）**：将工作区切换指示器与纯状态驱动 GNOME 媒体/音量/WMI 亮度 OSD 合并为单一透明胶囊顶层窗（保留白色 symbolic 图标着色与 0%/100% 边界反馈）。
+  - **动态壳层主题与 Windows 强调色跟随（`src/shell-panel.cpp`、`src/window-theming.cpp`、`src/settings-window.cpp`）**：新增 `shell_theme_mode`（`dark` / `light` / `auto`）与 `follow_windows_accent`，经独立动态 `GtkCssProvider` 注入强调色并自动失效 `QuickSettings` `SliderTheme` 缓存；同时在 `window-theming` 支持 Win10 pre-20H1 暗色标题栏回退、明暗标题栏策略与可选强调色边框（`DWMWA_BORDER_COLOR = 34`）。
+  - **全 6 种壁纸适配与零跳变裁切（`src/overview-layout.cpp`、`src/wallpaper-resolver.cpp`）**：支持 `Fill`/`Fit`/`Stretch`/`Tile`/`Center`/`Span` 六种 Windows 壁纸位置模式，`Fill` 纵向裁切对齐 Explorer 顶部 1/3 锚点并优先直读最新预合成 `CachedImage_<W>_<H>_POS<pos>.jpg`。

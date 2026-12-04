@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "wallpaper-resolver.h"
+
 #include <windows.h>
 
 #include <algorithm>
@@ -89,6 +91,8 @@ struct WallpaperDrawRect {
   double y = 0.0;
   double w = 0.0;
   double h = 0.0;
+  bool repeat_tile = false;
+  bool needs_bg_fill = false;
 };
 
 // Compute the cover-fitted wallpaper draw rect inside a workarea-aspect
@@ -104,6 +108,24 @@ WallpaperDrawRect compute_workarea_wallpaper_draw_rect(double card_x,
                                                        double tex_w,
                                                        double tex_h,
                                                        double panel_top_ratio);
+
+// Extended version honoring Windows wallpaper position modes (Fill, Fit,
+// Stretch, Tile, Center, Span). For Center/Tile, @mon_w_px/@mon_h_px map native
+// image pixels onto the scaled card; for Span, @mon_rect & @virtual_rect map
+// the monitor's slice of a multi-monitor spanned desktop wallpaper.
+WallpaperDrawRect compute_workarea_wallpaper_draw_rect_for_fit(
+    double card_x,
+    double card_y,
+    double card_w,
+    double card_h,
+    double tex_w,
+    double tex_h,
+    double panel_top_ratio,
+    WallpaperFit fit,
+    double mon_w_px = 0.0,
+    double mon_h_px = 0.0,
+    const RECT* mon_rect = nullptr,
+    const RECT* virtual_rect = nullptr);
 
 // Compute the Overview toplevel HWND screen rect strictly below the top
 // panel band so Overview and Panel are spatially disjoint (zero overlap)

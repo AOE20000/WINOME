@@ -145,17 +145,58 @@ void on_secondary_window_destroyed(GtkWidget* widget,
   }
 }
 
+void restore_secondary_monitor_workarea(const RECT& mon_rect) {
+  if (mon_rect.right <= mon_rect.left || mon_rect.bottom <= mon_rect.top)
+    return;
+  RECT restore = mon_rect;
+  SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore, SPIF_SENDCHANGE);
+}
+
+void apply_secondary_monitor_workarea(HMONITOR hmon, const RECT& mon_rect,
+                                      int panel_h) {
+  if (hmon == nullptr || panel_h <= 0 ||
+      mon_rect.right <= mon_rect.left || mon_rect.bottom <= mon_rect.top) {
+    return;
+  }
+  if (is_monitor_panel_hidden(hmon))
+    return;
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(hmon, &mi) || (mi.dwFlags & MONITORINFOF_PRIMARY) != 0)
+    return;
+  const RECT mrc = mi.rcMonitor;
+  const LONG clamped_h = std::min<LONG>(
+      panel_h, std::max<LONG>((mrc.bottom - mrc.top) / 4, 1));
+  RECT want = mi.rcWork;
+  if (want.left < mrc.left || want.right > mrc.right ||
+      want.top < mrc.top || want.bottom > mrc.bottom ||
+      want.right <= want.left || want.bottom <= want.top) {
+    want = mrc;
+  }
+  const LONG target_top = mrc.top + clamped_h;
+  if (want.top == target_top && want.left == mrc.left && want.right == mrc.right)
+    return;
+  want.left = mrc.left;
+  want.right = mrc.right;
+  want.top = target_top;
+  if (want.bottom <= want.top)
+    want.bottom = mrc.bottom;
+  SystemParametersInfoW(SPI_SETWORKAREA, 0, &want, 0);
+}
+
 void destroy_secondary_slot(SecondaryPanelSlot* slot) {
   if (slot == nullptr)
     return;
   HWND hwnd = slot->hwnd;
   GtkWidget* win = slot->window;
+  const RECT old_rect = slot->rect;
   slot->window = nullptr;
   slot->hwnd = nullptr;
   if (hwnd != nullptr && g_mm.cbs.unregister_panel != nullptr)
     g_mm.cbs.unregister_panel(hwnd);
   if (win != nullptr)
     gtk_window_destroy(GTK_WINDOW(win));
+  restore_secondary_monitor_workarea(old_rect);
 }
 
 void destroy_all_secondary_panels() {
@@ -202,8 +243,10 @@ void on_secondary_realize(GtkWidget* widget, gpointer user_data) {
   if (slot_mon == nullptr)
     slot_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
 
-  position_panel_hwnd(hwnd, *target_rect, resolved_panel_height(), true,
+  const int panel_h = resolved_panel_height();
+  position_panel_hwnd(hwnd, *target_rect, panel_h, true,
                       !is_monitor_panel_hidden(slot_mon));
+  apply_secondary_monitor_workarea(slot_mon, *target_rect, panel_h);
   if (g_mm.cbs.pin_window != nullptr)
     g_mm.cbs.pin_window(hwnd);
   if (g_mm.cbs.register_panel != nullptr)
@@ -236,21 +279,40 @@ gboolean idle_reg_watch_notify(gpointer G_GNUC_UNUSED data) {
   return G_SOURCE_REMOVE;
 }
 
+gboolean idle_handle_theme_change(gpointer G_GNUC_UNUSED data);
+
+gboolean idle_reg_theme_notify(gpointer G_GNUC_UNUSED data) {
+  if (!g_mm.initialized)
+    return G_SOURCE_REMOVE;
+  if (g_mm.theme_idle_id != 0)
+    g_source_remove(g_mm.theme_idle_id);
+  g_mm.theme_idle_id = g_timeout_add(120, idle_handle_theme_change, nullptr);
+  return G_SOURCE_REMOVE;
+}
+
 void wallpaper_registry_watcher_main() {
-  constexpr const wchar_t* kKeys[3] = {
+  constexpr int kNumKeys = 6;
+  constexpr const wchar_t* kKeys[kNumKeys] = {
       L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\VirtualDesktops",
       L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+      L"Control Panel\\Desktop",
       L"Control Panel\\Colors",
+      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+      L"Software\\Microsoft\\Windows\\DWM",
   };
-  constexpr BOOL kSubtree[3] = {TRUE, FALSE, FALSE};
+  constexpr BOOL kSubtree[kNumKeys] = {TRUE, FALSE, FALSE, FALSE, FALSE, FALSE};
+  constexpr bool kIsThemeKey[kNumKeys] = {false, false, false, false, true, true};
 
-  HKEY hkeys[3] = {nullptr, nullptr, nullptr};
-  HANDLE events[4] = {g_mm.reg_watch_stop_event, nullptr, nullptr, nullptr};
+  HKEY hkeys[kNumKeys] = {};
+  HANDLE events[kNumKeys + 1] = {};
+  events[0] = g_mm.reg_watch_stop_event;
   std::vector<HANDLE> wait_handles;
-  int key_idx_for_wait[4] = {-1, -1, -1, -1};
+  int key_idx_for_wait[kNumKeys + 2] = {};
+  for (int i = 0; i < kNumKeys + 2; ++i)
+    key_idx_for_wait[i] = -1;
 
   wait_handles.push_back(g_mm.reg_watch_stop_event);
-  for (int i = 0; i < 3; ++i) {
+  for (int i = 0; i < kNumKeys; ++i) {
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kKeys[i], 0, KEY_NOTIFY, &hkeys[i]) ==
         ERROR_SUCCESS) {
       events[i + 1] = CreateEventW(nullptr, TRUE, FALSE, nullptr);
@@ -266,6 +328,26 @@ void wallpaper_registry_watcher_main() {
     }
   }
 
+  // Also watch %APPDATA%\Microsoft\Windows\Themes (where Windows Slideshow and
+  // Spotlight rewrite TranscodedWallpaper without always updating registry keys).
+  HANDLE themes_dir_notify = INVALID_HANDLE_VALUE;
+  DWORD themes_wait_idx = 0;
+  wchar_t appdata[MAX_PATH] = {};
+  const DWORD appdata_len =
+      GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+  if (appdata_len > 0 && appdata_len < MAX_PATH - 32) {
+    std::wstring themes_dir =
+        std::wstring(appdata) + L"\\Microsoft\\Windows\\Themes";
+    themes_dir_notify = FindFirstChangeNotificationW(
+        themes_dir.c_str(), TRUE,
+        FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE |
+            FILE_NOTIFY_CHANGE_FILE_NAME);
+    if (themes_dir_notify != INVALID_HANDLE_VALUE) {
+      themes_wait_idx = static_cast<DWORD>(wait_handles.size());
+      wait_handles.push_back(themes_dir_notify);
+    }
+  }
+
   if (wait_handles.size() > 1) {
     while (g_mm.reg_watch_alive.load(std::memory_order_acquire)) {
       DWORD wr = WaitForMultipleObjects(
@@ -276,21 +358,34 @@ void wallpaper_registry_watcher_main() {
         break;
       }
       const DWORD idx = wr - WAIT_OBJECT_0;
-      if (idx >= 1 && idx < wait_handles.size()) {
+      if (themes_dir_notify != INVALID_HANDLE_VALUE && idx == themes_wait_idx) {
+        if (!FindNextChangeNotification(themes_dir_notify)) {
+          FindCloseChangeNotification(themes_dir_notify);
+          themes_dir_notify = INVALID_HANDLE_VALUE;
+          break;
+        }
+        g_idle_add(idle_reg_watch_notify, nullptr);
+      } else if (idx >= 1 && idx < wait_handles.size()) {
         const int ki = key_idx_for_wait[idx];
-        if (ki >= 0 && ki < 3 && events[ki + 1] != nullptr) {
+        if (ki >= 0 && ki < kNumKeys && events[ki + 1] != nullptr) {
           ResetEvent(events[ki + 1]);
           RegNotifyChangeKeyValue(
               hkeys[ki], kSubtree[ki],
               REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET,
               events[ki + 1], TRUE);
         }
-        g_idle_add(idle_reg_watch_notify, nullptr);
+        if (ki >= 0 && ki < kNumKeys && kIsThemeKey[ki])
+          g_idle_add(idle_reg_theme_notify, nullptr);
+        else
+          g_idle_add(idle_reg_watch_notify, nullptr);
       }
     }
   }
 
-  for (int i = 0; i < 3; ++i) {
+  if (themes_dir_notify != INVALID_HANDLE_VALUE)
+    FindCloseChangeNotification(themes_dir_notify);
+
+  for (int i = 0; i < kNumKeys; ++i) {
     if (events[i + 1] != nullptr)
       CloseHandle(events[i + 1]);
     if (hkeys[i] != nullptr)
@@ -766,11 +861,34 @@ void monitor_manager_sync() {
           if (sec_hwnd != nullptr) {
             position_panel_hwnd(sec_hwnd, mon.monitor_rect, panel_h, true,
                                 !mon_hidden);
+            apply_secondary_monitor_workarea(mon.hmonitor, mon.monitor_rect,
+                                             panel_h);
           }
         }
       }
     }
   }
+  monitor_manager_apply_secondary_workareas();
+}
+
+void monitor_manager_apply_secondary_workareas() {
+  if (!g_mm.initialized || !get_config().multi_monitor_panels)
+    return;
+  const int panel_h = resolved_panel_height();
+  for (const auto& slot : g_mm.secondary_panels) {
+    if (slot.hmonitor != nullptr && slot.hwnd != nullptr && IsWindow(slot.hwnd))
+      apply_secondary_monitor_workarea(slot.hmonitor, slot.rect, panel_h);
+  }
+}
+
+std::vector<RECT> monitor_manager_secondary_workarea_rects() {
+  std::vector<RECT> out;
+  out.reserve(g_mm.secondary_panels.size());
+  for (const auto& slot : g_mm.secondary_panels) {
+    if (slot.rect.right > slot.rect.left && slot.rect.bottom > slot.rect.top)
+      out.push_back(slot.rect);
+  }
+  return out;
 }
 
 namespace {

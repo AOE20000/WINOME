@@ -527,10 +527,10 @@ transform_rect_around_pivot (const RECT &rect, double pivot_x, double pivot_y,
 }
 
 WallpaperDrawRect
-compute_workarea_wallpaper_draw_rect (double card_x, double card_y,
-                                      double card_w, double card_h,
-                                      double tex_w, double tex_h,
-                                      double panel_top_ratio)
+compute_workarea_wallpaper_draw_rect_for_fit (
+    double card_x, double card_y, double card_w, double card_h, double tex_w,
+    double tex_h, double panel_top_ratio, WallpaperFit fit, double mon_w_px,
+    double mon_h_px, const RECT *mon_rect, const RECT *virtual_rect)
 {
   WallpaperDrawRect out{};
   if (card_w <= 0.0 || card_h <= 0.0 || tex_w <= 0.0 || tex_h <= 0.0)
@@ -541,12 +541,104 @@ compute_workarea_wallpaper_draw_rect (double card_x, double card_y,
   const double mon_y = card_y - top_off;
   const double mon_w = card_w;
   const double mon_h = card_h + top_off;
-  const double s = std::max (mon_w / tex_w, mon_h / tex_h);
-  out.w = tex_w * s;
-  out.h = tex_h * s;
-  out.x = mon_x + (mon_w - out.w) * 0.5;
-  out.y = mon_y + (mon_h - out.h) * 0.5;
+
+  switch (fit) {
+    case WallpaperFit::Fit: {
+      const double s = std::min (mon_w / tex_w, mon_h / tex_h);
+      out.w = tex_w * s;
+      out.h = tex_h * s;
+      out.x = mon_x + (mon_w - out.w) * 0.5;
+      out.y = mon_y + (mon_h - out.h) * 0.5;
+      out.needs_bg_fill = true;
+      break;
+    }
+    case WallpaperFit::Stretch: {
+      out.x = mon_x;
+      out.y = mon_y;
+      out.w = mon_w;
+      out.h = mon_h;
+      break;
+    }
+    case WallpaperFit::Center: {
+      const double px_to_card =
+          (mon_w_px > 0.0 && mon_h_px > 0.0)
+              ? std::min (mon_w / mon_w_px, mon_h / mon_h_px)
+              : 1.0;
+      out.w = tex_w * px_to_card;
+      out.h = tex_h * px_to_card;
+      out.x = mon_x + (mon_w - out.w) * 0.5;
+      out.y = mon_y + (mon_h - out.h) * 0.5;
+      out.needs_bg_fill = true;
+      break;
+    }
+    case WallpaperFit::Tile: {
+      const double px_to_card =
+          (mon_w_px > 0.0 && mon_h_px > 0.0)
+              ? std::min (mon_w / mon_w_px, mon_h / mon_h_px)
+              : 1.0;
+      out.x = mon_x;
+      out.y = mon_y;
+      out.w = std::max (tex_w * px_to_card, 1.0);
+      out.h = std::max (tex_h * px_to_card, 1.0);
+      out.repeat_tile = true;
+      out.needs_bg_fill = true;
+      break;
+    }
+    case WallpaperFit::Span: {
+      if (mon_rect != nullptr && virtual_rect != nullptr) {
+        const double mw =
+            static_cast<double> (mon_rect->right - mon_rect->left);
+        const double mh =
+            static_cast<double> (mon_rect->bottom - mon_rect->top);
+        const double vw =
+            static_cast<double> (virtual_rect->right - virtual_rect->left);
+        const double vh =
+            static_cast<double> (virtual_rect->bottom - virtual_rect->top);
+        if (mw > 0.0 && mh > 0.0 && vw > 0.0 && vh > 0.0) {
+          const double sx = mon_w / mw;
+          const double sy = mon_h / mh;
+          const double vx =
+              mon_x + (static_cast<double> (virtual_rect->left - mon_rect->left)) * sx;
+          const double vy =
+              mon_y + (static_cast<double> (virtual_rect->top - mon_rect->top)) * sy;
+          const double vcw = vw * sx;
+          const double vch = vh * sy;
+          const double s = std::max (vcw / tex_w, vch / tex_h);
+          out.w = tex_w * s;
+          out.h = tex_h * s;
+          out.x = vx + (vcw - out.w) * 0.5;
+          out.y = vy + (vch - out.h) * 0.5;
+          break;
+        }
+      }
+      [[fallthrough]];
+    }
+    case WallpaperFit::Fill:
+    default: {
+      const double s = std::max (mon_w / tex_w, mon_h / tex_h);
+      out.w = tex_w * s;
+      out.h = tex_h * s;
+      out.x = mon_x + (mon_w - out.w) * 0.5;
+      // Windows Explorer's DWPOS_FILL crops taller-than-monitor images using
+      // a top-biased 1/3 vertical anchor (verified against CachedImage_*_POS4)
+      // instead of 1/2 center crop. Matching 1/3 eliminates the crop jump
+      // during the ~2.5s window before Explorer finishes writing CachedImage.
+      out.y = mon_y + (mon_h - out.h) / 3.0;
+      break;
+    }
+  }
   return out;
+}
+
+WallpaperDrawRect
+compute_workarea_wallpaper_draw_rect (double card_x, double card_y,
+                                      double card_w, double card_h,
+                                      double tex_w, double tex_h,
+                                      double panel_top_ratio)
+{
+  return compute_workarea_wallpaper_draw_rect_for_fit (
+      card_x, card_y, card_w, card_h, tex_w, tex_h, panel_top_ratio,
+      WallpaperFit::Fill);
 }
 
 }  // namespace winome

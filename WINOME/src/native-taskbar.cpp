@@ -99,6 +99,7 @@ bool ensure_primary_autohide_state(HWND hwnd) {
 
 std::thread NativeTaskbar::keeper_thread_;
 HANDLE NativeTaskbar::stop_event_ = nullptr;
+HANDLE NativeTaskbar::rehide_event_ = nullptr;
 std::mutex NativeTaskbar::rehide_mu_;
 TaskbarRehideTracker NativeTaskbar::rehide_tracker_;
 
@@ -159,7 +160,20 @@ bool NativeTaskbar::set_visibility(HWND hwnd, bool visible, int restore_state) {
   return changed;
 }
 
-void NativeTaskbar::suppress_visible_taskbar(HWND hwnd, bool count_rapid) {
+void NativeTaskbar::wake_keeper_for_rehide(bool burst) {
+  if (burst) {
+    int cur = burst_passes_pending_.load(std::memory_order_acquire);
+    while (cur < 8 &&
+           !burst_passes_pending_.compare_exchange_weak(
+               cur, 8, std::memory_order_acq_rel)) {
+    }
+  }
+  if (rehide_event_ != nullptr)
+    SetEvent(rehide_event_);
+}
+
+void NativeTaskbar::suppress_visible_taskbar(HWND hwnd, bool count_rapid,
+                                             bool allow_sync_appbar) {
   if (hwnd == nullptr || !IsWindow(hwnd))
     return;
   const uint64_t now_ms = GetTickCount64();
@@ -169,29 +183,89 @@ void NativeTaskbar::suppress_visible_taskbar(HWND hwnd, bool count_rapid) {
     std::lock_guard<std::mutex> lk(rehide_mu_);
     action = rehide_tracker_.on_visible_detected(now_ms);
     allow_autohide = rehide_tracker_.should_assert_autohide(now_ms);
-    if (action == TaskbarRehideAction::CloakOnly)
-      cloak_fallback_active_.store(true, std::memory_order_release);
-  } else if (cloak_fallback_active_.load(std::memory_order_acquire)) {
-    action = TaskbarRehideAction::CloakOnly;
+    cloak_fallback_active_.store(action == TaskbarRehideAction::CloakOnly,
+                                 std::memory_order_release);
+  } else {
     std::lock_guard<std::mutex> lk(rehide_mu_);
-    allow_autohide = rehide_tracker_.should_assert_autohide(now_ms);
+    if (rehide_tracker_.cloak_fallback &&
+        rehide_tracker_.cloak_fallback_until_ms != 0 &&
+        now_ms >= rehide_tracker_.cloak_fallback_until_ms) {
+      rehide_tracker_.cloak_fallback = false;
+      rehide_tracker_.cloak_fallback_until_ms = 0;
+      cloak_fallback_active_.store(false, std::memory_order_release);
+    }
+    if (rehide_tracker_.cloak_fallback) {
+      action = TaskbarRehideAction::CloakOnly;
+      allow_autohide = rehide_tracker_.should_assert_autohide(now_ms);
+    }
   }
 
   if (action == TaskbarRehideAction::CloakOnly) {
-    if (is_taskbar_cloaked(hwnd))
-      return;
-    BOOL cloak = TRUE;
-    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
-    if (allow_autohide && ensure_primary_autohide_state(hwnd)) {
-      std::lock_guard<std::mutex> lk(rehide_mu_);
-      rehide_tracker_.note_autohide_asserted(now_ms);
+    if (!is_taskbar_cloaked(hwnd)) {
+      BOOL cloak = TRUE;
+      DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
     }
-  } else {
+    if (allow_autohide) {
+      if (allow_sync_appbar) {
+        if (ensure_primary_autohide_state(hwnd)) {
+          std::lock_guard<std::mutex> lk(rehide_mu_);
+          rehide_tracker_.note_autohide_asserted(now_ms);
+        }
+      } else {
+        wake_keeper_for_rehide(false);
+      }
+    }
+  } else if (allow_sync_appbar) {
     set_visibility(hwnd, false, ABS_ALWAYSONTOP);
+  } else {
+    // Non-blocking fast path for UI/WinEvent threads: immediately hide via
+    // ShowWindowAsync (never blocks on Explorer) and wake keeper_thread_ to
+    // assert ABM_SETSTATE(ABS_AUTOHIDE) off-thread.
+    if (IsWindowVisible(hwnd))
+      ShowWindowAsync(hwnd, SW_HIDE);
+    wake_keeper_for_rehide(false);
   }
 }
 
-void NativeTaskbar::rehide_now(HWND specific_hwnd) {
+void NativeTaskbar::request_rehide_async(HWND specific_hwnd, bool burst,
+                                         bool reset_cloak_fallback) {
+  if (!hidden_.load(std::memory_order_acquire))
+    return;
+  if (GetTickCount64() < suspend_until_tick_.load(std::memory_order_acquire) ||
+      is_tray_overflow_open()) {
+    return;
+  }
+  if (reset_cloak_fallback) {
+    {
+      std::lock_guard<std::mutex> lk(rehide_mu_);
+      rehide_tracker_.reset();
+    }
+    cloak_fallback_active_.store(false, std::memory_order_release);
+  }
+  const bool cloak_fallback =
+      cloak_fallback_active_.load(std::memory_order_acquire);
+  if (!cloak_fallback) {
+    if (specific_hwnd != nullptr) {
+      if (IsWindow(specific_hwnd) && IsWindowVisible(specific_hwnd))
+        ShowWindowAsync(specific_hwnd, SW_HIDE);
+    } else {
+      HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+      if (primary != nullptr && IsWindowVisible(primary))
+        ShowWindowAsync(primary, SW_HIDE);
+      if (GetSystemMetrics(SM_CMONITORS) > 1) {
+        HWND sec = nullptr;
+        while ((sec = FindWindowExW(nullptr, sec, kSecondaryTaskbarClass,
+                                    nullptr)) != nullptr) {
+          if (GetWindowTextLengthW(sec) == 0 && IsWindowVisible(sec))
+            ShowWindowAsync(sec, SW_HIDE);
+        }
+      }
+    }
+  }
+  wake_keeper_for_rehide(burst);
+}
+
+void NativeTaskbar::rehide_now(HWND specific_hwnd, bool count_rapid) {
   if (!hidden_.load(std::memory_order_acquire))
     return;
   if (GetTickCount64() < suspend_until_tick_.load(std::memory_order_acquire) ||
@@ -203,14 +277,20 @@ void NativeTaskbar::rehide_now(HWND specific_hwnd) {
   if (specific_hwnd != nullptr) {
     if (IsWindow(specific_hwnd) && IsWindowVisible(specific_hwnd) &&
         (!cloak_fallback || !is_taskbar_cloaked(specific_hwnd))) {
-      suppress_visible_taskbar(specific_hwnd, true);
+      // Never call synchronous SHAppBarMessage on caller thread (UI/hook):
+      // post SW_HIDE immediately and wake keeper_thread_ for ABM_SETSTATE.
+      suppress_visible_taskbar(specific_hwnd, count_rapid, false);
+      if (!cloak_fallback_active_.load(std::memory_order_acquire))
+        wake_keeper_for_rehide(true);
     }
     return;
   }
   for (HWND hwnd : find_taskbars()) {
     if (IsWindowVisible(hwnd) && (!cloak_fallback || !is_taskbar_cloaked(hwnd)))
-      suppress_visible_taskbar(hwnd, true);
+      suppress_visible_taskbar(hwnd, count_rapid, false);
   }
+  if (!cloak_fallback_active_.load(std::memory_order_acquire))
+    wake_keeper_for_rehide(true);
 }
 
 void NativeTaskbar::on_uncloaked(HWND hwnd) {
@@ -229,14 +309,15 @@ void NativeTaskbar::on_uncloaked(HWND hwnd) {
   {
     std::lock_guard<std::mutex> lk(rehide_mu_);
     action = rehide_tracker_.on_uncloaked_detected(GetTickCount64());
-    if (action == TaskbarRehideAction::CloakOnly)
-      cloak_fallback_active_.store(true, std::memory_order_release);
+    cloak_fallback_active_.store(action == TaskbarRehideAction::CloakOnly,
+                                 std::memory_order_release);
   }
   if (action == TaskbarRehideAction::CloakOnly) {
     BOOL cloak = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
   } else {
-    set_visibility(hwnd, false, ABS_ALWAYSONTOP);
+    ShowWindowAsync(hwnd, SW_HIDE);
+    wake_keeper_for_rehide(true);
   }
 }
 
@@ -292,42 +373,65 @@ bool NativeTaskbar::is_tray_overflow_open() {
 }
 
 void NativeTaskbar::keeper_loop() {
-  // Park on the stop event, waking at 1500ms to re-hide taskbars without
-  // running a full EnumWindows sweep on single-monitor setups every tick.
+  // Park on stop_event_ + rehide_event_, waking immediately on async re-hide
+  // bursts (e.g. wallpaper/theme change, workspace switch, Explorer restart)
+  // or at 1500ms steady-state intervals. During initial startup and explicit
+  // shell-transition bursts, apply set_visibility directly on this background
+  // thread without blocking the UI thread on SHAppBarMessage or falsely
+  // tripping TaskbarRehideTracker's CloakOnly fallback.
+  burst_passes_pending_.store(4, std::memory_order_release);
   bool first_pass = true;
-  uint32_t tick_count = 0;
+  HANDLE wait_handles[2] = {stop_event_, rehide_event_};
+  const DWORD handle_count = (rehide_event_ != nullptr) ? 2u : 1u;
   for (;;) {
     const uint64_t now = GetTickCount64();
     const bool suspended =
         now < suspend_until_tick_.load(std::memory_order_acquire) ||
         is_tray_overflow_open();
+    const int burst_left = burst_passes_pending_.load(std::memory_order_acquire);
     if (!suspended) {
-      const bool check_secondary =
-          first_pass ||
-          (GetSystemMetrics(SM_CMONITORS) > 1 && (tick_count % 4 == 0));
       const bool cloak_fallback =
           cloak_fallback_active_.load(std::memory_order_acquire);
-      if (check_secondary) {
+      if (first_pass || (burst_left > 0 && !cloak_fallback)) {
         for (HWND hwnd : find_taskbars()) {
-          if (first_pass)
+          if (first_pass || IsWindowVisible(hwnd))
             set_visibility(hwnd, false, ABS_ALWAYSONTOP);
-          else if (IsWindowVisible(hwnd) &&
-                   (!cloak_fallback || !is_taskbar_cloaked(hwnd)))
-            suppress_visible_taskbar(hwnd, true);
         }
       } else {
+        // Fast direct FindWindowExW lookup for primary and every secondary
+        // taskbar so multi-monitor secondary taskbars never wait 6s to re-hide.
         HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
         if (primary != nullptr && IsWindowVisible(primary) &&
             (!cloak_fallback || !is_taskbar_cloaked(primary))) {
-          suppress_visible_taskbar(primary, true);
+          suppress_visible_taskbar(primary, true, true);
+        }
+        if (GetSystemMetrics(SM_CMONITORS) > 1) {
+          HWND sec = nullptr;
+          while ((sec = FindWindowExW(nullptr, sec, kSecondaryTaskbarClass,
+                                      nullptr)) != nullptr) {
+            if (GetWindowTextLengthW(sec) == 0 && IsWindowVisible(sec) &&
+                (!cloak_fallback || !is_taskbar_cloaked(sec))) {
+              suppress_visible_taskbar(sec, true, true);
+            }
+          }
         }
       }
       if (primary_cloaked_.exchange(false, std::memory_order_acq_rel))
         set_primary_cloaked(false);
     }
     first_pass = false;
-    ++tick_count;
-    if (WaitForSingleObject(stop_event_, kRehideIntervalMs) == WAIT_OBJECT_0)
+    DWORD wait_ms = kRehideIntervalMs;
+    if (burst_left > 0) {
+      wait_ms = 60u;
+      int cur = burst_left;
+      while (cur > 0 &&
+             !burst_passes_pending_.compare_exchange_weak(
+                 cur, cur - 1, std::memory_order_acq_rel)) {
+      }
+    }
+    const DWORD wr =
+        WaitForMultipleObjects(handle_count, wait_handles, FALSE, wait_ms);
+    if (wr == WAIT_OBJECT_0)
       break;
   }
 }
@@ -335,14 +439,11 @@ void NativeTaskbar::keeper_loop() {
 void NativeTaskbar::on_explorer_restarted() {
   if (!hidden_.load(std::memory_order_acquire))
     return;
-  {
-    std::lock_guard<std::mutex> lk(rehide_mu_);
-    rehide_tracker_.reset();
-  }
-  cloak_fallback_active_.store(false, std::memory_order_release);
   suspend_keeper_ms(0);
-  for (HWND hwnd : find_taskbars())
-    set_visibility(hwnd, false, ABS_ALWAYSONTOP);
+  // Non-blocking immediate SW_HIDE + background keeper burst (8 x 60ms) so
+  // Explorer's post-restart taskbar bounce-back is re-hidden promptly without
+  // blocking the UI thread on SHAppBarMessage.
+  request_rehide_async(nullptr, true, true);
 }
 
 void NativeTaskbar::hide() {
@@ -381,6 +482,7 @@ void NativeTaskbar::hide() {
     hidden_.store(false, std::memory_order_release);
     return;
   }
+  rehide_event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
   keeper_thread_ = std::thread(keeper_loop);
 }
@@ -398,6 +500,7 @@ void NativeTaskbar::restore() {
     rehide_tracker_.reset();
   }
   cloak_fallback_active_.store(false, std::memory_order_release);
+  burst_passes_pending_.store(0, std::memory_order_release);
 
   if (stop_event_ != nullptr) {
     SetEvent(stop_event_);
@@ -405,6 +508,10 @@ void NativeTaskbar::restore() {
       keeper_thread_.join();
     CloseHandle(stop_event_);
     stop_event_ = nullptr;
+  }
+  if (rehide_event_ != nullptr) {
+    CloseHandle(rehide_event_);
+    rehide_event_ = nullptr;
   }
 
   const int state = original_state_.load(std::memory_order_acquire);
@@ -444,6 +551,7 @@ bool NativeTaskbar::force_restore_all(int desired_state) {
     rehide_tracker_.reset();
   }
   cloak_fallback_active_.store(false, std::memory_order_release);
+  burst_passes_pending_.store(0, std::memory_order_release);
 
   if (stop_event_ != nullptr) {
     SetEvent(stop_event_);
@@ -451,6 +559,10 @@ bool NativeTaskbar::force_restore_all(int desired_state) {
       keeper_thread_.join();
     CloseHandle(stop_event_);
     stop_event_ = nullptr;
+  }
+  if (rehide_event_ != nullptr) {
+    CloseHandle(rehide_event_);
+    rehide_event_ = nullptr;
   }
 
   const int target_state =

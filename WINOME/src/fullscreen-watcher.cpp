@@ -5,6 +5,7 @@
 #include "fullscreen-watcher.h"
 #include "host-utils.h"
 #include "hot-corner.h"
+#include "monitor-manager.h"
 #include "native-taskbar.h"
 #include "overview-trigger.h"
 #include "overview.h"
@@ -675,6 +676,9 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
   switch (action) {
     case WorkareaAssertAction::Apply:
       cancel_workarea_retry();
+      // Pass fWinIni=0 (not SPIF_SENDCHANGE): broadcasting WM_SETTINGCHANGE
+      // synchronously prompts hidden Shell_TrayWnd to immediately re-assert
+      // (0,0,W,H) in a local ping-pong loop.
       if (SystemParametersInfoW(SPI_SETWORKAREA, 0, &want_work, 0)) {
         g_print("[workarea] applied (%ld,%ld,%ld,%ld) prev=(%ld,%ld,%ld,%ld) h=%d\n",
                 want_work.left, want_work.top, want_work.right, want_work.bottom,
@@ -692,6 +696,7 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
       } else {
         g_print("[workarea] SPI_SETWORKAREA failed gle=%lu\n", GetLastError());
       }
+      monitor_manager_apply_secondary_workareas();
       break;
     case WorkareaAssertAction::SkipInMoveSize:
     case WorkareaAssertAction::DeferCooldown:
@@ -705,6 +710,7 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
       break;
     case WorkareaAssertAction::SkipUnchanged:
       cancel_workarea_retry();
+      monitor_manager_apply_secondary_workareas();
       break;
     case WorkareaAssertAction::SkipHidden:
     case WorkareaAssertAction::SkipInvalidMonitor:

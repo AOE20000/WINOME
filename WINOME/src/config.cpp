@@ -472,6 +472,18 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += ",";
   out += nl;
   out += ind;
+  out += "\"follow_windows_accent\":";
+  out += sp;
+  out += cfg.follow_windows_accent ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"shell_theme_mode\":";
+  out += sp;
+  append_escaped_json_string(cfg.shell_theme_mode, &out);
+  out += ",";
+  out += nl;
+  out += ind;
   out += "\"developer_mode\":";
   out += sp;
   out += cfg.developer_mode ? "true" : "false";
@@ -573,6 +585,10 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_bool(json, &pos, &cfg.unify_dark_titlebars);
     else if (key == "unify_rounded_corners")
       ok = parse_json_bool(json, &pos, &cfg.unify_rounded_corners);
+    else if (key == "follow_windows_accent")
+      ok = parse_json_bool(json, &pos, &cfg.follow_windows_accent);
+    else if (key == "shell_theme_mode")
+      ok = parse_json_string(json, &pos, &cfg.shell_theme_mode);
     else if (key == "developer_mode")
       ok = parse_json_bool(json, &pos, &cfg.developer_mode);
     else if (key == "pinned_apps")

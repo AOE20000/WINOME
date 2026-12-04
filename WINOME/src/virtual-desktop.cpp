@@ -31,6 +31,8 @@
 #include <glib.h>
 #endif
 #include <objbase.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 
 #include <algorithm>
 #include <atomic>
@@ -41,6 +43,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <thread>
 
 namespace winome {
@@ -96,12 +99,24 @@ constexpr GUID kIID_IServiceProvider = {
 constexpr GUID kIID_IVirtualDesktopManager = {
     0xA5CD92FF, 0x29BE, 0x454C,
     {0x8D, 0x04, 0xD8, 0x28, 0x79, 0xFB, 0x3F, 0x1B}};
-constexpr GUID kIID_IVirtualDesktopManagerInternal = {
+constexpr GUID kIID_IVirtualDesktopManagerInternal_Win11_23H2 = {
     0x53F5CA0B, 0x158F, 0x4124,
     {0x90, 0x0C, 0x05, 0x71, 0x58, 0x06, 0x0B, 0x27}};
-constexpr GUID kIID_IVirtualDesktop = {
+constexpr GUID kIID_IVirtualDesktop_Win11_23H2 = {
     0x3F07F4BE, 0xB107, 0x441A,
     {0xAF, 0x0F, 0x39, 0xD8, 0x25, 0x29, 0x07, 0x2C}};
+constexpr GUID kIID_IVirtualDesktopManagerInternal_Win11_21H2 = {
+    0xB2F925B9, 0x5CFC, 0x4776,
+    {0x94, 0xA4, 0xAD, 0xEA, 0x13, 0x61, 0x13, 0xCD}};
+constexpr GUID kIID_IVirtualDesktop_Win11_21H2 = {
+    0x536D3495, 0xB208, 0x4CC9,
+    {0xAE, 0x26, 0xDE, 0x81, 0x11, 0x27, 0x5B, 0xF8}};
+constexpr GUID kIID_IVirtualDesktopManagerInternal_Win10 = {
+    0xF31574D6, 0xB682, 0x4CDC,
+    {0xBD, 0x56, 0x18, 0x27, 0x86, 0x0A, 0xBE, 0xC6}};
+constexpr GUID kIID_IVirtualDesktop_Win10 = {
+    0xFF72FFDD, 0xBE7E, 0x43FC,
+    {0x9C, 0x03, 0xAD, 0x81, 0x68, 0x1E, 0x88, 0xE4}};
 constexpr GUID kIID_IObjectArray = {
     0x92CA9DCD, 0x5622, 0x4BBA,
     {0xA8, 0x05, 0x5E, 0x9F, 0x54, 0x1B, 0xD8, 0xC9}};
@@ -139,16 +154,92 @@ constexpr GUID kIID_IApplicationViewCollection = {
 constexpr int kSlotQueryService = 3;   // IServiceProvider
 constexpr int kSlotIsOnCurrent = 3;    // IVirtualDesktopManager
 constexpr int kSlotDesktopByWindow = 4;
-constexpr int kSlotMoveViewToDesktop = 4; // IVirtualDesktopManagerInternal
-constexpr int kSlotGetDesktops = 7;
-constexpr int kSlotGetCurrentDesktop = 6;
-constexpr int kSlotSwitchDesktop = 9;
-constexpr int kSlotGetId = 4;          // IVirtualDesktop
+constexpr int kSlotGetId = 4;          // IVirtualDesktop (all supported builds)
 constexpr int kSlotGetCount = 3;       // IObjectArray
 constexpr int kSlotGetAt = 4;
 constexpr int kSlotGetViewForHwnd = 6; // IApplicationViewCollection
 constexpr int kSlotPinView = 7;        // IVirtualDesktopPinnedApps
 constexpr int kSlotUnpinView = 8;      // IVirtualDesktopPinnedApps
+
+ComAbiProfile
+make_abi_win11_24h2 ()
+{
+  ComAbiProfile p;
+  p.name = "win11-24h2";
+  p.iid_internal = kIID_IVirtualDesktopManagerInternal_Win11_23H2;
+  p.iid_desktop = kIID_IVirtualDesktop_Win11_23H2;
+  p.has_hmonitor_param = false;
+  p.move_view_to_desktop = 4;
+  p.get_current_desktop = 6;
+  p.get_desktops = 7;
+  p.switch_desktop = 9;
+  p.create_desktop = 11;
+  p.move_desktop = 12;
+  p.remove_desktop = 13;
+  p.can_manage_desktops = true;
+  return p;
+}
+
+ComAbiProfile
+make_abi_win11_23h2 ()
+{
+  ComAbiProfile p;
+  p.name = "win11-23h2";
+  p.iid_internal = kIID_IVirtualDesktopManagerInternal_Win11_23H2;
+  p.iid_desktop = kIID_IVirtualDesktop_Win11_23H2;
+  p.has_hmonitor_param = false;
+  p.move_view_to_desktop = 4;
+  p.get_current_desktop = 6;
+  p.get_desktops = 7;
+  p.switch_desktop = 9;
+  p.create_desktop = 10;
+  p.move_desktop = 11;
+  p.remove_desktop = 12;
+  p.can_manage_desktops = true;
+  return p;
+}
+
+ComAbiProfile
+make_abi_win11_21h2 ()
+{
+  // Win11 21H2 / unpatched 22H2: GetAllCurrentDesktops sits at slot 7, shifting
+  // GetDesktops..RemoveDesktop +1 relative to 23H2, and monitor-scoped methods
+  // take a leading HMONITOR argument (nullptr targets primary/global set).
+  ComAbiProfile p;
+  p.name = "win11-21h2";
+  p.iid_internal = kIID_IVirtualDesktopManagerInternal_Win11_21H2;
+  p.iid_desktop = kIID_IVirtualDesktop_Win11_21H2;
+  p.has_hmonitor_param = true;
+  p.move_view_to_desktop = 4;
+  p.get_current_desktop = 6;
+  p.get_desktops = 8;
+  p.switch_desktop = 10;
+  p.create_desktop = 11;
+  p.move_desktop = 12;
+  p.remove_desktop = 13;
+  p.can_manage_desktops = true;
+  return p;
+}
+
+ComAbiProfile
+make_abi_win10 ()
+{
+  // Win10 1809..22H2: no MoveDesktop method, so RemoveDesktop is at slot 11.
+  ComAbiProfile p;
+  p.name = "win10";
+  p.iid_internal = kIID_IVirtualDesktopManagerInternal_Win10;
+  p.iid_desktop = kIID_IVirtualDesktop_Win10;
+  p.has_hmonitor_param = false;
+  p.move_view_to_desktop = 4;
+  p.get_current_desktop = 6;
+  p.get_desktops = 7;
+  p.switch_desktop = 9;
+  p.create_desktop = 10;
+  p.move_desktop = -1;
+  p.remove_desktop = 11;
+  p.can_manage_desktops = true;
+  return p;
+}
 
 // Call method @slot on COM interface @iface. The function pointer is read
 // from the object's vtable at runtime — GCC cannot devirtualize this.
@@ -207,9 +298,64 @@ struct ComState {
   void *manager = nullptr;         // IVirtualDesktopManager
   void *pinned_apps = nullptr;     // IVirtualDesktopPinnedApps
   void *view_collection = nullptr; // IApplicationViewCollection
+  ComAbiProfile abi{};
   VdReconnectPolicy reconnect;
   bool pin_disabled = false;       // pin services unreachable; pin only, not the
                                    // rest of the module
+
+  HRESULT
+  call_get_desktops (void **out_arr)
+  {
+    if (abi.has_hmonitor_param) {
+      return vcall<HRESULT> (internal, abi.get_desktops,
+                             static_cast<HMONITOR> (nullptr), out_arr);
+    }
+    return vcall<HRESULT> (internal, abi.get_desktops, out_arr);
+  }
+
+  HRESULT
+  call_get_current_desktop (void **out_desktop)
+  {
+    if (abi.has_hmonitor_param) {
+      return vcall<HRESULT> (internal, abi.get_current_desktop,
+                             static_cast<HMONITOR> (nullptr), out_desktop);
+    }
+    return vcall<HRESULT> (internal, abi.get_current_desktop, out_desktop);
+  }
+
+  HRESULT
+  call_switch_desktop (void *desktop)
+  {
+    if (abi.has_hmonitor_param) {
+      return vcall<HRESULT> (internal, abi.switch_desktop,
+                             static_cast<HMONITOR> (nullptr), desktop);
+    }
+    return vcall<HRESULT> (internal, abi.switch_desktop, desktop);
+  }
+
+  HRESULT
+  call_create_desktop (void **out_desktop)
+  {
+    if (abi.has_hmonitor_param) {
+      return vcall<HRESULT> (internal, abi.create_desktop,
+                             static_cast<HMONITOR> (nullptr), out_desktop);
+    }
+    return vcall<HRESULT> (internal, abi.create_desktop, out_desktop);
+  }
+
+  HRESULT
+  call_move_view (void *view, void *target_desktop)
+  {
+    return vcall<HRESULT> (internal, abi.move_view_to_desktop, view,
+                           target_desktop);
+  }
+
+  HRESULT
+  call_remove_desktop (void *destroy_desktop, void *fallback_desktop)
+  {
+    return vcall<HRESULT> (internal, abi.remove_desktop, destroy_desktop,
+                           fallback_desktop);
+  }
 
   void
   release (bool drop_provider = false)
@@ -218,6 +364,7 @@ struct ComState {
       vrelease (internal);
       internal = nullptr;
     }
+    abi = ComAbiProfile{};
     if (manager != nullptr) {
       vrelease (manager);
       manager = nullptr;
@@ -275,14 +422,23 @@ struct ComState {
       provider = obj;
     }
 
+    const uint32_t build = windows_build_number ();
     if (internal == nullptr) {
-      void *obj = nullptr;
-      HRESULT hr = vcall<HRESULT> (provider, kSlotQueryService,
-                                   &kCLSID_VirtualDesktopManagerInternal,
-                                   &kIID_IVirtualDesktopManagerInternal, &obj);
-      if (FAILED (hr) || obj == nullptr)
+      const std::vector<ComAbiProfile> candidates =
+          com_abi_candidates_for_build (build);
+      for (const ComAbiProfile &cand : candidates) {
+        void *obj = nullptr;
+        HRESULT hr = vcall<HRESULT> (provider, kSlotQueryService,
+                                     &kCLSID_VirtualDesktopManagerInternal,
+                                     &cand.iid_internal, &obj);
+        if (SUCCEEDED (hr) && obj != nullptr) {
+          internal = obj;
+          abi = cand;
+          break;
+        }
+      }
+      if (internal == nullptr)
         return fail_with_backoff ("IVirtualDesktopManagerInternal unavailable");
-      internal = obj;
     }
 
     if (manager == nullptr) {
@@ -296,17 +452,15 @@ struct ComState {
     }
 
     reconnect.record_success ();
-    const uint32_t build = windows_build_number ();
-    const VtableProfile prof = vtable_slots_for_build (build);
-    char detail_buf[128] {};
+    char detail_buf[160] {};
     std::snprintf (detail_buf, sizeof (detail_buf),
-                   prof.can_manage_desktops
-                       ? "build %u (full VD + create/remove)"
-                       : "build %u (read-only switch/query)",
-                   build);
+                   abi.can_manage_desktops
+                       ? "build %u [%s] (full VD + create/remove)"
+                       : "build %u [%s] (read-only switch/query)",
+                   build, abi.name);
     capability_set (SubsystemId::VirtualDesktop,
-                    prof.can_manage_desktops ? CapabilityState::Active
-                                             : CapabilityState::Degraded,
+                    abi.can_manage_desktops ? CapabilityState::Active
+                                            : CapabilityState::Degraded,
                     detail_buf);
 
     return true;
@@ -329,7 +483,7 @@ struct ComState {
 
     for (int attempt = 0; attempt < 2; ++attempt) {
       void *arr = nullptr;
-      HRESULT hr = vcall<HRESULT> (internal, kSlotGetDesktops, &arr);
+      HRESULT hr = call_get_desktops (&arr);
       if (FAILED (hr) || arr == nullptr) {
         if (recoverable (hr) && attempt == 0) {
           release (true);
@@ -344,10 +498,8 @@ struct ComState {
       vcall<HRESULT> (arr, kSlotGetCount, &n);
       out.reserve (n);
       for (UINT i = 0; i < n && i < 100; ++i) {
-        void *d = nullptr;
-        if (SUCCEEDED (vcall<HRESULT> (arr, kSlotGetAt, i,
-                                       &kIID_IVirtualDesktop, &d)) &&
-            d != nullptr) {
+        void *d = desktop_at (arr, i);
+        if (d != nullptr) {
           GUID id{};
           if (SUCCEEDED (vcall<HRESULT> (d, kSlotGetId, &id)))
             out.push_back (DesktopInfo{(int)i, id});
@@ -424,7 +576,7 @@ struct ComState {
     void *d = nullptr;
     if (arr != nullptr &&
         SUCCEEDED (vcall<HRESULT> (arr, kSlotGetAt, index,
-                                   &kIID_IVirtualDesktop, &d))) {
+                                   &abi.iid_desktop, &d))) {
       return d;
     }
     return nullptr;
@@ -477,7 +629,7 @@ struct ComState {
       }
 
       void *arr = nullptr;
-      hr = vcall<HRESULT> (internal, kSlotGetDesktops, &arr);
+      hr = call_get_desktops (&arr);
       if (FAILED (hr) || arr == nullptr) {
         vrelease (view);
         if (recoverable (hr) && attempt == 0) {
@@ -495,8 +647,7 @@ struct ComState {
       if (target_index >= 0 && (UINT)target_index < n) {
         void *target_desktop = desktop_at (arr, (UINT)target_index);
         if (target_desktop != nullptr) {
-          ok = SUCCEEDED (vcall<HRESULT> (internal, kSlotMoveViewToDesktop,
-                                          view, target_desktop));
+          ok = SUCCEEDED (call_move_view (view, target_desktop));
           vrelease (target_desktop);
         }
       }
@@ -517,13 +668,13 @@ struct ComState {
       return results;
 
     void *arr = nullptr;
-    HRESULT hr = vcall<HRESULT> (internal, kSlotGetDesktops, &arr);
+    HRESULT hr = call_get_desktops (&arr);
     if (FAILED (hr) || arr == nullptr) {
       if (recoverable (hr)) {
         release (true);
         if (!ensure () || !ensure_view_collection ())
           return results;
-        hr = vcall<HRESULT> (internal, kSlotGetDesktops, &arr);
+        hr = call_get_desktops (&arr);
       }
       if (FAILED (hr) || arr == nullptr)
         return results;
@@ -548,8 +699,7 @@ struct ComState {
       HRESULT vhr = vcall<HRESULT> (view_collection, kSlotGetViewForHwnd,
                                     m.hwnd, &view);
       if (SUCCEEDED (vhr) && view != nullptr) {
-        results[i] = SUCCEEDED (vcall<HRESULT> (
-            internal, kSlotMoveViewToDesktop, view, target_desktop));
+        results[i] = SUCCEEDED (call_move_view (view, target_desktop));
         vrelease (view);
       }
     }
@@ -565,12 +715,11 @@ struct ComState {
   bool
   create_desktop ()
   {
-    VtableProfile slots = vtable_slots_for_build (windows_build_number ());
-    if (!slots.can_manage_desktops || slots.create_desktop < 0 || !ensure ())
+    if (!ensure () || !abi.can_manage_desktops || abi.create_desktop < 0)
       return false;
 
     void *created = nullptr;
-    HRESULT hr = vcall<HRESULT> (internal, slots.create_desktop, &created);
+    HRESULT hr = call_create_desktop (&created);
     const bool ok = SUCCEEDED (hr) && created != nullptr;
     if (created != nullptr)
       vrelease (created);
@@ -580,15 +729,12 @@ struct ComState {
   bool
   remove_desktop (int index)
   {
-    VtableProfile slots = vtable_slots_for_build (windows_build_number ());
-    if (!slots.can_manage_desktops || slots.remove_desktop < 0 || !ensure ())
+    if (!ensure () || !abi.can_manage_desktops || abi.remove_desktop < 0)
       return false;
 
     void *arr = nullptr;
-    if (FAILED (vcall<HRESULT> (internal, kSlotGetDesktops, &arr)) ||
-        arr == nullptr) {
+    if (FAILED (call_get_desktops (&arr)) || arr == nullptr)
       return false;
-    }
 
     bool ok = false;
     UINT n = 0;
@@ -598,8 +744,7 @@ struct ComState {
       void *destroy_desktop = desktop_at (arr, (UINT)index);
       void *fallback_desktop = desktop_at (arr, fallback_index);
       if (destroy_desktop != nullptr && fallback_desktop != nullptr) {
-        ok = SUCCEEDED (vcall<HRESULT> (internal, slots.remove_desktop,
-                                        destroy_desktop, fallback_desktop));
+        ok = SUCCEEDED (call_remove_desktop (destroy_desktop, fallback_desktop));
       }
       if (destroy_desktop != nullptr)
         vrelease (destroy_desktop);
@@ -612,6 +757,293 @@ struct ComState {
 };
 
 ComState g_com;  // worker-thread-only
+
+// --- Windows 11 Virtual Desktop Slideshow preservation guard ------------------
+// On Windows 11, switching virtual desktops while stale per-desktop Wallpaper
+// entries linger under Explorer\VirtualDesktops\Desktops\{GUID}\Wallpaper
+// causes Explorer to apply a static picture and drop DSS_SLIDESHOW.
+// This worker-thread-only guard captures the active IDesktopWallpaper slideshow
+// (folder/items + options), clears stale per-desktop Wallpaper values while
+// Slideshow is active, and restores Slideshow if Explorer unexpectedly drops
+// DSS_SLIDESHOW during a desktop transition.
+struct SlideshowGuard {
+  static constexpr CLSID kClsidDesktopWallpaper = {
+      0xC2CF3110, 0x460E, 0x4FC1,
+      {0xB9, 0xD0, 0x8A, 0x1C, 0x0C, 0x9C, 0xC4, 0xBD}};
+  static constexpr IID kIidDesktopWallpaper = {
+      0xB92B56A9, 0x8B55, 0x4E14,
+      {0x9A, 0x89, 0x01, 0x99, 0xBB, 0xB6, 0xF9, 0x3B}};
+
+  std::vector<std::wstring> item_paths;
+  std::wstring pre_switch_wallpaper;
+  DESKTOP_SLIDESHOW_OPTIONS options = DSO_SHUFFLEIMAGES;
+  UINT tick_ms = 1800000;
+  bool has_snapshot = false;
+  int last_active_index = -1;
+  uint64_t verify_deadlines[2] = {0, 0};
+
+  static std::wstring
+  query_global_wallpaper (IDesktopWallpaper *dw)
+  {
+    if (dw == nullptr)
+      return {};
+    LPWSTR wp = nullptr;
+    std::wstring out;
+    if (SUCCEEDED (dw->GetWallpaper (nullptr, &wp)) && wp != nullptr) {
+      out = wp;
+      CoTaskMemFree (wp);
+    }
+    return out;
+  }
+
+  static int
+  read_background_type ()
+  {
+    DWORD val = 0;
+    DWORD sz = sizeof (val);
+    if (RegGetValueW (
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Wallpapers",
+            L"BackgroundType", RRF_RT_REG_DWORD, nullptr, &val, &sz) ==
+        ERROR_SUCCESS) {
+      return static_cast<int> (val);
+    }
+    return -1;
+  }
+
+  static void
+  clear_stale_per_desktop_wallpapers ()
+  {
+    HKEY desktops_key = nullptr;
+    if (RegOpenKeyExW (
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"
+            L"VirtualDesktops\\Desktops",
+            0, KEY_ENUMERATE_SUB_KEYS, &desktops_key) != ERROR_SUCCESS) {
+      return;
+    }
+    for (DWORD idx = 0; idx < 64; ++idx) {
+      wchar_t name[96]{};
+      DWORD name_len = static_cast<DWORD> (sizeof (name) / sizeof (name[0]));
+      LSTATUS st = RegEnumKeyExW (desktops_key, idx, name, &name_len, nullptr,
+                                  nullptr, nullptr, nullptr);
+      if (st != ERROR_SUCCESS)
+        break;
+      HKEY sub = nullptr;
+      if (RegOpenKeyExW (desktops_key, name, 0, KEY_SET_VALUE, &sub) ==
+          ERROR_SUCCESS) {
+        RegDeleteValueW (sub, L"Wallpaper");
+        RegCloseKey (sub);
+      }
+    }
+    RegCloseKey (desktops_key);
+  }
+
+  static IDesktopWallpaper *
+  create_desktop_wallpaper ()
+  {
+    IDesktopWallpaper *dw = nullptr;
+    HRESULT hr = CoCreateInstance (
+        kClsidDesktopWallpaper, nullptr,
+        CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER, kIidDesktopWallpaper,
+        reinterpret_cast<void **> (&dw));
+    if (FAILED (hr))
+      return nullptr;
+    return dw;
+  }
+
+  void
+  clear_snapshot ()
+  {
+    has_snapshot = false;
+    item_paths.clear ();
+    pre_switch_wallpaper.clear ();
+    verify_deadlines[0] = 0;
+    verify_deadlines[1] = 0;
+  }
+
+  bool
+  capture_if_active ()
+  {
+    const int bg_type = read_background_type ();
+    if (bg_type >= 0 && bg_type != 2) {
+      clear_snapshot ();
+      return false;
+    }
+
+    IDesktopWallpaper *dw = create_desktop_wallpaper ();
+    if (dw == nullptr)
+      return false;
+
+    DESKTOP_SLIDESHOW_STATE st{};
+    const bool active =
+        SUCCEEDED (dw->GetStatus (&st)) && ((st & DSS_SLIDESHOW) != 0);
+    if (active) {
+      IShellItemArray *arr = nullptr;
+      if (SUCCEEDED (dw->GetSlideshow (&arr)) && arr != nullptr) {
+        DWORD count = 0;
+        if (SUCCEEDED (arr->GetCount (&count)) && count > 0) {
+          std::vector<std::wstring> paths;
+          const DWORD capped = std::min<DWORD> (count, 64);
+          paths.reserve (capped);
+          for (DWORD i = 0; i < capped; ++i) {
+            IShellItem *item = nullptr;
+            if (SUCCEEDED (arr->GetItemAt (i, &item)) && item != nullptr) {
+              PWSTR fs_path = nullptr;
+              if (SUCCEEDED (item->GetDisplayName (SIGDN_FILESYSPATH, &fs_path)) &&
+                  fs_path != nullptr) {
+                if (fs_path[0] != L'\0')
+                  paths.emplace_back (fs_path);
+                CoTaskMemFree (fs_path);
+              }
+              item->Release ();
+            }
+          }
+          if (!paths.empty ()) {
+            item_paths = std::move (paths);
+            DESKTOP_SLIDESHOW_OPTIONS opts = DSO_SHUFFLEIMAGES;
+            UINT tick = 1800000;
+            if (SUCCEEDED (dw->GetSlideshowOptions (&opts, &tick))) {
+              options = opts;
+              tick_ms = tick;
+            }
+            pre_switch_wallpaper = query_global_wallpaper (dw);
+            has_snapshot = true;
+          }
+        }
+        arr->Release ();
+      }
+      clear_stale_per_desktop_wallpapers ();
+    }
+    dw->Release ();
+    return active;
+  }
+
+  bool
+  restore_if_reverted ()
+  {
+    if (!has_snapshot || item_paths.empty ())
+      return false;
+    const int bg_type = read_background_type ();
+    if (bg_type >= 0 && bg_type != 2) {
+      clear_snapshot ();
+      return false;
+    }
+
+    IDesktopWallpaper *dw = create_desktop_wallpaper ();
+    if (dw == nullptr)
+      return false;
+
+    DESKTOP_SLIDESHOW_STATE st{};
+    const bool post_active =
+        SUCCEEDED (dw->GetStatus (&st)) && ((st & DSS_SLIDESHOW) != 0);
+    const std::wstring post_wp = query_global_wallpaper (dw);
+    const bool path_reverted =
+        !pre_switch_wallpaper.empty () && !post_wp.empty () &&
+        _wcsicmp (pre_switch_wallpaper.c_str (), post_wp.c_str ()) != 0;
+    if (!should_restore_slideshow_after_switch (has_snapshot, bg_type,
+                                                post_active, path_reverted)) {
+      dw->Release ();
+      return false;
+    }
+
+    IShellItemArray *arr = nullptr;
+    if (item_paths.size () == 1) {
+      IShellItem *item = nullptr;
+      if (SUCCEEDED (SHCreateItemFromParsingName (
+              item_paths[0].c_str (), nullptr, IID_PPV_ARGS (&item))) &&
+          item != nullptr) {
+        SHCreateShellItemArrayFromShellItem (item, IID_PPV_ARGS (&arr));
+        item->Release ();
+      }
+    } else {
+      std::vector<PCIDLIST_ABSOLUTE> pidls;
+      pidls.reserve (item_paths.size ());
+      for (const std::wstring &p : item_paths) {
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (SUCCEEDED (SHParseDisplayName (p.c_str (), nullptr, &pidl, 0,
+                                           nullptr)) &&
+            pidl != nullptr) {
+          pidls.push_back (pidl);
+        }
+      }
+      if (!pidls.empty ()) {
+        SHCreateShellItemArrayFromIDLists (
+            static_cast<UINT> (pidls.size ()), pidls.data (), &arr);
+      }
+      for (PCIDLIST_ABSOLUTE pidl : pidls)
+        CoTaskMemFree (const_cast<PIDLIST_ABSOLUTE> (pidl));
+    }
+
+    bool restored = false;
+    if (arr != nullptr) {
+      clear_stale_per_desktop_wallpapers ();
+      dw->SetSlideshowOptions (options, tick_ms);
+      if (SUCCEEDED (dw->SetSlideshow (arr))) {
+        clear_stale_per_desktop_wallpapers ();
+        pre_switch_wallpaper = query_global_wallpaper (dw);
+        restored = true;
+        g_print ("[vd-slideshow] restored Windows slideshow after desktop "
+                 "switch (items=%zu path_reverted=%d)\n",
+                 item_paths.size (), path_reverted ? 1 : 0);
+      }
+      arr->Release ();
+    }
+    dw->Release ();
+    return restored;
+  }
+
+  void
+  arm_post_switch_verify ()
+  {
+    const uint64_t now = GetTickCount64 ();
+    verify_deadlines[0] = now + 120;
+    verify_deadlines[1] = now + 400;
+  }
+
+  uint64_t
+  next_verify_deadline () const
+  {
+    uint64_t best = 0;
+    for (uint64_t d : verify_deadlines) {
+      if (d != 0 && (best == 0 || d < best))
+        best = d;
+    }
+    return best;
+  }
+
+  bool
+  consume_due_verify (uint64_t now)
+  {
+    bool fired = false;
+    for (uint64_t &d : verify_deadlines) {
+      if (d != 0 && now >= d) {
+        d = 0;
+        fired = true;
+      }
+    }
+    return fired;
+  }
+
+  void
+  on_snapshot (int active_idx)
+  {
+    const bool switched =
+        (last_active_index >= 0 && active_idx >= 0 &&
+         active_idx != last_active_index);
+    if (active_idx >= 0)
+      last_active_index = active_idx;
+    if (switched && has_snapshot) {
+      if (!restore_if_reverted ())
+        capture_if_active ();
+      arm_post_switch_verify ();
+    } else {
+      capture_if_active ();
+    }
+  }
+};
+
+SlideshowGuard g_slideshow;  // worker-thread-only
 
 std::mutex g_queue_mu;
 std::condition_variable g_cv;
@@ -637,9 +1069,35 @@ run_on_worker (const std::shared_ptr<Job> &job, bool wait_for_result = true)
 
       std::unique_lock<std::mutex> lock (g_queue_mu);
       for (;;) {
-        g_cv.wait (lock, [] { return !g_queue.empty () || g_worker_quit; });
-        if (g_worker_quit)
-          break;
+        const uint64_t due_ms = g_slideshow.next_verify_deadline ();
+        if (due_ms != 0 && g_queue.empty () && !g_worker_quit) {
+          const uint64_t now_ms = GetTickCount64 ();
+          if (now_ms >= due_ms) {
+            g_slideshow.consume_due_verify (now_ms);
+            lock.unlock ();
+            g_slideshow.restore_if_reverted ();
+            lock.lock ();
+            continue;
+          }
+          const uint64_t wait_ms = std::min<uint64_t> (due_ms - now_ms, 500);
+          g_cv.wait_for (lock, std::chrono::milliseconds (wait_ms),
+                         [] { return !g_queue.empty () || g_worker_quit; });
+          if (g_worker_quit)
+            break;
+          if (g_queue.empty ()) {
+            const uint64_t after_ms = GetTickCount64 ();
+            if (g_slideshow.consume_due_verify (after_ms)) {
+              lock.unlock ();
+              g_slideshow.restore_if_reverted ();
+              lock.lock ();
+            }
+            continue;
+          }
+        } else {
+          g_cv.wait (lock, [] { return !g_queue.empty () || g_worker_quit; });
+          if (g_worker_quit)
+            break;
+        }
 
         std::shared_ptr<Job> cur = std::move (g_queue.front ());
         g_queue.pop_front ();
@@ -660,8 +1118,7 @@ run_on_worker (const std::shared_ptr<Job> &job, bool wait_for_result = true)
           if (!g_com.ensure () || ds.empty ())
             break;
           void *d = nullptr;
-          HRESULT hr = vcall<HRESULT> (g_com.internal, kSlotGetCurrentDesktop,
-                                       &d);
+          HRESULT hr = g_com.call_get_current_desktop (&d);
           if (SUCCEEDED (hr) && d != nullptr) {
             GUID id{};
             bool got = SUCCEEDED (vcall<HRESULT> (d, kSlotGetId, &id));
@@ -683,8 +1140,7 @@ run_on_worker (const std::shared_ptr<Job> &job, bool wait_for_result = true)
             break;
           int active_idx = -1;
           void *d = nullptr;
-          HRESULT hr = vcall<HRESULT> (g_com.internal, kSlotGetCurrentDesktop,
-                                       &d);
+          HRESULT hr = g_com.call_get_current_desktop (&d);
           if (SUCCEEDED (hr) && d != nullptr) {
             GUID id{};
             bool got = SUCCEEDED (vcall<HRESULT> (d, kSlotGetId, &id));
@@ -700,6 +1156,7 @@ run_on_worker (const std::shared_ptr<Job> &job, bool wait_for_result = true)
           cur->out_desktops = std::move (ds);
           cur->out_index = active_idx >= 0 ? active_idx : 0;
           cur->ok = true;
+          g_slideshow.on_snapshot (cur->out_index);
           break;
         }
         case Job::Op::WindowDesktopIndex: {
@@ -725,8 +1182,7 @@ run_on_worker (const std::shared_ptr<Job> &job, bool wait_for_result = true)
             break;
           int active_idx = -1;
           void *d = nullptr;
-          HRESULT hr = vcall<HRESULT> (g_com.internal, kSlotGetCurrentDesktop,
-                                       &d);
+          HRESULT hr = g_com.call_get_current_desktop (&d);
           if (SUCCEEDED (hr) && d != nullptr) {
             GUID id{};
             bool got = SUCCEEDED (vcall<HRESULT> (d, kSlotGetId, &id));
@@ -778,23 +1234,25 @@ run_on_worker (const std::shared_ptr<Job> &job, bool wait_for_result = true)
           if (!g_com.ensure ())
             break;
           // Resolve by INDEX through the array (GetDesktops -> GetAt), never
-          // find_desktop: its vtable slot differs between 22621 and 24H2.
+          // find_desktop: its vtable slot differs between builds.
           void *arr = nullptr;
-          if (FAILED (vcall<HRESULT> (g_com.internal, kSlotGetDesktops,
-                                      &arr)) ||
-              arr == nullptr)
+          if (FAILED (g_com.call_get_desktops (&arr)) || arr == nullptr)
             break;
           UINT n = 0;
           vcall<HRESULT> (arr, kSlotGetCount, &n);
           if (cur->in_index >= 0 && (UINT)cur->in_index < n) {
-            void *d = nullptr;
-            if (SUCCEEDED (vcall<HRESULT> (arr, kSlotGetAt,
-                                           (UINT)cur->in_index,
-                                           &kIID_IVirtualDesktop, &d)) &&
-                d != nullptr) {
-              cur->ok = SUCCEEDED (
-                  vcall<HRESULT> (g_com.internal, kSlotSwitchDesktop, d));
+            void *d = g_com.desktop_at (arr, (UINT)cur->in_index);
+            if (d != nullptr) {
+              g_slideshow.capture_if_active ();
+              cur->ok = SUCCEEDED (g_com.call_switch_desktop (d));
               vrelease (d);
+              if (cur->ok) {
+                g_slideshow.last_active_index = cur->in_index;
+                if (g_slideshow.has_snapshot) {
+                  g_slideshow.restore_if_reverted ();
+                  g_slideshow.arm_post_switch_verify ();
+                }
+              }
             }
           }
           vrelease (arr);
@@ -1262,6 +1720,57 @@ vtable_slots_for_build (uint32_t build_number)
     p.can_manage_desktops = true;
   }
   return p;
+}
+
+std::vector<ComAbiProfile>
+com_abi_candidates_for_build (uint32_t build_number)
+{
+  std::vector<ComAbiProfile> out;
+  if (build_number >= 26100) {
+    // Windows 11 24H2+ (build 26100 and newer).
+    out.push_back (make_abi_win11_24h2 ());
+  } else if (build_number >= 22621) {
+    // Windows 11 22H2/23H2: patched builds expose {53F5CA0B}, while early
+    // unpatched 22621 installations still expose the 21H2 {B2F925B9} IID.
+    out.push_back (make_abi_win11_23h2 ());
+    out.push_back (make_abi_win11_21h2 ());
+  } else if (build_number >= 22000) {
+    // Windows 11 21H2 (build 22000..22620).
+    out.push_back (make_abi_win11_21h2 ());
+    out.push_back (make_abi_win11_23h2 ());
+  } else if (build_number >= 17763) {
+    // Windows 10 1809..22H2 (build 17763..21999).
+    out.push_back (make_abi_win10 ());
+  } else if (build_number == 0) {
+    // Unknown OS build: allow read/switch probing across known IIDs but keep
+    // create/remove disabled so shifted slots cannot be invoked blindly.
+    ComAbiProfile p23 = make_abi_win11_23h2 ();
+    ComAbiProfile p21 = make_abi_win11_21h2 ();
+    ComAbiProfile p10 = make_abi_win10 ();
+    p23.can_manage_desktops = false;
+    p21.can_manage_desktops = false;
+    p10.can_manage_desktops = false;
+    out.push_back (p23);
+    out.push_back (p21);
+    out.push_back (p10);
+  }
+  return out;
+}
+
+bool
+should_restore_slideshow_after_switch (bool had_slideshow_snapshot,
+                                       int background_type,
+                                       bool post_switch_slideshow_active,
+                                       bool wallpaper_path_reverted)
+{
+  if (!had_slideshow_snapshot)
+    return false;
+  if (post_switch_slideshow_active && !wallpaper_path_reverted)
+    return false;
+  // Only restore when Windows registry still indicates Slideshow (2) — never
+  // override if the user explicitly switched to Picture (0), Solid (1), or
+  // Spotlight (3).
+  return background_type == 2;
 }
 
 uint32_t

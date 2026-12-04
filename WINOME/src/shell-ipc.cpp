@@ -944,7 +944,14 @@ bool apply_config_kv_default(const std::string& key, const std::string& val) {
     ok = parse_bool_str(&cfg.unify_dark_titlebars);
   else if (key == "unify_rounded_corners")
     ok = parse_bool_str(&cfg.unify_rounded_corners);
-  else if (key == "clock_show_seconds")
+  else if (key == "follow_windows_accent")
+    ok = parse_bool_str(&cfg.follow_windows_accent);
+  else if (key == "shell_theme_mode") {
+    if (val == "dark" || val == "light" || val == "auto") {
+      cfg.shell_theme_mode = val;
+      ok = true;
+    }
+  } else if (key == "clock_show_seconds")
     ok = parse_bool_str(&cfg.clock_show_seconds);
   else if (key == "show_battery_percentage")
     ok = parse_bool_str(&cfg.show_battery_percentage);

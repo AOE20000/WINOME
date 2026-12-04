@@ -212,6 +212,13 @@ void monitor_manager_init(HWND primary_panel_hwnd,
 // Re-sync primary & secondary panel placements with current displays/config.
 void monitor_manager_sync();
 
+// Reserve top-panel work area on all active visible secondary panel monitors.
+void monitor_manager_apply_secondary_workareas();
+
+// Full monitor RECTs of secondary monitors whose work area WINOME reserved
+// (used by recovery.dat and clean/crash shutdown restoration).
+std::vector<RECT> monitor_manager_secondary_workarea_rects();
+
 // Destroy secondary panels, unhook session notifications, and close watcher.
 void monitor_manager_shutdown();
 

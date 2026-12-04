@@ -36,6 +36,10 @@ void winome_quick_settings_refresh (GtkWidget *quick_settings);
 // Refresh all live Quick Settings panel instances (e.g. on external theme change).
 void winome_quick_settings_refresh_all (void);
 
+// Invalidate cached Quick Settings slider/theme metrics so dynamic accent or
+// theme reloads take effect immediately.
+void winome_quick_settings_invalidate_theme_cache (void);
+
 // If Quick Settings currently has an inline accordion menu drawer open,
 // close it (animated when @animate is TRUE) and return TRUE; otherwise return
 // FALSE. Safe to call with any widget.

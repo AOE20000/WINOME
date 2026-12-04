@@ -19,6 +19,9 @@
 11. **异步超时任务禁止捕获栈引用**：带超时的后台任务（如 `winrt-bridge.cpp`、8s 超时的 `virtual-desktop.cpp`）若主线程先返回，栈引用立即悬空——状态/任务体必须使用 `std::shared_ptr` 托管。
 12. **键盘钩子禁止同步调用 Explorer COM**：`WH_KEYBOARD_LL` 超时会触发 Windows 自动摘钩；`Win(+Shift)+PageUp/PageDown` 等跨桌面快捷键必须投递到持久化 `HotkeyWorker` 线程异步执行。
 13. **避免已弃用 GTK4 纹理 API**：GTK 4.10+ 在 `warning_level=2` 下会对 `gdk_texture_new_for_pixbuf` 触发 `-Wdeprecated-declarations`，解码像素应直接使用 `gdk_pixbuf_get_pixels` + `g_bytes_new` + `gdk_memory_texture_new`。
+14. **Plan 2B 宿主 / Worker DLL 导入防火墙**：`winome.exe` 严禁静态导入 `sqlite3`/`powrprof`/`wininet`/`bcrypt`/`wbem`/`hid.dll`，`winome-worker.exe` 严禁导入任何 GTK/GLib/Cairo/Pango/Fontconfig/Epoxy DLL；校验时需先用 `objdump -p ... | Select-String 'DLL Name:'` 过滤导入表，避免 C++ `__glibcxx` 符号误报。
+15. **运行期 `SPI_SETWORKAREA` 必须传 `fWinIni = 0`**：运行期间若带 `SPIF_SENDCHANGE` 广播 `WM_SETTINGCHANGE`，会同步触发已隐藏的 `Shell_TrayWnd` 立即反手将工作区重置回 `(0,0,W,H)`，陷入 8 秒 `[workarea] backoff active` 乒乓风暴（仅在启动恢复与退出还原原生桌面时允许传 `SPIF_SENDCHANGE`）。
+16. **GTK 主线程禁止同步调用 `SHAppBarMessage` 与 `vd::move_windows_batch`**：Explorer 切换幻灯片壁纸期间其主 UI 线程会持锁阻塞 1.0–1.4s；任何主线程同步 `SHAppBarMessage` 或同步等待 `MoveViewToDesktop` 都会直接将 WINOME 卡死 1 秒以上。任务栏重隐藏统一走 `NativeTaskbar::request_rehide_async()`（主线程仅做零阻塞 `ShowWindowAsync(SW_HIDE)`，唤醒后台 `keeper_thread_` 执行 `SHAppBarMessage` 与连发），`Independent` 模式切工作区窗口迁移统一走后台串行 FIFO 队列 `enqueue_batch_moves_async()`。
 
 ---
 
@@ -43,6 +46,11 @@
 - **UI 线程禁止同步调用 `ShellExecuteW` / `PangoWin32` 回退**：`app_index_launch` 与 `run-dialog` 外部启动必须在带 STA `CoInitializeEx` 的后台线程执行，否则 DDE/Shell 挂起会卡死 GTK 主循环并导致 `overview-trigger` 时序错乱；`fonts.cpp` 调用 `pango_cairo_font_map_set_default` 确保 GTK 内置 Tooltip / `GtkPopover` 不再回退到 `PangoWin32`（`pango_win32_font_logfont` 断言）；`GtkDrawingArea` 不可设置 `-1` 负 margin（会触发 `min 5 < 6` 布局警告）。
 - **Win11 UIA 系统托盘防 20s–412s 级联超时**：`Shell_TrayWnd` 根窗 `FindAll(TreeScope_Descendants, TrueCondition)` 会遍历全部任务栏应用与多级子桥接且 Windows UIA 默认 `TransactionTimeout` 为 `20s`，若 IPC 线程同步 probe 并与后台轮询并发操作 `Shell_TrayWnd` 显隐/矩形会触发级联 COM 卡顿（实测高达 `412s`）并拖慢右键 10s。必须配置 `IUIAutomation2` 连接/事务超时（`800ms`/`1500ms`）、仅对 `DesktopWindowContentBridge` 子窗使用 `FindAllBuildCache` 批量取值、将用户动作与周期扫描拆分为双 MTA 线程（`shell_tray_mu` 串行保护），且 `systray_debug_inspect_json()` 仅非阻塞返回缓存状态与 `SendMessageTimeoutW` 子窗结果、`winome-ctl` 通过 `PeekNamedPipe` 限定回复超时。
 - **Win11 概览幽灵系统窗口识别**：`TextInputHost.exe`（`Windows.UI.Core.CoreWindow` / `"Windows 输入体验"`）与 `explorer.exe` 无标题 cloaked `ApplicationFrameWindow` / `WorkerW` 均带 `WS_VISIBLE`、无 `WS_EX_TOOLWINDOW` 且由 VirtualDesktop API 判定在当前桌面可见，需通过 `host-utils` 默认黑名单（`overview_window_blacklist`）在概览、Dash 与应用运行点枚举阶段统一排除，避免误删真实 `CabinetWClass` 资源管理器与 `ApplicationFrameHost.exe` 托管 UWP 应用。
+- **Win11 虚拟桌面 `SwitchDesktop` 覆盖幻灯片壁纸**：`explorer.exe` 在内存中按桌面缓存独立固定壁纸路径，即便删除注册表项，调用 `IVirtualDesktopManagerInternal::SwitchDesktop` 仍会强制把动态幻灯片壁纸（`BackgroundType == 2`）回退成静态图；单屏检测到幻灯片配置时自动升格至软件托管的 `Independent` 模式（常驻原生桌面 0，将非活动工作区窗口停泊在桌面 1）可彻底规避。
+- **Windows Explorer `DWPOS_FILL` 顶部 1/3 纵向裁切与 `CachedImage` 严格时间戳**：对非 16:9 竖高图（如 `3000×1909`、`2500×2071` 映到 `1920×1080`），Explorer 采用精确顶部偏置 **1/3** 纵向裁切（`(mon_h - out_h) / 3.0`）而非 50% 居中，且总是先写 `TranscodedWallpaper`、约 2.1–2.5 秒后才写完 `Themes\CachedFiles\CachedImage_<W>_<H>_POS<pos>.jpg`。因此 `CachedImage` 必须严格校验 `cached_image_mtime >= transcoded_mtime`（不可加反向容差，否则刚切换壁纸时会误选旧壁纸的 `CachedImage` 导致“桌面 2、概览 1”），过渡期内优先读新 `TranscodedWallpaper` 并配合 1/3 裁切与桌面像素级对齐。
+- **`TaskbarRehideTracker` 同波突发去重与自动恢复**：切换壁纸或主题时 Explorer 会在数十毫秒内对 `Shell_TrayWnd` 及多个 XAML 子窗连发 4+ 次 `EVENT_OBJECT_SHOW`；因 `ShowWindowAsync(SW_HIDE)` 异步生效，未去重会瞬间误触发永久 `CloakOnly` 锁死，使任务栏不再收到 `SW_HIDE` 而重现。必须对 `< 400ms` 同波事件去重，并为 `CloakOnly` 设置 30s 自动恢复与壁纸/主题变更复位。
+- **快速切换工作区 `DWM_CLOAKED_SHELL` 异步滞后**：`MoveViewToDesktop` 后 Windows 约延迟 15–60ms 才置位 `DWM_CLOAKED_SHELL`，`IndependentWorkspaceModel::reconcile()` 若立刻把未 cloak 窗口归入新活动工作区会导致窗口跨区错配与工作区误增；必须引入 `800ms` 迁移宽限期并仅在 `is_foreground == true` 时拉回活动工作区。
+- **Windows `AutoColorization = 1` 换壁纸时触发动画掉帧**：开启“自动从背景选取主题色”后，每次切壁纸都会修改 `DWM\AccentColor` 并触发 `on_theme_changed`。若在概览开合动画期间同步重载全局 `GtkCssProvider` 或轮询隐藏态快捷设置（Audio/WLAN/BT/Power/Brightness），会直接造成 100–600ms 掉帧；必须延迟主题 CSS 同步至概览动画结束，并仅刷新已映射可见的快捷设置面板。
 
 ---
 

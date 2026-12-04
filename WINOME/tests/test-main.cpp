@@ -125,6 +125,8 @@ void test_config_roundtrip() {
   CHECK(def.tray_location == "panel");
   CHECK(def.unify_dark_titlebars == false);
   CHECK(def.unify_rounded_corners == false);
+  CHECK(def.follow_windows_accent == false);
+  CHECK(def.shell_theme_mode == "dark");
   CHECK(def.sync_windows_primary_display == false);
 
   winome::WinomeConfig src;
@@ -145,6 +147,8 @@ void test_config_roundtrip() {
   src.end_session_confirm = false;
   src.unify_dark_titlebars = true;
   src.unify_rounded_corners = true;
+  src.follow_windows_accent = true;
+  src.shell_theme_mode = "auto";
   src.pinned_apps = {
     "C:\\Program Files\\\"Demo\"\\demo.exe",
     "notepad.exe",
@@ -171,6 +175,8 @@ void test_config_roundtrip() {
   CHECK(dst.end_session_confirm == src.end_session_confirm);
   CHECK(dst.unify_dark_titlebars == src.unify_dark_titlebars);
   CHECK(dst.unify_rounded_corners == src.unify_rounded_corners);
+  CHECK(dst.follow_windows_accent == src.follow_windows_accent);
+  CHECK(dst.shell_theme_mode == src.shell_theme_mode);
   CHECK(dst.pinned_apps == src.pinned_apps);
 
   // Legacy configs without new keys preserve safe defaults.
@@ -184,6 +190,8 @@ void test_config_roundtrip() {
   CHECK(legacy.sync_windows_primary_display == false);
   CHECK(legacy.unify_dark_titlebars == false);
   CHECK(legacy.unify_rounded_corners == false);
+  CHECK(legacy.follow_windows_accent == false);
+  CHECK(legacy.shell_theme_mode == "dark");
 
   // Startup auto-elevation & relaunch command-line quoting helpers.
   CHECK(winome::should_attempt_auto_elevate(true, false, false));
@@ -480,6 +488,94 @@ void test_overview_layout_geometry() {
       const double expected_top = 181.0 - 749.0 * ratio;
       CHECK(std::abs(picker.y - expected_top) < 0.5);
       CHECK(picker.w >= 1372.0 - 0.1 && picker.h >= 749.0 * (1.0 + ratio) - 0.1);
+
+      // Fill mode on taller-than-16:9 image (2500x2071 on 1920x1080) matches
+      // Windows Explorer's top-biased 1/3 vertical crop so newly switched
+      // wallpapers align before Explorer finishes writing CachedImage.
+      const auto tall_fill = winome::compute_workarea_wallpaper_draw_rect_for_fit(
+          0.0, 0.0, 1920.0, 1048.0, 2500.0, 2071.0, ratio,
+          winome::WallpaperFit::Fill);
+      const double tall_scale = 1920.0 / 2500.0;
+      const double tall_h = 2071.0 * tall_scale;
+      const double expected_tall_y = -32.0 + (1080.0 - tall_h) / 3.0;
+      CHECK(std::abs(tall_fill.x - 0.0) < 0.1);
+      CHECK(std::abs(tall_fill.w - 1920.0) < 0.1);
+      CHECK(std::abs(tall_fill.h - tall_h) < 0.1);
+      CHECK(std::abs(tall_fill.y - expected_tall_y) < 0.1);
+
+      // Fit mode (contain) centers a 4:3 image inside 16:9 with background fill.
+      const auto fit_r = winome::compute_workarea_wallpaper_draw_rect_for_fit(
+          0.0, 0.0, 1920.0, 1048.0, 1200.0, 900.0, ratio,
+          winome::WallpaperFit::Fit);
+      CHECK(fit_r.needs_bg_fill && !fit_r.repeat_tile);
+      CHECK(std::abs(fit_r.h - 1080.0) < 0.1);
+      CHECK(std::abs(fit_r.w - 1440.0) < 0.1);
+      CHECK(std::abs(fit_r.x - 240.0) < 0.1);
+
+      // Stretch fills the full monitor box non-uniformly.
+      const auto stretch_r = winome::compute_workarea_wallpaper_draw_rect_for_fit(
+          0.0, 0.0, 1920.0, 1048.0, 800.0, 800.0, ratio,
+          winome::WallpaperFit::Stretch);
+      CHECK(!stretch_r.needs_bg_fill && !stretch_r.repeat_tile);
+      CHECK(std::abs(stretch_r.w - 1920.0) < 0.1 &&
+            std::abs(stretch_r.h - 1080.0) < 0.1);
+
+      // Center preserves 1:1 native pixel scale on full-size card.
+      const auto center_r = winome::compute_workarea_wallpaper_draw_rect_for_fit(
+          0.0, 0.0, 1920.0, 1048.0, 600.0, 400.0, ratio,
+          winome::WallpaperFit::Center, 1920.0, 1080.0);
+      CHECK(center_r.needs_bg_fill && !center_r.repeat_tile);
+      CHECK(std::abs(center_r.w - 600.0) < 0.1 &&
+            std::abs(center_r.h - 400.0) < 0.1);
+
+      // Tile enables repeat_tile anchored at monitor origin.
+      const auto tile_r = winome::compute_workarea_wallpaper_draw_rect_for_fit(
+          0.0, 0.0, 1920.0, 1048.0, 256.0, 256.0, ratio,
+          winome::WallpaperFit::Tile, 1920.0, 1080.0);
+      CHECK(tile_r.repeat_tile && tile_r.needs_bg_fill);
+      CHECK(std::abs(tile_r.w - 256.0) < 0.1 &&
+            std::abs(tile_r.h - 256.0) < 0.1);
+
+      // Span maps a 3840x1080 dual-monitor image onto the right monitor cleanly.
+      const RECT right_mon = {1920, 0, 3840, 1080};
+      const RECT virt_rc = {0, 0, 3840, 1080};
+      const auto span_r = winome::compute_workarea_wallpaper_draw_rect_for_fit(
+          0.0, 0.0, 1920.0, 1048.0, 3840.0, 1080.0, ratio,
+          winome::WallpaperFit::Span, 1920.0, 1080.0, &right_mon, &virt_rc);
+      CHECK(std::abs(span_r.x - (-1920.0)) < 0.1);
+      CHECK(std::abs(span_r.w - 3840.0) < 0.1 &&
+            std::abs(span_r.h - 1080.0) < 0.1);
+
+      // Registry WallpaperStyle + TileWallpaper parser.
+      CHECK(winome::parse_wallpaper_fit_from_registry(L"10", L"0") ==
+            winome::WallpaperFit::Fill);
+      CHECK(winome::parse_wallpaper_fit_from_registry(L"6", L"0") ==
+            winome::WallpaperFit::Fit);
+      CHECK(winome::parse_wallpaper_fit_from_registry(L"2", L"0") ==
+            winome::WallpaperFit::Stretch);
+      CHECK(winome::parse_wallpaper_fit_from_registry(L"0", L"0") ==
+            winome::WallpaperFit::Center);
+      CHECK(winome::parse_wallpaper_fit_from_registry(L"0", L"1") ==
+            winome::WallpaperFit::Tile);
+      CHECK(winome::parse_wallpaper_fit_from_registry(L"22", L"0") ==
+            winome::WallpaperFit::Span);
+
+      // RecoverySnapshot v2 multi-monitor & parked-workspace round-trip.
+      winome::RecoverySnapshot rsnap;
+      rsnap.valid = true;
+      rsnap.taskbar_state = 1;  // ABS_AUTOHIDE
+      rsnap.primary_work = RECT{0, 0, 1920, 1080};
+      rsnap.extra_works.push_back(RECT{1920, 0, 3840, 1080});
+      rsnap.extra_works.push_back(RECT{-1920, 0, 0, 1080});
+      rsnap.parked_workspaces = true;
+      const std::string rjson = winome::serialize_recovery_snapshot(rsnap);
+      winome::RecoverySnapshot rparsed;
+      CHECK(winome::parse_recovery_snapshot(rjson, &rparsed));
+      CHECK(rparsed.valid && rparsed.taskbar_state == 1);
+      CHECK(rparsed.parked_workspaces);
+      CHECK(rparsed.extra_works.size() == 2);
+      CHECK(rparsed.extra_works[0].left == 1920 &&
+            rparsed.extra_works[1].left == -1920);
     }
   }
 }
@@ -3504,6 +3600,43 @@ void test_independent_per_monitor_workspace_engine() {
   winome::ws::WindowPlacement wp{};
   CHECK(model.find_window(kWin1B, &wp) && wp.monitor == kMon2 && wp.workspace == 1);
 
+  // Rapid workspace-switch DWM cloak race protection:
+  // After switch_monitor(kMon1, 1, t=1000) parks kWin1A (ws=0), Windows
+  // applies DWM_CLOAKED_SHELL asynchronously (~15-60ms). A reconcile() call
+  // with on_parking_desktop=false and is_foreground=false must NOT steal
+  // kWin1A onto ws=1 (neither during the 800ms grace nor after it while
+  // backgrounded), preventing bogus workspace 3 creation. Only an explicit
+  // foreground activation after grace brings kWin1A onto the active workspace.
+  {
+    winome::ws::IndependentWorkspaceModel race_model;
+    race_model.ensure_monitor(kMon1);
+    race_model.reconcile({{kWin1A, kMon1, false, true}}, 1000);
+    CHECK(race_model.state_for(kMon1).active == 0 &&
+          race_model.state_for(kMon1).count == 2);
+
+    auto moves = race_model.switch_monitor(kMon1, 1, 1000);
+    CHECK(moves.size() == 1 && moves[0].hwnd == kWin1A &&
+          moves[0].native_desktop == 1);
+    CHECK(race_model.state_for(kMon1).active == 1);
+
+    // 100ms later (inside 800ms grace), DWM still reports uncloaked even if
+    // foreground transiently lags: must stay on workspace 0, count stays 2.
+    race_model.reconcile({{kWin1A, kMon1, false, true}}, 1100);
+    CHECK(race_model.window_workspace(kWin1A, kMon1) == 0);
+    CHECK(race_model.state_for(kMon1).count == 2);
+
+    // 1000ms later (after grace), background uncloaked sample must STILL NOT
+    // steal kWin1A onto workspace 1.
+    race_model.reconcile({{kWin1A, kMon1, false, false}}, 2000);
+    CHECK(race_model.window_workspace(kWin1A, kMon1) == 0);
+    CHECK(race_model.state_for(kMon1).count == 2);
+
+    // After grace + user actually focuses kWin1A (is_foreground=true), pull it
+    // onto active workspace 1.
+    race_model.reconcile({{kWin1A, kMon1, false, true}}, 2000);
+    CHECK(race_model.window_workspace(kWin1A, kMon1) == 1);
+  }
+
   // Shutdown restore plan returns ALL parked windows (kWin1A and kWin2A) to Live Stage (0).
   auto restore = model.build_restore_all_to_live_moves();
   CHECK(restore.size() == 2);
@@ -3973,6 +4106,192 @@ void test_popover_occupies_top_band() {
   CHECK(!winome::popover_occupies_top_band(false, false, false));
 }
 
+void test_p1_p2_theming_accent_and_vd_abi() {
+  // P1: Accent CSS generation and WCAG contrast threshold.
+  const std::string blue_css = winome_shell_build_accent_override_css(0x1A5FB4u);
+  CHECK(blue_css.find("rgb(26, 95, 180)") != std::string::npos);
+  CHECK(blue_css.find("rgb(44, 113, 198)") != std::string::npos);
+  CHECK(blue_css.find("rgb(10, 79, 164)") != std::string::npos);
+  CHECK(blue_css.find("color: #ffffff;") != std::string::npos);
+  CHECK(blue_css.find(".quick-toggle:checked") != std::string::npos);
+  CHECK(blue_css.find(".workspace-thumbnail-indicator") != std::string::npos);
+  CHECK(blue_css.find(".app-grid-drop-indicator") != std::string::npos);
+
+  const std::string bright_css = winome_shell_build_accent_override_css(0xF6D32Du);
+  CHECK(bright_css.find("rgb(246, 211, 45)") != std::string::npos);
+  CHECK(bright_css.find("color: #1c1c1f;") != std::string::npos);
+
+  // P2.1: External window titlebar dark-mode policy across dark/light/auto.
+  CHECK(!winome::resolve_window_theming_dark_mode(false, "dark", false));
+  CHECK(!winome::resolve_window_theming_dark_mode(false, "auto", false));
+  CHECK(winome::resolve_window_theming_dark_mode(true, "dark", false));
+  CHECK(winome::resolve_window_theming_dark_mode(true, "dark", true));
+  CHECK(!winome::resolve_window_theming_dark_mode(true, "light", false));
+  CHECK(!winome::resolve_window_theming_dark_mode(true, "light", true));
+  CHECK(winome::resolve_window_theming_dark_mode(true, "auto", false));
+  CHECK(!winome::resolve_window_theming_dark_mode(true, "auto", true));
+
+  // P2.2: Multi-version Windows 10 & Windows 11 Virtual Desktop COM ABI selection.
+  const auto c24 = winome::vd::com_abi_candidates_for_build(26100);
+  CHECK(c24.size() == 1);
+  CHECK(std::string(c24[0].name) == "win11-24h2");
+  CHECK(!c24[0].has_hmonitor_param);
+  CHECK(c24[0].get_desktops == 7);
+  CHECK(c24[0].switch_desktop == 9);
+  CHECK(c24[0].create_desktop == 11);
+  CHECK(c24[0].remove_desktop == 13);
+  CHECK(c24[0].can_manage_desktops);
+
+  const auto c23 = winome::vd::com_abi_candidates_for_build(22631);
+  CHECK(c23.size() == 2);
+  CHECK(std::string(c23[0].name) == "win11-23h2");
+  CHECK(!c23[0].has_hmonitor_param);
+  CHECK(c23[0].create_desktop == 10);
+  CHECK(c23[0].remove_desktop == 12);
+  CHECK(std::string(c23[1].name) == "win11-21h2");
+  CHECK(c23[1].has_hmonitor_param);
+  CHECK(c23[1].get_desktops == 8);
+  CHECK(c23[1].switch_desktop == 10);
+  CHECK(c23[1].remove_desktop == 13);
+
+  const auto c21 = winome::vd::com_abi_candidates_for_build(22000);
+  CHECK(c21.size() == 2);
+  CHECK(std::string(c21[0].name) == "win11-21h2");
+  CHECK(c21[0].has_hmonitor_param);
+  CHECK(std::string(c21[1].name) == "win11-23h2");
+
+  const auto c10 = winome::vd::com_abi_candidates_for_build(19045);
+  CHECK(c10.size() == 1);
+  CHECK(std::string(c10[0].name) == "win10");
+  CHECK(!c10[0].has_hmonitor_param);
+  CHECK(c10[0].move_desktop == -1);
+  CHECK(c10[0].create_desktop == 10);
+  CHECK(c10[0].remove_desktop == 11);
+  CHECK(c10[0].can_manage_desktops);
+
+  const auto c_unknown = winome::vd::com_abi_candidates_for_build(0);
+  CHECK(c_unknown.size() == 3);
+  for (const auto& prof : c_unknown)
+    CHECK(!prof.can_manage_desktops);
+
+  const auto c_ancient = winome::vd::com_abi_candidates_for_build(14393);
+  CHECK(c_ancient.empty());
+
+  // Slideshow restoration policy after virtual desktop switches.
+  CHECK(winome::vd::should_restore_slideshow_after_switch(true, 2, false));
+  CHECK(!winome::vd::should_restore_slideshow_after_switch(true, 2, true));
+  CHECK(winome::vd::should_restore_slideshow_after_switch(true, 2, true, true));
+  CHECK(!winome::vd::should_restore_slideshow_after_switch(false, 2, false));
+  CHECK(!winome::vd::should_restore_slideshow_after_switch(false, 2, true, true));
+  CHECK(!winome::vd::should_restore_slideshow_after_switch(true, 0, false));
+  CHECK(!winome::vd::should_restore_slideshow_after_switch(true, 0, true, true));
+  CHECK(!winome::vd::should_restore_slideshow_after_switch(true, 1, false));
+  CHECK(!winome::vd::should_restore_slideshow_after_switch(true, 3, false));
+  CHECK(!winome::vd::should_restore_slideshow_after_switch(true, -1, false));
+
+  // Plan A: Single-monitor Independent workspace policy & auto Slideshow promotion.
+  using winome::ws::MultiMonitorWorkspaceMode;
+  CHECK(winome::ws::resolve_effective_workspace_mode(
+            MultiMonitorWorkspaceMode::Independent, 1, false, true) ==
+        MultiMonitorWorkspaceMode::Span);
+  CHECK(winome::ws::resolve_effective_workspace_mode(
+            MultiMonitorWorkspaceMode::Independent, 1, true, false) ==
+        MultiMonitorWorkspaceMode::Independent);
+  CHECK(winome::ws::resolve_effective_workspace_mode(
+            MultiMonitorWorkspaceMode::Span, 1, true, false) ==
+        MultiMonitorWorkspaceMode::Span);
+  CHECK(winome::ws::resolve_effective_workspace_mode(
+            MultiMonitorWorkspaceMode::Span, 1, true, true) ==
+        MultiMonitorWorkspaceMode::Independent);
+  CHECK(winome::ws::resolve_effective_workspace_mode(
+            MultiMonitorWorkspaceMode::PrimaryOnly, 1, true, true) ==
+        MultiMonitorWorkspaceMode::Independent);
+  CHECK(winome::ws::resolve_effective_workspace_mode(
+            MultiMonitorWorkspaceMode::PrimaryOnly, 2, true, true) ==
+        MultiMonitorWorkspaceMode::PrimaryOnly);
+  CHECK(winome::ws::resolve_effective_workspace_mode(
+            MultiMonitorWorkspaceMode::Span, 2, true, true) ==
+        MultiMonitorWorkspaceMode::Span);
+
+  // Slideshow inactive desktop must ignore stale per-desktop Wallpaper strings.
+  {
+    winome::WallpaperProbeInputs ss{};
+    ss.background_type = 2;
+    ss.slideshow_active = true;
+    ss.is_active_desktop = false;
+    ss.per_desktop_path = L"C:\\stale\\fixed_old.jpg";
+    ss.per_desktop_exists = true;
+    ss.active_per_desktop_path = L"";
+    ss.any_distinct_per_desktop = true;
+    ss.slideshow_current_path = L"C:\\slides\\live_slide.jpg";
+    ss.slideshow_current_exists = true;
+    ss.slideshow_current_mtime = 200000000ULL;
+    const auto rw = winome::select_wallpaper_from_probe(ss);
+    CHECK(rw.kind == winome::WallpaperKind::Image);
+    CHECK(rw.path == L"C:\\slides\\live_slide.jpg");
+    CHECK(!rw.per_desktop);
+
+    // When COM monitor_path exists in Slideshow mode, BOTH active and inactive
+    // desktops must pick monitor_path consistently (no monitor_path <->
+    // TranscodedWallpaper jump when switching workspaces).
+    ss.monitor_path = L"C:\\slides\\photo_cur.jpg";
+    ss.monitor_path_exists = true;
+    ss.monitor_mtime = 100000000ULL;
+    ss.spi_path = ss.monitor_path;
+    ss.spi_path_exists = true;
+    ss.transcoded_path = L"C:\\AppData\\TranscodedWallpaper";
+    ss.transcoded_exists = true;
+    ss.transcoded_mtime = 900000000ULL;
+    ss.is_active_desktop = true;
+    const auto rw_act = winome::select_wallpaper_from_probe(ss);
+    ss.is_active_desktop = false;
+    const auto rw_inact = winome::select_wallpaper_from_probe(ss);
+    CHECK(rw_act.path == L"C:\\slides\\photo_cur.jpg");
+    CHECK(rw_inact.path == L"C:\\slides\\photo_cur.jpg");
+  }
+
+  // IndependentWorkspaceModel: sticky windows must not hold open a phantom
+  // workspace and push min-2 dynamic workspaces to 3.
+  {
+    winome::ws::IndependentWorkspaceModel m;
+    m.ensure_monitor(100);
+    m.reconcile({
+        {1, 100, false},  // real window on WS 0
+        {2, 100, true},   // window on WS 1
+    });
+    m.mark_sticky(2);
+    m.sync_dynamic(100);
+    CHECK(m.state_for(100).count == 2);
+    CHECK(m.state_for(100).active == 0);
+  }
+
+  // P1/P2 IPC config.set validation for follow_windows_accent & shell_theme_mode.
+  winome::IpcCallbacks empty_cbs;
+  const std::string r_acc = winome::ipc_dispatch_request_json(
+      "{\"cmd\":\"config.set\",\"name\":\"follow_windows_accent\",\"value\":\"true\"}",
+      empty_cbs);
+  CHECK(r_acc.find("\"ok\":true") != std::string::npos);
+  CHECK(winome::get_config().follow_windows_accent == true);
+  const std::string r_mode = winome::ipc_dispatch_request_json(
+      "{\"cmd\":\"config.set\",\"name\":\"shell_theme_mode\",\"value\":\"light\"}",
+      empty_cbs);
+  CHECK(r_mode.find("\"ok\":true") != std::string::npos);
+  CHECK(winome::get_config().shell_theme_mode == "light");
+  const std::string r_bad = winome::ipc_dispatch_request_json(
+      "{\"cmd\":\"config.set\",\"name\":\"shell_theme_mode\",\"value\":\"neon\"}",
+      empty_cbs);
+  CHECK(r_bad.find("\"ok\":false") != std::string::npos);
+  // Restore defaults for subsequent tests.
+  CHECK(winome::ipc_dispatch_request_json(
+            "{\"cmd\":\"config.set\",\"name\":\"follow_windows_accent\",\"value\":\"false\"}",
+            empty_cbs)
+            .find("\"ok\":true") != std::string::npos);
+  CHECK(winome::ipc_dispatch_request_json(
+            "{\"cmd\":\"config.set\",\"name\":\"shell_theme_mode\",\"value\":\"dark\"}",
+            empty_cbs)
+            .find("\"ok\":true") != std::string::npos);
+}
+
 int main() {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   ScopedTempConfigDir temp_dir;
@@ -4010,6 +4329,7 @@ int main() {
   test_winrt_safe_com_getter_and_notifications();
   test_win_hotkey_passthrough_classification();
   test_popover_occupies_top_band();
+  test_p1_p2_theming_accent_and_vd_abi();
 
   // Quick Settings secondary-monitor workspace mode visibility & cycling.
   CHECK(!winome::ws::should_show_quick_settings_ws_mode_toggle(0));
@@ -4834,6 +5154,20 @@ int main() {
     CHECK(rt.cloak_fallback);
     CHECK(rt.on_visible_detected(30000) == winome::TaskbarRehideAction::CloakOnly);
 
+    // After kCloakFallbackExpiryMs (30s) without reset, tracker auto-recovers
+    // back to ApplyHide so taskbar suppression is never permanently disabled.
+    CHECK(rt.on_visible_detected(46600) == winome::TaskbarRehideAction::ApplyHide);
+    CHECK(!rt.cloak_fallback);
+
+    // Same-burst child show events (<400ms apart, e.g. wallpaper/theme update
+    // firing 10 Shell_TrayWnd + XAML child EVENT_OBJECT_SHOW notifications in
+    // 50ms) are deduplicated and must NEVER trip CloakOnly.
+    rt.reset();
+    for (uint64_t t = 50000; t < 50100; t += 10) {
+      CHECK(rt.on_visible_detected(t) == winome::TaskbarRehideAction::ApplyHide);
+      CHECK(!rt.cloak_fallback);
+    }
+
     rt.reset();
     CHECK(!rt.cloak_fallback);
     CHECK(rt.on_visible_detected(31000) == winome::TaskbarRehideAction::ApplyHide);
@@ -4942,6 +5276,42 @@ int main() {
     rw = winome::select_wallpaper_from_probe(in);
     CHECK(rw.kind == winome::WallpaperKind::Image);
     CHECK(rw.path == L"C:\\AppData\\TranscodedWallpaper");
+
+    // Pre-composed Explorer CachedImage_<W>_<H>_POS<pos>.jpg on single-monitor
+    // matches Windows's top-biased crop exactly when fresh (within 2s of
+    // TranscodedWallpaper mtime); falls back when stale or multi-monitor.
+    in = {};
+    in.background_type = 2;
+    in.is_active_desktop = true;
+    in.single_monitor = true;
+    in.fit = winome::WallpaperFit::Fill;
+    in.monitor_path = L"C:\\walls\\tall_photo.jpg";
+    in.monitor_path_exists = true;
+    in.transcoded_path = L"C:\\AppData\\TranscodedWallpaper";
+    in.transcoded_exists = true;
+    in.transcoded_mtime = 500000000ULL;
+    in.cached_image_path = L"C:\\AppData\\CachedFiles\\CachedImage_1920_1080_POS4.jpg";
+    in.cached_image_exists = true;
+    in.cached_image_mtime = 500000000ULL;
+    rw = winome::select_wallpaper_from_probe(in);
+    CHECK(rw.kind == winome::WallpaperKind::Image);
+    CHECK(rw.path == in.cached_image_path);
+    CHECK(rw.fit == winome::WallpaperFit::Fill);
+
+    // Stale CachedImage (even slightly older than TranscodedWallpaper — e.g.
+    // 500ms older right after switching from wallpaper 1 to wallpaper 2) must
+    // NEVER win over fresh TranscodedWallpaper.
+    in.cached_image_mtime = 495000000ULL;
+    rw = winome::select_wallpaper_from_probe(in);
+    CHECK(rw.kind == winome::WallpaperKind::Image);
+    CHECK(rw.path == in.transcoded_path);
+
+    // Multi-monitor must not use single-monitor CachedImage.
+    in.cached_image_mtime = 500000000ULL;
+    in.single_monitor = false;
+    rw = winome::select_wallpaper_from_probe(in);
+    CHECK(rw.kind == winome::WallpaperKind::Image);
+    CHECK(rw.path == in.monitor_path);
   }
 
   // Test non-blocking DDC/CI probe cadence & injected IME window class filtering.

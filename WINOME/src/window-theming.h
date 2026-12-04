@@ -8,6 +8,8 @@
 
 #include <windows.h>
 
+#include <string>
+
 namespace winome {
 
 // Pure filter tested independently of live HWND handles: returns TRUE only for
@@ -17,6 +19,13 @@ bool should_apply_dwm_theming_to_hwnd_info(const wchar_t* class_name,
                                            LONG_PTR ex_style,
                                            bool visible,
                                            bool is_own_process);
+
+// Pure policy helper: resolves whether external window titlebars should be set
+// to immersive dark mode given config.unify_dark_titlebars, shell_theme_mode
+// ("dark" | "light" | "auto"), and Windows' AppsUseLightTheme registry flag.
+bool resolve_window_theming_dark_mode(bool unify_dark_titlebars,
+                                      const std::string& shell_theme_mode,
+                                      bool system_apps_light);
 
 // Starts listening to config changes and (when enabled) foreground/show events.
 void window_theming_init();

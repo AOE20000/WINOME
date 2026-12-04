@@ -18,6 +18,9 @@ namespace winome {
 void start_win_event_hook();
 void stop_win_event_hook();
 
+// Pause WinEvent suppression work while the Windows session is locked.
+void win_event_hook_set_session_locked(bool locked);
+
 // Restore native Windows 11 shell flyout windows (uncloak top-level XAML
 // islands / ShellExperienceHost windows and ensure their child Composition /
 // InputSite hosts are visible again without flashing the top-level flyout).

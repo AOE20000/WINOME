@@ -128,6 +128,8 @@ crash_state_file_path (void)
   return dir + L"\\crash-state.json";
 }
 
+static bool g_pending_parked_ws_rescue = false;
+
 static void
 save_recovery_workarea (const RECT &rc)
 {
@@ -139,6 +141,8 @@ save_recovery_workarea (const RECT &rc)
   snap.valid = true;
   snap.taskbar_state = winome::NativeTaskbar::original_state ();
   snap.primary_work = rc;
+  snap.extra_works = winome::monitor_manager_secondary_workarea_rects ();
+  snap.parked_workspaces = winome::ws::has_parked_windows ();
   const std::string payload = winome::serialize_recovery_snapshot (snap);
 
   HANDLE file = CreateFileW (path.c_str (), GENERIC_WRITE, 0, nullptr,
@@ -178,11 +182,15 @@ has_recovery_file (void)
 }
 
 static bool
-apply_recovery_keep_or_clear (bool force_taskbar_restore, bool clear_files)
+apply_recovery_keep_or_clear (bool force_taskbar_restore, bool clear_files,
+                              bool *out_had_parked_ws = nullptr,
+                              bool override_saved_state_always_on_top = false)
 {
   std::wstring path = recovery_file_path ();
   bool recovered = false;
   int32_t desired_state = ABS_ALWAYSONTOP;
+  if (out_had_parked_ws != nullptr)
+    *out_had_parked_ws = false;
 
   if (!path.empty ()) {
     HANDLE file = CreateFileW (path.c_str (), GENERIC_READ, FILE_SHARE_READ,
@@ -200,9 +208,15 @@ apply_recovery_keep_or_clear (bool force_taskbar_restore, bool clear_files)
           if (winome::parse_recovery_snapshot (raw, &snap) && snap.valid) {
             RECT rc = snap.primary_work;
             SystemParametersInfoW (SPI_SETWORKAREA, 0, &rc, SPIF_SENDCHANGE);
+            for (RECT extra : snap.extra_works) {
+              if (extra.right > extra.left && extra.bottom > extra.top)
+                SystemParametersInfoW (SPI_SETWORKAREA, 0, &extra, SPIF_SENDCHANGE);
+            }
             recovered = true;
-            if (!force_taskbar_restore)
+            if (!override_saved_state_always_on_top)
               desired_state = snap.taskbar_state;
+            if (out_had_parked_ws != nullptr)
+              *out_had_parked_ws = snap.parked_workspaces;
           }
         }
       }
@@ -218,7 +232,7 @@ apply_recovery_keep_or_clear (bool force_taskbar_restore, bool clear_files)
   bool taskbar_visible = true;
   if (recovered || force_taskbar_restore) {
     taskbar_visible = winome::NativeTaskbar::force_restore_all (
-        force_taskbar_restore ? ABS_ALWAYSONTOP : desired_state);
+        override_saved_state_always_on_top ? ABS_ALWAYSONTOP : desired_state);
   }
   winome::restore_suppressed_shell_windows ();
 
@@ -228,9 +242,12 @@ apply_recovery_keep_or_clear (bool force_taskbar_restore, bool clear_files)
 }
 
 static void
-apply_and_clear_recovery (bool force_taskbar_restore)
+apply_and_clear_recovery (bool force_taskbar_restore,
+                          bool *out_had_parked_ws = nullptr,
+                          bool override_saved_state_always_on_top = false)
 {
-  apply_recovery_keep_or_clear (force_taskbar_restore, true);
+  apply_recovery_keep_or_clear (force_taskbar_restore, true, out_had_parked_ws,
+                                override_saved_state_always_on_top);
 }
 
 static void
@@ -238,6 +255,10 @@ restore_environment_emergency (void)
 {
   if (g_primary_monitor.right > g_primary_monitor.left)
     SystemParametersInfoW (SPI_SETWORKAREA, 0, &g_primary_monitor, SPIF_SENDCHANGE);
+  for (RECT extra : winome::monitor_manager_secondary_workarea_rects ()) {
+    if (extra.right > extra.left && extra.bottom > extra.top)
+      SystemParametersInfoW (SPI_SETWORKAREA, 0, &extra, SPIF_SENDCHANGE);
+  }
   winome::NativeTaskbar::restore ();
   winome::restore_suppressed_shell_windows ();
   clear_recovery_file ();
@@ -594,6 +615,50 @@ log_gsk_renderer (GtkWidget *widget)
 
 static GtkApplication *g_gtk_app = nullptr;
 static guint g_theme_wallpaper_check_timer = 0;
+static guint g_theme_sync_defer_timer = 0;
+static int g_theme_sync_defer_retries = 0;
+
+static gboolean
+apply_deferred_theme_sync_cb (gpointer G_GNUC_UNUSED data)
+{
+  g_theme_sync_defer_timer = 0;
+  // Never run display-wide GTK CSS reload or DWM window theming mid-animation;
+  // also wait briefly while Overview is open during rapid open/close tests
+  // (capped at ~2s so an overview left open still picks up theme changes).
+  if (winome::overview_is_animating () ||
+      (winome::overview_any_open () && g_theme_sync_defer_retries < 25)) {
+    ++g_theme_sync_defer_retries;
+    g_theme_sync_defer_timer = g_timeout_add_full (
+        G_PRIORITY_LOW, 80, apply_deferred_theme_sync_cb, nullptr, nullptr);
+    return G_SOURCE_REMOVE;
+  }
+  g_theme_sync_defer_retries = 0;
+  if (winome_shell_sync_dynamic_theme ())
+    winome_quick_settings_refresh_all ();
+  winome::window_theming_sync_all (false);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_theme_sync_when_idle (void)
+{
+  if (winome::overview_is_animating () || winome::overview_any_open ()) {
+    g_theme_sync_defer_retries = 0;
+    if (g_theme_sync_defer_timer == 0) {
+      g_theme_sync_defer_timer = g_timeout_add_full (
+          G_PRIORITY_LOW, 80, apply_deferred_theme_sync_cb, nullptr, nullptr);
+    }
+    return;
+  }
+  if (g_theme_sync_defer_timer != 0) {
+    g_source_remove (g_theme_sync_defer_timer);
+    g_theme_sync_defer_timer = 0;
+  }
+  g_theme_sync_defer_retries = 0;
+  if (winome_shell_sync_dynamic_theme ())
+    winome_quick_settings_refresh_all ();
+  winome::window_theming_sync_all (false);
+}
 
 static void
 position_panel (GtkWidget *panel)
@@ -672,8 +737,9 @@ position_panel (GtkWidget *panel)
   mm_cbs.pin_window = [] (HWND w) { winome::vd::pin_window_async (w); };
   mm_cbs.on_session_lock_changed = [] (bool locked) {
     winome::set_session_locked (locked);
+    winome::win_event_hook_set_session_locked (locked);
     if (!locked)
-      winome::NativeTaskbar::rehide_now ();
+      winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
   };
   mm_cbs.on_display_changed = [] (const RECT &primary_rect) {
     g_primary_monitor = primary_rect;
@@ -685,10 +751,27 @@ position_panel (GtkWidget *panel)
     winome::overview_reposition ();
   };
   mm_cbs.on_workarea_changed = winome::reassert_panel_workarea_now;
-  mm_cbs.on_wallpaper_changed = winome::overview_invalidate_wallpaper;
+  mm_cbs.on_wallpaper_changed = [] () {
+    winome::overview_validate_wallpaper_async ();
+    winome::ws::on_wallpaper_mode_changed ();
+    winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
+    // Trailing low-cost cache validation (600ms) catches asynchronous Explorer
+    // TranscodedWallpaper / IDesktopWallpaper settle without extra decoding
+    // when the resolved file key is already up to date.
+    if (g_theme_wallpaper_check_timer != 0)
+      g_source_remove (g_theme_wallpaper_check_timer);
+    g_theme_wallpaper_check_timer = g_timeout_add (
+        600,
+        [] (gpointer G_GNUC_UNUSED) -> gboolean {
+          g_theme_wallpaper_check_timer = 0;
+          winome::overview_validate_wallpaper_async ();
+          return G_SOURCE_REMOVE;
+        },
+        nullptr);
+  };
   mm_cbs.on_theme_changed = [] () {
-    winome_quick_settings_refresh_all ();
-    winome::window_theming_sync_all (true);
+    winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
+    schedule_theme_sync_when_idle ();
     if (g_theme_wallpaper_check_timer != 0)
       g_source_remove (g_theme_wallpaper_check_timer);
     g_theme_wallpaper_check_timer = g_timeout_add (
@@ -722,6 +805,8 @@ position_panel (GtkWidget *panel)
     g_timeout_add (250, pin_shell_windows, nullptr);
   };
   winome::monitor_manager_init (hwnd, mm_cbs);
+  if (g_primary_monitor.right > g_primary_monitor.left)
+    save_recovery_workarea (g_primary_monitor);
 }
 
 constexpr const wchar_t *kControlWindowClass = L"WINOME_ControlWindow";
@@ -1047,6 +1132,13 @@ on_activate (GtkApplication      *app,
 
   // Multi-monitor workspace manager (Independent / PrimaryOnly / Span).
   winome::ws::init ();
+  winome::ws::add_change_listener (
+      [] (HMONITOR G_GNUC_UNUSED, int G_GNUC_UNUSED, int G_GNUC_UNUSED,
+          void *G_GNUC_UNUSED) {
+        if (g_primary_monitor.right > g_primary_monitor.left)
+          save_recovery_workarea (g_primary_monitor);
+      },
+      nullptr);
 
   // Unified GNOME OSD window (volume/mute/brightness + workspace switcher).
   winome::osd_init ();
@@ -1054,6 +1146,10 @@ on_activate (GtkApplication      *app,
   // Live WinRT notifications + toast banner + SMTC store.
   winome::system_worker_init ();
   winome::explorer_worker_init ();
+  if (g_pending_parked_ws_rescue) {
+    g_pending_parked_ws_rescue = false;
+    winome::ws::rescue_parked_windows_on_recovery ();
+  }
   winome::media_worker_init ();
   winome::notifications_init ();
 
@@ -1715,6 +1811,10 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
     g_source_remove (g_theme_wallpaper_check_timer);
     g_theme_wallpaper_check_timer = 0;
   }
+  if (g_theme_sync_defer_timer != 0) {
+    g_source_remove (g_theme_sync_defer_timer);
+    g_theme_sync_defer_timer = 0;
+  }
   winome::vd::remove_change_listener (on_vd_changed_for_plugins, nullptr);
   winome::plugin_host_shutdown ();
   winome::ipc_server_stop ();
@@ -1771,7 +1871,7 @@ static bool
 watchdog_restore_callback (void *user_data)
 {
   (void)user_data;
-  return apply_recovery_keep_or_clear (true, true);
+  return apply_recovery_keep_or_clear (true, true, nullptr, true);
 }
 
 static int
@@ -1801,7 +1901,15 @@ run_watchdog_mode (DWORD pid, bool show_ui)
     return 0;
 
   // Always restore workarea & native taskbar FIRST before showing any UI.
-  const bool restored = apply_recovery_keep_or_clear (true, true);
+  bool had_parked_ws = false;
+  const bool restored =
+      apply_recovery_keep_or_clear (true, true, &had_parked_ws, false);
+  if (had_parked_ws) {
+    winome::explorer_worker_init ();
+    winome::ws::rescue_parked_windows_on_recovery ();
+    winome::vd::shutdown ();
+    winome::explorer_worker_shutdown ();
+  }
   if (!show_ui) {
     clear_crash_state_file ();
     return 0;
@@ -1892,7 +2000,14 @@ main (int argc, char **argv)
 
   for (int i = 1; i < argc; ++i) {
     if (std::string (argv[i]) == "--restore") {
-      apply_and_clear_recovery (true);
+      bool had_parked = false;
+      apply_and_clear_recovery (true, &had_parked, true);
+      if (had_parked) {
+        winome::explorer_worker_init ();
+        winome::ws::rescue_parked_windows_on_recovery ();
+        winome::vd::shutdown ();
+        winome::explorer_worker_shutdown ();
+      }
       clear_crash_state_file ();
       return 0;
     }
@@ -2040,7 +2155,7 @@ main (int argc, char **argv)
   // Recover taskbar and work area if a prior session terminated abnormally.
   const gint64 rec_t0 = g_get_monotonic_time ();
   if (has_recovery_file ())
-    apply_and_clear_recovery (true);
+    apply_and_clear_recovery (true, &g_pending_parked_ws_rescue, false);
   clear_crash_state_file ();
   winome::perf_record_phase_ms (
       "recovery", (g_get_monotonic_time () - rec_t0) / 1000.0);
@@ -2061,7 +2176,9 @@ main (int argc, char **argv)
   // Snapshot the clean work area before hiding the taskbar so watchdog can
   // recover even if the process exits before on_activate completes.
   RECT initial_work {};
-  if (SystemParametersInfoW (SPI_GETWORKAREA, 0, &initial_work, 0))
+  const bool have_initial_work =
+      SystemParametersInfoW (SPI_GETWORKAREA, 0, &initial_work, 0) != FALSE;
+  if (have_initial_work)
     save_recovery_workarea (initial_work);
 
   spawn_watchdog ();
@@ -2070,6 +2187,10 @@ main (int argc, char **argv)
   winome::set_process_dpi_aware ();
   winome::enable_privilege (L"SeTcbPrivilege");
   winome::NativeTaskbar::hide ();
+  // Re-save recovery snapshot now that NativeTaskbar::original_state() has
+  // captured the user's pre-WINOME taskbar auto-hide setting.
+  if (have_initial_work)
+    save_recovery_workarea (initial_work);
   winome::start_win_event_hook ();
   winome::start_overview_trigger ();
 

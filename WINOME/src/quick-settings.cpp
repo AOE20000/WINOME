@@ -603,36 +603,47 @@ struct SliderTheme {
   bool resolved = false;
 };
 
+static SliderTheme g_slider_theme;
+
+void
+winome_quick_settings_invalidate_theme_cache (void)
+{
+  g_slider_theme = SliderTheme{};
+}
+
 static const SliderTheme &
 get_slider_theme (void)
 {
-  static SliderTheme theme;
+  SliderTheme &theme = g_slider_theme;
   if (theme.resolved)
     return theme;
   theme.resolved = true;
 
   winome::StEngine *e = winome::StEngine::get ();
-  if (e == nullptr)
-    return theme;
+  if (e != nullptr) {
+    winome::StEngine::Node node (*e, nullptr, "", "slider", "");
+    double v = 0.0;
+    if (node.lookup_length ("-slider-handle-radius", &v) && v > 0.0)
+      theme.handle_radius = v;
+    if (node.lookup_length ("-barlevel-height", &v) && v > 0.0)
+      theme.trough_height = v;
 
-  winome::StEngine::Node node (*e, nullptr, "", "slider", "");
-  double v = 0.0;
-  if (node.lookup_length ("-slider-handle-radius", &v) && v > 0.0)
-    theme.handle_radius = v;
-  if (node.lookup_length ("-barlevel-height", &v) && v > 0.0)
-    theme.trough_height = v;
+    std::string color_hex;
+    GdkRGBA parsed{};
+    if (node.lookup_color ("-barlevel-background-color", &color_hex) &&
+        gdk_rgba_parse (&parsed, color_hex.c_str ()))
+      theme.trough_color = parsed;
+    if (node.lookup_color ("-barlevel-active-background-color", &color_hex) &&
+        gdk_rgba_parse (&parsed, color_hex.c_str ()))
+      theme.highlight_color = parsed;
+    if (node.lookup_color ("color", &color_hex) &&
+        gdk_rgba_parse (&parsed, color_hex.c_str ()))
+      theme.handle_color = parsed;
+  }
 
-  std::string color_hex;
-  GdkRGBA parsed{};
-  if (node.lookup_color ("-barlevel-background-color", &color_hex) &&
-      gdk_rgba_parse (&parsed, color_hex.c_str ()))
-    theme.trough_color = parsed;
-  if (node.lookup_color ("-barlevel-active-background-color", &color_hex) &&
-      gdk_rgba_parse (&parsed, color_hex.c_str ()))
-    theme.highlight_color = parsed;
-  if (node.lookup_color ("color", &color_hex) &&
-      gdk_rgba_parse (&parsed, color_hex.c_str ()))
-    theme.handle_color = parsed;
+  GdkRGBA active_accent{};
+  if (winome_shell_active_accent_rgba (&active_accent))
+    theme.highlight_color = active_accent;
 
   return theme;
 }
@@ -4405,7 +4416,19 @@ qs_on_brightness_probe_updated (void)
 void
 winome_quick_settings_refresh_all (void)
 {
-  refresh_all_quick_settings_instances (NULL);
+  // Only poll/refresh mapped (visible) Quick Settings panels on external theme
+  // changes; hidden panels already had their SliderTheme invalidated and will
+  // refresh synchronously when opened, avoiding 100-400ms main-thread device
+  // polls on every Windows AutoColorization wallpaper switch.
+  std::vector<GtkWidget *> snapshot = g_qs_root_instances;
+  for (GtkWidget *inst : snapshot) {
+    if (inst != nullptr &&
+        std::find (g_qs_root_instances.begin (), g_qs_root_instances.end (),
+                   inst) != g_qs_root_instances.end () &&
+        gtk_widget_get_mapped (inst)) {
+      winome_quick_settings_refresh (inst);
+    }
+  }
 }
 
 static void
