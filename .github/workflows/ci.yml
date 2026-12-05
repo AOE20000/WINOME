@@ -7,9 +7,18 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+# Supersede in-flight runs for the same ref: a newer push makes older runs
+# pointless, and leaving them queued delays feedback on the newest commit.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     runs-on: windows-latest
+    # A hung MSYS2/pacman step would otherwise occupy the runner for the default
+    # 6 hours. Observed failure mode: mirror.msys2.org returning 429 / stalling.
+    timeout-minutes: 45
     defaults:
       run:
         shell: msys2 {0}
@@ -17,6 +26,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # CI only needs the tip; Pages is the workflow that needs full history.
+          fetch-depth: 1
 
       - name: Set up MSYS2 UCRT64
         uses: msys2/setup-msys2@v2
@@ -35,6 +47,14 @@ jobs:
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-make
+
+      # `update: false` above does not pin anything: it skips `pacman -Syu` and
+      # inherits whatever the runner image cached. That let CI link against a
+      # newer GTK than the developer machine, which shipped a Win32 IME
+      # use-after-free (GNOME/gtk!10411) only from CI. Fail loudly on drift.
+      - name: Verify toolchain matches the recorded baseline
+        run: |
+          bash WINOME/tools/check-toolchain-baseline.sh
 
       - name: Resolve CI build version
         run: |
@@ -61,7 +81,10 @@ jobs:
       - name: Build release (LTO) configuration and run release tests
         run: |
           export WINOME_TMP="$(cygpath -w "${RUNNER_TEMP:-/tmp}/winome_tmp")"
-          ./build.sh release
+          # --no-package: the next step packages the bundle once. Without it,
+          # build.sh stages the portable bundle here and package.sh stages it
+          # again (849 files / ~73 MB copied and zipped twice).
+          ./build.sh release --no-package
           meson test -C WINOME/build-release --print-errorlogs
 
       - name: Package portable bundle, verify DLL closure and version sync
@@ -86,3 +109,6 @@ jobs:
           name: WINOME-win64-portable
           path: WINOME/dist/WINOME-win64-portable.zip
           if-no-files-found: error
+          # CI artifacts are build evidence, not deliverables (releases publish
+          # their own). The 90-day default wastes storage on every green run.
+          retention-days: 7

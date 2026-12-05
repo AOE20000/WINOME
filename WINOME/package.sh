@@ -25,6 +25,27 @@ SKIP_ZIP=0
 OUT_DIR="$PROJ/dist"
 CLI_VERSION=""
 
+# Read the Win32 PE FileVersion resource of a DLL/EXE. Used only for the
+# human-facing DEPENDENCIES.txt manifest, so failure degrades to "unknown"
+# instead of aborting the package (PowerShell may be unavailable in minimal CI
+# images, and the manifest is informational rather than a correctness gate).
+pe_file_version() {
+  local target="$1" winpath out="" candidate
+  command -v cygpath >/dev/null 2>&1 || return 0
+  winpath="$(cygpath -w "$target" 2>/dev/null)" || return 0
+  winpath="${winpath//\'/\'\'}"
+  for candidate in powershell powershell.exe pwsh pwsh.exe; do
+    command -v "$candidate" >/dev/null 2>&1 || continue
+    out="$("$candidate" -NoProfile -NonInteractive -Command \
+      "\$v = (Get-Item -LiteralPath '$winpath').VersionInfo; if (\$v.FileVersion) { \$v.FileVersion } elseif (\$v.ProductVersion) { \$v.ProductVersion }" 2>/dev/null \
+      | tr -d '\r\n')" || true
+    # PowerShell reports a resource-less DLL as 0.0.0.0; that is not a version.
+    case "$out" in ''|'0.0.0.0'|'0, 0, 0, 0') out="" ;; esac
+    [ -n "$out" ] && break
+  done
+  printf '%s' "$out"
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-build)
@@ -290,6 +311,51 @@ text = (
 )
 pathlib.Path(sys.argv[1]).write_bytes(text.encode("utf-8"))
 PYEOF
+
+# 8b. Runtime dependency manifest.
+#     Records the exact library versions baked into this bundle. Without it the
+#     only way to tell which GTK a shipped build linked against was to parse a
+#     minidump's module table -- which is how the CI/local GTK mismatch that
+#     shipped GNOME/gtk!10411 went unnoticed for so long.
+{
+  printf 'WINOME portable bundle dependency manifest\r\n'
+  printf 'Bundle version: %s\r\n' "$BUNDLE_VERSION"
+  printf 'Generated: %s\r\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+  printf '\r\n'
+  printf 'Key runtime libraries (PE FileVersion):\r\n'
+  for dll in \
+    libgtk-4-1.dll \
+    libglib-2.0-0.dll \
+    libgio-2.0-0.dll \
+    libgobject-2.0-0.dll \
+    libpango-1.0-0.dll \
+    libpangocairo-1.0-0.dll \
+    libcairo-2.dll \
+    libgdk_pixbuf-2.0-0.dll \
+    libgraphene-1.0-0.dll \
+    libharfbuzz-0.dll \
+    libfreetype-6.dll \
+    libfontconfig-1.dll \
+    libepoxy-0.dll \
+    librsvg-2-2.dll \
+    libgstreamer-1.0-0.dll \
+    libsqlite3-0.dll \
+    libstdc++-6.dll \
+    libgcc_s_seh-1.dll \
+    libwinpthread-1.dll
+  do
+    [ -f "$STAGE_DIR/$dll" ] || continue
+    ver="$(pe_file_version "$STAGE_DIR/$dll")"
+    printf '  %-28s %s\r\n' "$dll" "${ver:-(no version resource)}"
+  done
+  printf '\r\n'
+  printf 'All bundled DLLs (name  size-bytes  sha256):\r\n'
+  ( cd "$STAGE_DIR" && ls -1 *.dll 2>/dev/null | LC_ALL=C sort | while read -r f; do
+      size="$(wc -c < "$f" | tr -d ' ')"
+      sum="$(sha256sum "$f" | cut -d' ' -f1)"
+      printf '  %s  %s  %s\r\n' "$f" "$size" "$sum"
+    done )
+} > "$STAGE_DIR/DEPENDENCIES.txt"
 
 # 9. Verify critical bundle files in staging dir BEFORE syncing to BUNDLE_DIR
 for req in \

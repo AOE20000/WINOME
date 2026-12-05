@@ -6,12 +6,32 @@ WINOME 在 Windows 下使用 MSYS2（UCRT64 工具链 + GTK4）进行开发与�
 
 | 工具 | 参考版本 | UCRT64 路径 |
 |------|----------|-------------|
-| GTK4 | 4.22.4 | `<MSYS2_ROOT>\ucrt64` |
+| GTK4 | 4.24.2 | `<MSYS2_ROOT>\ucrt64` |
+| GLib | 2.90.2 | `<MSYS2_ROOT>\ucrt64` |
 | GCC | 16.2.0 | `<MSYS2_ROOT>\ucrt64\bin\gcc.exe` |
-| Meson | 1.12.0 | `<MSYS2_ROOT>\ucrt64\bin\meson.exe` |
+| Meson | 1.12.1 | `<MSYS2_ROOT>\ucrt64\bin\meson.exe` |
 | Ninja | 1.13.2 | `<MSYS2_ROOT>\ucrt64\bin\ninja.exe` |
-| pkg-config | 3.0.5 | `<MSYS2_ROOT>\ucrt64\bin\pkg-config.exe` |
+| pkg-config | 3.0.11 | `<MSYS2_ROOT>\ucrt64\bin\pkg-config.exe` |
 | sassc | 3.6.2 | `<MSYS2_ROOT>\ucrt64\bin\sassc.exe` |
+
+权威清单是仓库根目录的 `toolchain-baseline.txt`（逐包精确版本）。校验当前环境是否匹配：
+
+```bash
+WINOME/tools/check-toolchain-baseline.sh          # 不匹配则 exit 1
+WINOME/tools/check-toolchain-baseline.sh --print  # 升级后重新生成基线
+```
+
+CI 与 Release 两个 workflow 都会在编译前执行该校验。**这不是形式主义**：`msys2/setup-msys2` 的 `update: false` 并不锁定版本，只是跳过 `pacman -Syu`、沿用 runner 镜像里缓存的包，因此 GTK 版本会随 GitHub 刷新镜像而静默漂移。
+
+> **为什么必须锁 GTK 版本**
+>
+> 2026-12 曾出现「自动构建与本地构建表现不一致」：CI 用的是 runner 镜像里的 GTK 4.24.1，本地是 4.22.4。GTK 4.24.x 带一个 Win32 输入法 use-after-free（[GNOME/gtk!10411](https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/10411)）：display 级的 IME 消息过滤器在 `focus_in()` 里以裸 `GtkIMContextIME` 指针注册，却只在 `focus_out()` 移除、`dispose()` 从不清除。上下文在聚焦状态下被销毁后，下一条 Win32 消息就会解引用已释放内存。
+>
+> 症状：日志中成片 `gtk_im_context_ime_message_filter: assertion 'GTK_IS_IM_CONTEXT_IME (data)' failed`，随后在 `libgtk-4-1.dll` 的固定地址崩溃（`0xC0000005`）。同一份源码，本地构建（GTK 4.22.4）完全正常，CI 构建（GTK 4.24.1）必崩——**与 `test`/`release`、LTO、NDEBUG 全都无关**。
+>
+> 修复已 backport 到 **GTK 4.24.2**（commit `30727f8a`，Part-of: !10582）。基线因此定在 4.24.2。
+>
+> 便携包内附 `DEPENDENCIES.txt`，记录实际打包进去的 GTK/GLib 等库版本与全部 DLL 的 SHA256——出问题时先看这个文件，不必再从 minidump 的模块表反查。
 
 ### 推荐环境变量
 

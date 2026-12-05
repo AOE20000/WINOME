@@ -14,9 +14,17 @@ on:
 permissions:
   contents: write
 
+# Serialize releases per tag without cancelling: a half-cancelled publish is
+# worse than a queued one. Re-running the same tag is a no-op instead of a race.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: windows-latest
+    # A stalled pacman/mirror step must not hold the release job for 6 hours.
+    timeout-minutes: 45
     defaults:
       run:
         shell: msys2 {0}
@@ -28,6 +36,7 @@ jobs:
           # Build exactly the tag being released: the workflow_dispatch input
           # when provided, otherwise the tag ref that triggered this run.
           ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 1
 
       - name: Set up MSYS2 UCRT64
         uses: msys2/setup-msys2@v2
@@ -46,6 +55,13 @@ jobs:
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-make
+
+      # See the matching step in ci.yml: `update: false` inherits the runner
+      # image's cached packages, so the GTK version can drift silently. A
+      # release must never ship against a different GTK than the one tested.
+      - name: Verify toolchain matches the recorded baseline
+        run: |
+          bash WINOME/tools/check-toolchain-baseline.sh
 
       - name: Resolve GitHub Release tag version
         env:
@@ -79,7 +95,9 @@ jobs:
       - name: Build release (LTO) configuration and run release tests
         run: |
           export WINOME_TMP="$(cygpath -w "${RUNNER_TEMP:-/tmp}/winome_tmp")"
-          ./build.sh release
+          # --no-package: the packaging step below stages the bundle once and
+          # is the only place that produces the zip and SHA256SUMS.
+          ./build.sh release --no-package
           meson test -C WINOME/build-release --print-errorlogs
 
       - name: Package portable bundle, verify DLL closure and version sync
@@ -103,6 +121,7 @@ jobs:
             WINOME/dist/WINOME-win64-portable.zip.sha256
             WINOME/dist/SHA256SUMS.txt
           if-no-files-found: error
+          retention-days: 7
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''

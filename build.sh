@@ -8,6 +8,7 @@
 #   ./build.sh test                   直接执行「测试」方案（默认使用当前时间戳作为版本）
 #   ./build.sh debug                  直接执行「调试」方案（默认使用当前时间戳作为版本）
 #   ./build.sh release -v 0.4.0       手动指定构建版本号（也可设环境变量 WINOME_VERSION=0.4.0）
+#   ./build.sh release --no-package   构建后不内联打包便携版（CI 会自行调用 package.sh）
 #   ./build.sh clean                  清理全部构建目录
 #   ./build.sh run                    运行最近构建的 winome.exe
 #
@@ -36,6 +37,9 @@ export TMP="$WINOME_TMP" TEMP="$WINOME_TMP" TMPDIR="$WINOME_TMP"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJ="$ROOT/WINOME"
 CLI_VERSION=""
+# CI 会在 build.sh 之后单独跑一次 package.sh（校验 + 打 zip），因此传 --no-package
+# 让它跳过 release 方案末尾的内联打包，避免同一份便携包被构建两次。
+SKIP_PACKAGE=0
 
 resolve_effective_version() {
   local raw="${CLI_VERSION:-${WINOME_VERSION:-}}"
@@ -179,7 +183,7 @@ do_build() {
     if [ -f "$dir/worker/winome-worker.exe" ]; then
       cp -f "$dir/worker/winome-worker.exe" "$dir/src/winome-worker.exe"
     fi
-    if [ "$key" = "release" ] && [ -f "$PROJ/package.sh" ]; then
+    if [ "$key" = "release" ] && [ -f "$PROJ/package.sh" ] && [ "$SKIP_PACKAGE" -eq 0 ]; then
       info "同步更新便携版目录 WINOME/dist/WINOME-portable 与运行时 DLL..."
       WINOME_VERSION="$build_ver" "$PROJ/package.sh" --no-build --skip-zip
     elif [ -d "$PROJ/dist/WINOME-portable" ]; then
@@ -286,6 +290,10 @@ while [ $# -gt 0 ]; do
       ;;
     --version=*)
       CLI_VERSION="${1#--version=}"
+      shift
+      ;;
+    --no-package)
+      SKIP_PACKAGE=1
       shift
       ;;
     -h|--help|help)
