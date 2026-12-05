@@ -9,8 +9,8 @@
 #   CI (windows-latest runner image, 2026-12-05) : GTK 4.24.1 / GLib 2.90.1
 #   Local (MSYS2 installed 2026-08, never updated): GTK 4.22.4 / GLib 2.88.3
 #
-# GTK 4.24.x carried a Win32 IME use-after-free (GNOME/gtk!10411): the display
-# wide IME message filter was registered in focus_in() with a raw
+# GTK 4.24.0 and 4.24.1 carried a Win32 IME use-after-free (GNOME/gtk!10411):
+# the display wide IME message filter was registered in focus_in() with a raw
 # GtkIMContextIME pointer and only removed in focus_out(), never in dispose().
 # A context destroyed while focused left a dangling filter->data, so the next
 # Win32 message dereferenced freed memory inside
@@ -18,6 +18,31 @@
 # "GTK_IS_IM_CONTEXT_IME (data)" assertions followed by an access violation at
 # a fixed address in libgtk-4-1.dll. Fixed in 4.24.2 (backported as
 # 30727f8a524dbaa69118a60d6bbef4b3447245b1, Part-of: !10582).
+#
+# The regression entered via 6eb5c1b7 (2026-06-27) and only ever reached the
+# gtk-4-24 and main branches. GTK 4.22.4 predates it (released 2026-04-29) and
+# keeps the correct dispose() -> set_client_widget(NULL) -> focus_out() ->
+# remove_filter() path, so it never had this bug.
+#
+# Why the baseline is 4.22.4 and not 4.24.2
+# -----------------------------------------
+# 4.24.2 fixes the crash but regresses frame pacing badly. Measured with the
+# same binary, same machine, same overview open/close sequence:
+#
+#   GTK 4.22.4 + full-redraw : 0.00% dropped, 16.67 ms avg  (perfect 60 fps)
+#   GTK 4.24.2 + partial     : 27.60% dropped, 22.00 ms avg
+#   GTK 4.24.2 + full-redraw : 33.33% dropped, 23.15 ms avg
+#
+# The cause is the GTK 4.23 frameclock rework (!10005, !10029, !10035, !10108,
+# !10141, !10361) misbehaving on the cairo + GDK_WIN32_FORCE_DCOMP=1 +
+# full-redraw combination this project uses. Our own draw cost did not change
+# (tick_max actually dropped). Since 4.22.4 is both fast and free of the IME
+# UAF, it is the version that satisfies both constraints -- see pitfalls.md
+# section 6.7.
+#
+# Do not "fix" the performance by dropping GSK_DEBUG=full-redraw: that flag
+# works around a separate DXGI dirty-rect freeze (gdkcairocontext-win32.c:285)
+# that is still unfixed on the 4.24 branch.
 #
 # `msys2/setup-msys2` with `update: false` does NOT pin anything: it merely
 # skips `pacman -Syu` and inherits whatever the runner image cached. The
@@ -43,13 +68,18 @@
 #   pacman -Syu
 #   WINOME/tools/check-toolchain-baseline.sh --print > toolchain-baseline.txt
 #
+# Note that CI with `update: true` tracks the current MSYS2 repository, which
+# no longer carries 4.22.4. Pinning CI to this baseline requires downgrading
+# from the pacman cache; until that is wired up, CI will report drift here by
+# design rather than silently building against a different GTK.
+#
 # Never bump this file to "whatever CI happens to have" -- the point is that a
 # human decided the version.
 #
 # Format: <package> <version>-<pkgrel>, one per line, '#' starts a comment.
 
 # --- runtime: linked into the shipped shell, gated -------------------------
-mingw-w64-ucrt-x86_64-gtk4 4.24.2-1
+mingw-w64-ucrt-x86_64-gtk4 4.22.4-1
 mingw-w64-ucrt-x86_64-glib2 2.90.2-1
 mingw-w64-ucrt-x86_64-pango 1.58.2-1
 mingw-w64-ucrt-x86_64-cairo 1.18.6-2

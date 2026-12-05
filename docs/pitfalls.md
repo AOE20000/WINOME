@@ -100,8 +100,9 @@
 
 - **症状**：日志中出现成片的 `Gtk-CRITICAL **: gtk_im_context_ime_message_filter: assertion 'GTK_IS_IM_CONTEXT_IME (data)' failed`，随后进程在 `libgtk-4-1.dll` 的**同一固定地址**崩溃（`0xC0000005`，本机为 `+0x2D3BD9`）。崩溃前最后一条日志通常是 `[pop] raise#0`（点开快速设置弹层）或 `[ov-live] watch stop`。
 - **根因（上游）**：`GtkIMContextIME` 在 `focus_in()` 里用**裸 `context_ime` 指针**注册 display 级的 Win32 消息过滤器，却只在 `focus_out()` 移除、`dispose()` 从不清除。上下文在仍聚焦时被销毁，display 中便留下悬空的 `filter->data`，下一条 Win32 消息（点击或切换输入语言的 `WM_INPUTLANGCHANGE`）在 `gtk_im_context_ime_message_filter()` 内解引用已释放内存。
-- **回归来源**：提交 `6eb5c1b7`（"gtk/imcontextime: Peek at the surface when required"，MR !9958）改写了 `set_client_widget()`，丢掉了原本会触发的 `focus_out()`。
+- **回归来源**：提交 `6eb5c1b7`（"gtk/imcontextime: Peek at the surface when required"，MR !9958）改写了 `set_client_widget()`，丢掉了原本会触发的 `focus_out()`。该提交落于 2026-06-27，**只进入 `gtk-4-24` 与 `main` 分支**。
 - **修复**：MR [!10411](https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/10411)，backport 提交 `30727f8a`（`Part-of: !10582`），随 **GTK 4.24.2** 发布。4.24.0 / 4.24.1 **不含**此修复，仍带 UAF。
+- **受影响版本边界（重要）**：缺陷**只存在于 4.24.x 的 4.24.0–4.24.1**。`4.22.4` 发布于 2026-04-29，早于回归提交，其 `dispose()` 仍走 `set_client_widget(context, NULL)` → `surface == NULL` → `focus_out()` → `gdk_win32_display_remove_filter()` 的正确路径，**从未存在此 UAF**。实测 8 个 4.22.4 会话、6777 行日志，IME 断言与 fatal 均为 0。因此回退到 4.22.4 **不需要**任何 WINOME 侧的 IME 规避代码。
 - **判定要点**：该缺陷**与构建方案无关**。本地 `release + LTO + NDEBUG` 构建跑两天零崩溃，而 CI 的 `debugoptimized` 构建必崩——差异只在 GTK 版本。排查时不要先去查 LTO、NDEBUG 或 `assert()`（本工程 `src/**` 中 `NDEBUG`/`g_assert`/`assert(` 出现次数均为 0，`g_print` 是普通运行时调用，不受 NDEBUG 影响）。
 
 ### 6.2 `msys2/setup-msys2` 的 `update: false` 不锁定任何版本
@@ -149,3 +150,23 @@
 - 门控脚本本身也有 bug（6.2 的过严分级、6.5 的 CRLF），两者都**只在真实 CI 上暴露**，本地怎么测都是绿的。
 - 因此：校验失败时**必须打印实际环境的完整版本清单**，否则排查只能依赖下载 job 日志（需要 `repo` 权限，`gh run view --log` 可用；REST 的 logs 端点要求 admin）。
 - 工作流改动建议用覆盖 tag 的方式端到端验证一次，而不是只做 YAML 语法检查。
+
+### 6.7 GTK 4.24 的 frameclock 重构导致本工程掉帧 5 倍（性能回归）
+
+这是升级到 4.24.2 修掉 6.1 的 UAF 后暴露出来的**反向代价**，必须和 6.1 一起读。
+
+- **现象**：Overview 开合动画的平均帧耗时从 16.67 ms 涨到 22–23 ms，掉帧率从 0% 涨到 27–33%，`p95` 抖动到 35–50 ms。主观感受是「动画不跟手」，但功能全部正常。
+- **不是本工程的锅**：同期 `tick_max` 从 0.17 ms **降到** 0.08 ms，`dwm_max` 稳定在 1 ms 量级——我们自己的绘制代码没有变慢，变慢的是 GTK 的帧调度。
+- **A/B 实测**（同一二进制、同一台机器、同一套 `winome-ctl overview open/close` 操作序列，仅切换 `libgtk-4-1.dll`）：
+
+  | 配置 | 掉帧率 | 平均帧 | p95 |
+  |---|---|---|---|
+  | GTK 4.22.4 + `full-redraw` | **0.00%** | **16.67 ms** | 16.71 ms |
+  | GTK 4.24.2 + `partial-redraw` | 27.60% | 22.00 ms | — |
+  | GTK 4.24.2 + `full-redraw` | 33.33% | 23.15 ms | — |
+
+  16.67 ms 正是 `1000/60`，即 4.22.4 能做到**完美 60fps 锁帧**；4.24.2 连一帧不掉的窗口都做不到。
+- **根因**：GTK 4.23 起对 frameclock 做了系列重构（`!10005`、`!10029`、`!10035`、`!10108`、`!10141`、`!10361`），目标是提升精度、减少掉帧；但在本工程 **cairo + `GDK_WIN32_FORCE_DCOMP=1` + `GSK_DEBUG=full-redraw`** 的 Windows 组合下适得其反。
+- **`full-redraw` 不是主因**：关掉它只能把 33.3% 降到 27.6%（-5.7 个百分点），而换回 4.22.4 能降到 0%。因此**不要**为了性能删掉 `full-redraw`——它是为了规避 GTK 4.22.4 的 DXGI dirty-rect 冻结缺陷（`gdkcairocontext-win32.c:285`，`ResizeBuffers()` 后 `Present1()` 要求 `DirtyRectsCount == 0`），而 4.24 分支并无针对该缺陷的修复，贸然关闭会换来随机冻结。
+- **当前取舍**：4.22.4 = 完美帧率且无 UAF（6.1 已证），4.24.2 = 有 UAF 修复但掉帧 5 倍。**本工程选择 4.22.4**，因为它同时满足性能与稳定性。
+- **方法论教训**：升级依赖修一个 bug 时，必须同时测**性能基线**，否则会用一个新的、更隐蔽的回归换掉旧的崩溃。本工程用 `[perf] overview anim frames=... dropped=...` 这行日志作为基线探针，升级前后各跑一轮即可发现。

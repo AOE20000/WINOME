@@ -6,7 +6,7 @@ WINOME 在 Windows 下使用 MSYS2（UCRT64 工具链 + GTK4）进行开发与�
 
 | 工具 | 参考版本 | UCRT64 路径 |
 |------|----------|-------------|
-| GTK4 | 4.24.2 | `<MSYS2_ROOT>\ucrt64` |
+| GTK4 | 4.22.4 | `<MSYS2_ROOT>\ucrt64` |
 | GLib | 2.90.2 | `<MSYS2_ROOT>\ucrt64` |
 | GCC | 16.2.0 | `<MSYS2_ROOT>\ucrt64\bin\gcc.exe` |
 | Meson | 1.12.1 | `<MSYS2_ROOT>\ucrt64\bin\meson.exe` |
@@ -25,11 +25,23 @@ CI 与 Release 两个 workflow 都会在编译前执行该校验。**这不是�
 
 > **为什么必须锁 GTK 版本**
 >
-> 2026-12 曾出现「自动构建与本地构建表现不一致」：CI 用的是 runner 镜像里的 GTK 4.24.1，本地是 4.22.4。GTK 4.24.x 带一个 Win32 输入法 use-after-free（[GNOME/gtk!10411](https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/10411)）：display 级的 IME 消息过滤器在 `focus_in()` 里以裸 `GtkIMContextIME` 指针注册，却只在 `focus_out()` 移除、`dispose()` 从不清除。上下文在聚焦状态下被销毁后，下一条 Win32 消息就会解引用已释放内存。
+> 2026-12 曾出现「自动构建与本地构建表现不一致」：CI 用的是 runner 镜像里的 GTK 4.24.1，本地是 4.22.4。GTK 4.24.0 / 4.24.1 带一个 Win32 输入法 use-after-free（[GNOME/gtk!10411](https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/10411)）：display 级的 IME 消息过滤器在 `focus_in()` 里以裸 `GtkIMContextIME` 指针注册，却只在 `focus_out()` 移除、`dispose()` 从不清除。上下文在聚焦状态下被销毁后，下一条 Win32 消息就会解引用已释放内存。
 >
 > 症状：日志中成片 `gtk_im_context_ime_message_filter: assertion 'GTK_IS_IM_CONTEXT_IME (data)' failed`，随后在 `libgtk-4-1.dll` 的固定地址崩溃（`0xC0000005`）。同一份源码，本地构建（GTK 4.22.4）完全正常，CI 构建（GTK 4.24.1）必崩——**与 `test`/`release`、LTO、NDEBUG 全都无关**。
 >
-> 修复已 backport 到 **GTK 4.24.2**（commit `30727f8a`，Part-of: !10582）。基线因此定在 4.24.2。
+> 该回归由 `6eb5c1b7`（2026-06-27）引入，只进入 `gtk-4-24` 与 `main` 分支。**GTK 4.22.4 发布于 2026-04-29，早于该提交，从未存在此缺陷**——实测 8 个 4.22.4 会话、6777 行日志，IME 断言与 fatal 均为 0。
+>
+> **基线最终定在 4.22.4，而不是修好崩溃的 4.24.2**，因为 4.24.2 引入了严重的帧调度回归。同一二进制、同一台机器、同一套 overview 开合序列实测：
+>
+> | 配置 | 掉帧率 | 平均帧 |
+> |------|--------|--------|
+> | GTK 4.22.4 + `full-redraw` | **0.00%** | **16.67 ms**（完美 60fps） |
+> | GTK 4.24.2 + `partial-redraw` | 27.60% | 22.00 ms |
+> | GTK 4.24.2 + `full-redraw` | 33.33% | 23.15 ms |
+>
+> 原因是 GTK 4.23 起的 frameclock 重构在本工程的 cairo + `GDK_WIN32_FORCE_DCOMP=1` + `full-redraw` 组合下适得其反；我们自身的绘制耗时并未变差（`tick_max` 反而下降）。4.22.4 同时满足「无崩溃」与「满帧」，因此是当前唯一正确选择。细节见 [pitfalls.md](pitfalls.md) 第 6.7 节。
+>
+> ⚠️ **不要为了性能删除 `GSK_DEBUG=full-redraw`**：它规避的是另一个 DXGI dirty-rect 冻结缺陷（`gdkcairocontext-win32.c:285`），4.24 分支至今未修，关掉会换来随机冻结。
 >
 > 便携包内附 `DEPENDENCIES.txt`，记录实际打包进去的 GTK/GLib 等库版本与全部 DLL 的 SHA256——出问题时先看这个文件，不必再从 minidump 的模块表反查。
 
