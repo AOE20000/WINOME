@@ -119,6 +119,10 @@ printf '==> Comparing live UCRT64 environment against %s\n' "${BASELINE#$ROOT/}"
 while read -r pkg want; do
   case "$pkg" in ''|'#'*) continue ;; esac
   [ -n "${want:-}" ] || continue
+  # Git may check this file out with CRLF line endings (core.autocrlf), which
+  # leaves a trailing \r on $want and would make every package look drifted.
+  want="${want%$'\r'}"
+  pkg="${pkg%$'\r'}"
   checked=$((checked + 1))
 
   have_line="$(query "$pkg")"
@@ -163,6 +167,8 @@ if [ "$runtime_drift" -ne 0 ]; then
   printf '    This build would link against different libraries than the ones\n' >&2
   printf '    the project is tested with. GTK/GLib drift has already caused a\n' >&2
   printf '    Win32 IME use-after-free to ship only from CI (GNOME/gtk!10411).\n' >&2
+  printf '\n    Live UCRT64 versions (paste the relevant lines when reporting):\n' >&2
+  pacman -Q 2>/dev/null | grep '^mingw-w64-ucrt-x86_64-' | LC_ALL=C sort | sed 's/^/      /' >&2 || true
   printf '\n    Either install the recorded versions, or upgrade deliberately and\n' >&2
   printf '    commit a regenerated baseline:\n' >&2
   printf '      WINOME/tools/check-toolchain-baseline.sh --print > toolchain-baseline.txt\n' >&2

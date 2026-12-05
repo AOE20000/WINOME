@@ -1,0 +1,10 @@
+# Shell scripts and data files parsed by shell code must keep LF endings.
+# A CRLF checkout leaves a trailing \r on every field, which once made the
+# toolchain baseline gate report every package as drifted on CI while passing
+# locally (the local tree happened to have LF).
+*.sh            text eol=lf
+toolchain-baseline.txt text eol=lf
+
+# Windows-only files keep CRLF so they stay editable in Notepad.
+*.bat           text eol=crlf
+*.cmd           text eol=crlf

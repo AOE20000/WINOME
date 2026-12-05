@@ -59,6 +59,9 @@ jobs:
       # use-after-free (GNOME/gtk!10411) only from CI. Fail loudly on drift.
       - name: Verify toolchain matches the recorded baseline
         run: |
+          echo "== live versions =="
+          pacman -Q | grep '^mingw-w64-ucrt-x86_64-' | LC_ALL=C sort || true
+          echo "== gate =="
           bash WINOME/tools/check-toolchain-baseline.sh
 
       - name: Resolve CI build version
