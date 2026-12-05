@@ -42,7 +42,9 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          update: false
+          # See ci.yml: `false` installs from the runner image's cached packages
+          # and lets the GTK version drift away from toolchain-baseline.txt.
+          update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-meson

@@ -10,13 +10,25 @@
 # whatever the runner image cached, so the version drifts silently. This script
 # turns that silent drift into a hard failure.
 #
+# Two classes of package are tracked, because they fail differently:
+#
+#   runtime  Libraries linked into the shipped shell. These decide binary
+#            behaviour -- a GTK point release once shipped a Win32 IME
+#            use-after-free (GNOME/gtk!10411) that crashed only the CI build.
+#            Any mismatch is fatal.
+#
+#   build    Compilers and generators. A patch bump here does not change what
+#            the shell does at runtime, and pinning them exactly would make the
+#            gate fail on harmless runner-image refreshes. Mismatches are
+#            reported but do not fail the build.
+#
 # Usage:
-#   WINOME/tools/check-toolchain-baseline.sh            # verify, exit 1 on drift
+#   WINOME/tools/check-toolchain-baseline.sh            # verify, exit 1 on runtime drift
 #   WINOME/tools/check-toolchain-baseline.sh --print    # emit a fresh baseline
-#   WINOME/tools/check-toolchain-baseline.sh --warn     # report drift, exit 0
+#   WINOME/tools/check-toolchain-baseline.sh --warn     # report drift, always exit 0
 #   WINOME/tools/check-toolchain-baseline.sh --file X   # use an alternate baseline
 #
-# Exit status: 0 when every package matches, 1 on drift, 2 on usage error.
+# Exit status: 0 when runtime packages match, 1 on runtime drift, 2 on usage error.
 
 set -uo pipefail
 
@@ -30,14 +42,13 @@ while [ $# -gt 0 ]; do
     --print) MODE="print"; shift ;;
     --warn)  MODE="warn";  shift ;;
     --file)  BASELINE="${2:-}"; shift 2 ;;
-    -h|--help) sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) printf 'unknown argument: %s\n' "$1" >&2; exit 2 ;;
   esac
 done
 
-# Packages that define the ABI/behaviour of the shipped shell. Keep this list in
-# sync with toolchain-baseline.txt.
-PACKAGES=(
+# Libraries whose version decides the behaviour of the shipped binary.
+RUNTIME_PACKAGES=(
   mingw-w64-ucrt-x86_64-gtk4
   mingw-w64-ucrt-x86_64-glib2
   mingw-w64-ucrt-x86_64-pango
@@ -54,12 +65,16 @@ PACKAGES=(
   mingw-w64-ucrt-x86_64-gst-plugins-base
   mingw-w64-ucrt-x86_64-gst-plugins-bad-libs
   mingw-w64-ucrt-x86_64-sqlite
-  mingw-w64-ucrt-x86_64-python
+)
+
+# Compilers and code generators: tracked for the record, not gated.
+BUILD_PACKAGES=(
   mingw-w64-ucrt-x86_64-gcc
+  mingw-w64-ucrt-x86_64-binutils
   mingw-w64-ucrt-x86_64-meson
   mingw-w64-ucrt-x86_64-ninja
   mingw-w64-ucrt-x86_64-pkgconf
-  mingw-w64-ucrt-x86_64-binutils
+  mingw-w64-ucrt-x86_64-python
 )
 
 query() {
@@ -67,10 +82,18 @@ query() {
   pacman -Q "$1" 2>/dev/null
 }
 
+is_build_pkg() {
+  local candidate="$1" p
+  for p in "${BUILD_PACKAGES[@]}"; do
+    [ "$p" = "$candidate" ] && return 0
+  done
+  return 1
+}
+
 if [ "$MODE" = "print" ]; then
   printf '# WINOME UCRT64 toolchain baseline -- regenerate with:\n'
   printf '#   WINOME/tools/check-toolchain-baseline.sh --print > toolchain-baseline.txt\n'
-  for pkg in "${PACKAGES[@]}"; do
+  for pkg in "${RUNTIME_PACKAGES[@]}" "${BUILD_PACKAGES[@]}"; do
     line="$(query "$pkg")"
     if [ -n "$line" ]; then
       printf '%s\n' "$line"
@@ -86,7 +109,8 @@ if [ ! -f "$BASELINE" ]; then
   exit 2
 fi
 
-drift=0
+runtime_drift=0
+build_drift=0
 missing=0
 checked=0
 
@@ -101,15 +125,24 @@ while read -r pkg want; do
   if [ -z "$have_line" ]; then
     printf ' [MISSING] %s (baseline %s)\n' "$pkg" "$want" >&2
     missing=$((missing + 1))
-    drift=$((drift + 1))
+    # A missing runtime library is fatal; a missing build tool is not.
+    if is_build_pkg "$pkg"; then
+      build_drift=$((build_drift + 1))
+    else
+      runtime_drift=$((runtime_drift + 1))
+    fi
     continue
   fi
   have="${have_line#* }"
   if [ "$have" = "$want" ]; then
     printf ' [ok] %s %s\n' "$pkg" "$have"
+  elif is_build_pkg "$pkg"; then
+    printf ' [build-drift] %s: baseline %s, live %s (not gated)\n' \
+      "$pkg" "$want" "$have"
+    build_drift=$((build_drift + 1))
   else
     printf ' [DRIFT] %s: baseline %s, live %s\n' "$pkg" "$want" "$have" >&2
-    drift=$((drift + 1))
+    runtime_drift=$((runtime_drift + 1))
   fi
 done < "$BASELINE"
 
@@ -118,9 +151,15 @@ if [ "$checked" -eq 0 ]; then
   exit 2
 fi
 
-if [ "$drift" -ne 0 ]; then
-  printf '\n==> %d of %d packages drifted from the recorded baseline (%d missing)\n' \
-    "$drift" "$checked" "$missing" >&2
+if [ "$build_drift" -ne 0 ]; then
+  printf '\n [note] %d build-tool package(s) differ from the baseline.\n' \
+    "$build_drift" >&2
+  printf '        These do not change runtime behaviour, so they are not gated.\n' >&2
+fi
+
+if [ "$runtime_drift" -ne 0 ]; then
+  printf '\n==> %d runtime package(s) drifted from the recorded baseline (%d missing)\n' \
+    "$runtime_drift" "$missing" >&2
   printf '    This build would link against different libraries than the ones\n' >&2
   printf '    the project is tested with. GTK/GLib drift has already caused a\n' >&2
   printf '    Win32 IME use-after-free to ship only from CI (GNOME/gtk!10411).\n' >&2
@@ -134,4 +173,5 @@ if [ "$drift" -ne 0 ]; then
   exit 1
 fi
 
-printf '\n==> Toolchain matches the recorded baseline (%d packages)\n' "$checked"
+printf '\n==> Runtime toolchain matches the recorded baseline (%d packages checked)\n' \
+  "$checked"

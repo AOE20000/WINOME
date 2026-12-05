@@ -34,7 +34,12 @@ jobs:
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          update: false
+          # Must stay true. With `false`, setup-msys2 skips `pacman -Syu` and
+          # installs from whatever the runner image cached, so the toolchain
+          # silently tracks the image instead of toolchain-baseline.txt -- that
+          # is how CI once shipped GTK 4.24.1 while local builds used 4.22.4.
+          # The baseline check below then fails on any real drift.
+          update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-meson
