@@ -89,3 +89,63 @@
 
 - **蓝牙 / SMTC / 通知真实数据源（已落地）**：针对 UCRT64 缺少 `ucrt64/include/winrt` 头文件的问题，`winrt-bridge.cpp` 通过运行时加载 `combase.dll`（`RoGetActivationFactory` / `WindowsCreateString`）与裸 COM/WinRT vtable 指针在后台 MTA 线程访问 `Windows.Devices.Radios.Radio`、SMTC 与 `UserNotificationListener`，无需引入 C++/WinRT 编译依赖即可工作；若系统策略禁用未打包进程访问通知监听，按 `access_allowed == false` 安静降级。
 - **无线与硬件可选依赖**：Wi-Fi 枚举与连接依赖目标主机存在真实无线网卡及系统 `wlanapi.dll`，蓝牙依赖蓝牙适配器与系统 Radio 接口；无相应硬件的台式机/虚拟机将按能力探针静默降级，不影响其余界面功能。
+
+---
+
+## 6. 构建环境与依赖版本踩坑
+
+本节源于 2026-12 一次「自动构建与本地构建表现不一致」的排查。结论是：**同一份源码、不同的 GTK 版本，会产出行为完全不同的二进制**。相关基线文件为仓库根目录 [toolchain-baseline.txt](../toolchain-baseline.txt)。
+
+### 6.1 GTK 4.24.x 的 Win32 输入法 use-after-free（!10411）
+
+- **症状**：日志中出现成片的 `Gtk-CRITICAL **: gtk_im_context_ime_message_filter: assertion 'GTK_IS_IM_CONTEXT_IME (data)' failed`，随后进程在 `libgtk-4-1.dll` 的**同一固定地址**崩溃（`0xC0000005`，本机为 `+0x2D3BD9`）。崩溃前最后一条日志通常是 `[pop] raise#0`（点开快速设置弹层）或 `[ov-live] watch stop`。
+- **根因（上游）**：`GtkIMContextIME` 在 `focus_in()` 里用**裸 `context_ime` 指针**注册 display 级的 Win32 消息过滤器，却只在 `focus_out()` 移除、`dispose()` 从不清除。上下文在仍聚焦时被销毁，display 中便留下悬空的 `filter->data`，下一条 Win32 消息（点击或切换输入语言的 `WM_INPUTLANGCHANGE`）在 `gtk_im_context_ime_message_filter()` 内解引用已释放内存。
+- **回归来源**：提交 `6eb5c1b7`（"gtk/imcontextime: Peek at the surface when required"，MR !9958）改写了 `set_client_widget()`，丢掉了原本会触发的 `focus_out()`。
+- **修复**：MR [!10411](https://gitlab.gnome.org/GNOME/gtk/-/merge_requests/10411)，backport 提交 `30727f8a`（`Part-of: !10582`），随 **GTK 4.24.2** 发布。4.24.0 / 4.24.1 **不含**此修复，仍带 UAF。
+- **判定要点**：该缺陷**与构建方案无关**。本地 `release + LTO + NDEBUG` 构建跑两天零崩溃，而 CI 的 `debugoptimized` 构建必崩——差异只在 GTK 版本。排查时不要先去查 LTO、NDEBUG 或 `assert()`（本工程 `src/**` 中 `NDEBUG`/`g_assert`/`assert(` 出现次数均为 0，`g_print` 是普通运行时调用，不受 NDEBUG 影响）。
+
+### 6.2 `msys2/setup-msys2` 的 `update: false` 不锁定任何版本
+
+- **误解**：以为 `update: false` 等于「使用稳定版本」。
+- **实际**：它只是跳过 `pacman -Syu`，直接从 **runner 镜像缓存**安装包。因此 GTK 版本会随 GitHub 刷新镜像而静默漂移——本机上 CI 拿到 GTK 4.24.1，而开发者本地（MSYS2 装于数月前且从未更新）停在 4.22.4。
+- **对策**：`update: true` 让环境真正收敛到当前 MSYS2 仓库；再用 [toolchain-baseline.txt](../toolchain-baseline.txt) + `WINOME/tools/check-toolchain-baseline.sh` 做硬门控。校验分两级：
+  - **runtime**（GTK/GLib/Pango/Cairo/GDK-Pixbuf/Graphene/HarfBuzz/FreeType/Fontconfig/libepoxy/librsvg/Adwaita/GStreamer/sqlite）：链接进壳层，决定二进制行为，**不匹配即失败**；
+  - **build**（gcc/binutils/meson/ninja/pkgconf/python）：补丁版本变动不改变运行时行为，**只记录不拦截**——若一并设为致命，镜像每次刷新都会红线，人很快就会学会忽略它。
+
+### 6.3 从 Minidump 反查崩溃归属库的版本
+
+日志不足以定位「到底是哪个 GTK」时，minidump 的模块表是权威来源。手工解析 MDMP：
+
+- 文件头 `0x00` 为 `MDMP` 魔数，`0x08` 处为 stream 数量，`0x0C` 处为 stream 目录偏移；
+- 目录每项 12 字节：`Type`(4) + `DataSize`(4) + `Rva`(4)；
+- `ModuleListStream` 的 `Type = 4`，条目 **108 字节**，其中 `VS_FIXEDFILEINFO` 位于**条目起始 + 24（0x18）**——此处易错，偏移写 `0x34` 会读出一片 `(none)`；
+- `VS_FIXEDFILEINFO` 签名 `0xFEEF04BD`，`dwFileVersionMS` 在 +8、`dwFileVersionLS` 在 +12；
+- 同时记录 `SizeOfImage`、`TimeDateStamp`、`CheckSum`，可与候选 DLL 逐项比对确认。
+
+本次即靠 `SizeOfImage = 12529664` / `CheckSum = 0x00C0A8E5` / `TimeDateStamp = 0x6ABFE9FD` 三项，确认 4 个 dump 全部来自 CI 的 GTK 4.24.1，而非本地的 4.22.4。
+
+### 6.4 便携包必须自带依赖版本清单
+
+此前判断「这个包用的是哪个 GTK」只能靠解析 minidump，代价极高。现在 [package.sh](../WINOME/package.sh) 会在包内生成 `DEPENDENCIES.txt`：关键库的 PE `FileVersion` + 全部 DLL 的字节数与 SHA256。
+
+- 读取 PE 版本时，无版本资源的 DLL 会被 PowerShell 报成 `0.0.0.0`，**必须显式过滤**并标注为 `(no version resource)`，否则会误以为版本号真的是 0；
+- 该清单是排查依据而非正确性闸门，PowerShell 不可用时应降级为空值而非让打包失败。
+
+### 6.5 CRLF 会让逐行解析的校验脚本全线误报
+
+- **症状**：CI 上 22 个包**全部**报漂移，包括 gcc、ninja 这些不可能同时变更的包；本地却全绿。
+- **根因**：Git 在 Windows 上以 CRLF 检出文本文件，`read -r pkg want` 读到的 `want` 实际是 `"4.24.2-1\r"`，永远不等于 `pacman -Q` 输出的纯 LF 值。日志会呈现为版本号被换行截断的样子：
+
+  ```
+  [DRIFT] ...-gtk4: baseline 4.24.2-1
+  , live 4.24.2-1
+  ```
+
+- **对策**：读取后剥离 `\r`（`want="${want%$'\r'}"`），并用 [.gitattributes](../.gitattributes) 对 `*.sh`、`toolchain-baseline.txt` 强制 `eol=lf`（`*.bat`/`*.cmd` 保持 CRLF 便于记事本编辑）。
+- **教训**：只要脚本在 Windows CI 上按行解析仓库内文本文件，就必须考虑 CRLF；「本地通过」不能证明其在 runner 上也通过。
+
+### 6.6 验证 CI 改动必须真实跑一次，且要能读到失败原因
+
+- 门控脚本本身也有 bug（6.2 的过严分级、6.5 的 CRLF），两者都**只在真实 CI 上暴露**，本地怎么测都是绿的。
+- 因此：校验失败时**必须打印实际环境的完整版本清单**，否则排查只能依赖下载 job 日志（需要 `repo` 权限，`gh run view --log` 可用；REST 的 logs 端点要求 admin）。
+- 工作流改动建议用覆盖 tag 的方式端到端验证一次，而不是只做 YAML 语法检查。
