@@ -58,9 +58,17 @@ jobs:
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-make
 
-      # See the matching step in ci.yml: `update: false` inherits the runner
-      # image's cached packages, so the GTK version can drift silently. A
+      # See the matching step in ci.yml: `update: true` resolves to whatever
+      # MSYS2 currently ships, and MSYS2 keeps only the newest build per
+      # package. GTK is pinned to 4.22.4 (see toolchain-baseline.txt), which now
+      # lives only on the archive mirror, so downgrade before compiling. A
       # release must never ship against a different GTK than the one tested.
+      - name: Pin runtime packages to the recorded baseline
+        run: |
+          bash WINOME/tools/pin-toolchain.sh
+
+      # Belt and braces: the pin above should have made this a no-op. If the
+      # archive ever drops a build, this fails loudly instead of shipping.
       - name: Verify toolchain matches the recorded baseline
         run: |
           echo "== live versions =="

@@ -38,7 +38,6 @@ jobs:
           # installs from whatever the runner image cached, so the toolchain
           # silently tracks the image instead of toolchain-baseline.txt -- that
           # is how CI once shipped GTK 4.24.1 while local builds used 4.22.4.
-          # The baseline check below then fails on any real drift.
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
@@ -53,10 +52,18 @@ jobs:
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-make
 
-      # `update: false` above does not pin anything: it skips `pacman -Syu` and
-      # inherits whatever the runner image cached. That let CI link against a
-      # newer GTK than the developer machine, which shipped a Win32 IME
-      # use-after-free (GNOME/gtk!10411) only from CI. Fail loudly on drift.
+      # `update: true` above resolves to whatever MSYS2 currently ships, which
+      # is not necessarily what the project is tested against: MSYS2 keeps only
+      # the newest build per package. GTK is pinned to 4.22.4 (see
+      # toolchain-baseline.txt for why), and that build now lives only on the
+      # archive mirror. This downgrades it back before anything is compiled.
+      - name: Pin runtime packages to the recorded baseline
+        run: |
+          bash WINOME/tools/pin-toolchain.sh
+
+      # Belt and braces: the pin above should have made this a no-op. If the
+      # archive ever drops a build, this fails loudly instead of quietly
+      # producing a binary linked against a different GTK.
       - name: Verify toolchain matches the recorded baseline
         run: |
           echo "== live versions =="
