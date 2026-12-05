@@ -11,6 +11,9 @@
 #   ./build.sh clean                  清理全部构建目录
 #   ./build.sh run                    运行最近构建的 winome.exe
 #
+# 附加选项:
+#   --no-package                      跳过 release 方案的便携版目录同步（CI 会单独打包）
+#
 # 构建方案 (各自独立构建目录，切换方案互不影响):
 #   生产  release + LTO + NDEBUG  -> build-release/  最小体积、最快指令
 #   测试  debugoptimized         -> build/          项目默认，保留 g_print
@@ -179,7 +182,7 @@ do_build() {
     if [ -f "$dir/worker/winome-worker.exe" ]; then
       cp -f "$dir/worker/winome-worker.exe" "$dir/src/winome-worker.exe"
     fi
-    if [ "$key" = "release" ] && [ -f "$PROJ/package.sh" ]; then
+    if [ "$key" = "release" ] && [ -f "$PROJ/package.sh" ] && [ "$SKIP_PACKAGE" = "0" ]; then
       info "同步更新便携版目录 WINOME/dist/WINOME-portable 与运行时 DLL..."
       WINOME_VERSION="$build_ver" "$PROJ/package.sh" --no-build --skip-zip
     elif [ -d "$PROJ/dist/WINOME-portable" ]; then
@@ -269,11 +272,12 @@ menu() {
 }
 
 usage() {
-  sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 # --- 入口 ---------------------------------------------------------------------
 ACTION=""
+SKIP_PACKAGE=0
 while [ $# -gt 0 ]; do
   case "$1" in
     -v|--version)
@@ -286,6 +290,12 @@ while [ $# -gt 0 ]; do
       ;;
     --version=*)
       CLI_VERSION="${1#--version=}"
+      shift
+      ;;
+    --no-package)
+      # Skip the portable-bundle sync step. CI builds the bundle explicitly in a
+      # later step, so doing it here too doubles the DLL copy for no benefit.
+      SKIP_PACKAGE=1
       shift
       ;;
     -h|--help|help)

@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 WINOME contributors
 // Host process privileges and DPI awareness.
 
@@ -130,12 +130,17 @@ void harden_shell_overlay_hwnd(HWND hwnd);
 void sanitize_gdk_gl_backing_windows();
 
 // Merge "full-redraw" into GSK_DEBUG when running GskCairoRenderer on
-// Win32 DirectComposition (GDK_WIN32_FORCE_DCOMP=1) to work around GTK 4.22.4
-// gdkcairocontext-win32.c calling Present1 with DirtyRectsCount > 0 after
-// ResizeBuffers (which causes permanent DXGI_ERROR_INVALID_CALL freezes).
+// Win32 DirectComposition to work around GTK 4.22.4 gdkcairocontext-win32.c
+// calling Present1 with DirtyRectsCount > 0 after ResizeBuffers (which causes
+// permanent DXGI_ERROR_INVALID_CALL freezes).
+//
+// DirectComposition is signalled by GDK_WIN32_FORCE_DCOMP on GTK <= 4.22 and by
+// GDK_DEBUG=dcomp on GTK >= 4.24, so accept either. Requiring only the old
+// variable would skip the workaround on newer GTK even though DComp is on.
 inline std::string merge_gsk_debug_full_redraw(const char* current_gsk_debug,
                                                const char* renderer,
-                                               const char* force_dcomp) {
+                                               const char* force_dcomp,
+                                               const char* gdk_debug = nullptr) {
   auto eq_ascii_ci = [](const std::string& a, const char* b) {
     size_t n = 0;
     while (b[n] != '\0')
@@ -152,10 +157,32 @@ inline std::string merge_gsk_debug_full_redraw(const char* current_gsk_debug,
   const std::string cur = current_gsk_debug ? current_gsk_debug : "";
   if (renderer == nullptr || !eq_ascii_ci(renderer, "cairo"))
     return cur;
-  if (force_dcomp == nullptr || force_dcomp[0] == '\0')
-    return cur;
-  const std::string fd = force_dcomp;
-  if (fd == "0" || eq_ascii_ci(fd, "false"))
+
+  // DComp enabled via the legacy variable?
+  bool dcomp_on = false;
+  if (force_dcomp != nullptr && force_dcomp[0] != '\0') {
+    const std::string fd = force_dcomp;
+    if (fd != "0" && !eq_ascii_ci(fd, "false"))
+      dcomp_on = true;
+  }
+  // ...or via GDK_DEBUG=dcomp (GTK >= 4.24)?
+  if (!dcomp_on && gdk_debug != nullptr) {
+    std::string t;
+    const std::string dbg = gdk_debug;
+    for (size_t i = 0; i <= dbg.size(); ++i) {
+      const char ch = (i < dbg.size()) ? dbg[i] : ',';
+      if (ch == ',' || ch == ':' || std::isspace(static_cast<unsigned char>(ch))) {
+        if (eq_ascii_ci(t, "dcomp") || eq_ascii_ci(t, "all")) {
+          dcomp_on = true;
+          break;
+        }
+        t.clear();
+      } else {
+        t.push_back(ch);
+      }
+    }
+  }
+  if (!dcomp_on)
     return cur;
 
   bool has_any_token = false;

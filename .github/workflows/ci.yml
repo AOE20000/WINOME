@@ -7,9 +7,14 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-and-test:
     runs-on: windows-latest
+    timeout-minutes: 45
     defaults:
       run:
         shell: msys2 {0}
@@ -17,12 +22,14 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
 
       - name: Set up MSYS2 UCRT64
         uses: msys2/setup-msys2@v2
         with:
           msystem: UCRT64
-          update: false
+          update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-meson
@@ -35,6 +42,21 @@ jobs:
             mingw-w64-ucrt-x86_64-adwaita-icon-theme
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-make
+
+      - name: Report resolved toolchain versions
+        run: |
+          # Record what this run actually built against. There is no pinned
+          # baseline on purpose: the build tracks whatever MSYS2 currently
+          # ships, so the version list is diagnostic rather than a gate.
+          for pkg in \
+            mingw-w64-ucrt-x86_64-gtk4 \
+            mingw-w64-ucrt-x86_64-glib2 \
+            mingw-w64-ucrt-x86_64-pango \
+            mingw-w64-ucrt-x86_64-cairo \
+            mingw-w64-ucrt-x86_64-gcc
+          do
+            printf '  %-40s %s\n' "$pkg" "$(pacman -Q "$pkg" | cut -d' ' -f2)"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Resolve CI build version
         run: |
@@ -61,7 +83,7 @@ jobs:
       - name: Build release (LTO) configuration and run release tests
         run: |
           export WINOME_TMP="$(cygpath -w "${RUNNER_TEMP:-/tmp}/winome_tmp")"
-          ./build.sh release
+          ./build.sh release --no-package
           meson test -C WINOME/build-release --print-errorlogs
 
       - name: Package portable bundle, verify DLL closure and version sync
@@ -86,3 +108,4 @@ jobs:
           name: WINOME-win64-portable
           path: WINOME/dist/WINOME-win64-portable.zip
           if-no-files-found: error
+          retention-days: 7

@@ -596,8 +596,10 @@ idle_log_gsk_probe (gpointer data)
   const char *want = g_getenv ("GSK_RENDERER");
   const char *gsk_dbg = g_getenv ("GSK_DEBUG");
   const char *dcomp = g_getenv ("GDK_WIN32_FORCE_DCOMP");
-  g_print ("[gpu] GDK_WIN32_FORCE_DCOMP=%s GSK_RENDERER=%s GSK_DEBUG=%s renderer=%s\n",
+  const char *gdk_dbg = g_getenv ("GDK_DEBUG");
+  g_print ("[gpu] GDK_WIN32_FORCE_DCOMP=%s GDK_DEBUG=%s GSK_RENDERER=%s GSK_DEBUG=%s renderer=%s\n",
            dcomp != nullptr ? dcomp : "(unset)",
+           gdk_dbg != nullptr ? gdk_dbg : "(unset)",
            want != nullptr ? want : "(unset)",
            gsk_dbg != nullptr ? gsk_dbg : "(unset)",
            type);
@@ -2194,12 +2196,12 @@ main (int argc, char **argv)
   winome::start_win_event_hook ();
   winome::start_overview_trigger ();
 
-  // GTK 4.22+ on Win32 selects GskGLRenderer when GDK_WIN32_FORCE_DCOMP=1 is
-  // set without GSK_RENDERER. GskGLRenderer (and GskVulkanRenderer) use
+  // GTK 4.22+ on Win32 selects GskGLRenderer when DirectComposition is enabled
+  // without GSK_RENDERER. GskGLRenderer (and GskVulkanRenderer) use
   // CreateSurfaceFromHwnd on auxiliary GdkWin32GL HWNDs without per-pixel alpha,
   // producing opaque black rectangles around rounded windows (popovers,
   // toasts, OSD, overview chrome), cold-open shader stalls (~566ms), and GL
-  // child HWND glitches. GskCairoRenderer with GDK_WIN32_FORCE_DCOMP=1 uses
+  // child HWND glitches. GskCairoRenderer with DirectComposition enabled uses
   // DXGI CreateSwapChainForComposition with DXGI_ALPHA_MODE_PREMULTIPLIED and
   // holds 60fps with cached Cairo surfaces while respecting explicit overrides.
   //
@@ -2210,6 +2212,21 @@ main (int argc, char **argv)
   // partial gsk_render_node_diff updates trigger permanent DXGI_ERROR_INVALID_CALL
   // (-2005270527) freezes. Enabling GSK_DEBUG=full-redraw skips partial diffing
   // so every frame presents the full surface cleanly.
+  //
+  // DirectComposition must be enabled explicitly, and *how* to enable it changed:
+  //
+  //   GTK <= 4.22 : GDK_WIN32_FORCE_DCOMP=1
+  //   GTK >= 4.24 : GDK_DEBUG=dcomp   (MR !9593 / 914cb8dc made DComp opt-in
+  //                                    and removed GDK_WIN32_FORCE_DCOMP)
+  //
+  // Setting only the old variable on 4.24+ fails silently: the process still
+  // starts, but DComp is never created, GL/Vulkan cannot attach ("requires
+  // Direct Composition"), GSK falls back to Cairo on the non-composited path,
+  // and frame pacing collapses (measured: 45% dropped frames vs 0.2% with DComp
+  // actually on). Neither variable is recognised by the other branch, so set
+  // both; each version ignores the one it does not know.
+  if (g_getenv ("GDK_DEBUG") == nullptr)
+    g_setenv ("GDK_DEBUG", "dcomp", FALSE);
   if (g_getenv ("GDK_WIN32_FORCE_DCOMP") == nullptr)
     g_setenv ("GDK_WIN32_FORCE_DCOMP", "1", FALSE);
   if (g_getenv ("GSK_RENDERER") == nullptr)
@@ -2218,7 +2235,7 @@ main (int argc, char **argv)
   if (allow_partial == nullptr || std::strcmp (allow_partial, "1") != 0) {
     const std::string gsk_dbg = winome::merge_gsk_debug_full_redraw (
         g_getenv ("GSK_DEBUG"), g_getenv ("GSK_RENDERER"),
-        g_getenv ("GDK_WIN32_FORCE_DCOMP"));
+        g_getenv ("GDK_WIN32_FORCE_DCOMP"), g_getenv ("GDK_DEBUG"));
     if (!gsk_dbg.empty ())
       g_setenv ("GSK_DEBUG", gsk_dbg.c_str (), TRUE);
   }
