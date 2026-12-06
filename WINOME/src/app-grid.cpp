@@ -543,6 +543,8 @@ struct WinomeAppGrid {
   AppGridLayout layout;
   bool layout_loaded = false;
   uint64_t layout_version = 1;
+  uint64_t seen_disk_gen = 0;
+  std::vector<std::string> last_synced_pins;
   std::vector<std::vector<AppGridItem>> resolved_pages;
   std::vector<AppGridItem> search_items;
   std::vector<RunningWindow> running_windows;
@@ -572,6 +574,17 @@ struct WinomeAppGrid {
   void *folder_toggled_data = nullptr;
   void (*on_menu_closed) (void *) = nullptr;
   void *menu_closed_data = nullptr;
+  AppGridDashDropCb on_dash_drop = nullptr;
+  void *dash_drop_data = nullptr;
+
+  // External Dash-to-AppGrid drop state (when dragging a pinned Dash app back
+  // onto the App Grid to unpin and place at a specific slot or folder).
+  bool ext_drop_active = false;
+  GridDropAction ext_drop_action = GridDropAction::None;
+  int ext_drop_page = -1;
+  int ext_drop_index = -1;
+  std::string ext_drop_target_id;
+  GtkWidget *ext_drop_tile = nullptr;
 };
 
 struct WinomeAppGridClass {
@@ -772,7 +785,20 @@ on_tile_action_pin (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
   WinomeAppGrid *self = close_tile_menu_extract (user_data, &entry);
   if (self == nullptr)
     return;
-  toggle_app_id_pinned (entry.id);
+  const bool had_folder = (self->folder_window != nullptr);
+  const std::string open_fid = self->open_folder_id;
+  const int open_fpage = self->folder_page;
+  set_app_id_pinned (entry.id, true);
+  if (self->index_loaded) {
+    const std::vector<std::string> pinned = get_config ().pinned_apps;
+    reconcile_app_grid_layout (&self->layout, self->all_apps,
+                               self->current_page_size, pinned);
+    self->last_synced_pins = pinned;
+    const bool keep_folder =
+        had_folder && !open_fid.empty () &&
+        app_grid_layout_find_folder (self->layout, open_fid) != nullptr;
+    commit_layout_and_rebuild (self, keep_folder, open_fid, open_fpage);
+  }
   if (self->on_pins_changed != nullptr)
     self->on_pins_changed (self->user_data);
 }
@@ -1931,10 +1957,11 @@ folder_exit_rename_mode (WinomeAppGrid *self, bool commit)
         gtk_label_set_text (GTK_LABEL (self->folder_title_lbl),
                             f->name.c_str ());
       save_app_grid_layout (self->layout);
+      self->seen_disk_gen = app_grid_layout_saved_generation ();
       ++self->layout_version;
       ++self->visual_version;
-      self->resolved_pages =
-          resolve_app_grid_pages (self->layout, self->all_apps);
+      self->resolved_pages = resolve_app_grid_pages (
+          self->layout, self->all_apps, get_config ().pinned_apps);
       // Update the folder tile label on the main grid live without closing dialog!
       for (GtkWidget *page_frame =
                gtk_widget_get_first_child (self->pages_stack);
@@ -3049,6 +3076,10 @@ cancel_main_drag (WinomeAppGrid *self)
   d->target_page = -1;
   d->target_index = -1;
   d->target_id.clear ();
+  if (self->on_dash_drop != nullptr) {
+    self->on_dash_drop (std::string{}, -10000.0, -10000.0, self->root_overlay,
+                        false, self->dash_drop_data);
+  }
 }
 
 gboolean
@@ -3230,6 +3261,15 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
   d->target_id.clear ();
   clear_main_drop_tile (self);
 
+  // Check if dragging an app tile down onto the Overview Dash pill below.
+  if (!d->is_folder && self->on_dash_drop != nullptr &&
+      self->on_dash_drop (d->item_id, d->cur_x, d->cur_y, self->root_overlay,
+                          false, self->dash_drop_data)) {
+    if (self->drop_indicator != nullptr)
+      gtk_widget_set_visible (self->drop_indicator, FALSE);
+    return;
+  }
+
   bool show_ind = false;
   double ind_x = 0.0, ind_y = 0.0, ind_h = 96.0;
 
@@ -3348,14 +3388,28 @@ on_main_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
   }
 
   GridDropAction action = self->main_drag->action;
+  const bool is_folder = self->main_drag->is_folder;
   std::string item_id = self->main_drag->item_id;
   std::string target_id = self->main_drag->target_id;
+  const double cur_x = self->main_drag->cur_x;
+  const double cur_y = self->main_drag->cur_y;
   int src_page = self->main_drag->src_page;
   int src_idx = self->main_drag->src_index;
   int dst_page = self->main_drag->target_page;
   int dst_idx = self->main_drag->target_index;
 
+  bool dropped_on_dash = false;
+  if (!is_folder && self->on_dash_drop != nullptr) {
+    dropped_on_dash = self->on_dash_drop (item_id, cur_x, cur_y,
+                                          self->root_overlay, true,
+                                          self->dash_drop_data);
+  }
+
   cancel_main_drag (self);
+  if (dropped_on_dash) {
+    app_grid_sync_pins (GTK_WIDGET (self));
+    return;
+  }
 
   bool changed = false;
   std::string created_fid;
@@ -3478,24 +3532,35 @@ sync_layout_with_index (WinomeAppGrid *self, int page_size)
     return;
   }
 
-  if (!self->layout_loaded) {
+  const std::vector<std::string> pinned = get_config ().pinned_apps;
+  const uint64_t disk_gen = app_grid_layout_saved_generation ();
+  if (!self->layout_loaded || self->seen_disk_gen != disk_gen) {
     AppGridLayout disk_layout;
     if (load_app_grid_layout (&disk_layout)) {
       self->layout = std::move (disk_layout);
       self->layout_loaded = true;
-      if (reconcile_app_grid_layout (&self->layout, self->all_apps, eff_ps))
+      if (reconcile_app_grid_layout (&self->layout, self->all_apps, eff_ps,
+                                     pinned)) {
         save_app_grid_layout (self->layout);
+      }
+      self->seen_disk_gen = app_grid_layout_saved_generation ();
     } else {
-      self->layout =
-          seed_app_grid_layout (self->all_apps, self->pinned_layout, eff_ps);
+      self->layout = seed_app_grid_layout (self->all_apps, self->pinned_layout,
+                                           eff_ps, pinned);
       self->layout_loaded = true;
       save_app_grid_layout (self->layout);
+      self->seen_disk_gen = app_grid_layout_saved_generation ();
     }
   } else {
-    if (reconcile_app_grid_layout (&self->layout, self->all_apps, eff_ps))
+    if (reconcile_app_grid_layout (&self->layout, self->all_apps, eff_ps,
+                                   pinned)) {
       save_app_grid_layout (self->layout);
+      self->seen_disk_gen = app_grid_layout_saved_generation ();
+    }
   }
-  self->resolved_pages = resolve_app_grid_pages (self->layout, self->all_apps);
+  self->last_synced_pins = pinned;
+  self->resolved_pages =
+      resolve_app_grid_pages (self->layout, self->all_apps, pinned);
 }
 
 void
@@ -3504,9 +3569,13 @@ commit_layout_and_rebuild (WinomeAppGrid *self, bool reopen_folder,
 {
   if (self == nullptr)
     return;
+  const std::vector<std::string> pinned = get_config ().pinned_apps;
   save_app_grid_layout (self->layout);
+  self->seen_disk_gen = app_grid_layout_saved_generation ();
+  self->last_synced_pins = pinned;
   ++self->layout_version;
-  self->resolved_pages = resolve_app_grid_pages (self->layout, self->all_apps);
+  self->resolved_pages =
+      resolve_app_grid_pages (self->layout, self->all_apps, pinned);
 
   AppGridItem reopen_item;
   bool found_reopen = false;
@@ -3577,8 +3646,8 @@ rebuild_all_pages (WinomeAppGrid *self)
     // (iconGrid.js:433-436, 508-524): never render more than dim.page_size
     // items on a single page when viewport dimensions reduce cols*rows.
     if (app_grid_layout_enforce_page_size (&self->layout, dim.page_size)) {
-      self->resolved_pages =
-          resolve_app_grid_pages (self->layout, self->all_apps);
+      self->resolved_pages = resolve_app_grid_pages (
+          self->layout, self->all_apps, get_config ().pinned_apps);
     }
     render_pages = self->resolved_pages;
   }
@@ -3881,6 +3950,7 @@ void
 winome_app_grid_dispose (GObject *object)
 {
   WinomeAppGrid *self = WINOME_APP_GRID (object);
+  app_grid_external_drag_cancel (GTK_WIDGET (self));
   cancel_main_drag (self);
   cancel_folder_drag (self);
   if (self->async != nullptr) {
@@ -3917,6 +3987,7 @@ winome_app_grid_finalize (GObject *object)
   using GridItemVecT = std::vector<AppGridItem>;
   using RunVecT = std::vector<RunningWindow>;
   using DotVecT = std::vector<GtkWidget *>;
+  using StrVecT = std::vector<std::string>;
 
   delete self->folder_drag;
   self->folder_drag = nullptr;
@@ -3924,6 +3995,8 @@ winome_app_grid_finalize (GObject *object)
   self->main_drag = nullptr;
   delete self->async;
   self->async = nullptr;
+  self->ext_drop_target_id.~StringT ();
+  self->last_synced_pins.~StrVecT ();
   self->folder_page_dots.~DotVecT ();
   self->open_folder_id.~StringT ();
   self->page_dots.~DotVecT ();
@@ -3944,6 +4017,8 @@ winome_app_grid_init (WinomeAppGrid *self)
   new (&self->all_apps) std::vector<AppEntry> ();
   new (&self->pinned_layout) std::vector<StartMenuPinnedItem> ();
   new (&self->layout) AppGridLayout ();
+  new (&self->last_synced_pins) std::vector<std::string> ();
+  new (&self->ext_drop_target_id) std::string ();
   new (&self->resolved_pages) std::vector<std::vector<AppGridItem>> ();
   new (&self->search_items) std::vector<AppGridItem> ();
   new (&self->running_windows) std::vector<RunningWindow> ();
@@ -4264,9 +4339,15 @@ app_grid_rebuild (GtkWidget *grid, int avail_w, int avail_h,
   int eff_h = std::max (avail_h, 180);
   int scale = std::max (gtk_widget_get_scale_factor (grid), 1);
   uint64_t rev = app_index_revision ();
+  const std::vector<std::string> cur_pins = get_config ().pinned_apps;
+  const uint64_t disk_gen = app_grid_layout_saved_generation ();
+  const bool pins_or_disk_stale =
+      !self->layout_loaded || self->seen_disk_gen != disk_gen ||
+      self->last_synced_pins != cur_pins;
 
   if (self->async != nullptr && self->async->built_valid &&
-      self->index_loaded && self->async->built_query == self->query_lower &&
+      self->index_loaded && !pins_or_disk_stale &&
+      self->async->built_query == self->query_lower &&
       std::abs (self->async->built_avail_w - eff_w) <= 12 &&
       std::abs (self->async->built_avail_h - eff_h) <= 12 &&
       self->async->built_scale == scale &&
@@ -4293,6 +4374,8 @@ app_grid_rebuild (GtkWidget *grid, int avail_w, int avail_h,
     self->all_apps = app_index_get_all ();
     self->pinned_layout = app_index_get_pinned_layout ();
     self->index_loaded = true;
+    sync_layout_with_index (self, dim.page_size);
+  } else if (pins_or_disk_stale) {
     sync_layout_with_index (self, dim.page_size);
   }
   close_folder_dialog (self);
@@ -4481,6 +4564,317 @@ app_grid_set_folder_toggled_cb (GtkWidget *grid,
   WinomeAppGrid *self = WINOME_APP_GRID (grid);
   self->on_folder_toggled = on_folder_toggled;
   self->folder_toggled_data = user_data;
+}
+
+void
+app_grid_set_dash_drop_cb (GtkWidget *grid, AppGridDashDropCb cb,
+                           void *user_data)
+{
+  if (grid == nullptr)
+    return;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  self->on_dash_drop = cb;
+  self->dash_drop_data = user_data;
+}
+
+void
+app_grid_sync_pins (GtkWidget *grid)
+{
+  if (grid == nullptr)
+    return;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  if (!self->index_loaded)
+    return;
+  const std::vector<std::string> cur_pins = get_config ().pinned_apps;
+  const uint64_t disk_gen = app_grid_layout_saved_generation ();
+  if (self->layout_loaded && self->seen_disk_gen == disk_gen &&
+      self->last_synced_pins == cur_pins) {
+    return;
+  }
+
+  const bool had_folder = (self->folder_window != nullptr);
+  const std::string open_fid = self->open_folder_id;
+  const int open_fpage = self->folder_page;
+  sync_layout_with_index (self, self->current_page_size);
+  ++self->layout_version;
+
+  AppGridItem reopen_item;
+  bool found_reopen = false;
+  if (had_folder && !open_fid.empty ()) {
+    for (const auto &pg : self->resolved_pages) {
+      for (const AppGridItem &it : pg) {
+        if (it.kind == AppGridItemKind::Folder && it.id == open_fid) {
+          reopen_item = it;
+          found_reopen = true;
+          break;
+        }
+      }
+      if (found_reopen)
+        break;
+    }
+  }
+  close_folder_dialog (self);
+  rebuild_all_pages (self);
+  if (found_reopen)
+    open_folder_dialog (self, reopen_item, false, open_fpage);
+}
+
+namespace {
+
+void
+clear_ext_drop_tile (WinomeAppGrid *self)
+{
+  if (self == nullptr || self->ext_drop_tile == nullptr)
+    return;
+  GtkWidget *tile = self->ext_drop_tile;
+  g_object_remove_weak_pointer (
+      G_OBJECT (tile), reinterpret_cast<gpointer *> (&self->ext_drop_tile));
+  self->ext_drop_tile = nullptr;
+  if (GTK_IS_WIDGET (tile))
+    gtk_widget_remove_css_class (tile, "drop-target");
+}
+
+void
+set_ext_drop_tile (WinomeAppGrid *self, GtkWidget *tile)
+{
+  if (self == nullptr)
+    return;
+  if (self->ext_drop_tile == tile)
+    return;
+  clear_ext_drop_tile (self);
+  if (tile != nullptr && GTK_IS_WIDGET (tile)) {
+    self->ext_drop_tile = tile;
+    gtk_widget_add_css_class (tile, "drop-target");
+    g_object_add_weak_pointer (
+        G_OBJECT (tile), reinterpret_cast<gpointer *> (&self->ext_drop_tile));
+  }
+}
+
+std::string
+resolve_indexed_entry_id_for_pin (WinomeAppGrid *self,
+                                  const std::string &app_id)
+{
+  if (self == nullptr || app_id.empty ())
+    return {};
+  for (const AppEntry &e : self->all_apps) {
+    if (app_entry_matches_pin_id (e, app_id))
+      return e.id;
+  }
+  AppEntry found;
+  if (app_index_find_by_id (app_id, &found) && !found.id.empty ())
+    return found.id;
+  return {};
+}
+
+}  // namespace
+
+void
+app_grid_external_drag_cancel (GtkWidget *grid)
+{
+  if (grid == nullptr)
+    return;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  clear_ext_drop_tile (self);
+  if (self->ext_drop_active && self->drop_indicator != nullptr)
+    gtk_widget_set_visible (self->drop_indicator, FALSE);
+  self->ext_drop_active = false;
+  self->ext_drop_action = GridDropAction::None;
+  self->ext_drop_page = -1;
+  self->ext_drop_index = -1;
+  self->ext_drop_target_id.clear ();
+}
+
+bool
+app_grid_external_drag_motion (GtkWidget *grid, const std::string &app_id,
+                               GtkWidget *coord_widget, double coord_x,
+                               double coord_y)
+{
+  if (grid == nullptr || coord_widget == nullptr || app_id.empty ())
+    return false;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  if (!self->index_loaded || self->root_overlay == nullptr ||
+      !gtk_widget_get_visible (grid) || !self->query_lower.empty ()) {
+    app_grid_external_drag_cancel (grid);
+    return false;
+  }
+  // Only pinned Dash favorites can be dropped back into the App Grid
+  // (unpinned running apps already live in the App Grid).
+  if (!is_app_id_pinned (get_config ().pinned_apps, app_id)) {
+    app_grid_external_drag_cancel (grid);
+    return false;
+  }
+  const std::string entry_id = resolve_indexed_entry_id_for_pin (self, app_id);
+  if (entry_id.empty ()) {
+    app_grid_external_drag_cancel (grid);
+    return false;
+  }
+
+  graphene_point_t src_pt =
+      GRAPHENE_POINT_INIT ((float)coord_x, (float)coord_y);
+  graphene_point_t dst_pt = GRAPHENE_POINT_INIT (0.f, 0.f);
+  if (!gtk_widget_compute_point (coord_widget, self->root_overlay, &src_pt,
+                                 &dst_pt)) {
+    app_grid_external_drag_cancel (grid);
+    return false;
+  }
+  const int ow = gtk_widget_get_width (self->root_overlay);
+  const int oh = gtk_widget_get_height (self->root_overlay);
+  if (ow <= 0 || oh <= 0 || dst_pt.x < 0.0 || dst_pt.x > ow ||
+      dst_pt.y < 0.0 || dst_pt.y > oh) {
+    app_grid_external_drag_cancel (grid);
+    return false;
+  }
+
+  self->ext_drop_active = true;
+  self->ext_drop_action = GridDropAction::None;
+  self->ext_drop_page = self->page;
+  self->ext_drop_index = -1;
+  self->ext_drop_target_id.clear ();
+  clear_ext_drop_tile (self);
+
+  bool show_ind = false;
+  double ind_x = 0.0, ind_y = 0.0, ind_h = 96.0;
+  GtkWidget *page_grid = get_active_main_page_grid (self);
+  int count_on_page = 0;
+  double last_r = 24.0, last_y = 24.0, last_h = 96.0;
+  if (page_grid != nullptr) {
+    for (GtkWidget *cell = gtk_widget_get_first_child (page_grid);
+         cell != nullptr; cell = gtk_widget_get_next_sibling (cell)) {
+      ++count_on_page;
+      double tx = 0, ty = 0, tw = 0, th = 0;
+      if (!widget_bounds_in_ancestor (cell, self->root_overlay, &tx, &ty, &tw,
+                                      &th)) {
+        continue;
+      }
+      last_r = tx + tw + 6.0;
+      last_y = ty + 12.0;
+      last_h = std::max (th - 24.0, 32.0);
+      if (dst_pt.x < tx - 14.0 || dst_pt.x > tx + tw + 14.0 ||
+          dst_pt.y < ty - 14.0 || dst_pt.y > ty + th + 14.0) {
+        continue;
+      }
+
+      GtkWidget *tile = unwrap_tile_btn (cell);
+      bool target_is_folder = false;
+      std::string tid;
+      int tslot = -1;
+      if (auto *tctx = static_cast<TileActionCtx *> (
+              g_object_get_data (G_OBJECT (tile), "winome-tile-action"))) {
+        target_is_folder = false;
+        tid = tctx->entry.id;
+        tslot = tctx->slot_idx;
+      } else if (auto *fctx = static_cast<FolderTileCtx *> (g_object_get_data (
+                     G_OBJECT (tile), "winome-folder-action"))) {
+        target_is_folder = true;
+        tid = fctx->item.id;
+        tslot = fctx->slot_idx;
+      } else {
+        continue;
+      }
+
+      AppGridDragZone zone =
+          classify_tile_drag_zone (dst_pt.x - tx, tw, false);
+      if (zone == AppGridDragZone::OnIcon) {
+        self->ext_drop_action = target_is_folder ? GridDropAction::AddToFolder
+                                                 : GridDropAction::CreateFolder;
+        self->ext_drop_target_id = tid;
+        set_ext_drop_tile (self, tile);
+      } else {
+        self->ext_drop_action = GridDropAction::MoveSlot;
+        self->ext_drop_page = self->page;
+        if (zone == AppGridDragZone::InsertBefore) {
+          self->ext_drop_index = tslot;
+          ind_x = tx - 8.0;
+        } else {
+          self->ext_drop_index = tslot + 1;
+          ind_x = tx + tw + 4.0;
+        }
+        ind_y = ty + 12.0;
+        ind_h = std::max (th - 24.0, 32.0);
+        show_ind = true;
+      }
+      break;
+    }
+  }
+
+  if (self->ext_drop_action == GridDropAction::None) {
+    self->ext_drop_action = GridDropAction::MoveSlot;
+    self->ext_drop_page = self->page;
+    self->ext_drop_index = count_on_page;
+    if (count_on_page > 0) {
+      ind_x = last_r;
+      ind_y = last_y;
+      ind_h = last_h;
+      show_ind = true;
+    }
+  }
+
+  if (self->drop_indicator != nullptr) {
+    if (show_ind) {
+      gtk_widget_set_size_request (self->drop_indicator, 4,
+                                   static_cast<int> (ind_h));
+      gtk_fixed_move (GTK_FIXED (self->drag_layer), self->drop_indicator,
+                      ind_x, ind_y);
+      gtk_widget_set_visible (self->drop_indicator, TRUE);
+    } else {
+      gtk_widget_set_visible (self->drop_indicator, FALSE);
+    }
+  }
+  return true;
+}
+
+bool
+app_grid_external_drag_drop (GtkWidget *grid, const std::string &app_id,
+                             GtkWidget *coord_widget, double coord_x,
+                             double coord_y)
+{
+  if (!app_grid_external_drag_motion (grid, app_id, coord_widget, coord_x,
+                                      coord_y)) {
+    return false;
+  }
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  const std::string entry_id = resolve_indexed_entry_id_for_pin (self, app_id);
+  const GridDropAction action = self->ext_drop_action;
+  const int dst_page = self->ext_drop_page;
+  const int dst_idx = self->ext_drop_index;
+  const std::string target_id = self->ext_drop_target_id;
+  app_grid_external_drag_cancel (grid);
+
+  if (entry_id.empty ())
+    return false;
+
+  // Atomically unpin all aliases from Dash favorites and place directly at
+  // the dropped App Grid slot/folder.
+  set_app_id_pinned (entry_id, false);
+  set_app_id_pinned (app_id, false);
+
+  bool changed = false;
+  switch (action) {
+    case GridDropAction::MoveSlot:
+      changed = app_grid_layout_insert_external_app (
+          &self->layout, entry_id, dst_page, dst_idx, self->current_page_size);
+      break;
+    case GridDropAction::AddToFolder:
+      changed = app_grid_layout_insert_external_into_folder (
+          &self->layout, entry_id, target_id);
+      break;
+    case GridDropAction::CreateFolder:
+      changed = app_grid_layout_insert_external_create_folder (
+          &self->layout, entry_id, target_id,
+          tr ("Unnamed Folder", "未命名文件夹"));
+      break;
+    case GridDropAction::None:
+      break;
+  }
+  if (!changed) {
+    reconcile_app_grid_layout (&self->layout, self->all_apps,
+                               self->current_page_size,
+                               get_config ().pinned_apps);
+  }
+  commit_layout_and_rebuild (self, false);
+  if (self->on_pins_changed != nullptr)
+    self->on_pins_changed (self->user_data);
+  return true;
 }
 
 void

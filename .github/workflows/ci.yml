@@ -95,8 +95,12 @@ jobs:
               exit 1
             fi
           done
-          if PATH=/usr/bin ldd WINOME/dist/WINOME-portable/winome-worker.exe | grep -qiE "gtk|glib|cairo|pango|fontconfig|epoxy"; then
+          if objdump -p WINOME/dist/WINOME-portable/winome-worker.exe | grep "DLL Name:" | grep -qiE "gtk|gdk|glib|gobject|gio|cairo|pango|fontconfig|epoxy"; then
             echo "winome-worker.exe MUST NOT link GTK/GLib/Cairo/Pango!" >&2
+            exit 1
+          fi
+          if objdump -p WINOME/dist/WINOME-portable/winome.exe | grep "DLL Name:" | grep -qiE "sqlite3|powrprof|wininet|bcrypt|wbem|hid\.dll"; then
+            echo "winome.exe MUST NOT directly import worker-domain DLLs!" >&2
             exit 1
           fi
           [ -n "$WINOME_VERSION" ] || { echo "WINOME_VERSION is empty" >&2; exit 1; }

@@ -14,6 +14,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -254,6 +255,123 @@ inline bool should_suppress_post_drag_click(int64_t now_us,
                                             int64_t window_us = 30000) {
   return drag_end_us > 0 && now_us >= drag_end_us &&
          (now_us - drag_end_us) < window_us;
+}
+
+// Compute the exact DWM thumbnail rcSource in GetWindowRect-relative coordinates
+// that maps to the visible window bounds (@ext_rect = DWMWA_EXTENDED_FRAME_BOUNDS)
+// instead of the full GetWindowRect (@win_rect, which includes Win11's 7-8px
+// invisible resize borders and shadow margins).
+// Note: On Windows 11, DwmQueryThumbnailSourceSize() may report ext_w x ext_h
+// even though DWM_THUMBNAIL_PROPERTIES.rcSource is still anchored at
+// GetWindowRect's top-left (0, 0)! Passing {0, 0, ext_w, ext_h} in that case
+// captures 7px of transparent shadow on the left and clips 7px off the right.
+// Mapping ext_rect directly relative to win_rect.topLeft fixes both cases.
+inline bool compute_dwm_thumbnail_source_rect(const RECT &win_rect,
+                                              const RECT &ext_rect,
+                                              SIZE src_size,
+                                              RECT *out_src) {
+  if (out_src == nullptr || src_size.cx <= 0 || src_size.cy <= 0)
+    return false;
+  const LONG win_w = win_rect.right - win_rect.left;
+  const LONG win_h = win_rect.bottom - win_rect.top;
+  const LONG ext_w = ext_rect.right - ext_rect.left;
+  const LONG ext_h = ext_rect.bottom - ext_rect.top;
+  if (win_w <= 0 || win_h <= 0 || ext_w <= 0 || ext_h <= 0) {
+    *out_src = RECT{0, 0, src_size.cx, src_size.cy};
+    return true;
+  }
+
+  const LONG ml = std::max<LONG>(0, ext_rect.left - win_rect.left);
+  const LONG mt = std::max<LONG>(0, ext_rect.top - win_rect.top);
+  const LONG mr = std::max<LONG>(0, win_rect.right - ext_rect.right);
+  const LONG mb = std::max<LONG>(0, win_rect.bottom - ext_rect.bottom);
+  if (ml == 0 && mt == 0 && mr == 0 && mb == 0) {
+    *out_src = RECT{0, 0, src_size.cx, src_size.cy};
+    return true;
+  }
+
+  // Standard 1:1 case (both when src_size matches win_w x win_h and when
+  // Win11's DwmQueryThumbnailSourceSize reports ext_w x ext_h): map ext_rect
+  // directly into GetWindowRect-relative coordinates.
+  const bool matches_win =
+      (std::abs(src_size.cx - win_w) <= 2 && std::abs(src_size.cy - win_h) <= 2);
+  const bool matches_ext =
+      (std::abs(src_size.cx - ext_w) <= 2 && std::abs(src_size.cy - ext_h) <= 2);
+  if (matches_win || matches_ext) {
+    RECT cropped{ml, mt, ml + ext_w, mt + ext_h};
+    if ((cropped.right - cropped.left) >= 16 &&
+        (cropped.bottom - cropped.top) >= 16) {
+      *out_src = cropped;
+      return true;
+    }
+  }
+
+  // DPI-virtualized fallback: scale win_rect-relative offsets into src_size.
+  const double sx = static_cast<double>(src_size.cx) / static_cast<double>(win_w);
+  const double sy = static_cast<double>(src_size.cy) / static_cast<double>(win_h);
+  const LONG cl = std::clamp<LONG>(static_cast<LONG>(std::lround(ml * sx)), 0, src_size.cx);
+  const LONG ct = std::clamp<LONG>(static_cast<LONG>(std::lround(mt * sy)), 0, src_size.cy);
+  const LONG cr = std::clamp<LONG>(static_cast<LONG>(std::lround(mr * sx)), 0, src_size.cx);
+  const LONG cb = std::clamp<LONG>(static_cast<LONG>(std::lround(mb * sy)), 0, src_size.cy);
+  RECT cropped{cl, ct, src_size.cx - cr, src_size.cy - cb};
+  if ((cropped.right - cropped.left) >= std::max<LONG>(16, src_size.cx / 2) &&
+      (cropped.bottom - cropped.top) >= std::max<LONG>(16, src_size.cy / 2)) {
+    *out_src = cropped;
+  } else {
+    *out_src = RECT{0, 0, src_size.cx, src_size.cy};
+  }
+  return true;
+}
+
+// Clip a thumbnail's destination rect to the Overview client viewport
+// [0, view_w] x [0, view_h] and proportionally crop @base_src so DWM never
+// receives negative coordinates (e.g. a fullscreen window extending behind the
+// 32px top panel or a workspace sliding off-screen) while preserving 1:1 scale.
+inline bool clip_dwm_thumbnail_to_viewport(const RECT &dest,
+                                           const RECT &base_src,
+                                           int view_w,
+                                           int view_h,
+                                           RECT *out_dest,
+                                           RECT *out_src) {
+  if (out_dest == nullptr || out_src == nullptr || view_w <= 0 || view_h <= 0)
+    return false;
+  const LONG dw = dest.right - dest.left;
+  const LONG dh = dest.bottom - dest.top;
+  const LONG sw = base_src.right - base_src.left;
+  const LONG sh = base_src.bottom - base_src.top;
+  if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0)
+    return false;
+
+  RECT vis{
+      std::max<LONG>(dest.left, 0),
+      std::max<LONG>(dest.top, 0),
+      std::min<LONG>(dest.right, static_cast<LONG>(view_w)),
+      std::min<LONG>(dest.bottom, static_cast<LONG>(view_h)),
+  };
+  if (vis.right <= vis.left || vis.bottom <= vis.top)
+    return false;
+
+  *out_dest = vis;
+  if (vis.left == dest.left && vis.top == dest.top &&
+      vis.right == dest.right && vis.bottom == dest.bottom) {
+    *out_src = base_src;
+    return true;
+  }
+
+  const double rx = static_cast<double>(sw) / static_cast<double>(dw);
+  const double ry = static_cast<double>(sh) / static_cast<double>(dh);
+  RECT src{
+      base_src.left + static_cast<LONG>(std::lround((vis.left - dest.left) * rx)),
+      base_src.top + static_cast<LONG>(std::lround((vis.top - dest.top) * ry)),
+      base_src.right - static_cast<LONG>(std::lround((dest.right - vis.right) * rx)),
+      base_src.bottom - static_cast<LONG>(std::lround((dest.bottom - vis.bottom) * ry)),
+  };
+  src.left = std::clamp<LONG>(src.left, base_src.left, base_src.right - 1);
+  src.top = std::clamp<LONG>(src.top, base_src.top, base_src.bottom - 1);
+  src.right = std::clamp<LONG>(src.right, src.left + 1, base_src.right);
+  src.bottom = std::clamp<LONG>(src.bottom, src.top + 1, base_src.bottom);
+  *out_src = src;
+  return true;
 }
 
 }  // namespace winome

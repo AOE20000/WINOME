@@ -4,9 +4,9 @@ WINOME 在 Windows 下使用 MSYS2（UCRT64 工具链 + GTK4）进行开发与�
 
 ## 参考工具链版本
 
-| 工具 | 参考版本 | UCRT64 路径 |
+| 工具 | 参考版本（随 MSYS2 UCRT64 滚动跟踪） | UCRT64 路径 |
 |------|----------|-------------|
-| GTK4 | 4.22.4 | `<MSYS2_ROOT>\ucrt64` |
+| GTK4 | 4.22.4 / 4.24.2+（无需锁版，双分支均支持 DComp） | `<MSYS2_ROOT>\ucrt64` |
 | GCC | 16.2.0 | `<MSYS2_ROOT>\ucrt64\bin\gcc.exe` |
 | Meson | 1.12.0 | `<MSYS2_ROOT>\ucrt64\bin\meson.exe` |
 | Ninja | 1.13.2 | `<MSYS2_ROOT>\ucrt64\bin\ninja.exe` |
@@ -53,7 +53,8 @@ WINOME 主工程在 `WINOME/` 目录下，统一使用仓库根目录的交互�
 ```bash
 ./build.sh                  # 交互式菜单（支持按 v 设置版本号）
 ./build.sh release          # 生产：release + LTO + NDEBUG -> WINOME/build-release/
-./build.sh release -v 0.4.0 # 手动指定版本号（也可通过环境变量 WINOME_VERSION=0.4.0）
+./build.sh release --no-package # 跳过便携包目录同步（CI 单独打包时使用）
+./build.sh release -v 0.4.5 # 手动指定版本号（也可通过环境变量 WINOME_VERSION=0.4.5）
 ./build.sh test             # 测试：debugoptimized         -> WINOME/build/
 ./build.sh debug            # 调试：-O0 -g                 -> WINOME/build-debug/
 ./build.sh run              # 运行最近构建的 winome.exe
@@ -110,7 +111,7 @@ python3 WINOME/tools/check-widget-classes.py WINOME/build/src/theme/gnome-shell-
 
 `WINOME/package.sh` 会自动收集 `winome.exe`、GLib 辅助程序（`gdbus.exe`、`gspawn-win64-helper*.exe`）、`ldd` 递归闭包分析出的 `/ucrt64/bin/*.dll`、`gdk-pixbuf` loaders（含 `pixbufloader_svg.dll`）与 `loaders.cache`、`gschemas.compiled`、`Adwaita` symbolic/scalable 图标、`etc/fonts/`、许可声明与 `restore-taskbar.bat` 急救脚本，输出到 `WINOME/dist/WINOME-portable/` 与 `WINOME/dist/WINOME-win64-portable.zip`。
 
-自动化流水线配置见 [.github/workflows/ci.yml](../.github/workflows/ci.yml)，在 `windows-latest` + `msys2/setup-msys2@v2`（`UCRT64`）上依次执行 `test` 构建、单元测试、样式类检查、`release` 构建与发布版打包验证。
+自动化流水线配置见 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 与 [.github/workflows/release.yml](../.github/workflows/release.yml)，在 `windows-latest` + `msys2/setup-msys2@v2`（`UCRT64`、`update: true` 滚动跟踪，不锁 GTK 旧版并在 Step Summary 输出实际解析的工具链版本）上依次执行 `test` 构建、单元测试、样式类检查、`release --no-package` 构建、双向 Plan 2B DLL 导入防火墙与发布版打包验证。
 
 ### 手动调用 Meson / Ninja
 

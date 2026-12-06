@@ -56,9 +56,29 @@ void app_grid_set_menu_closed_cb (GtkWidget *grid,
                                   void (*on_menu_closed) (void *),
                                   void *user_data);
 bool app_grid_close_open_folder (GtkWidget *grid);
+using AppGridDashDropCb = bool (*) (const std::string &app_id, double overlay_x,
+                                    double overlay_y, GtkWidget *coord_widget,
+                                    bool commit, void *user_data);
+
 void app_grid_set_folder_toggled_cb (GtkWidget *grid,
                                      void (*on_folder_toggled) (bool open, void *),
                                      void *user_data);
+void app_grid_set_dash_drop_cb (GtkWidget *grid, AppGridDashDropCb cb,
+                                void *user_data);
+// Reconcile App Grid layout immediately against current pinned_apps & disk
+// generation so Dash favorites and App Grid stay strictly disjoint.
+void app_grid_sync_pins (GtkWidget *grid);
+
+// External drag-and-drop from Dash pinned favorites back onto the App Grid.
+bool app_grid_external_drag_motion (GtkWidget *grid,
+                                    const std::string &app_id,
+                                    GtkWidget *coord_widget,
+                                    double coord_x, double coord_y);
+bool app_grid_external_drag_drop (GtkWidget *grid,
+                                  const std::string &app_id,
+                                  GtkWidget *coord_widget,
+                                  double coord_x, double coord_y);
+void app_grid_external_drag_cancel (GtkWidget *grid);
 void app_grid_set_host_bounds (GtkWidget *grid, int mon_x_px, int mon_y_px,
                                int mon_w_px, int mon_h_px, int panel_h_px,
                                int dash_top_px);

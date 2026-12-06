@@ -2486,6 +2486,74 @@ app_index_find_by_id (const std::string &id_or_aumid, AppEntry *out)
 
 #ifndef WINOME_NO_GLIB
 bool
+app_entry_matches_pin_id (const AppEntry &entry, const std::string &pin_id)
+{
+  const std::string norm_pin = normalize_app_id (pin_id);
+  if (norm_pin.empty ())
+    return false;
+  if (!entry.id.empty () && normalize_app_id (entry.id) == norm_pin)
+    return true;
+  if (!entry.aumid.empty () &&
+      normalize_app_id (app_wide_to_utf8 (entry.aumid)) == norm_pin) {
+    return true;
+  }
+  if (!entry.target_exe.empty () &&
+      normalize_app_id (app_wide_to_utf8 (entry.target_exe)) == norm_pin) {
+    return true;
+  }
+  if (!entry.launch_path.empty () &&
+      normalize_app_id (app_wide_to_utf8 (entry.launch_path)) == norm_pin) {
+    return true;
+  }
+  return false;
+}
+
+bool
+is_app_entry_pinned (const std::vector<std::string> &pinned_apps,
+                     const AppEntry &entry)
+{
+  if (pinned_apps.empty ())
+    return false;
+  const std::string k_id =
+      !entry.id.empty () ? normalize_app_id (entry.id) : std::string{};
+  const std::string k_aumid =
+      !entry.aumid.empty () ? normalize_app_id (app_wide_to_utf8 (entry.aumid))
+                            : std::string{};
+  const std::string k_exe =
+      !entry.target_exe.empty ()
+          ? normalize_app_id (app_wide_to_utf8 (entry.target_exe))
+          : std::string{};
+  const std::string k_launch =
+      !entry.launch_path.empty ()
+          ? normalize_app_id (app_wide_to_utf8 (entry.launch_path))
+          : std::string{};
+  for (const std::string &p : pinned_apps) {
+    const std::string norm_pin = normalize_app_id (p);
+    if (norm_pin.empty ())
+      continue;
+    if ((!k_id.empty () && k_id == norm_pin) ||
+        (!k_aumid.empty () && k_aumid == norm_pin) ||
+        (!k_exe.empty () && k_exe == norm_pin) ||
+        (!k_launch.empty () && k_launch == norm_pin)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::string
+resolve_canonical_pin_id (const std::string &id_or_aumid)
+{
+  std::string norm = normalize_app_id (id_or_aumid);
+  if (norm.empty ())
+    return {};
+  AppEntry entry;
+  if (app_index_find_by_id (norm, &entry) && !entry.id.empty ())
+    return normalize_app_id (entry.id);
+  return norm;
+}
+
+bool
 is_app_id_pinned (const std::vector<std::string> &pinned_apps,
                   const std::string &id_or_aumid)
 {
@@ -2496,6 +2564,9 @@ is_app_id_pinned (const std::vector<std::string> &pinned_apps,
     if (normalize_app_id (p) == norm)
       return true;
   }
+  AppEntry entry;
+  if (app_index_find_by_id (norm, &entry))
+    return is_app_entry_pinned (pinned_apps, entry);
   return false;
 }
 
@@ -2506,27 +2577,44 @@ set_app_id_pinned (const std::string &id_or_aumid, bool pinned)
   if (norm.empty ())
     return false;
 
-  bool changed = false;
+  AppEntry matched_entry;
+  const bool has_entry = app_index_find_by_id (norm, &matched_entry);
+  const std::string canon =
+      (has_entry && !matched_entry.id.empty ())
+          ? normalize_app_id (matched_entry.id)
+          : norm;
+
+  auto matches_target = [&] (const std::string &existing) {
+    std::string ex = normalize_app_id (existing);
+    if (ex.empty ())
+      return false;
+    if (ex == norm || ex == canon)
+      return true;
+    return has_entry && app_entry_matches_pin_id (matched_entry, ex);
+  };
+
   WinomeConfig cfg = get_config ();
-  auto it = std::find_if (
-      cfg.pinned_apps.begin (), cfg.pinned_apps.end (),
-      [&norm] (const std::string &existing) {
-        return normalize_app_id (existing) == norm;
-      });
-  if (pinned) {
-    if (it == cfg.pinned_apps.end ()) {
-      cfg.pinned_apps.push_back (norm);
-      changed = true;
+  std::vector<std::string> next;
+  next.reserve (cfg.pinned_apps.size () + 1);
+  bool inserted_canon = false;
+  for (const std::string &existing : cfg.pinned_apps) {
+    if (matches_target (existing)) {
+      if (pinned && !inserted_canon) {
+        next.push_back (canon);
+        inserted_canon = true;
+      }
+      continue;
     }
-  } else {
-    if (it != cfg.pinned_apps.end ()) {
-      cfg.pinned_apps.erase (it);
-      changed = true;
-    }
+    next.push_back (existing);
   }
-  if (changed)
-    update_config (cfg);
-  return changed;
+  if (pinned && !inserted_canon)
+    next.push_back (canon);
+
+  if (next == cfg.pinned_apps)
+    return false;
+  cfg.pinned_apps = std::move (next);
+  update_config (cfg);
+  return true;
 }
 
 bool
@@ -2536,6 +2624,74 @@ toggle_app_id_pinned (const std::string &id_or_aumid)
   bool now_pinned = !is_app_id_pinned (cfg.pinned_apps, id_or_aumid);
   set_app_id_pinned (id_or_aumid, now_pinned);
   return now_pinned;
+}
+
+bool
+pin_app_id_at (const std::string &id_or_aumid, int target_pos)
+{
+  std::string norm = normalize_app_id (id_or_aumid);
+  if (norm.empty ())
+    return false;
+
+  AppEntry matched_entry;
+  const bool has_entry = app_index_find_by_id (norm, &matched_entry);
+  const std::string canon =
+      (has_entry && !matched_entry.id.empty ())
+          ? normalize_app_id (matched_entry.id)
+          : norm;
+
+  auto matches_target = [&] (const std::string &existing) {
+    std::string ex = normalize_app_id (existing);
+    if (ex.empty ())
+      return false;
+    if (ex == norm || ex == canon)
+      return true;
+    return has_entry && app_entry_matches_pin_id (matched_entry, ex);
+  };
+
+  WinomeConfig cfg = get_config ();
+  std::vector<std::string> next;
+  next.reserve (cfg.pinned_apps.size () + 1);
+  int old_idx = -1;
+  for (const std::string &raw : cfg.pinned_apps) {
+    std::string cur = normalize_app_id (raw);
+    if (cur.empty ())
+      continue;
+    if (matches_target (cur)) {
+      if (old_idx < 0) {
+        old_idx = static_cast<int> (next.size ());
+        next.push_back (canon);
+      }
+      continue;
+    }
+    if (std::find (next.begin (), next.end (), cur) != next.end ())
+      continue;
+    next.push_back (cur);
+  }
+
+  int insert_pos = std::clamp (target_pos, 0, static_cast<int> (next.size ()));
+  if (old_idx >= 0) {
+    next.erase (next.begin () + old_idx);
+    if (old_idx < insert_pos)
+      --insert_pos;
+    insert_pos = std::clamp (insert_pos, 0, static_cast<int> (next.size ()));
+  }
+  next.insert (next.begin () + insert_pos, canon);
+
+  if (next == cfg.pinned_apps)
+    return false;
+  cfg.pinned_apps = std::move (next);
+  update_config (cfg);
+  return true;
+}
+
+bool
+move_pinned_app_to (const std::string &id_or_aumid, int target_pos)
+{
+  WinomeConfig cfg = get_config ();
+  if (!is_app_id_pinned (cfg.pinned_apps, id_or_aumid))
+    return false;
+  return pin_app_id_at (id_or_aumid, target_pos);
 }
 
 namespace {

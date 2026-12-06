@@ -32,6 +32,7 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cwchar>
 #include <new>
 #include <string>
@@ -61,6 +62,7 @@ constexpr int kLabelHoverTimeoutMs = 300; // DASH_ITEM_HOVER_TIMEOUT
 constexpr int kLabelShowMs = 150;         // DASH_ITEM_LABEL_SHOW_TIME
 constexpr int kLabelHideMs = 100;         // dash.js label hideFade
 constexpr int kLabelOffset = 8;           // .dash-label -y-offset
+constexpr double kDashDragThresholdPx = 8.0;
 
 // PKEY_AppUserModel_ID (propsys), defined locally to avoid header churn.
 constexpr GUID kPKEY_AppUserModel_ID_fmt = {
@@ -87,8 +89,32 @@ struct WinomeDash {
   GtkWidget *root_fixed;  // overview root (owns the hover label)
   GtkWidget *label;       // .dash-label GtkLabel
   guint label_timeout;    // hover delay source
+  guint label_reset_timeout; // dash.js _resetHoverTimeoutId
+  bool label_showing = false;
   uint64_t label_anim_gen = 0;
   GtkWidget *active_menu; // right-click GtkPopover
+
+  // Internal Dash drag-and-drop state (reorder / pin / unpin / workspace drop).
+  bool drag_pressed = false;
+  bool drag_active = false;
+  int drag_src_index = -1;
+  bool drag_src_pinned = false;
+  std::string drag_app_id;
+  std::wstring drag_exe_path;
+  double drag_start_x = 0.0;
+  double drag_start_y = 0.0;
+  double drag_grab_off_x = 0.0;
+  double drag_grab_off_y = 0.0;
+  int drag_drop_slot = -1;
+  bool drag_over_show_apps_unpin = false;
+  GtkWidget *drag_ghost = nullptr;
+
+  // External AppGrid-to-Dash drag-over state.
+  bool ext_drag_active = false;
+  std::string ext_drag_app_id;
+  bool ext_drag_already_pinned = false;
+  int ext_drag_drop_slot = -1;
+  bool ext_drag_over_unpin = false;
 
   std::vector<DashApp> apps;
   int pinned_count = 0;    // items [0..pinned_count) are persisted favorites
@@ -110,6 +136,8 @@ struct WinomeDash {
   void *show_apps_data = nullptr;
   void (*changed_cb) (void *) = nullptr;
   void *changed_data = nullptr;
+  DashWorkspaceDropCb ws_drop_cb = nullptr;
+  void *ws_drop_data = nullptr;
   guint notify_changed_timer = 0;
 
   GdkRGBA pill_color;
@@ -228,6 +256,19 @@ dash_cloaked_flags (HWND hwnd)
 std::wstring
 window_aumid (HWND hwnd)
 {
+  DWORD pid = 0;
+  GetWindowThreadProcessId (hwnd, &pid);
+  struct AumidCacheEntry {
+    DWORD pid = 0;
+    std::wstring aumid;
+  };
+  static std::unordered_map<HWND, AumidCacheEntry> s_aumid_cache;
+  if (pid != 0) {
+    auto it = s_aumid_cache.find (hwnd);
+    if (it != s_aumid_cache.end () && it->second.pid == pid)
+      return it->second.aumid;
+  }
+
   std::wstring aumid;
   IPropertyStore *store = nullptr;
   // Local definition to dodge propsys propagation into every TU.
@@ -247,6 +288,11 @@ window_aumid (HWND hwnd)
     }
     PropVariantClear (&pv);
     store->Release ();
+  }
+  if (pid != 0) {
+    if (s_aumid_cache.size () >= 128)
+      s_aumid_cache.clear ();
+    s_aumid_cache[hwnd] = AumidCacheEntry{pid, aumid};
   }
   return aumid;
 }
@@ -463,7 +509,7 @@ recompute_layout (WinomeDash *self)
 }
 
 void
-place_label (WinomeDash *self, int index)
+place_label (WinomeDash *self, int index, const char *override_text = nullptr)
 {
   if (self->label == nullptr || self->root_fixed == nullptr ||
       index < 0 || index >= (int)self->tile_rects.size ())
@@ -471,8 +517,10 @@ place_label (WinomeDash *self, int index)
 
   DashApp *app =
       index < (int)self->apps.size () ? &self->apps[index] : nullptr;
-  const char *text = app ? app->name.c_str ()
-                         : winome::tr ("Show Apps", "显示应用");
+  const char *text = override_text != nullptr
+                         ? override_text
+                         : (app ? app->name.c_str ()
+                                : winome::tr ("Show Apps", "显示应用"));
   gtk_label_set_text (GTK_LABEL (self->label), text);
 
   GtkRequisition natural;
@@ -544,8 +592,110 @@ label_timeout_cb (gpointer user_data)
 {
   WinomeDash *self = WINOME_DASH (user_data);
   self->label_timeout = 0;
-  place_label (self, self->hover_index);
+  if (self->hover_index >= 0 && !self->drag_active && !self->ext_drag_active) {
+    self->label_showing = true;
+    place_label (self, self->hover_index);
+  }
   return G_SOURCE_REMOVE;
+}
+
+gboolean
+label_reset_timeout_cb (gpointer user_data)
+{
+  WinomeDash *self = WINOME_DASH (user_data);
+  self->label_reset_timeout = 0;
+  self->label_showing = false;
+  return G_SOURCE_REMOVE;
+}
+
+std::vector<double>
+dash_pinned_tile_centers (WinomeDash *self)
+{
+  std::vector<double> centers;
+  const int n = std::min (self->pinned_count, (int)self->tile_rects.size ());
+  centers.reserve (std::max (n, 0));
+  for (int i = 0; i < n; ++i)
+    centers.push_back (self->tile_rects[i].x + self->tile_rects[i].w / 2.0);
+  return centers;
+}
+
+void
+clear_dash_drag_ghost (WinomeDash *self)
+{
+  if (self->drag_ghost != nullptr) {
+    GtkWidget *ghost = self->drag_ghost;
+    g_object_remove_weak_pointer (
+        G_OBJECT (ghost), reinterpret_cast<gpointer *> (&self->drag_ghost));
+    self->drag_ghost = nullptr;
+    if (self->root_fixed != nullptr &&
+        gtk_widget_get_parent (ghost) == self->root_fixed) {
+      gtk_fixed_remove (GTK_FIXED (self->root_fixed), ghost);
+    }
+  }
+}
+
+void
+cancel_dash_internal_drag (WinomeDash *self, bool notify_ws_clear)
+{
+  const bool was_active = self->drag_active;
+  clear_dash_drag_ghost (self);
+  if (notify_ws_clear && was_active && self->ws_drop_cb != nullptr) {
+    self->ws_drop_cb (std::string{}, std::wstring{}, -10000.0, -10000.0, false,
+                      self->ws_drop_data);
+  }
+  if (self->drag_over_show_apps_unpin)
+    hide_label (self);
+  self->drag_pressed = false;
+  self->drag_active = false;
+  self->drag_src_index = -1;
+  self->drag_src_pinned = false;
+  self->drag_app_id.clear ();
+  self->drag_exe_path.clear ();
+  self->drag_drop_slot = -1;
+  self->drag_over_show_apps_unpin = false;
+  if (was_active)
+    gtk_widget_queue_draw (GTK_WIDGET (self));
+}
+
+void
+dismiss_overview_from_dash (WinomeDash *self, const char *reason)
+{
+  if (!get_config ().multi_monitor_overview_linked && self != nullptr &&
+      self->last_monitor != nullptr) {
+    close_overview_for_monitor (reason, self->last_monitor);
+    return;
+  }
+  close_overview (reason);
+}
+
+bool
+launch_new_window_for_app (WinomeDash *self, const std::string &app_id,
+                           const std::wstring &exe_path, bool as_admin,
+                           const char *reason)
+{
+  overview_discard_restore_focus ();
+  HMONITOR target_mon =
+      (self != nullptr && self->last_monitor != nullptr)
+          ? self->last_monitor
+          : monitor_manager_monitor_for_widget (GTK_WIDGET (self));
+  bool launched = app_index_launch_id (app_id, as_admin, target_mon);
+  if (!launched && !exe_path.empty ()) {
+    watch_launched_window_for_monitor (target_mon);
+    SHELLEXECUTEINFOW sei {};
+    sei.cbSize = sizeof (sei);
+    sei.fMask = SEE_MASK_FLAG_NO_UI;
+    if (target_mon != nullptr) {
+      sei.fMask |= SEE_MASK_HMONITOR;
+      sei.hMonitor = target_mon;
+    }
+    sei.lpVerb = as_admin ? L"runas" : L"open";
+    sei.lpFile = exe_path.c_str ();
+    sei.nShow = SW_SHOWNORMAL;
+    launched = ShellExecuteExW (&sei) != FALSE;
+  }
+  if (launched)
+    dismiss_overview_from_dash (self, reason);
+  return launched;
 }
 
 int
@@ -560,23 +710,17 @@ tile_at (WinomeDash *self, double x, double y)
 }
 
 void
-dismiss_overview_from_dash (WinomeDash *self, const char *reason)
-{
-  if (!get_config ().multi_monitor_overview_linked && self != nullptr &&
-      self->last_monitor != nullptr) {
-    close_overview_for_monitor (reason, self->last_monitor);
-    return;
-  }
-  close_overview (reason);
-}
-
-void
-activate_app (WinomeDash *self, int index)
+activate_app (WinomeDash *self, int index, bool force_new_window = false)
 {
   if (index < 0 || index >= (int)self->apps.size ())
     return;
 
   const DashApp &app = self->apps[index];
+  if (force_new_window) {
+    launch_new_window_for_app (self, app.id, app.exe_path, false,
+                               "dash-new-window-click");
+    return;
+  }
   const int cur_ws =
       self->last_active_desktop >= 0 ? self->last_active_desktop
                                      : ws::active_for_monitor (nullptr);
@@ -600,28 +744,8 @@ activate_app (WinomeDash *self, int index)
     }
   }
   if (best == nullptr) {
-    overview_discard_restore_focus ();
-    HMONITOR target_mon =
-        (self != nullptr && self->last_monitor != nullptr)
-            ? self->last_monitor
-            : monitor_manager_monitor_for_widget (GTK_WIDGET (self));
-    bool launched = app_index_launch_id (app.id, false, target_mon);
-    if (!launched && !app.exe_path.empty ()) {
-      watch_launched_window_for_monitor (target_mon);
-      SHELLEXECUTEINFOW sei {};
-      sei.cbSize = sizeof (sei);
-      sei.fMask = SEE_MASK_FLAG_NO_UI;
-      if (target_mon != nullptr) {
-        sei.fMask |= SEE_MASK_HMONITOR;
-        sei.hMonitor = target_mon;
-      }
-      sei.lpVerb = L"open";
-      sei.lpFile = app.exe_path.c_str ();
-      sei.nShow = SW_SHOWNORMAL;
-      launched = ShellExecuteExW (&sei) != FALSE;
-    }
-    if (launched)
-      dismiss_overview_from_dash (self, "dash-launch-favorite");
+    launch_new_window_for_app (self, app.id, app.exe_path, false,
+                               "dash-launch-favorite");
     return;
   }
 
@@ -697,28 +821,18 @@ on_dash_menu_new_window (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
   std::string app_id = ctx->app_id;
   std::wstring exe_path = ctx->exe_path;
   overview_dash_close_menu (GTK_WIDGET (self));
-  overview_discard_restore_focus ();
-  HMONITOR target_mon =
-      (self != nullptr && self->last_monitor != nullptr)
-          ? self->last_monitor
-          : monitor_manager_monitor_for_widget (GTK_WIDGET (self));
-  bool launched = app_index_launch_id (app_id, false, target_mon);
-  if (!launched && !exe_path.empty ()) {
-    watch_launched_window_for_monitor (target_mon);
-    SHELLEXECUTEINFOW sei {};
-    sei.cbSize = sizeof (sei);
-    sei.fMask = SEE_MASK_FLAG_NO_UI;
-    if (target_mon != nullptr) {
-      sei.fMask |= SEE_MASK_HMONITOR;
-      sei.hMonitor = target_mon;
-    }
-    sei.lpVerb = L"open";
-    sei.lpFile = exe_path.c_str ();
-    sei.nShow = SW_SHOWNORMAL;
-    launched = ShellExecuteExW (&sei) != FALSE;
-  }
-  if (launched)
-    dismiss_overview_from_dash (self, "dash-new-window");
+  launch_new_window_for_app (self, app_id, exe_path, false, "dash-new-window");
+}
+
+void
+on_dash_menu_run_admin (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
+{
+  auto *ctx = static_cast<DashMenuCtx *> (user_data);
+  WinomeDash *self = ctx->self;
+  std::string app_id = ctx->app_id;
+  std::wstring exe_path = ctx->exe_path;
+  overview_dash_close_menu (GTK_WIDGET (self));
+  launch_new_window_for_app (self, app_id, exe_path, true, "dash-run-admin");
 }
 
 void
@@ -781,12 +895,24 @@ on_dash_menu_location (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
   auto *ctx = static_cast<DashMenuCtx *> (user_data);
   WinomeDash *self = ctx->self;
   std::string app_id = ctx->app_id;
+  std::wstring exe_path = ctx->exe_path;
   overview_dash_close_menu (GTK_WIDGET (self));
   AppEntry entry;
   if (app_index_find_by_id (app_id, &entry)) {
     overview_discard_restore_focus ();
-    if (app_index_open_location (entry))
-      close_overview ("dash-open-location");
+    if (app_index_open_location (entry)) {
+      dismiss_overview_from_dash (self, "dash-open-location");
+      return;
+    }
+  }
+  if (!exe_path.empty () &&
+      GetFileAttributesW (exe_path.c_str ()) != INVALID_FILE_ATTRIBUTES) {
+    overview_discard_restore_focus ();
+    std::wstring args = L"/select,\"" + exe_path + L"\"";
+    HINSTANCE h = ShellExecuteW (nullptr, L"open", L"explorer.exe",
+                                 args.c_str (), nullptr, SW_SHOWNORMAL);
+    if (reinterpret_cast<intptr_t> (h) > 32)
+      dismiss_overview_from_dash (self, "dash-open-location");
   }
 }
 
@@ -904,36 +1030,46 @@ show_dash_context_menu (WinomeDash *self, int index)
     gtk_box_append (GTK_BOX (box), make_dash_sep ());
   }
 
-  // Section 2: New Window / Open.
+  // Section 2: New Window / Open & Run as Administrator.
+  bool has_disk_path =
+      (has_entry && !matched_entry.is_uwp &&
+       (!matched_entry.target_exe.empty () ||
+        (!matched_entry.launch_path.empty () &&
+         matched_entry.launch_path.rfind (L"shell:", 0) != 0))) ||
+      (!has_entry && !app.exe_path.empty () &&
+       GetFileAttributesW (app.exe_path.c_str ()) != INVALID_FILE_ATTRIBUTES);
+
   if (is_running) {
     if (!app.exe_path.empty () || has_entry) {
       gtk_box_append (
           GTK_BOX (box),
           make_dash_menu_btn (tr ("New Window", "新建窗口"),
                               G_CALLBACK (on_dash_menu_new_window), ctx));
-      gtk_box_append (GTK_BOX (box), make_dash_sep ());
     }
   } else {
     gtk_box_append (
         GTK_BOX (box),
         make_dash_menu_btn (tr ("Open", "打开"),
                             G_CALLBACK (on_dash_menu_activate), ctx));
-    gtk_box_append (GTK_BOX (box), make_dash_sep ());
   }
+  if (has_disk_path) {
+    gtk_box_append (
+        GTK_BOX (box),
+        make_dash_menu_btn (tr ("Run as Administrator", "以管理员身份运行"),
+                            G_CALLBACK (on_dash_menu_run_admin), ctx));
+  }
+  gtk_box_append (GTK_BOX (box), make_dash_sep ());
 
   // Section 3: Pin / Unpin & Open File Location.
   WinomeConfig cfg = get_config ();
   bool pinned = app.pinned || is_app_id_pinned (cfg.pinned_apps, app.id);
   gtk_box_append (
       GTK_BOX (box),
-      make_dash_menu_btn (pinned ? tr ("Unpin from Dash", "从程序坞取消固定")
+      make_dash_menu_btn (pinned ? tr ("Unpin", "取消固定")
                                  : tr ("Pin to Dash", "固定到程序坞"),
                           G_CALLBACK (on_dash_menu_toggle_pin), ctx));
 
-  if (has_entry && !matched_entry.is_uwp &&
-      (!matched_entry.target_exe.empty () ||
-       (!matched_entry.launch_path.empty () &&
-        matched_entry.launch_path.rfind (L"shell:", 0) != 0))) {
+  if (has_disk_path) {
     gtk_box_append (
         GTK_BOX (box),
         make_dash_menu_btn (tr ("Open File Location", "打开文件所在位置"),
@@ -988,6 +1124,8 @@ on_dash_motion_enter (GtkEventControllerMotion *motion, double x, double y,
 {
   (void)motion;
   WinomeDash *self = WINOME_DASH (user_data);
+  if (self->drag_active || self->ext_drag_active)
+    return;
   int index = tile_at (self, x, y);
   if (index != self->hover_index) {
     self->hover_index = index;
@@ -997,11 +1135,24 @@ on_dash_motion_enter (GtkEventControllerMotion *motion, double x, double y,
       g_source_remove (self->label_timeout);
       self->label_timeout = 0;
     }
-    if (index >= 0 && self->active_menu == nullptr)
-      self->label_timeout =
-          g_timeout_add (kLabelHoverTimeoutMs, label_timeout_cb, self);
-    else
+    if (index >= 0 && self->active_menu == nullptr) {
+      if (self->label_reset_timeout != 0) {
+        g_source_remove (self->label_reset_timeout);
+        self->label_reset_timeout = 0;
+      }
+      if (self->label_showing) {
+        place_label (self, index);
+      } else {
+        self->label_timeout =
+            g_timeout_add (kLabelHoverTimeoutMs, label_timeout_cb, self);
+      }
+    } else {
       hide_label (self);
+      if (self->label_showing && self->label_reset_timeout == 0) {
+        self->label_reset_timeout =
+            g_timeout_add (kLabelHoverTimeoutMs, label_reset_timeout_cb, self);
+      }
+    }
   }
 }
 
@@ -1018,11 +1169,17 @@ on_dash_motion_leave (GtkEventControllerMotion *motion, gpointer user_data)
 {
   (void)motion;
   WinomeDash *self = WINOME_DASH (user_data);
+  if (self->drag_active || self->ext_drag_active)
+    return;
   if (self->hover_index != -1) {
     self->hover_index = -1;
     gtk_widget_queue_draw (GTK_WIDGET (self));
   }
   hide_label (self);
+  if (self->label_showing && self->label_reset_timeout == 0) {
+    self->label_reset_timeout =
+        g_timeout_add (kLabelHoverTimeoutMs, label_reset_timeout_cb, self);
+  }
 }
 
 struct DashScopeCtx {
@@ -1149,6 +1306,9 @@ on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
     self->pressed_index = -1;
     gtk_widget_queue_draw (GTK_WIDGET (self));
   }
+  if (self->drag_active)
+    return;
+
   guint button =
       gtk_gesture_single_get_current_button (GTK_GESTURE_SINGLE (gesture));
   int index = tile_at (self, x, y);
@@ -1161,6 +1321,16 @@ on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
                y >= self->pill_y && y < self->pill_y + self->pill_h) {
       gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
       show_dash_scope_menu (self, x, y);
+    }
+    return;
+  }
+
+  if (button == GDK_BUTTON_MIDDLE) {
+    if (index >= 0 && index < (int)self->apps.size ()) {
+      gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+      hide_label (self);
+      self->label_showing = false;
+      activate_app (self, index, true);
     }
     return;
   }
@@ -1179,17 +1349,230 @@ on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
   }
 
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  hide_label (self);
+  self->label_showing = false;
+  GdkEvent *ev = gtk_gesture_get_last_event (
+      GTK_GESTURE (gesture),
+      gtk_gesture_single_get_current_sequence (GTK_GESTURE_SINGLE (gesture)));
+  GdkModifierType mods =
+      ev != nullptr ? gdk_event_get_modifier_state (ev)
+                    : static_cast<GdkModifierType> (0);
   if (index < (int)self->apps.size ()) {
-    activate_app (self, index);
+    const bool ctrl_held =
+        ((mods & GDK_CONTROL_MASK) != 0) ||
+        ((GetKeyState (VK_CONTROL) & 0x8000) != 0);
+    activate_app (self, index, ctrl_held);
   } else {
-    GdkEvent *ev = gtk_gesture_get_last_event (
-        GTK_GESTURE (gesture),
-        gtk_gesture_single_get_current_sequence (GTK_GESTURE_SINGLE (gesture)));
-    GdkModifierType mods =
-        ev != nullptr ? gdk_event_get_modifier_state (ev)
-                      : static_cast<GdkModifierType> (0);
     activate_show_apps (self, mods);
   }
+}
+
+void
+on_dash_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
+                    double start_y, gpointer user_data)
+{
+  WinomeDash *self = WINOME_DASH (user_data);
+  cancel_dash_internal_drag (self, false);
+  int idx = tile_at (self, start_x, start_y);
+  if (idx < 0 || idx >= (int)self->apps.size ())
+    return;
+
+  self->drag_pressed = true;
+  self->drag_src_index = idx;
+  self->drag_src_pinned = self->apps[idx].pinned;
+  self->drag_app_id = self->apps[idx].id;
+  self->drag_exe_path = self->apps[idx].exe_path;
+  self->drag_start_x = start_x;
+  self->drag_start_y = start_y;
+  const DashTileRect &r = self->tile_rects[idx];
+  self->drag_grab_off_x = start_x - (r.x + kTilePad);
+  self->drag_grab_off_y = start_y - (r.y + kTilePad);
+}
+
+void
+on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
+                     gpointer user_data)
+{
+  WinomeDash *self = WINOME_DASH (user_data);
+  if (!self->drag_pressed || self->drag_src_index < 0 ||
+      self->drag_src_index >= (int)self->apps.size ()) {
+    return;
+  }
+
+  if (!self->drag_active) {
+    if (std::hypot (dx, dy) < kDashDragThresholdPx)
+      return;
+    self->drag_active = true;
+    self->pressed_index = -1;
+    self->hover_index = -1;
+    overview_dash_close_menu (GTK_WIDGET (self));
+    hide_label (self);
+    self->label_showing = false;
+    gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+
+    if (self->root_fixed != nullptr &&
+        self->apps[self->drag_src_index].icon != nullptr) {
+      GtkWidget *pic = gtk_picture_new_for_paintable (
+          GDK_PAINTABLE (self->apps[self->drag_src_index].icon));
+      gtk_picture_set_content_fit (GTK_PICTURE (pic), GTK_CONTENT_FIT_CONTAIN);
+      gtk_widget_set_size_request (pic, self->icon_size, self->icon_size);
+      gtk_widget_set_can_target (pic, FALSE);
+      gtk_widget_set_opacity (pic, 0.90);
+      gtk_fixed_put (GTK_FIXED (self->root_fixed), pic, 0, 0);
+      gtk_widget_insert_before (pic, self->root_fixed, nullptr);
+      self->drag_ghost = pic;
+      g_object_add_weak_pointer (
+          G_OBJECT (pic), reinterpret_cast<gpointer *> (&self->drag_ghost));
+    }
+  }
+
+  const double cur_x = self->drag_start_x + dx;
+  const double cur_y = self->drag_start_y + dy;
+
+  double root_x = cur_x;
+  double root_y = cur_y;
+  if (self->root_fixed != nullptr) {
+    graphene_point_t src_pt = GRAPHENE_POINT_INIT ((float)cur_x, (float)cur_y);
+    graphene_point_t dst_pt = GRAPHENE_POINT_INIT (0.f, 0.f);
+    if (gtk_widget_compute_point (GTK_WIDGET (self), self->root_fixed,
+                                  &src_pt, &dst_pt)) {
+      root_x = dst_pt.x;
+      root_y = dst_pt.y;
+      if (self->drag_ghost != nullptr) {
+        gtk_fixed_move (GTK_FIXED (self->root_fixed), self->drag_ghost,
+                        root_x - self->drag_grab_off_x,
+                        root_y - self->drag_grab_off_y);
+        gtk_widget_insert_before (self->drag_ghost, self->root_fixed, nullptr);
+      }
+    }
+  }
+
+  const int show_apps_idx = (int)self->apps.size ();
+  const int hit = tile_at (self, cur_x, cur_y);
+  const bool near_pill =
+      (cur_x >= self->pill_x - 16.0 &&
+       cur_x <= self->pill_x + self->pill_w + 16.0 &&
+       cur_y >= self->pill_y - 28.0 &&
+       cur_y <= self->pill_y + self->pill_h + 24.0);
+
+  int new_slot = -1;
+  bool new_unpin = false;
+
+  if (hit == show_apps_idx && self->drag_src_pinned) {
+    new_unpin = true;
+    if (self->ws_drop_cb != nullptr) {
+      self->ws_drop_cb (std::string{}, std::wstring{}, -10000.0, -10000.0,
+                        false, self->ws_drop_data);
+    }
+  } else if (near_pill) {
+    if (self->ws_drop_cb != nullptr) {
+      self->ws_drop_cb (std::string{}, std::wstring{}, -10000.0, -10000.0,
+                        false, self->ws_drop_data);
+    }
+    const double fav_zone_right =
+        (self->separator_x >= 0)
+            ? (self->separator_x + kSeparatorGap)
+            : (self->pinned_count > 0 &&
+                       self->pinned_count <= (int)self->tile_rects.size ()
+                   ? (self->tile_rects[self->pinned_count - 1].x +
+                      self->tile_rects[self->pinned_count - 1].w + 12.0)
+                   : (self->pill_x + self->pill_w));
+    const bool in_fav_zone =
+        self->drag_src_pinned || self->pinned_count == 0 ||
+        cur_x <= fav_zone_right;
+    if (in_fav_zone) {
+      std::vector<double> centers = dash_pinned_tile_centers (self);
+      int slot = dash_drop_slot_for_x (cur_x, self->pinned_count, centers);
+      if (self->drag_src_pinned &&
+          (slot == self->drag_src_index || slot == self->drag_src_index + 1)) {
+        slot = -1;
+      }
+      new_slot = slot;
+    }
+  } else {
+    if (self->ws_drop_cb != nullptr) {
+      self->ws_drop_cb (self->drag_app_id, self->drag_exe_path, root_x, root_y,
+                        false, self->ws_drop_data);
+    }
+  }
+
+  const bool unpin_changed = (new_unpin != self->drag_over_show_apps_unpin);
+  if (new_slot != self->drag_drop_slot || unpin_changed) {
+    self->drag_drop_slot = new_slot;
+    self->drag_over_show_apps_unpin = new_unpin;
+    if (new_unpin)
+      place_label (self, show_apps_idx, tr ("Unpin", "取消固定"));
+    else if (unpin_changed)
+      hide_label (self);
+    gtk_widget_queue_draw (GTK_WIDGET (self));
+  }
+}
+
+void
+on_dash_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED, double dx, double dy,
+                  gpointer user_data)
+{
+  WinomeDash *self = WINOME_DASH (user_data);
+  if (!self->drag_active) {
+    cancel_dash_internal_drag (self, false);
+    return;
+  }
+
+  const std::string app_id = self->drag_app_id;
+  const std::wstring exe_path = self->drag_exe_path;
+  const bool src_pinned = self->drag_src_pinned;
+  const int drop_slot = self->drag_drop_slot;
+  const bool drop_unpin = self->drag_over_show_apps_unpin;
+  const double cur_x = self->drag_start_x + dx;
+  const double cur_y = self->drag_start_y + dy;
+
+  double root_x = cur_x;
+  double root_y = cur_y;
+  if (self->root_fixed != nullptr) {
+    graphene_point_t src_pt = GRAPHENE_POINT_INIT ((float)cur_x, (float)cur_y);
+    graphene_point_t dst_pt = GRAPHENE_POINT_INIT (0.f, 0.f);
+    if (gtk_widget_compute_point (GTK_WIDGET (self), self->root_fixed,
+                                  &src_pt, &dst_pt)) {
+      root_x = dst_pt.x;
+      root_y = dst_pt.y;
+    }
+  }
+
+  cancel_dash_internal_drag (self, false);
+
+  bool fav_changed = false;
+  if (drop_unpin && src_pinned) {
+    fav_changed = set_app_id_pinned (app_id, false);
+  } else if (drop_slot >= 0) {
+    fav_changed = pin_app_id_at (app_id, drop_slot);
+  } else if (self->ws_drop_cb != nullptr) {
+    const bool near_pill =
+        (cur_x >= self->pill_x - 16.0 &&
+         cur_x <= self->pill_x + self->pill_w + 16.0 &&
+         cur_y >= self->pill_y - 28.0 &&
+         cur_y <= self->pill_y + self->pill_h + 24.0);
+    if (!near_pill) {
+      self->ws_drop_cb (app_id, exe_path, root_x, root_y, true,
+                        self->ws_drop_data);
+    } else {
+      self->ws_drop_cb (std::string{}, std::wstring{}, -10000.0, -10000.0,
+                        false, self->ws_drop_data);
+    }
+  }
+
+  if (fav_changed) {
+    overview_dash_repopulate (GTK_WIDGET (self), self->last_monitor,
+                              self->last_max_height, self->last_active_desktop);
+    if (self->changed_cb != nullptr)
+      self->changed_cb (self->changed_data);
+  }
+}
+
+void
+on_dash_drag_cancel (GtkGesture *gesture G_GNUC_UNUSED,
+                     GdkEventSequence *seq G_GNUC_UNUSED, gpointer user_data)
+{
+  cancel_dash_internal_drag (WINOME_DASH (user_data), true);
 }
 
 // --- widget ------------------------------------------------------------------
@@ -1229,13 +1612,21 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
   }
 
   // Tiles.
+  const bool unpin_highlight =
+      self->drag_over_show_apps_unpin || self->ext_drag_over_unpin;
   for (int i = 0; i < (int)self->tile_rects.size (); ++i) {
     const DashTileRect &r = self->tile_rects[i];
     bool is_show_apps = (i == (int)self->apps.size ());
+    bool is_drag_src = (self->drag_active && i == self->drag_src_index);
 
-    // .overview-icon tile background (active / hover / show-apps checked).
+    if (is_drag_src)
+      gtk_snapshot_push_opacity (snapshot, 0.30);
+
+    // .overview-icon tile background (active / hover / unpin target / checked).
     const GdkRGBA *bg_tile = nullptr;
-    if (i == self->pressed_index)
+    if (is_show_apps && unpin_highlight)
+      bg_tile = &self->tile_hover_color;
+    else if (i == self->pressed_index)
       bg_tile = &self->tile_active_color;
     else if (is_show_apps && self->show_apps_active && i != self->hover_index)
       bg_tile = &self->tile_checked_color;
@@ -1250,6 +1641,12 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       gtk_snapshot_push_rounded_clip (snapshot, &rounded);
       gtk_snapshot_append_color (snapshot, bg_tile, &rect);
       gtk_snapshot_pop (snapshot);
+      if (is_show_apps && unpin_highlight) {
+        const GdkRGBA accent = {0.208f, 0.518f, 0.894f, 0.90f};
+        const float bw[4] = {2.0f, 2.0f, 2.0f, 2.0f};
+        const GdkRGBA bc[4] = {accent, accent, accent, accent};
+        gtk_snapshot_append_border (snapshot, &rounded, bw, bc);
+      }
     }
 
     // Icon.
@@ -1269,7 +1666,7 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       graphene_rect_init (&icon_rect, r.x + kTilePad + (self->icon_size - dw) / 2,
                           r.y + kTilePad + (self->icon_size - dh) / 2, dw, dh);
       gtk_snapshot_append_scaled_texture (snapshot, texture,
-                                          GSK_SCALING_FILTER_TRILINEAR,
+                                          GSK_SCALING_FILTER_LINEAR,
                                           &icon_rect);
     } else if (i == (int)self->apps.size ()) {
       // Show Apps: view-app-grid-symbolic as a crisp 3x3 dot grid.
@@ -1306,6 +1703,42 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       gtk_snapshot_append_color (snapshot, &self->fg_color, &dot);
       gtk_snapshot_pop (snapshot);
     }
+
+    if (is_drag_src)
+      gtk_snapshot_pop (snapshot);
+  }
+
+  // Favorite drop insertion indicator (internal or external drag-over).
+  const int drop_slot =
+      self->drag_active ? self->drag_drop_slot
+                        : (self->ext_drag_active ? self->ext_drag_drop_slot : -1);
+  if (drop_slot >= 0 && !self->tile_rects.empty ()) {
+    double bar_x = self->pill_x + kDashPadH - 2.0;
+    const int n_fav = std::min (self->pinned_count, (int)self->tile_rects.size ());
+    if (n_fav == 0) {
+      bar_x = self->tile_rects[0].x - 3.0;
+    } else if (drop_slot == 0) {
+      bar_x = self->tile_rects[0].x - 3.0;
+    } else if (drop_slot >= n_fav) {
+      const DashTileRect &last = self->tile_rects[n_fav - 1];
+      bar_x = last.x + last.w + 1.0;
+    } else {
+      const DashTileRect &prev = self->tile_rects[drop_slot - 1];
+      const DashTileRect &next = self->tile_rects[drop_slot];
+      bar_x = (prev.x + prev.w + next.x) / 2.0 - 2.0;
+    }
+    const double bar_h = std::max (20.0, (double)self->icon_size - 4.0);
+    const double bar_y = self->pill_y + kDashPadV + kTilePad +
+                         ((double)self->icon_size - bar_h) / 2.0;
+    graphene_rect_t ind_rect;
+    graphene_rect_init (&ind_rect, (float)bar_x, (float)bar_y, 4.0f,
+                        (float)bar_h);
+    GskRoundedRect ind_rr;
+    gsk_rounded_rect_init_from_rect (&ind_rr, &ind_rect, 2.0f);
+    const GdkRGBA ind_color = {0.208f, 0.518f, 0.894f, 0.95f};
+    gtk_snapshot_push_rounded_clip (snapshot, &ind_rr);
+    gtk_snapshot_append_color (snapshot, &ind_color, &ind_rect);
+    gtk_snapshot_pop (snapshot);
   }
 }
 
@@ -1329,8 +1762,14 @@ winome_dash_init (WinomeDash *self)
 {
   // g_object_new zero-fills C structs without running C++ constructors or
   // default member initializers.
+  new (&self->drag_app_id) std::string ();
+  new (&self->drag_exe_path) std::wstring ();
+  new (&self->ext_drag_app_id) std::string ();
   new (&self->apps) std::vector<DashApp> ();
   new (&self->tile_rects) std::vector<DashTileRect> ();
+  self->drag_src_index = -1;
+  self->drag_drop_slot = -1;
+  self->ext_drag_drop_slot = -1;
   self->separator_x = -1;
   self->icon_size = 64;
   self->item_gap = kItemGap;
@@ -1345,6 +1784,8 @@ static void
 winome_dash_dispose (GObject *object)
 {
   WinomeDash *self = WINOME_DASH (object);
+  cancel_dash_internal_drag (self, false);
+  overview_dash_external_drag_cancel (GTK_WIDGET (self));
   overview_dash_close_menu (GTK_WIDGET (self));
   if (self->notify_changed_timer != 0) {
     g_source_remove (self->notify_changed_timer);
@@ -1355,10 +1796,17 @@ winome_dash_dispose (GObject *object)
   self->changed_data = nullptr;
   self->show_apps_cb = nullptr;
   self->show_apps_data = nullptr;
+  self->ws_drop_cb = nullptr;
+  self->ws_drop_data = nullptr;
   if (self->label_timeout != 0) {
     g_source_remove (self->label_timeout);
     self->label_timeout = 0;
   }
+  if (self->label_reset_timeout != 0) {
+    g_source_remove (self->label_reset_timeout);
+    self->label_reset_timeout = 0;
+  }
+  self->label_showing = false;
   ++self->label_anim_gen;
   if (self->label != nullptr) {
     GtkWidget *lbl = self->label;
@@ -1387,8 +1835,13 @@ winome_dash_finalize (GObject *object)
   WinomeDash *self = WINOME_DASH (object);
   using DashAppVecT = std::vector<DashApp>;
   using RectVecT = std::vector<DashTileRect>;
+  using StrT = std::string;
+  using WStrT = std::wstring;
   self->tile_rects.~RectVecT ();
   self->apps.~DashAppVecT ();
+  self->ext_drag_app_id.~StrT ();
+  self->drag_exe_path.~WStrT ();
+  self->drag_app_id.~StrT ();
   G_OBJECT_CLASS (winome_dash_parent_class)->finalize (object);
 }
 
@@ -1501,6 +1954,14 @@ overview_dash_new (GtkWidget *root_fixed)
   g_signal_connect (click, "released", G_CALLBACK (on_dash_click), self);
   gtk_widget_add_controller (GTK_WIDGET (self), GTK_EVENT_CONTROLLER (click));
 
+  GtkGesture *drag = gtk_gesture_drag_new ();
+  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (drag), GDK_BUTTON_PRIMARY);
+  g_signal_connect (drag, "drag-begin", G_CALLBACK (on_dash_drag_begin), self);
+  g_signal_connect (drag, "drag-update", G_CALLBACK (on_dash_drag_update), self);
+  g_signal_connect (drag, "drag-end", G_CALLBACK (on_dash_drag_end), self);
+  g_signal_connect (drag, "cancel", G_CALLBACK (on_dash_drag_cancel), self);
+  gtk_widget_add_controller (GTK_WIDGET (self), GTK_EVENT_CONTROLLER (drag));
+
   return GTK_WIDGET (self);
 }
 
@@ -1530,6 +1991,127 @@ overview_dash_set_changed_cb (GtkWidget *dash, void (*cb) (void *),
   WinomeDash *self = WINOME_DASH (dash);
   self->changed_cb = cb;
   self->changed_data = user_data;
+}
+
+void
+overview_dash_set_workspace_drop_cb (GtkWidget *dash, DashWorkspaceDropCb cb,
+                                     void *user_data)
+{
+  if (dash == nullptr)
+    return;
+  WinomeDash *self = WINOME_DASH (dash);
+  self->ws_drop_cb = cb;
+  self->ws_drop_data = user_data;
+}
+
+bool
+overview_dash_external_drag_motion (GtkWidget *dash, const std::string &app_id,
+                                    double root_x, double root_y)
+{
+  if (dash == nullptr || !gtk_widget_get_visible (dash))
+    return false;
+  WinomeDash *self = WINOME_DASH (dash);
+  if (self->root_fixed == nullptr)
+    return false;
+
+  graphene_point_t src_pt = GRAPHENE_POINT_INIT ((float)root_x, (float)root_y);
+  graphene_point_t dst_pt = GRAPHENE_POINT_INIT (0.f, 0.f);
+  if (!gtk_widget_compute_point (self->root_fixed, dash, &src_pt, &dst_pt)) {
+    overview_dash_external_drag_cancel (dash);
+    return false;
+  }
+
+  const double lx = dst_pt.x;
+  const double ly = dst_pt.y;
+  const bool over_pill =
+      (lx >= self->pill_x - 16.0 &&
+       lx <= self->pill_x + self->pill_w + 16.0 &&
+       ly >= self->pill_y - 24.0 &&
+       ly <= self->pill_y + self->pill_h + 24.0);
+  if (!over_pill) {
+    overview_dash_external_drag_cancel (dash);
+    return false;
+  }
+
+  const std::string norm_id = normalize_app_id (app_id);
+  const bool already_pinned =
+      (self->ext_drag_active && self->ext_drag_app_id == norm_id)
+          ? self->ext_drag_already_pinned
+          : is_app_id_pinned (get_config ().pinned_apps, norm_id);
+  const int show_apps_idx = (int)self->apps.size ();
+  const int hit = tile_at (self, lx, ly);
+
+  int next_slot = -1;
+  bool next_unpin = false;
+  if (hit == show_apps_idx && already_pinned) {
+    next_unpin = true;
+  } else {
+    std::vector<double> centers = dash_pinned_tile_centers (self);
+    next_slot = dash_drop_slot_for_x (lx, self->pinned_count, centers);
+  }
+
+  const bool unpin_changed = (next_unpin != self->ext_drag_over_unpin);
+  if (!self->ext_drag_active || self->ext_drag_app_id != norm_id ||
+      self->ext_drag_drop_slot != next_slot || unpin_changed) {
+    self->ext_drag_active = true;
+    self->ext_drag_app_id = norm_id;
+    self->ext_drag_already_pinned = already_pinned;
+    self->ext_drag_drop_slot = next_slot;
+    self->ext_drag_over_unpin = next_unpin;
+    if (next_unpin)
+      place_label (self, show_apps_idx, tr ("Unpin", "取消固定"));
+    else if (unpin_changed)
+      hide_label (self);
+    gtk_widget_queue_draw (dash);
+  }
+  return true;
+}
+
+bool
+overview_dash_external_drag_drop (GtkWidget *dash, const std::string &app_id,
+                                  double root_x, double root_y)
+{
+  if (!overview_dash_external_drag_motion (dash, app_id, root_x, root_y))
+    return false;
+  WinomeDash *self = WINOME_DASH (dash);
+  const std::string norm_id = self->ext_drag_app_id;
+  const int drop_slot = self->ext_drag_drop_slot;
+  const bool do_unpin = self->ext_drag_over_unpin;
+  overview_dash_external_drag_cancel (dash);
+
+  bool changed = false;
+  if (do_unpin)
+    changed = set_app_id_pinned (norm_id, false);
+  else if (drop_slot >= 0)
+    changed = pin_app_id_at (norm_id, drop_slot);
+
+  if (changed) {
+    overview_dash_repopulate (dash, self->last_monitor, self->last_max_height,
+                              self->last_active_desktop);
+    if (self->changed_cb != nullptr)
+      self->changed_cb (self->changed_data);
+  }
+  return true;
+}
+
+void
+overview_dash_external_drag_cancel (GtkWidget *dash)
+{
+  if (dash == nullptr)
+    return;
+  WinomeDash *self = WINOME_DASH (dash);
+  if (!self->ext_drag_active && self->ext_drag_drop_slot < 0 &&
+      !self->ext_drag_over_unpin) {
+    return;
+  }
+  if (self->ext_drag_over_unpin)
+    hide_label (self);
+  self->ext_drag_active = false;
+  self->ext_drag_app_id.clear ();
+  self->ext_drag_already_pinned = false;
+  self->ext_drag_drop_slot = -1;
+  self->ext_drag_over_unpin = false;
+  gtk_widget_queue_draw (dash);
 }
 
 void
@@ -1568,7 +2150,14 @@ overview_dash_repopulate (
   if (dash == nullptr)
     return;
   WinomeDash *self = WINOME_DASH (dash);
+  cancel_dash_internal_drag (self, false);
+  overview_dash_external_drag_cancel (dash);
   overview_dash_close_menu (dash);
+  if (self->label_reset_timeout != 0) {
+    g_source_remove (self->label_reset_timeout);
+    self->label_reset_timeout = 0;
+  }
+  self->label_showing = false;
   hide_label (self);
   self->hover_index = -1;
   self->pressed_index = -1;
@@ -1708,15 +2297,24 @@ overview_dash_repopulate (
   std::vector<DashCandidate> pinned_cands;
   std::vector<DashCandidate> running_cands;
 
-  // 1. Persisted Favorites (in configured order).
+  // 1. Persisted Favorites (in configured order, deduplicated by multi-key
+  //    equivalence so .lnk / .exe / AUMID aliases can never duplicate).
   for (const std::string &raw_pin : cfg.pinned_apps) {
     std::string pin_id = normalize_app_id (raw_pin);
     if (pin_id.empty ())
       continue;
 
+    AppEntry entry;
+    bool has_entry = app_index_find_by_id (pin_id, &entry);
+    std::string canonical_id =
+        (has_entry && !entry.id.empty ()) ? normalize_app_id (entry.id) : pin_id;
+
     bool dup = false;
     for (const DashCandidate &existing : pinned_cands) {
-      if (existing.app.id == pin_id) {
+      if (existing.app.id == canonical_id || existing.app.id == pin_id ||
+          (has_entry && app_entry_matches_pin_id (entry, existing.app.id)) ||
+          (existing.has_entry &&
+           app_entry_matches_pin_id (existing.entry, canonical_id))) {
         dup = true;
         break;
       }
@@ -1724,14 +2322,27 @@ overview_dash_repopulate (
     if (dup)
       continue;
 
-    AppEntry entry;
-    bool has_entry = app_index_find_by_id (pin_id, &entry);
-    size_t ridx = find_running_match (pin_id);
-    if (ridx == SIZE_MAX && has_entry && !entry.target_exe.empty ())
-      ridx = find_running_match (normalize_app_id (utf8 (entry.target_exe)));
+    size_t ridx = find_running_match (canonical_id);
+    if (ridx == SIZE_MAX && canonical_id != pin_id)
+      ridx = find_running_match (pin_id);
+    if (ridx == SIZE_MAX && has_entry) {
+      if (!entry.target_exe.empty ())
+        ridx = find_running_match (normalize_app_id (utf8 (entry.target_exe)));
+      if (ridx == SIZE_MAX) {
+        for (size_t ri = 0; ri < running.size (); ++ri) {
+          if (running_consumed[ri])
+            continue;
+          if (app_entry_matches_pin_id (entry, running[ri].id) ||
+              app_entry_matches_pin_id (entry, utf8 (running[ri].exe))) {
+            ridx = ri;
+            break;
+          }
+        }
+      }
+    }
 
     DashCandidate cand;
-    cand.app.id = pin_id;
+    cand.app.id = canonical_id;
     cand.app.pinned = true;
     cand.has_entry = has_entry;
     if (has_entry)

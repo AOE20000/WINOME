@@ -127,6 +127,8 @@ tween_state_destroy (gpointer data)
 void
 apply_value (GtkWidget *widget, const TweenTarget &target, double value)
 {
+  if (!GTK_IS_WIDGET (widget))
+    return;
   switch (target.kind) {
   case TweenTarget::Kind::opacity:
     if (std::fabs (gtk_widget_get_opacity (widget) - value) > 1e-4)
@@ -229,7 +231,7 @@ void
 tween_property (GtkWidget *widget, const TweenTarget &target,
                 int duration_ms, Ease ease, std::function<void()> on_complete)
 {
-  if (widget == nullptr)
+  if (widget == nullptr || !GTK_IS_WIDGET (widget))
     return;
 
   // Stop any tween already driving this widget's target so they do not fight.

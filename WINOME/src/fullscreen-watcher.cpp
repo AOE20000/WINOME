@@ -181,6 +181,14 @@ bool is_tracked_fullscreen_hwnd(HWND hwnd) {
   return false;
 }
 
+bool primary_panel_hidden_or_hiding() {
+  for (const auto& entry : g_panels) {
+    if (entry.is_primary)
+      return entry.hidden || entry.hysteresis.pending_hide_deadline_ms >= 0;
+  }
+  return false;
+}
+
 bool any_panel_currently_hidden() {
   for (const auto& entry : g_panels) {
     if (entry.hidden)
@@ -602,12 +610,12 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
     return;
 
   // Never move/resize a hidden panel or issue SPI_SETWORKAREA while a
-  // fullscreen application (possibly at custom resolution), lock screen, or
-  // Overview animation/session is active. Issuing SPI_SETWORKAREA while the
-  // fullscreen Overview window is open causes Explorer/DWM workarea ping-pong
-  // storms right in the middle of 250ms animations.
-  if (panel_hidden || winome::overview_active() ||
-      winome::overview_is_open() != 0) {
+  // fullscreen application (possibly at custom resolution), pending fullscreen
+  // hide debounce, lock screen, or Overview animation/session is active.
+  // Issuing SPI_SETWORKAREA while returning to a fullscreen window or during
+  // Overview causes DWM/Explorer/app layout storms and 1s backoff stalls.
+  if (panel_hidden || primary_panel_hidden_or_hiding() ||
+      winome::overview_active() || winome::overview_is_open() != 0) {
     g_workarea_guard.pending_after_defer = true;
     cancel_workarea_retry();
     return;
@@ -877,12 +885,15 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
     // Chromium/Electron/VS Code custom titlebar drags and window animations).
     schedule_location_eval();
     return;
-  } else {
-    // Repair workarea before evaluating maximized/fullscreen bounds on focus
-    // changes (e.g. closing an Explorer tray popup or restoring a window).
+  }
+  // Evaluate fullscreen state FIRST so returning focus from Overview to a
+  // fullscreen app immediately arms the hide debounce / hides the panel and
+  // never fires SPI_SETWORKAREA onto the active fullscreen window.
+  evaluate_fullscreen_state();
+  if (!primary_panel_hidden_or_hiding() && !winome::overview_active() &&
+      winome::overview_is_open() == 0) {
     reassert_primary_workarea_and_styles();
   }
-  evaluate_fullscreen_state();
 }
 
 gboolean maintenance_tick(gpointer G_GNUC_UNUSED user_data) {
@@ -1036,14 +1047,19 @@ void evaluate_fullscreen_state(void) {
           }
         }
         ShowWindow(entry.hwnd, SW_SHOWNOACTIVATE);
-        RedrawWindow(entry.hwnd, nullptr, nullptr,
-                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_FRAME);
+        // Never call synchronous RedrawWindow(RDW_UPDATENOW) here: it forces a
+        // blocking WM_PAINT right in the middle of Overview opening. Queue an
+        // async GTK/DComp redraw and only schedule delayed workarea/redraw
+        // follow-ups when NOT opening Overview (Overview already drives panel
+        // repaints and defers SPI_SETWORKAREA until after close).
         winome_shell_panel_mark_unhide_redraw(entry.hwnd);
-        winome_shell_panel_queue_redraw_all();
-        schedule_panel_redraw_followup(120);
+        if (!ov_open) {
+          winome_shell_panel_queue_redraw_all();
+          schedule_panel_redraw_followup(120);
+          if (entry.is_primary)
+            schedule_workarea_retry(80);
+        }
         any_shown = true;
-        if (entry.is_primary)
-          schedule_workarea_retry(80);
       }
     }
   }

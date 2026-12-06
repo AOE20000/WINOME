@@ -1097,17 +1097,32 @@ label.popup-menu-item.popup-inactive-menu-item:disabled {
 
 /* Floating modal & run dialogs keep a transparent frame around rounded .modal-dialog. */
 window#winomeModalDialogWindow,
-window#winomeRunDialogWindow {
+window#winomeRunDialogWindow,
+window#winomeEndSessionLightbox {
   background-color: transparent;
   background-image: none;
   box-shadow: none;
   color: #ffffff;
   font: 11pt "Cantarell";
 }
+/* GNOME Shell ModalDialog radial-vignette lightbox (js/ui/lightbox.js:
+   VIGNETTE_BRIGHTNESS = 0.5, VIGNETTE_SHARPNESS = 0.7 -> 0.50 center, 0.85 edge). */
+.end-session-lightbox {
+  background-image: radial-gradient(circle at center, rgba(0, 0, 0, 0.50) 0%, rgba(0, 0, 0, 0.85) 100%);
+}
 .modal-dialog {
   border: 1px solid rgba(255, 255, 255, 0.08);
-  box-shadow: 0 8px 24px 0 rgba(0, 0, 0, 0.45);
+  box-shadow: 0 12px 32px 0 rgba(0, 0, 0, 0.45);
   color: #ffffff;
+}
+.modal-dialog.end-session-dialog {
+  min-width: 24em;
+  padding: 24px;
+}
+.modal-dialog.end-session-dialog .modal-dialog-button {
+  min-height: 0;
+  outline-style: none;
+  outline-width: 0;
 }
 .modal-dialog.run-dialog {
   min-width: 24em;

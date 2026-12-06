@@ -20,11 +20,25 @@ using EndSessionConfirmCallback = void (*)(EndSessionAction action,
                                            void* user_data);
 
 // Pure localization/countdown formatting helpers covered by unit tests.
+// Matches upstream gnome-shell endSessionDialog.js (_roundSecondsToInterval):
+// steps by @interval (10s) down to @interval, then 1s steps for the final 10s.
+int end_session_round_seconds(int total_seconds,
+                              int seconds_left,
+                              int interval = 10);
 std::string end_session_format_title(EndSessionAction action, bool zh);
+std::string end_session_format_title_for_user(EndSessionAction action,
+                                              const std::string& user_name,
+                                              bool zh);
 std::string end_session_format_description(EndSessionAction action,
                                            int seconds_left,
                                            bool zh);
+std::string end_session_format_description_for_user(
+    EndSessionAction action,
+    const std::string& user_name,
+    int seconds_left,
+    bool zh);
 std::string end_session_confirm_label(EndSessionAction action, bool zh);
+std::string end_session_alt_confirm_label(EndSessionAction action, bool zh);
 
 // Presents the topmost centered GNOME modal countdown dialog. If the dialog is
 // already open, closes and replaces it cleanly.

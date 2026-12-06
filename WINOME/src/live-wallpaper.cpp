@@ -979,6 +979,19 @@ LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
         self_ref(child, self_ref, depth + 1);
         continue;
       }
+      // Skip built-in desktop shell children BEFORE OpenProcess / QueryFullProcessImageNameW.
+      if (_wcsicmp(cls, L"SHELLDLL_DefView") == 0 ||
+          _wcsicmp(cls, L"SysListView32") == 0 ||
+          _wcsicmp(cls, L"Progman") == 0 ||
+          _wcsicmp(cls, L"FolderView") == 0 ||
+          _wcsicmp(cls, L"DirectUIHWND") == 0 ||
+          _wcsicmp(cls, L"ScrollBar") == 0 ||
+          _wcsicmp(cls, L"ToolbarWindow32") == 0 ||
+          _wcsicmp(cls, L"ReBarWindow32") == 0 ||
+          _wcsicmp(cls, L"Button") == 0 ||
+          _wcsicmp(cls, L"Static") == 0) {
+        continue;
+      }
       if (!IsWindowVisible(child))
         continue;
       RECT rc{};

@@ -53,6 +53,21 @@ jobs:
             mingw-w64-ucrt-x86_64-python
             mingw-w64-ucrt-x86_64-make
 
+      - name: Report resolved toolchain versions
+        run: |
+          # Record what this release actually built against. There is no pinned
+          # baseline on purpose: the build tracks whatever MSYS2 currently
+          # ships, so the version list is diagnostic rather than a gate.
+          for pkg in \
+            mingw-w64-ucrt-x86_64-gtk4 \
+            mingw-w64-ucrt-x86_64-glib2 \
+            mingw-w64-ucrt-x86_64-pango \
+            mingw-w64-ucrt-x86_64-cairo \
+            mingw-w64-ucrt-x86_64-gcc
+          do
+            printf '  %-40s %s\n' "$pkg" "$(pacman -Q "$pkg" | cut -d' ' -f2)"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Resolve GitHub Release tag version
         env:
           DISPATCH_TAG: ${{ inputs.tag }}
@@ -91,8 +106,18 @@ jobs:
       - name: Package portable bundle, verify DLL closure and version sync
         run: |
           ./WINOME/package.sh --no-build
-          if PATH=/usr/bin ldd WINOME/dist/WINOME-portable/winome.exe | grep -qi "not found"; then
-            PATH=/usr/bin ldd WINOME/dist/WINOME-portable/winome.exe | grep -i "not found"
+          for bin in winome.exe winome-worker.exe; do
+            if PATH=/usr/bin ldd "WINOME/dist/WINOME-portable/$bin" | grep -qi "not found"; then
+              PATH=/usr/bin ldd "WINOME/dist/WINOME-portable/$bin" | grep -i "not found"
+              exit 1
+            fi
+          done
+          if objdump -p WINOME/dist/WINOME-portable/winome-worker.exe | grep "DLL Name:" | grep -qiE "gtk|gdk|glib|gobject|gio|cairo|pango|fontconfig|epoxy"; then
+            echo "winome-worker.exe MUST NOT link GTK/GLib/Cairo/Pango!" >&2
+            exit 1
+          fi
+          if objdump -p WINOME/dist/WINOME-portable/winome.exe | grep "DLL Name:" | grep -qiE "sqlite3|powrprof|wininet|bcrypt|wbem|hid\.dll"; then
+            echo "winome.exe MUST NOT directly import worker-domain DLLs!" >&2
             exit 1
           fi
           [ -n "$WINOME_VERSION" ] || { echo "WINOME_VERSION is empty" >&2; exit 1; }

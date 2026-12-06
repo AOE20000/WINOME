@@ -94,11 +94,22 @@ std::vector<AppEntry> app_index_get_all (void);
 bool app_index_find_by_id (const std::string &id_or_aumid, AppEntry *out);
 uint64_t app_index_revision (void);
 
+// Pure multi-key equivalence helpers (id / AUMID / target_exe / launch_path)
+// ensuring Dash favorites and App Grid never drift or duplicate on Windows
+// due to .lnk vs .exe vs AUMID aliasing.
+bool app_entry_matches_pin_id (const AppEntry &entry,
+                               const std::string &pin_id);
+bool is_app_entry_pinned (const std::vector<std::string> &pinned_apps,
+                          const AppEntry &entry);
+std::string resolve_canonical_pin_id (const std::string &id_or_aumid);
+
 // Pin helpers shared between Dash and App Grid (backed by WinomeConfig).
 bool is_app_id_pinned (const std::vector<std::string> &pinned_apps,
                        const std::string &id_or_aumid);
 bool set_app_id_pinned (const std::string &id_or_aumid, bool pinned);
 bool toggle_app_id_pinned (const std::string &id_or_aumid);
+bool pin_app_id_at (const std::string &id_or_aumid, int target_pos);
+bool move_pinned_app_to (const std::string &id_or_aumid, int target_pos);
 
 // Launching & shell actions.
 bool app_index_launch (const AppEntry &entry,

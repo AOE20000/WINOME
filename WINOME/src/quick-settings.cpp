@@ -1762,14 +1762,15 @@ grid_on_anim_tick (GtkWidget *widget, GdkFrameClock *clock,
   case DrawerPhase::OpeningHeight:
   case DrawerPhase::ClosingHeight:
     self->drawer_slot_h = val;
-    if (self->drawer_child != NULL)
+    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child))
       gtk_widget_set_opacity (self->drawer_child, 0.0);
     gtk_widget_queue_resize (widget);
     winome_shell_panel_sync_popover_size (widget);
     break;
   case DrawerPhase::ResizingOpen:
     self->drawer_slot_h = val;
-    if (self->drawer_child != NULL && self->drawer_opacity < 1.0) {
+    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child) &&
+        self->drawer_opacity < 1.0) {
       self->drawer_opacity =
           MIN (1.0, self->drawer_opacity + (1.0 - self->drawer_opacity) * e);
       gtk_widget_set_opacity (self->drawer_child, self->drawer_opacity);
@@ -1780,7 +1781,7 @@ grid_on_anim_tick (GtkWidget *widget, GdkFrameClock *clock,
   case DrawerPhase::OpeningFade:
   case DrawerPhase::ClosingFade:
     self->drawer_opacity = CLAMP (val, 0.0, 1.0);
-    if (self->drawer_child != NULL)
+    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child))
       gtk_widget_set_opacity (self->drawer_child, self->drawer_opacity);
     break;
   case DrawerPhase::Closed:
@@ -2017,18 +2018,34 @@ winome_quick_settings_grid_init (WinomeQuickSettingsGrid *self)
 }
 
 static void
-winome_quick_settings_grid_finalize (GObject *object)
+winome_quick_settings_grid_dispose (GObject *object)
 {
   WinomeQuickSettingsGrid *self = WINOME_QUICK_SETTINGS_GRID (object);
   grid_stop_anim (self);
   grid_clear_pending (self);
   grid_detach_drawer (self);
-  for (guint i = 0; i < self->children->len; i++) {
-    QuickGridChild *c =
-        static_cast<QuickGridChild *> (g_ptr_array_index (self->children, i));
-    gtk_widget_unparent (c->widget);
+  if (self->children != NULL) {
+    for (guint i = 0; i < self->children->len; i++) {
+      QuickGridChild *c =
+          static_cast<QuickGridChild *> (g_ptr_array_index (self->children, i));
+      if (c != NULL && c->widget != NULL) {
+        gtk_widget_unparent (c->widget);
+        c->widget = NULL;
+      }
+    }
+    g_ptr_array_set_size (self->children, 0);
   }
-  g_ptr_array_unref (self->children);
+  G_OBJECT_CLASS (winome_quick_settings_grid_parent_class)->dispose (object);
+}
+
+static void
+winome_quick_settings_grid_finalize (GObject *object)
+{
+  WinomeQuickSettingsGrid *self = WINOME_QUICK_SETTINGS_GRID (object);
+  if (self->children != NULL) {
+    g_ptr_array_unref (self->children);
+    self->children = NULL;
+  }
   G_OBJECT_CLASS (winome_quick_settings_grid_parent_class)->finalize (object);
 }
 
@@ -2038,6 +2055,7 @@ winome_quick_settings_grid_class_init (WinomeQuickSettingsGridClass *klass)
   GObjectClass *gobject_class = G_OBJECT_CLASS (klass);
   GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
 
+  gobject_class->dispose = winome_quick_settings_grid_dispose;
   gobject_class->finalize = winome_quick_settings_grid_finalize;
   widget_class->measure = winome_quick_settings_grid_measure;
   widget_class->size_allocate = winome_quick_settings_grid_size_allocate;

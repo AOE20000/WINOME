@@ -582,6 +582,14 @@ RECT compute_wgc_crop_rect(const RECT& host_rect,
 }
 
 LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
+  static ULONGLONG s_last_negative_ms = 0;
+  static RECT s_last_negative_rect{};
+  const ULONGLONG now_ms = GetTickCount64();
+  if (s_last_negative_ms != 0 && (now_ms - s_last_negative_ms) < 2000 &&
+      EqualRect(&s_last_negative_rect, &monitor_rect)) {
+    return LiveWallpaperTarget{};
+  }
+
   LiveWallpaperTarget best;
   long long best_area = 0;
 
@@ -594,6 +602,14 @@ LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
       GetClassNameW(child, cls, 128);
       if (_wcsicmp(cls, L"WorkerW") == 0) {
         self_ref(child, self_ref, depth + 1);
+        continue;
+      }
+      // Fast-path skip standard Windows desktop shell children before calling
+      // OpenProcess / QueryFullProcessImageNameW on every Overview open.
+      if (_wcsicmp(cls, L"SHELLDLL_DefView") == 0 ||
+          _wcsicmp(cls, L"SysListView32") == 0 ||
+          _wcsicmp(cls, L"FolderView") == 0 ||
+          _wcsicmp(cls, L"Static") == 0) {
         continue;
       }
       if (!IsWindowVisible(child))
@@ -634,6 +650,12 @@ LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
   for (HWND ww = FindWindowExW(nullptr, nullptr, L"WorkerW", nullptr);
        ww != nullptr; ww = FindWindowExW(nullptr, ww, L"WorkerW", nullptr)) {
     inspect_children(ww, inspect_children, 0);
+  }
+  if (!best.active) {
+    s_last_negative_ms = now_ms;
+    s_last_negative_rect = monitor_rect;
+  } else {
+    s_last_negative_ms = 0;
   }
   return best;
 }

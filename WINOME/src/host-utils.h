@@ -129,6 +129,61 @@ void harden_shell_overlay_hwnd(HWND hwnd);
 // or SetWindowPos/BringWindowToTop can never expose them fullscreen above UI.
 void sanitize_gdk_gl_backing_windows();
 
+// Merge "dcomp" into GDK_DEBUG for GTK >= 4.24 (MR !9593 removed
+// GDK_WIN32_FORCE_DCOMP and made DirectComposition opt-in via GDK_DEBUG=dcomp).
+// Respects explicit opt-out via GDK_WIN32_FORCE_DCOMP=0/false or GDK_DEBUG
+// containing "no-dcomp", while preserving any existing debug tokens (e.g.
+// "events" -> "events,dcomp").
+inline std::string merge_gdk_debug_dcomp(const char* current_gdk_debug,
+                                         const char* force_dcomp) {
+  auto eq_ascii_ci = [](const std::string& a, const char* b) {
+    size_t n = 0;
+    while (b[n] != '\0')
+      ++n;
+    if (a.size() != n)
+      return false;
+    for (size_t i = 0; i < n; ++i) {
+      if (std::tolower(static_cast<unsigned char>(a[i])) !=
+          std::tolower(static_cast<unsigned char>(b[i])))
+        return false;
+    }
+    return true;
+  };
+  const std::string cur = current_gdk_debug ? current_gdk_debug : "";
+  if (force_dcomp != nullptr && force_dcomp[0] != '\0') {
+    const std::string fd = force_dcomp;
+    if (fd == "0" || eq_ascii_ci(fd, "false"))
+      return cur;
+  }
+
+  bool has_any_token = false;
+  bool found_dcomp = false;
+  bool found_opt_out = false;
+  std::string tok;
+  auto flush_tok = [&]() {
+    if (tok.empty())
+      return;
+    has_any_token = true;
+    if (eq_ascii_ci(tok, "dcomp") || eq_ascii_ci(tok, "all"))
+      found_dcomp = true;
+    else if (eq_ascii_ci(tok, "no-dcomp"))
+      found_opt_out = true;
+    tok.clear();
+  };
+  for (unsigned char ch : cur) {
+    if (ch == ',' || ch == ':' || std::isspace(ch))
+      flush_tok();
+    else
+      tok.push_back(static_cast<char>(ch));
+  }
+  flush_tok();
+  if (found_dcomp || found_opt_out)
+    return cur;
+  if (!has_any_token)
+    return "dcomp";
+  return cur + ",dcomp";
+}
+
 // Merge "full-redraw" into GSK_DEBUG when running GskCairoRenderer on
 // Win32 DirectComposition to work around GTK 4.22.4 gdkcairocontext-win32.c
 // calling Present1 with DirtyRectsCount > 0 after ResizeBuffers (which causes

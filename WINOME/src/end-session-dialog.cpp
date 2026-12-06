@@ -1,112 +1,239 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 WINOME contributors
 //
-// GNOME-style 60s End Session confirmation modal dialog (Restart/Power Off/Log Out).
+// Faithful port of gnome-shell js/ui/endSessionDialog.js + modalDialog.js +
+// dialog.js + lightbox.js: fullscreen radial-vignette modal lightbox hosting
+// the centered GNOME End Session card (title + 60s countdown + equal neutral
+// Cancel / Confirm buttons, Escape to cancel, Alt->Boot Options on Restart).
 
 #include "end-session-dialog.h"
 
+#include "easing.h"
 #include "fonts.h"
 #include "i18n.h"
 #include "monitor-manager.h"
 
 #include <gtk/gtk.h>
 #include <gdk/win32/gdkwin32.h>
+#include <shellapi.h>
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 namespace winome {
 namespace {
 
 constexpr int kDefaultCountdownSeconds = 60;
+constexpr int kCountdownStepInterval = 10;
+constexpr int kModalFadeMs = 100;         // modalDialog.js OPEN_AND_CLOSE_TIME
+constexpr int kConfirmFadeOutMs = 220;    // smooth card fade before action
 
 struct EndSessionState {
-  GtkWidget* window = nullptr;
-  GtkWidget* desc_label = nullptr;
+  GtkWidget* window = nullptr;               // active-monitor fullscreen lightbox
+  GtkWidget* dialog_card = nullptr;          // .modal-dialog.end-session-dialog
+  GtkWidget* button_box = nullptr;           // .modal-dialog-button-box
+  GtkWidget* title_label = nullptr;          // .message-dialog-title
+  GtkWidget* desc_label = nullptr;           // .message-dialog-description
+  GtkWidget* cancel_btn = nullptr;
   GtkWidget* confirm_btn = nullptr;
+  std::vector<GtkWidget*> extra_lightboxes;  // secondary monitor dimmers
   guint timer_id = 0;
+  gint64 start_monotonic_us = 0;
+  int total_seconds = kDefaultCountdownSeconds;
   int seconds_left = kDefaultCountdownSeconds;
   EndSessionAction action = EndSessionAction::PowerOff;
+  std::string user_name;
+  bool alt_boot_options = false;
   EndSessionConfirmCallback on_confirm = nullptr;
   void* user_data = nullptr;
+  bool closing = false;
   bool completed = false;
+  uint64_t generation = 0;
 };
 
 EndSessionState g_dlg;
 
-const char* action_icon_name(EndSessionAction action) {
-  switch (action) {
-    case EndSessionAction::Restart:  return "system-reboot-symbolic";
-    case EndSessionAction::PowerOff: return "system-shutdown-symbolic";
-    case EndSessionAction::LogOut:   return "system-log-out-symbolic";
-  }
-  return "system-shutdown-symbolic";
+std::string current_display_user_name() {
+  const char* real = g_get_real_name();
+  if (real != nullptr && real[0] != '\0' && std::string(real) != "Unknown")
+    return std::string(real);
+  const char* user = g_get_user_name();
+  if (user != nullptr && user[0] != '\0' && std::string(user) != "somebody")
+    return std::string(user);
+  return {};
 }
 
-void center_modal_on_workarea(GtkWidget* dlg, int dlg_w, int dlg_h) {
-  GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(dlg));
+void place_fullscreen_lightbox(GtkWidget* win, const RECT& mon_rc,
+                               bool activate) {
+  if (win == nullptr)
+    return;
+  GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(win));
   if (surf == nullptr)
     return;
   HWND hwnd = static_cast<HWND>(gdk_win32_surface_get_handle(surf));
-  if (hwnd == nullptr)
+  if (hwnd == nullptr || !IsWindow(hwnd))
     return;
 
   LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
   SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
                     (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & ~WS_EX_APPWINDOW);
 
-  const RECT wa = monitor_manager_active_workarea();
-  RECT wr{};
-  GetWindowRect(hwnd, &wr);
-  const int scale = std::max(1, gtk_widget_get_scale_factor(dlg));
-  const int w = (wr.right - wr.left) > 32 ? (wr.right - wr.left) : dlg_w * scale;
-  const int h = (wr.bottom - wr.top) > 32 ? (wr.bottom - wr.top) : dlg_h * scale;
-  const POINT pos = center_rect_in_bounds(wa, w, h, 0.5);
-  SetWindowPos(hwnd, HWND_TOPMOST, pos.x, pos.y, 0, 0,
-               SWP_NOSIZE | SWP_SHOWWINDOW);
+  const int x = mon_rc.left;
+  const int y = mon_rc.top;
+  const int w = std::max<int>(mon_rc.right - mon_rc.left, 1);
+  const int h = std::max<int>(mon_rc.bottom - mon_rc.top, 1);
+  UINT flags = SWP_SHOWWINDOW | (activate ? 0u : SWP_NOACTIVATE);
+  SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, flags);
+  if (activate) {
+    AllowSetForegroundWindow(ASFW_ANY);
+    SetForegroundWindow(hwnd);
+  }
 }
 
-void finish_confirm_and_close() {
-  if (g_dlg.completed)
+void destroy_extra_lightboxes() {
+  std::vector<GtkWidget*> extras = std::move(g_dlg.extra_lightboxes);
+  g_dlg.extra_lightboxes.clear();
+  for (GtkWidget* w : extras) {
+    if (w != nullptr && GTK_IS_WIDGET(w))
+      gtk_window_destroy(GTK_WINDOW(w));
+  }
+}
+
+void sync_countdown_label() {
+  if (g_dlg.desc_label == nullptr)
+    return;
+  const int display_sec = end_session_round_seconds(
+      g_dlg.total_seconds, g_dlg.seconds_left, kCountdownStepInterval);
+  const std::string text = end_session_format_description_for_user(
+      g_dlg.action, g_dlg.user_name, display_sec, is_zh());
+  gtk_label_set_text(GTK_LABEL(g_dlg.desc_label), text.c_str());
+}
+
+void sync_confirm_button_label() {
+  if (g_dlg.confirm_btn == nullptr)
+    return;
+  const bool zh = is_zh();
+  std::string label;
+  if (g_dlg.alt_boot_options && g_dlg.action == EndSessionAction::Restart)
+    label = end_session_alt_confirm_label(g_dlg.action, zh);
+  if (label.empty())
+    label = end_session_confirm_label(g_dlg.action, zh);
+  gtk_button_set_label(GTK_BUTTON(g_dlg.confirm_btn), label.c_str());
+}
+
+bool launch_windows_boot_options_restart() {
+  HINSTANCE h = ShellExecuteW(nullptr, L"open", L"shutdown.exe",
+                              L"/r /o /f /t 0", nullptr, SW_HIDE);
+  return reinterpret_cast<intptr_t>(h) > 32;
+}
+
+void fade_cancel_and_close() {
+  if (g_dlg.closing || g_dlg.completed)
+    return;
+  g_dlg.closing = true;
+  if (g_dlg.timer_id != 0) {
+    g_source_remove(g_dlg.timer_id);
+    g_dlg.timer_id = 0;
+  }
+  if (g_dlg.button_box != nullptr)
+    gtk_widget_set_sensitive(g_dlg.button_box, FALSE);
+
+  if (g_dlg.window == nullptr) {
+    close_end_session_dialog();
+    return;
+  }
+
+  const uint64_t gen = g_dlg.generation;
+  for (GtkWidget* extra : g_dlg.extra_lightboxes) {
+    if (extra != nullptr && GTK_IS_WIDGET(extra)) {
+      tween_opacity(extra, gtk_widget_get_opacity(extra), 0.0,
+                    kModalFadeMs, Ease::ease_out_quad);
+    }
+  }
+  tween_opacity(g_dlg.window, gtk_widget_get_opacity(g_dlg.window), 0.0,
+                kModalFadeMs, Ease::ease_out_quad, [gen]() {
+                  if (g_dlg.generation == gen)
+                    close_end_session_dialog();
+                });
+}
+
+void finish_confirm_and_close(bool boot_options) {
+  if (g_dlg.completed || g_dlg.closing)
     return;
   g_dlg.completed = true;
+  g_dlg.closing = true;
+
+  if (g_dlg.timer_id != 0) {
+    g_source_remove(g_dlg.timer_id);
+    g_dlg.timer_id = 0;
+  }
+  if (g_dlg.button_box != nullptr)
+    gtk_widget_set_sensitive(g_dlg.button_box, FALSE);
+
   const EndSessionAction action = g_dlg.action;
   const EndSessionConfirmCallback cb = g_dlg.on_confirm;
   void* ud = g_dlg.user_data;
-  close_end_session_dialog();
-  if (cb != nullptr)
-    cb(action, ud);
+  const uint64_t gen = g_dlg.generation;
+
+  auto execute_action = [action, cb, ud, boot_options]() {
+    close_end_session_dialog();
+    if (boot_options && action == EndSessionAction::Restart) {
+      if (launch_windows_boot_options_restart())
+        return;
+    }
+    if (cb != nullptr)
+      cb(action, ud);
+  };
+
+  if (g_dlg.dialog_card != nullptr && GTK_IS_WIDGET(g_dlg.dialog_card)) {
+    // Match modalDialog.js _fadeOutDialog(): fade out the dialog card while the
+    // dark lightbox stays in place until the session action fires.
+    tween_opacity(g_dlg.dialog_card, gtk_widget_get_opacity(g_dlg.dialog_card),
+                  0.0, kConfirmFadeOutMs, Ease::ease_out_quad,
+                  [gen, execute_action]() {
+                    if (g_dlg.generation == gen)
+                      execute_action();
+                  });
+  } else {
+    execute_action();
+  }
 }
 
 gboolean on_countdown_tick(gpointer user_data) {
   (void)user_data;
-  if (g_dlg.window == nullptr) {
+  if (g_dlg.window == nullptr || g_dlg.closing || g_dlg.completed) {
     g_dlg.timer_id = 0;
     return G_SOURCE_REMOVE;
   }
-  if (g_dlg.seconds_left > 0)
-    --g_dlg.seconds_left;
-  if (g_dlg.desc_label != nullptr) {
-    const std::string text = end_session_format_description(
-        g_dlg.action, g_dlg.seconds_left, is_zh());
-    gtk_label_set_text(GTK_LABEL(g_dlg.desc_label), text.c_str());
+  const gint64 now_us = g_get_monotonic_time();
+  const double elapsed_s =
+      static_cast<double>(now_us - g_dlg.start_monotonic_us) / 1000000.0;
+  const int remaining = static_cast<int>(
+      std::ceil(static_cast<double>(g_dlg.total_seconds) - elapsed_s));
+  g_dlg.seconds_left = std::max(0, remaining);
+
+  if (g_dlg.seconds_left > 0) {
+    sync_countdown_label();
+    return G_SOURCE_CONTINUE;
   }
-  if (g_dlg.seconds_left <= 0) {
-    g_dlg.timer_id = 0;
-    finish_confirm_and_close();
-    return G_SOURCE_REMOVE;
-  }
-  return G_SOURCE_CONTINUE;
+
+  g_dlg.timer_id = 0;
+  finish_confirm_and_close(false);
+  return G_SOURCE_REMOVE;
 }
 
 void on_cancel_clicked(GtkButton* btn G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
-  close_end_session_dialog();
+  fade_cancel_and_close();
 }
 
 void on_confirm_clicked(GtkButton* btn G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
-  finish_confirm_and_close();
+  const bool boot_opts =
+      g_dlg.alt_boot_options && g_dlg.action == EndSessionAction::Restart;
+  finish_confirm_and_close(boot_opts);
 }
 
 gboolean on_dialog_key_pressed(GtkEventControllerKey* ctrl G_GNUC_UNUSED,
@@ -115,29 +242,117 @@ gboolean on_dialog_key_pressed(GtkEventControllerKey* ctrl G_GNUC_UNUSED,
                                GdkModifierType state G_GNUC_UNUSED,
                                gpointer ud G_GNUC_UNUSED) {
   if (keyval == GDK_KEY_Escape) {
-    close_end_session_dialog();
-    return TRUE;
+    fade_cancel_and_close();
+    return GDK_EVENT_STOP;
   }
-  if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter) {
-    finish_confirm_and_close();
-    return TRUE;
+  if (g_dlg.action == EndSessionAction::Restart &&
+      (keyval == GDK_KEY_Alt_L || keyval == GDK_KEY_Alt_R)) {
+    if (!g_dlg.alt_boot_options) {
+      g_dlg.alt_boot_options = true;
+      sync_confirm_button_label();
+    }
   }
-  return FALSE;
+  // Do NOT hijack Return/Enter here: upstream dialog.js leaves Cancel focused
+  // and non-default, so Enter/Space activates whichever button is focused.
+  return GDK_EVENT_PROPAGATE;
 }
 
-void on_dialog_destroy(GtkWidget* widget G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
+void on_dialog_key_released(GtkEventControllerKey* ctrl G_GNUC_UNUSED,
+                            guint keyval,
+                            guint keycode G_GNUC_UNUSED,
+                            GdkModifierType state G_GNUC_UNUSED,
+                            gpointer ud G_GNUC_UNUSED) {
+  if (g_dlg.action == EndSessionAction::Restart &&
+      (keyval == GDK_KEY_Alt_L || keyval == GDK_KEY_Alt_R)) {
+    if (g_dlg.alt_boot_options) {
+      g_dlg.alt_boot_options = false;
+      sync_confirm_button_label();
+    }
+  }
+}
+
+void on_dialog_destroy(GtkWidget* widget, gpointer ud G_GNUC_UNUSED) {
+  if (widget != g_dlg.window)
+    return;
   if (g_dlg.timer_id != 0) {
     g_source_remove(g_dlg.timer_id);
     g_dlg.timer_id = 0;
   }
+  destroy_extra_lightboxes();
   g_dlg.window = nullptr;
+  g_dlg.dialog_card = nullptr;
+  g_dlg.button_box = nullptr;
+  g_dlg.title_label = nullptr;
   g_dlg.desc_label = nullptr;
+  g_dlg.cancel_btn = nullptr;
   g_dlg.confirm_btn = nullptr;
   g_dlg.on_confirm = nullptr;
   g_dlg.user_data = nullptr;
+  g_dlg.alt_boot_options = false;
+  g_dlg.closing = false;
+}
+
+GtkWidget* create_secondary_lightbox_window(const MonitorDescriptor& mon) {
+  GtkWidget* win = gtk_window_new();
+  gtk_widget_set_name(win, "winomeEndSessionLightbox");
+  gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
+  gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+  gtk_window_set_title(GTK_WINDOW(win), "WINOME End Session Backdrop");
+
+  GtkWidget* shade = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_add_css_class(shade, "end-session-lightbox");
+  gtk_widget_set_hexpand(shade, TRUE);
+  gtk_widget_set_vexpand(shade, TRUE);
+  gtk_window_set_child(GTK_WINDOW(win), shade);
+
+  const int scale = std::max<int>(static_cast<int>(std::lround(mon.dpi_x / 96.0)), 1);
+  const int log_w = std::max<int>((mon.monitor_rect.right - mon.monitor_rect.left) / scale, 1);
+  const int log_h = std::max<int>((mon.monitor_rect.bottom - mon.monitor_rect.top) / scale, 1);
+  gtk_window_set_default_size(GTK_WINDOW(win), log_w, log_h);
+  gtk_widget_set_opacity(win, 0.0);
+
+  auto* rc_copy = new RECT(mon.monitor_rect);
+  g_object_set_data_full(G_OBJECT(win), "winome-mon-rc", rc_copy,
+                         [](gpointer p) { delete static_cast<RECT*>(p); });
+  g_signal_connect(win, "map",
+                   G_CALLBACK(+[](GtkWidget* w, gpointer) {
+                     if (auto* rc = static_cast<RECT*>(
+                             g_object_get_data(G_OBJECT(w), "winome-mon-rc"))) {
+                       place_fullscreen_lightbox(w, *rc, false);
+                     }
+                   }),
+                   nullptr);
+
+  // Clicking or pressing Escape on a secondary monitor dimmer keeps focus on
+  // the primary modal dialog (Escape cancels).
+  GtkEventController* key_ctrl = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(key_ctrl, GTK_PHASE_CAPTURE);
+  g_signal_connect(key_ctrl, "key-pressed",
+                   G_CALLBACK(on_dialog_key_pressed), nullptr);
+  gtk_widget_add_controller(win, key_ctrl);
+
+  gtk_widget_realize(win);
+  place_fullscreen_lightbox(win, mon.monitor_rect, false);
+  gtk_widget_set_visible(win, TRUE);
+  return win;
 }
 
 }  // namespace
+
+int end_session_round_seconds(int total_seconds, int seconds_left,
+                              int interval) {
+  const int total = std::max(0, total_seconds);
+  const int step = std::max(1, interval);
+  int time = std::max(0, seconds_left);
+  if (time <= step)
+    return time;
+  time += step - 1;
+  if (time > total)
+    time = total;
+  else
+    time -= time % step;
+  return time;
+}
 
 std::string end_session_format_title(EndSessionAction action, bool zh) {
   switch (action) {
@@ -149,6 +364,15 @@ std::string end_session_format_title(EndSessionAction action, bool zh) {
       return zh ? "注销" : "Log Out";
   }
   return zh ? "关机" : "Power Off";
+}
+
+std::string end_session_format_title_for_user(EndSessionAction action,
+                                              const std::string& user_name,
+                                              bool zh) {
+  if (action == EndSessionAction::LogOut && !user_name.empty()) {
+    return zh ? ("注销 " + user_name) : ("Log Out " + user_name);
+  }
+  return end_session_format_title(action, zh);
 }
 
 std::string end_session_format_description(EndSessionAction action,
@@ -195,8 +419,36 @@ std::string end_session_format_description(EndSessionAction action,
   return buf;
 }
 
+std::string end_session_format_description_for_user(
+    EndSessionAction action,
+    const std::string& user_name,
+    int seconds_left,
+    bool zh) {
+  if (action == EndSessionAction::LogOut && !user_name.empty()) {
+    const int sec = std::max(0, seconds_left);
+    char buf[256];
+    if (zh) {
+      std::snprintf(buf, sizeof(buf),
+                    "%s 将在 %d 秒后自动注销。", user_name.c_str(), sec);
+    } else {
+      const char* unit = (sec == 1) ? "second" : "seconds";
+      std::snprintf(buf, sizeof(buf),
+                    "%s will be logged out automatically in %d %s.",
+                    user_name.c_str(), sec, unit);
+    }
+    return buf;
+  }
+  return end_session_format_description(action, seconds_left, zh);
+}
+
 std::string end_session_confirm_label(EndSessionAction action, bool zh) {
   return end_session_format_title(action, zh);
+}
+
+std::string end_session_alt_confirm_label(EndSessionAction action, bool zh) {
+  if (action == EndSessionAction::Restart)
+    return zh ? "启动选项" : "Boot Options";
+  return {};
 }
 
 void show_end_session_dialog(EndSessionAction action,
@@ -205,53 +457,100 @@ void show_end_session_dialog(EndSessionAction action,
   close_end_session_dialog();
 
   const bool zh = is_zh();
+  ++g_dlg.generation;
   g_dlg.action = action;
+  g_dlg.user_name =
+      (action == EndSessionAction::LogOut) ? current_display_user_name() : "";
   g_dlg.on_confirm = on_confirm;
   g_dlg.user_data = user_data;
+  g_dlg.total_seconds = kDefaultCountdownSeconds;
   g_dlg.seconds_left = kDefaultCountdownSeconds;
+  g_dlg.start_monotonic_us = g_get_monotonic_time();
+  g_dlg.alt_boot_options = false;
+  g_dlg.closing = false;
   g_dlg.completed = false;
+
+  // Resolve active monitor & secondary monitors so the radial lightbox covers
+  // the entire display topology just like GNOME Shell's ModalDialog.
+  const std::vector<MonitorDescriptor> monitors = enumerate_monitors();
+  HMONITOR active_mon = monitor_manager_active_monitor();
+  MonitorDescriptor primary_desc{};
+  bool found_active = false;
+  for (const MonitorDescriptor& m : monitors) {
+    if (m.hmonitor == active_mon) {
+      primary_desc = m;
+      found_active = true;
+      break;
+    }
+  }
+  if (!found_active && !monitors.empty()) {
+    primary_desc = monitors[0];
+    found_active = true;
+  }
+  if (!found_active) {
+    primary_desc.monitor_rect = monitor_manager_active_workarea();
+    primary_desc.dpi_x = 96;
+    primary_desc.dpi_y = 96;
+  }
+
+  for (const MonitorDescriptor& m : monitors) {
+    if (m.hmonitor != primary_desc.hmonitor) {
+      GtkWidget* extra = create_secondary_lightbox_window(m);
+      g_dlg.extra_lightboxes.push_back(extra);
+    }
+  }
 
   GtkWidget* dlg = gtk_window_new();
   g_dlg.window = dlg;
-  gtk_widget_set_name(dlg, "winomeModalDialogWindow");
+  gtk_widget_set_name(dlg, "winomeEndSessionLightbox");
   gtk_window_set_decorated(GTK_WINDOW(dlg), FALSE);
   gtk_window_set_resizable(GTK_WINDOW(dlg), FALSE);
   gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
-  const std::string title = end_session_format_title(action, zh);
+  const std::string title =
+      end_session_format_title_for_user(action, g_dlg.user_name, zh);
   gtk_window_set_title(GTK_WINDOW(dlg), title.c_str());
   install_bundled_fonts(dlg);
 
-  GtkWidget* wrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_set_margin_start(wrap, 16);
-  gtk_widget_set_margin_end(wrap, 16);
-  gtk_widget_set_margin_top(wrap, 16);
-  gtk_widget_set_margin_bottom(wrap, 16);
+  // Fullscreen radial-vignette lightbox container (upstream lightbox.js).
+  GtkWidget* lightbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_add_css_class(lightbox, "end-session-lightbox");
+  gtk_widget_set_hexpand(lightbox, TRUE);
+  gtk_widget_set_vexpand(lightbox, TRUE);
 
-  GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+  // Centered GNOME modal dialog card (.modal-dialog.end-session-dialog).
+  // Upstream _dialogs.scss: width 24em, padding 24px, spacing 18px.
+  GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
+  g_dlg.dialog_card = box;
   gtk_widget_add_css_class(box, "modal-dialog");
   gtk_widget_add_css_class(box, "end-session-dialog");
-  gtk_widget_set_size_request(box, 360, -1);
+  gtk_widget_set_halign(box, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign(box, GTK_ALIGN_CENTER);
+  gtk_widget_set_hexpand(box, TRUE);
+  gtk_widget_set_vexpand(box, TRUE);
+  gtk_widget_set_size_request(box, 368, -1);
 
-  GtkWidget* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
+  GtkWidget* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
   gtk_widget_add_css_class(content, "modal-dialog-content-box");
 
-  GtkWidget* msg_content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  // Upstream dialog.js MessageDialogContent: title + description only (no icon).
+  GtkWidget* msg_content = gtk_box_new(GTK_ORIENTATION_VERTICAL, 18);
   gtk_widget_add_css_class(msg_content, "message-dialog-content");
 
-  GtkWidget* icon = gtk_image_new_from_icon_name(action_icon_name(action));
-  gtk_image_set_pixel_size(GTK_IMAGE(icon), 48);
-  gtk_widget_set_halign(icon, GTK_ALIGN_CENTER);
-  gtk_box_append(GTK_BOX(msg_content), icon);
-
   GtkWidget* title_lbl = gtk_label_new(title.c_str());
+  g_dlg.title_label = title_lbl;
   gtk_widget_add_css_class(title_lbl, "message-dialog-title");
+  if (title.size() > 26)
+    gtk_widget_add_css_class(title_lbl, "lightweight");
   gtk_label_set_justify(GTK_LABEL(title_lbl), GTK_JUSTIFY_CENTER);
   gtk_label_set_xalign(GTK_LABEL(title_lbl), 0.5f);
   gtk_label_set_wrap(GTK_LABEL(title_lbl), TRUE);
+  gtk_label_set_wrap_mode(GTK_LABEL(title_lbl), PANGO_WRAP_WORD_CHAR);
   gtk_box_append(GTK_BOX(msg_content), title_lbl);
 
-  const std::string desc = end_session_format_description(
-      action, g_dlg.seconds_left, zh);
+  const int init_display_sec = end_session_round_seconds(
+      g_dlg.total_seconds, g_dlg.seconds_left, kCountdownStepInterval);
+  const std::string desc = end_session_format_description_for_user(
+      action, g_dlg.user_name, init_display_sec, zh);
   GtkWidget* desc_lbl = gtk_label_new(desc.c_str());
   g_dlg.desc_label = desc_lbl;
   gtk_widget_add_css_class(desc_lbl, "message-dialog-description");
@@ -264,13 +563,17 @@ void show_end_session_dialog(EndSessionAction action,
   gtk_box_append(GTK_BOX(content), msg_content);
   gtk_box_append(GTK_BOX(box), content);
 
+  // Upstream dialog.js buttonLayout: homogeneous horizontal box, 12px spacing.
+  // Upstream endSessionDialog.js: BOTH Cancel and Confirm are neutral
+  // .modal-dialog-button pills (no .default accent), with initial focus on Cancel.
   GtkWidget* btns = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+  g_dlg.button_box = btns;
   gtk_box_set_homogeneous(GTK_BOX(btns), TRUE);
   gtk_widget_add_css_class(btns, "modal-dialog-button-box");
 
   GtkWidget* cancel_btn = gtk_button_new_with_label(tr("Cancel", "取消"));
+  g_dlg.cancel_btn = cancel_btn;
   gtk_widget_set_hexpand(cancel_btn, TRUE);
-  gtk_widget_add_css_class(cancel_btn, "cancel-button");
   gtk_widget_add_css_class(cancel_btn, "modal-dialog-button");
   g_signal_connect(cancel_btn, "clicked", G_CALLBACK(on_cancel_clicked), nullptr);
   gtk_box_append(GTK_BOX(btns), cancel_btn);
@@ -279,56 +582,84 @@ void show_end_session_dialog(EndSessionAction action,
   GtkWidget* confirm_btn = gtk_button_new_with_label(confirm_txt.c_str());
   g_dlg.confirm_btn = confirm_btn;
   gtk_widget_set_hexpand(confirm_btn, TRUE);
-  gtk_widget_add_css_class(confirm_btn, "default");
   gtk_widget_add_css_class(confirm_btn, "modal-dialog-button");
   g_signal_connect(confirm_btn, "clicked",
                    G_CALLBACK(on_confirm_clicked), nullptr);
   gtk_box_append(GTK_BOX(btns), confirm_btn);
 
   gtk_box_append(GTK_BOX(box), btns);
-  gtk_box_append(GTK_BOX(wrap), box);
+  gtk_box_append(GTK_BOX(lightbox), box);
+  gtk_window_set_child(GTK_WINDOW(dlg), lightbox);
 
   GtkEventController* key_ctrl = gtk_event_controller_key_new();
+  gtk_event_controller_set_propagation_phase(key_ctrl, GTK_PHASE_CAPTURE);
   g_signal_connect(key_ctrl, "key-pressed",
                    G_CALLBACK(on_dialog_key_pressed), nullptr);
+  g_signal_connect(key_ctrl, "key-released",
+                   G_CALLBACK(on_dialog_key_released), nullptr);
   gtk_widget_add_controller(dlg, key_ctrl);
   g_signal_connect(dlg, "destroy", G_CALLBACK(on_dialog_destroy), nullptr);
 
-  gtk_window_set_child(GTK_WINDOW(dlg), wrap);
+  auto* rc_copy = new RECT(primary_desc.monitor_rect);
+  g_object_set_data_full(G_OBJECT(dlg), "winome-mon-rc", rc_copy,
+                         [](gpointer p) { delete static_cast<RECT*>(p); });
+  g_signal_connect(dlg, "map",
+                   G_CALLBACK(+[](GtkWidget* w, gpointer) {
+                     if (auto* rc = static_cast<RECT*>(
+                             g_object_get_data(G_OBJECT(w), "winome-mon-rc"))) {
+                       place_fullscreen_lightbox(w, *rc, true);
+                     }
+                   }),
+                   nullptr);
 
-  int min_w = 0, nat_w = 392;
-  int min_h = 0, nat_h = 220;
-  gtk_widget_measure(wrap, GTK_ORIENTATION_HORIZONTAL, -1,
-                     &min_w, &nat_w, nullptr, nullptr);
-  const int dlg_w = std::max(nat_w, min_w);
-  gtk_widget_measure(wrap, GTK_ORIENTATION_VERTICAL, dlg_w,
-                     &min_h, &nat_h, nullptr, nullptr);
-  const int dlg_h = std::max(nat_h, min_h);
-  gtk_window_set_default_size(GTK_WINDOW(dlg), dlg_w, dlg_h);
+  const int scale = std::max<int>(
+      static_cast<int>(std::lround(primary_desc.dpi_x / 96.0)), 1);
+  const int log_w = std::max<int>(
+      (primary_desc.monitor_rect.right - primary_desc.monitor_rect.left) / scale,
+      1);
+  const int log_h = std::max<int>(
+      (primary_desc.monitor_rect.bottom - primary_desc.monitor_rect.top) / scale,
+      1);
+  gtk_window_set_default_size(GTK_WINDOW(dlg), log_w, log_h);
+  gtk_widget_set_opacity(dlg, 0.0);
 
   gtk_widget_realize(dlg);
-  center_modal_on_workarea(dlg, dlg_w, dlg_h);
+  place_fullscreen_lightbox(dlg, primary_desc.monitor_rect, true);
   gtk_widget_set_visible(dlg, TRUE);
   gtk_window_present(GTK_WINDOW(dlg));
   gtk_widget_grab_focus(cancel_btn);
+
+  for (GtkWidget* extra : g_dlg.extra_lightboxes) {
+    if (extra != nullptr && GTK_IS_WIDGET(extra))
+      tween_opacity(extra, 0.0, 1.0, kModalFadeMs, Ease::ease_out_quad);
+  }
+  tween_opacity(dlg, 0.0, 1.0, kModalFadeMs, Ease::ease_out_quad);
 
   g_dlg.timer_id = g_timeout_add_seconds(1, on_countdown_tick, nullptr);
 }
 
 void close_end_session_dialog() {
+  ++g_dlg.generation;
   if (g_dlg.timer_id != 0) {
     g_source_remove(g_dlg.timer_id);
     g_dlg.timer_id = 0;
   }
+  destroy_extra_lightboxes();
   if (g_dlg.window != nullptr) {
     GtkWidget* w = g_dlg.window;
     g_dlg.window = nullptr;
     gtk_window_destroy(GTK_WINDOW(w));
   }
+  g_dlg.dialog_card = nullptr;
+  g_dlg.button_box = nullptr;
+  g_dlg.title_label = nullptr;
   g_dlg.desc_label = nullptr;
+  g_dlg.cancel_btn = nullptr;
   g_dlg.confirm_btn = nullptr;
   g_dlg.on_confirm = nullptr;
   g_dlg.user_data = nullptr;
+  g_dlg.alt_boot_options = false;
+  g_dlg.closing = false;
 }
 
 }  // namespace winome

@@ -87,6 +87,64 @@ should_include_dash_window (bool isolate_workspaces, bool vd_available,
   return window_desktop >= 0 && ((cloaked_flags & 0x2u) != 0);
 }
 
+// Pure helper (unit-tested): applies a drag-and-drop reorder or pin insertion
+// of @dragged_id at insertion gap @target_pos in @pinned_ids (normalized and
+// deduplicated). Matches upstream dash.js moveFavoriteToPos / addFavoriteAtPos.
+inline std::vector<std::string>
+apply_dash_favorite_drop (const std::vector<std::string> &pinned_ids,
+                          const std::string &dragged_id, int target_pos)
+{
+  std::vector<std::string> next;
+  next.reserve (pinned_ids.size () + 1);
+  int old_idx = -1;
+  const std::string norm_drag = normalize_app_id (dragged_id);
+  for (const std::string &raw : pinned_ids) {
+    std::string cur = normalize_app_id (raw);
+    if (cur.empty ())
+      continue;
+    if (std::find (next.begin (), next.end (), cur) != next.end ())
+      continue;
+    if (cur == norm_drag)
+      old_idx = static_cast<int> (next.size ());
+    next.push_back (cur);
+  }
+  if (norm_drag.empty ())
+    return next;
+
+  int insert_pos = std::clamp (target_pos, 0, static_cast<int> (next.size ()));
+  if (old_idx >= 0) {
+    next.erase (next.begin () + old_idx);
+    if (old_idx < insert_pos)
+      --insert_pos;
+    insert_pos = std::clamp (insert_pos, 0, static_cast<int> (next.size ()));
+  }
+  next.insert (next.begin () + insert_pos, norm_drag);
+  return next;
+}
+
+// Pure helper (unit-tested): computes the favorite insertion slot [0..pinned_count]
+// for pointer x coordinate @local_x given the horizontal centers of the pinned
+// tiles in @pinned_centers.
+inline int
+dash_drop_slot_for_x (double local_x, int pinned_count,
+                      const std::vector<double> &pinned_centers)
+{
+  const int n = std::min (pinned_count, static_cast<int> (pinned_centers.size ()));
+  for (int i = 0; i < n; ++i) {
+    if (local_x < pinned_centers[i])
+      return i;
+  }
+  return std::max (0, n);
+}
+
+// Callback invoked when dragging a Dash app icon above/outside the Dash pill so
+// Overview can highlight workspace drop targets (@commit == false) or launch
+// a new instance of the app on the dropped workspace (@commit == true).
+using DashWorkspaceDropCb = bool (*) (const std::string &app_id,
+                                      const std::wstring &exe_path,
+                                      double root_x, double root_y, bool commit,
+                                      void *user_data);
+
 // Create the dash. @root_fixed is the overview root GtkFixed; the floating
 // hover label is added there so it can extend above the dash allocation.
 GtkWidget *overview_dash_new (GtkWidget *root_fixed);
@@ -106,8 +164,21 @@ void overview_dash_set_show_apps_cb (GtkWidget *dash, void (*cb) (void *),
 void overview_dash_set_apps_active (GtkWidget *dash, bool active);
 void overview_dash_set_changed_cb (GtkWidget *dash, void (*cb) (void *),
                                    void *user_data);
+void overview_dash_set_workspace_drop_cb (GtkWidget *dash,
+                                          DashWorkspaceDropCb cb,
+                                          void *user_data);
 void overview_dash_close_menu (GtkWidget *dash);
 bool overview_dash_has_open_menu (GtkWidget *dash);
+
+// External drag-and-drop hooks (used by AppGrid when dragging an app tile down
+// onto the Dash pill to pin at a specific slot or unpin over Show Apps).
+bool overview_dash_external_drag_motion (GtkWidget *dash,
+                                         const std::string &app_id,
+                                         double root_x, double root_y);
+bool overview_dash_external_drag_drop (GtkWidget *dash,
+                                       const std::string &app_id,
+                                       double root_x, double root_y);
+void overview_dash_external_drag_cancel (GtkWidget *dash);
 
 // Natural size in LOGICAL px, valid after repopulate(). Width includes the
 // #dash side padding; height includes the 12px bottom margin.

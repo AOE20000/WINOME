@@ -1122,6 +1122,99 @@ void test_app_grid_independent_layout_and_dnd() {
         winome::AppGridDragZone::InsertBefore);
   CHECK(winome::classify_tile_drag_zone(60.0, 100.0, true) ==
         winome::AppGridDragZone::InsertAfter);
+
+  // 13. Strict Dash <-> AppGrid single-owner partition & parked home memory:
+  //     An app can NEVER exist simultaneously in Dash favorites and App Grid
+  //     (even across .lnk / .exe / AUMID aliases), and unpinning restores its
+  //     remembered page/slot or folder reliably.
+  {
+    std::vector<winome::AppEntry> p_apps;
+    auto mk = [](const char* id, const char* name, const wchar_t* exe,
+                 const wchar_t* aumid = L"") {
+      winome::AppEntry e;
+      e.id = id;
+      e.name = name;
+      e.name_lower = name;
+      e.target_exe = exe;
+      e.aumid = aumid;
+      return e;
+    };
+    p_apps.push_back(mk("app-1", "Alpha", L"C:\\Apps\\Alpha.exe", L"Alpha.App!Main"));
+    p_apps.push_back(mk("app-2", "Beta", L"C:\\Apps\\Beta.exe"));
+    p_apps.push_back(mk("app-3", "Gamma", L"C:\\Apps\\Gamma.exe"));
+    p_apps.push_back(mk("app-4", "Delta", L"C:\\Apps\\Delta.exe"));
+    p_apps.push_back(mk("app-5", "Epsilon", L"C:\\Apps\\Epsilon.exe"));
+
+    // Multi-key alias matching (.exe / AUMID / canonical id).
+    CHECK(winome::app_entry_matches_pin_id(p_apps[0], "c:/apps/alpha.exe"));
+    CHECK(winome::app_entry_matches_pin_id(p_apps[0], "alpha.app!main"));
+    CHECK(winome::app_entry_matches_pin_id(p_apps[0], "app-1"));
+    CHECK(!winome::app_entry_matches_pin_id(p_apps[0], "c:/apps/beta.exe"));
+
+    winome::AppGridLayout pl = winome::seed_app_grid_layout(p_apps, {}, 4);
+    // Group app-3 + app-4 + app-5 into a 3-item folder on page 0.
+    std::string f3;
+    CHECK(winome::app_grid_layout_create_folder(&pl, "app-4", "app-3", "Work", &f3));
+    CHECK(winome::app_grid_layout_add_to_folder(&pl, "app-5", f3));
+
+    // Pin app-1 (using its .exe alias!) and app-4 (inside 3-item folder).
+    const std::vector<std::string> pinned = {"C:/Apps/Alpha.exe", "app-4"};
+    CHECK(winome::reconcile_app_grid_layout(&pl, p_apps, 4, pinned));
+    // Neither app-1 nor app-4 may remain in pages or folders.
+    int dummy_p = -1, dummy_i = -1;
+    CHECK(!winome::app_grid_layout_find_slot(pl, false, "app-1", &dummy_p, &dummy_i));
+    auto* work_f = winome::app_grid_layout_find_folder(pl, f3);
+    CHECK(work_f != nullptr && work_f->apps.size() == 2);
+    CHECK(std::find(work_f->apps.begin(), work_f->apps.end(), "app-4") ==
+          work_f->apps.end());
+    // Both must be parked with remembered home coordinates.
+    CHECK(pl.parked.size() == 2);
+
+    // JSON roundtrip preserves parked homes cleanly.
+    const std::string pjson = winome::serialize_app_grid_layout(pl);
+    winome::AppGridLayout pl_rt;
+    CHECK(winome::parse_app_grid_layout(pjson, &pl_rt));
+    CHECK(pl_rt.parked.size() == 2);
+
+    // Defense-in-depth projection also strips pinned apps even if layout wasn't
+    // reconciled yet.
+    auto proj = winome::resolve_app_grid_pages(pl_rt, p_apps, {"app-2"});
+    for (const auto& pg : proj) {
+      for (const auto& it : pg) {
+        CHECK(it.id != "app-1" && it.id != "app-2" && it.id != "app-4");
+      }
+    }
+
+    // Pin app-5 as well -> folder "Work" now has only 1 unpinned app (app-3),
+    // so it dissolves cleanly into standalone app-3 (no 1-app folder).
+    const std::vector<std::string> pinned3 = {"C:/Apps/Alpha.exe", "app-4", "app-5"};
+    CHECK(winome::reconcile_app_grid_layout(&pl_rt, p_apps, 4, pinned3));
+    CHECK(winome::app_grid_layout_find_folder(pl_rt, f3) == nullptr);
+    CHECK(winome::app_grid_layout_find_slot(pl_rt, false, "app-3", &dummy_p, &dummy_i));
+
+    // Unpin app-1 -> restores right back to page 0, slot 0 (its original home!).
+    const std::vector<std::string> pinned2 = {"app-4", "app-5"};
+    CHECK(winome::reconcile_app_grid_layout(&pl_rt, p_apps, 4, pinned2));
+    int p1 = -1, i1 = -1;
+    CHECK(winome::app_grid_layout_find_slot(pl_rt, false, "app-1", &p1, &i1));
+    CHECK(p1 == 0 && i1 == 0);
+
+    // Unpin app-4 from 3-app folder (tested on pl where folder f3 still exists):
+    // restores directly back inside folder f3!
+    CHECK(winome::reconcile_app_grid_layout(&pl, p_apps, 4, {"C:/Apps/Alpha.exe"}));
+    auto* work_restored = winome::app_grid_layout_find_folder(pl, f3);
+    CHECK(work_restored != nullptr && work_restored->apps.size() == 3);
+    CHECK(std::find(work_restored->apps.begin(), work_restored->apps.end(), "app-4") !=
+          work_restored->apps.end());
+
+    // Dragging pinned app-1 from Dash directly onto slot 1 of App Grid places
+    // it at exact drop slot and clears its parked home without duplicates.
+    CHECK(winome::app_grid_layout_insert_external_app(&pl, "app-1", 0, 1, 4));
+    int ep = -1, ei = -1;
+    CHECK(winome::app_grid_layout_find_slot(pl, false, "app-1", &ep, &ei));
+    CHECK(ep == 0 && ei == 1);
+    CHECK(pl.parked.empty());
+  }
 }
 
 void test_dash_favorites_and_thumbs_summary() {
@@ -1135,6 +1228,41 @@ void test_dash_favorites_and_thumbs_summary() {
   CHECK(order[0] == "c:\\apps\\foo.exe");
   CHECK(order[1] == "bar.app!main");
   CHECK(order[2] == "c:\\apps\\baz.exe");
+
+  // Dash drag-and-drop favorite reorder & insertion helpers (dash.js parity).
+  {
+    const std::vector<std::string> base = {
+        "C:/Apps/A.exe", "C:/Apps/B.exe", "C:/Apps/C.exe"};
+    // Move A (idx 0) after B (slot 2 -> final index 1).
+    auto moved_fwd = winome::apply_dash_favorite_drop(base, "c:\\apps\\a.exe", 2);
+    CHECK(moved_fwd.size() == 3);
+    CHECK(moved_fwd[0] == "c:\\apps\\b.exe");
+    CHECK(moved_fwd[1] == "c:\\apps\\a.exe");
+    CHECK(moved_fwd[2] == "c:\\apps\\c.exe");
+
+    // Move C (idx 2) to front (slot 0).
+    auto moved_back = winome::apply_dash_favorite_drop(base, "C:/Apps/C.exe", 0);
+    CHECK(moved_back.size() == 3);
+    CHECK(moved_back[0] == "c:\\apps\\c.exe");
+    CHECK(moved_back[1] == "c:\\apps\\a.exe");
+    CHECK(moved_back[2] == "c:\\apps\\b.exe");
+
+    // Pin new unpinned app D at middle slot 1.
+    auto inserted = winome::apply_dash_favorite_drop(base, "C:/Apps/D.exe", 1);
+    CHECK(inserted.size() == 4);
+    CHECK(inserted[0] == "c:\\apps\\a.exe");
+    CHECK(inserted[1] == "c:\\apps\\d.exe");
+    CHECK(inserted[2] == "c:\\apps\\b.exe");
+    CHECK(inserted[3] == "c:\\apps\\c.exe");
+
+    // Slot hit-testing from horizontal tile centers.
+    const std::vector<double> centers = {50.0, 120.0, 190.0};
+    CHECK(winome::dash_drop_slot_for_x(10.0, 3, centers) == 0);
+    CHECK(winome::dash_drop_slot_for_x(80.0, 3, centers) == 1);
+    CHECK(winome::dash_drop_slot_for_x(150.0, 3, centers) == 2);
+    CHECK(winome::dash_drop_slot_for_x(250.0, 3, centers) == 3);
+    CHECK(winome::dash_drop_slot_for_x(100.0, 0, {}) == 0);
+  }
 
   auto t_idle = winome::compute_thumbs_summary(1, true, false);
   CHECK(!t_idle.visible);
@@ -1353,6 +1481,44 @@ void test_end_session_formatting() {
   const std::string zh_desc = winome::end_session_format_description(
       winome::EndSessionAction::PowerOff, 12, true);
   CHECK(zh_desc.find("12 秒") != std::string::npos);
+
+  // Upstream endSessionDialog.js _roundSecondsToInterval (10s steps, 1s under 10s).
+  CHECK(winome::end_session_round_seconds(60, 60, 10) == 60);
+  CHECK(winome::end_session_round_seconds(60, 59, 10) == 60);
+  CHECK(winome::end_session_round_seconds(60, 51, 10) == 60);
+  CHECK(winome::end_session_round_seconds(60, 50, 10) == 50);
+  CHECK(winome::end_session_round_seconds(60, 41, 10) == 50);
+  CHECK(winome::end_session_round_seconds(60, 11, 10) == 20);
+  CHECK(winome::end_session_round_seconds(60, 10, 10) == 10);
+  CHECK(winome::end_session_round_seconds(60, 9, 10) == 9);
+  CHECK(winome::end_session_round_seconds(60, 1, 10) == 1);
+  CHECK(winome::end_session_round_seconds(60, 0, 10) == 0);
+
+  // User-aware Log Out title & description + Restart Alt Boot Options label.
+  CHECK(winome::end_session_format_title_for_user(
+            winome::EndSessionAction::LogOut, "Alice", false) ==
+        "Log Out Alice");
+  CHECK(winome::end_session_format_title_for_user(
+            winome::EndSessionAction::LogOut, "Alice", true) ==
+        "注销 Alice");
+  CHECK(winome::end_session_format_title_for_user(
+            winome::EndSessionAction::PowerOff, "Alice", false) ==
+        "Power Off");
+  CHECK(winome::end_session_format_description_for_user(
+            winome::EndSessionAction::LogOut, "Alice", 50, false) ==
+        "Alice will be logged out automatically in 50 seconds.");
+  CHECK(winome::end_session_format_description_for_user(
+            winome::EndSessionAction::LogOut, "Alice", 1, false) ==
+        "Alice will be logged out automatically in 1 second.");
+  CHECK(winome::end_session_format_description_for_user(
+            winome::EndSessionAction::LogOut, "Alice", 30, true) ==
+        "Alice 将在 30 秒后自动注销。");
+  CHECK(winome::end_session_alt_confirm_label(
+            winome::EndSessionAction::Restart, false) == "Boot Options");
+  CHECK(winome::end_session_alt_confirm_label(
+            winome::EndSessionAction::Restart, true) == "启动选项");
+  CHECK(winome::end_session_alt_confirm_label(
+            winome::EndSessionAction::PowerOff, false).empty());
 }
 
 void test_window_theming_hwnd_filter() {
@@ -4800,8 +4966,19 @@ int main() {
     CHECK(parsed.op == "gtk.node_at" && parsed.args["screen"] == "true");
   }
 
-  // Test merge_gsk_debug_full_redraw (GTK 4.22.4 DComp Present1 workaround)
+  // Test merge_gdk_debug_dcomp (GTK >= 4.24 DirectComposition opt-in) &
+  // merge_gsk_debug_full_redraw (GTK 4.22.4 / 4.24+ DComp Present1 workaround)
   {
+    CHECK(winome::merge_gdk_debug_dcomp(nullptr, nullptr) == "dcomp");
+    CHECK(winome::merge_gdk_debug_dcomp("", nullptr) == "dcomp");
+    CHECK(winome::merge_gdk_debug_dcomp("events", nullptr) == "events,dcomp");
+    CHECK(winome::merge_gdk_debug_dcomp("dcomp", nullptr) == "dcomp");
+    CHECK(winome::merge_gdk_debug_dcomp("events:dcomp", nullptr) == "events:dcomp");
+    CHECK(winome::merge_gdk_debug_dcomp("all", nullptr) == "all");
+    CHECK(winome::merge_gdk_debug_dcomp("no-dcomp", nullptr) == "no-dcomp");
+    CHECK(winome::merge_gdk_debug_dcomp(nullptr, "0") == "");
+    CHECK(winome::merge_gdk_debug_dcomp("events", "false") == "events");
+
     CHECK(winome::merge_gsk_debug_full_redraw(nullptr, "cairo", "1") ==
           "full-redraw");
     CHECK(winome::merge_gsk_debug_full_redraw("", "cairo", "1") ==
@@ -4817,6 +4994,20 @@ int main() {
     CHECK(winome::merge_gsk_debug_full_redraw(nullptr, "cairo", "0") == "");
     CHECK(winome::merge_gsk_debug_full_redraw("profile", "cairo", "false") ==
           "profile");
+    // GTK >= 4.24 signals DComp via GDK_DEBUG=dcomp (even without legacy flag).
+    CHECK(winome::merge_gsk_debug_full_redraw(nullptr, "cairo", nullptr,
+                                              "dcomp") == "full-redraw");
+    CHECK(winome::merge_gsk_debug_full_redraw(nullptr, "cairo", "0", "dcomp") ==
+          "full-redraw");
+    CHECK(winome::merge_gsk_debug_full_redraw("profile", "cairo", nullptr,
+                                              "events:dcomp") ==
+          "profile,full-redraw");
+    CHECK(winome::merge_gsk_debug_full_redraw(nullptr, "cairo", nullptr,
+                                              "all") == "full-redraw");
+    CHECK(winome::merge_gsk_debug_full_redraw(nullptr, "cairo", nullptr,
+                                              "no-dcomp") == "");
+    CHECK(winome::merge_gsk_debug_full_redraw("profile", "cairo", nullptr,
+                                              "events") == "profile");
   }
 
   // Test Wi-Fi non-blocking AP snapshot cache (empty, populated copy, clear)
@@ -5985,6 +6176,49 @@ int main() {
       CHECK(nb_b >= 0.0 && nb_b <= 1.0);
     }
     winome::stop_brightness_worker();
+
+    // 6. DWM thumbnail border crop & viewport clipping (exact window rect match).
+    {
+      // Maximized Win11 window: 8px invisible frame on all 4 sides.
+      RECT src{};
+      CHECK(winome::compute_dwm_thumbnail_source_rect(
+          RECT{-8, 24, 1928, 1088}, RECT{0, 32, 1920, 1080}, SIZE{1936, 1064}, &src));
+      CHECK(src.left == 8 && src.top == 8 && src.right == 1928 && src.bottom == 1056);
+
+      // Restored Win11 window: 7px invisible resize border on L/R/B only.
+      CHECK(winome::compute_dwm_thumbnail_source_rect(
+          RECT{93, 100, 1407, 907}, RECT{100, 100, 1400, 900}, SIZE{1314, 807}, &src));
+      CHECK(src.left == 7 && src.top == 0 && src.right == 1307 && src.bottom == 800);
+
+      // Borderless fullscreen: zero border margins -> full source rect.
+      CHECK(winome::compute_dwm_thumbnail_source_rect(
+          RECT{0, 0, 1920, 1080}, RECT{0, 0, 1920, 1080}, SIZE{1920, 1080}, &src));
+      CHECK(src.left == 0 && src.top == 0 && src.right == 1920 && src.bottom == 1080);
+
+      // Win11 case where DwmQueryThumbnailSourceSize reports ext_w x ext_h
+      // while DWM_TNP_RECTSOURCE is still anchored at GetWindowRect (0, 0):
+      // must map ext_rect relative to win_rect so left shadow is skipped and
+      // right rounded corner is preserved (not shifted right & clipped!).
+      CHECK(winome::compute_dwm_thumbnail_source_rect(
+          RECT{-8, 24, 1928, 1088}, RECT{0, 32, 1920, 1080}, SIZE{1920, 1048}, &src));
+      CHECK(src.left == 8 && src.top == 8 && src.right == 1928 && src.bottom == 1056);
+
+      CHECK(winome::compute_dwm_thumbnail_source_rect(
+          RECT{196, 182, 1649, 1039}, RECT{203, 182, 1642, 1032}, SIZE{1439, 850}, &src));
+      CHECK(src.left == 7 && src.top == 0 && src.right == 1446 && src.bottom == 850);
+
+      // Fullscreen window extending behind 32px top panel (dest.top = -32):
+      // viewport clip keeps 1:1 scale without negative rcDestination.
+      RECT cdest{}, csrc{};
+      CHECK(winome::clip_dwm_thumbnail_to_viewport(
+          RECT{0, -32, 1920, 1048}, RECT{0, 0, 1920, 1080}, 1920, 1048, &cdest, &csrc));
+      CHECK(cdest.left == 0 && cdest.top == 0 && cdest.right == 1920 && cdest.bottom == 1048);
+      CHECK(csrc.left == 0 && csrc.top == 32 && csrc.right == 1920 && csrc.bottom == 1080);
+
+      // Completely off-screen workspace slot clips out cleanly.
+      CHECK(!winome::clip_dwm_thumbnail_to_viewport(
+          RECT{-1920, 0, -100, 1048}, RECT{0, 0, 1820, 1048}, 1920, 1048, &cdest, &csrc));
+    }
   }
 
   if (g_failures == 0)

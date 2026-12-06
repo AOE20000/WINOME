@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <unordered_map>
@@ -16,6 +17,8 @@
 
 namespace winome {
 namespace {
+
+std::atomic<uint64_t> g_layout_saved_gen{1};
 
 void
 append_escaped_json_string (const std::string &s, std::string *out)
@@ -408,7 +411,27 @@ serialize_app_grid_layout (const AppGridLayout &layout)
   }
   if (!layout.pages.empty ())
     out += "\n  ";
-  out += "]\n}\n";
+  out += "]";
+  if (!layout.parked.empty ()) {
+    out += ",\n  \"parked\": [";
+    for (size_t i = 0; i < layout.parked.size (); ++i) {
+      const AppGridParkedHome &h = layout.parked[i];
+      out += (i == 0) ? "\n    " : ",\n    ";
+      out += "{\"id\": ";
+      append_escaped_json_string (h.id, &out);
+      out += ", \"page\": ";
+      out += std::to_string (std::max (0, h.page));
+      out += ", \"index\": ";
+      out += std::to_string (std::max (0, h.index));
+      if (!h.folder_id.empty ()) {
+        out += ", \"folder_id\": ";
+        append_escaped_json_string (h.folder_id, &out);
+      }
+      out += "}";
+    }
+    out += "\n  ]";
+  }
+  out += "\n}\n";
   return out;
 }
 
@@ -602,6 +625,69 @@ parse_app_grid_layout (const std::string &json, AppGridLayout *out)
           return false;
         }
       }
+    } else if (key == "parked") {
+      if (!consume_char (json, &pos, '['))
+        return false;
+      skip_ws (json, &pos);
+      if (pos < json.size () && json[pos] == ']') {
+        ++pos;
+      } else {
+        while (pos < json.size ()) {
+          if (!consume_char (json, &pos, '{'))
+            return false;
+          AppGridParkedHome h;
+          skip_ws (json, &pos);
+          if (pos < json.size () && json[pos] == '}') {
+            ++pos;
+          } else {
+            while (pos < json.size ()) {
+              std::string hkey;
+              if (!parse_json_string (json, &pos, &hkey))
+                return false;
+              if (!consume_char (json, &pos, ':'))
+                return false;
+              if (hkey == "id") {
+                if (!parse_json_string (json, &pos, &h.id))
+                  return false;
+              } else if (hkey == "page") {
+                if (!parse_json_int (json, &pos, &h.page))
+                  return false;
+              } else if (hkey == "index") {
+                if (!parse_json_int (json, &pos, &h.index))
+                  return false;
+              } else if (hkey == "folder_id") {
+                if (!parse_json_string (json, &pos, &h.folder_id))
+                  return false;
+              } else {
+                if (!skip_json_value (json, &pos))
+                  return false;
+              }
+              skip_ws (json, &pos);
+              if (pos < json.size () && json[pos] == ',') {
+                ++pos;
+                continue;
+              }
+              if (pos < json.size () && json[pos] == '}') {
+                ++pos;
+                break;
+              }
+              return false;
+            }
+          }
+          if (!h.id.empty ())
+            parsed.parked.push_back (std::move (h));
+          skip_ws (json, &pos);
+          if (pos < json.size () && json[pos] == ',') {
+            ++pos;
+            continue;
+          }
+          if (pos < json.size () && json[pos] == ']') {
+            ++pos;
+            break;
+          }
+          return false;
+        }
+      }
     } else {
       if (!skip_json_value (json, &pos))
         return false;
@@ -691,13 +777,116 @@ save_app_grid_layout (const AppGridLayout &layout)
     DeleteFileW (tmp.c_str ());
     return false;
   }
+  g_layout_saved_gen.fetch_add (1, std::memory_order_release);
   return true;
 }
+
+uint64_t
+app_grid_layout_saved_generation ()
+{
+  return g_layout_saved_gen.load (std::memory_order_acquire);
+}
+
+namespace {
+
+std::unordered_set<std::string>
+collect_pinned_entry_ids (const std::vector<AppEntry> &all_apps,
+                          const std::vector<std::string> &pinned_apps)
+{
+  std::unordered_set<std::string> out;
+  if (pinned_apps.empty ())
+    return out;
+  std::unordered_set<std::string> norm_pins;
+  norm_pins.reserve (pinned_apps.size () * 2 + 4);
+  out.reserve (pinned_apps.size () * 2 + 4);
+  for (const std::string &raw : pinned_apps) {
+    std::string norm = normalize_app_id (raw);
+    if (!norm.empty ()) {
+      norm_pins.insert (norm);
+      out.insert (std::move (norm));
+    }
+  }
+  for (const AppEntry &e : all_apps) {
+    if (e.id.empty ())
+      continue;
+    if (norm_pins.count (normalize_app_id (e.id)) > 0 ||
+        (!e.aumid.empty () &&
+         norm_pins.count (normalize_app_id (app_wide_to_utf8 (e.aumid))) > 0) ||
+        (!e.target_exe.empty () &&
+         norm_pins.count (normalize_app_id (app_wide_to_utf8 (e.target_exe))) > 0) ||
+        (!e.launch_path.empty () &&
+         norm_pins.count (normalize_app_id (app_wide_to_utf8 (e.launch_path))) > 0)) {
+      out.insert (e.id);
+    }
+  }
+  return out;
+}
+
+void
+upsert_parked_home (std::vector<AppGridParkedHome> *parked,
+                    const std::string &id, int page, int index,
+                    const std::string &folder_id)
+{
+  if (parked == nullptr || id.empty ())
+    return;
+  for (AppGridParkedHome &h : *parked) {
+    if (h.id == id) {
+      h.page = std::max (0, page);
+      h.index = std::max (0, index);
+      h.folder_id = folder_id;
+      return;
+    }
+  }
+  parked->push_back (AppGridParkedHome{id, std::max (0, page),
+                                       std::max (0, index), folder_id});
+}
+
+void
+erase_parked_home (std::vector<AppGridParkedHome> *parked,
+                   const std::string &id)
+{
+  if (parked == nullptr || id.empty ())
+    return;
+  parked->erase (std::remove_if (parked->begin (), parked->end (),
+                                 [&id] (const AppGridParkedHome &h) {
+                                   return h.id == id;
+                                 }),
+                 parked->end ());
+}
+
+void
+remove_app_everywhere_in_layout (AppGridLayout *layout,
+                                 const std::string &app_id)
+{
+  if (layout == nullptr || app_id.empty ())
+    return;
+  erase_parked_home (&layout->parked, app_id);
+  for (auto &pg : layout->pages) {
+    pg.erase (std::remove_if (pg.begin (), pg.end (),
+                              [&app_id] (const AppGridSlot &s) {
+                                return !s.is_folder && s.id == app_id;
+                              }),
+              pg.end ());
+  }
+  std::vector<std::string> touched_folders;
+  for (AppGridFolder &f : layout->folders) {
+    auto it = std::find (f.apps.begin (), f.apps.end (), app_id);
+    if (it != f.apps.end ()) {
+      f.apps.erase (it);
+      touched_folders.push_back (f.id);
+    }
+  }
+  for (const std::string &fid : touched_folders)
+    dissolve_folder_if_small (layout, fid);
+}
+
+}  // namespace
 
 AppGridLayout
 seed_app_grid_layout (const std::vector<AppEntry> &all_apps,
                       const std::vector<StartMenuPinnedItem> &pinned_layout,
-                      int page_size)
+                      int page_size,
+                      const std::vector<std::string> &pinned_apps)
 {
   AppGridLayout layout;
   layout.version = 1;
@@ -742,13 +931,20 @@ seed_app_grid_layout (const std::vector<AppEntry> &all_apps,
 
   if (!current_page.empty () || layout.pages.empty ())
     layout.pages.push_back (std::move (current_page));
+
+  // Enforce strict partition against initial Dash favorites (parking their
+  // seeded home slots so unpinning restores them cleanly).
+  if (!pinned_apps.empty ())
+    reconcile_app_grid_layout (&layout, all_apps, eff_page_size, pinned_apps);
+
   return layout;
 }
 
 bool
 reconcile_app_grid_layout (AppGridLayout *layout,
                            const std::vector<AppEntry> &all_apps,
-                           int page_size)
+                           int page_size,
+                           const std::vector<std::string> &pinned_apps)
 {
   if (layout == nullptr)
     return false;
@@ -761,11 +957,26 @@ reconcile_app_grid_layout (AppGridLayout *layout,
     if (!e.id.empty ())
       valid_apps.insert (e.id);
   }
+  const std::unordered_set<std::string> pinned_ids =
+      collect_pinned_entry_ids (all_apps, pinned_apps);
 
-  // 1. Clean folder definitions: deduplicate IDs, drop uninstalled/duplicate apps,
-  //    drop empty folders.
+  // Snapshot existing folder page/slot coordinates before pruning so parked
+  // apps inside a folder remember their page/slot even if the folder dissolves.
+  std::unordered_map<std::string, std::pair<int, int>> folder_pos;
+  for (int p = 0; p < static_cast<int> (layout->pages.size ()); ++p) {
+    const auto &pg = layout->pages[p];
+    for (int i = 0; i < static_cast<int> (pg.size ()); ++i) {
+      if (pg[i].is_folder)
+        folder_pos.emplace (pg[i].id, std::make_pair (p, i));
+    }
+  }
+
+  // 1. Clean folder definitions: deduplicate IDs, park & remove apps owned by
+  //    Dash favorites, drop uninstalled/duplicate apps, dissolve 1-item folders
+  //    into standalone tiles, and drop empty folders.
   std::unordered_set<std::string> seen_apps;
   std::unordered_set<std::string> valid_folders;
+  std::unordered_map<std::string, std::string> dissolved_single_app;
   std::vector<AppGridFolder> cleaned_folders;
   cleaned_folders.reserve (layout->folders.size ());
   for (const AppGridFolder &f : layout->folders) {
@@ -780,14 +991,38 @@ reconcile_app_grid_layout (AppGridLayout *layout,
       nf.name = "Folder";
       changed = true;
     }
+    int fpage = 0, fidx = 0;
+    auto fpit = folder_pos.find (f.id);
+    if (fpit != folder_pos.end ()) {
+      fpage = fpit->second.first;
+      fidx = fpit->second.second;
+    }
+    bool folder_had_pinned = false;
     for (const std::string &aid : f.apps) {
-      if (valid_apps.count (aid) && seen_apps.insert (aid).second) {
+      if (!valid_apps.count (aid)) {
+        changed = true;
+        continue;
+      }
+      if (pinned_ids.count (aid)) {
+        upsert_parked_home (&layout->parked, aid, fpage, fidx, f.id);
+        folder_had_pinned = true;
+        changed = true;
+        continue;
+      }
+      if (seen_apps.insert (aid).second) {
         nf.apps.push_back (aid);
       } else {
         changed = true;
       }
     }
     if (nf.apps.empty ()) {
+      changed = true;
+      continue;
+    }
+    // If pinning shrunk a folder down to 1 remaining visible app, promote that
+    // sole app to a standalone slot in-place (no 1-app folders).
+    if (folder_had_pinned && nf.apps.size () == 1) {
+      dissolved_single_app.emplace (f.id, nf.apps[0]);
       changed = true;
       continue;
     }
@@ -798,23 +1033,40 @@ reconcile_app_grid_layout (AppGridLayout *layout,
     changed = true;
   layout->folders = std::move (cleaned_folders);
 
-  // 2. Clean pages: keep only valid non-duplicate apps and valid folders.
+  // 2. Clean pages: keep only valid non-duplicate unpinned apps and valid
+  //    folders; park & remove any standalone app owned by Dash favorites.
   std::unordered_set<std::string> placed_folders;
   std::vector<std::vector<AppGridSlot>> cleaned_pages;
   cleaned_pages.reserve (layout->pages.size () + 1);
-  for (const auto &pg : layout->pages) {
+  for (int p = 0; p < static_cast<int> (layout->pages.size ()); ++p) {
+    const auto &pg = layout->pages[p];
     std::vector<AppGridSlot> npg;
     npg.reserve (pg.size ());
-    for (const AppGridSlot &slot : pg) {
+    for (int i = 0; i < static_cast<int> (pg.size ()); ++i) {
+      const AppGridSlot &slot = pg[i];
       if (slot.is_folder) {
-        if (valid_folders.count (slot.id) &&
-            placed_folders.insert (slot.id).second) {
+        auto dit = dissolved_single_app.find (slot.id);
+        if (dit != dissolved_single_app.end ()) {
+          npg.push_back (AppGridSlot{false, dit->second});
+          dissolved_single_app.erase (dit);
+          changed = true;
+        } else if (valid_folders.count (slot.id) &&
+                   placed_folders.insert (slot.id).second) {
           npg.push_back (slot);
         } else {
           changed = true;
         }
       } else {
-        if (valid_apps.count (slot.id) && seen_apps.insert (slot.id).second) {
+        if (!valid_apps.count (slot.id)) {
+          changed = true;
+          continue;
+        }
+        if (pinned_ids.count (slot.id)) {
+          upsert_parked_home (&layout->parked, slot.id, p, i, "");
+          changed = true;
+          continue;
+        }
+        if (seen_apps.insert (slot.id).second) {
           npg.push_back (slot);
         } else {
           changed = true;
@@ -833,6 +1085,16 @@ reconcile_app_grid_layout (AppGridLayout *layout,
   }
   layout->pages = std::move (cleaned_pages);
 
+  // Any dissolved single-app whose folder slot was missing gets appended cleanly.
+  for (const auto &kv : dissolved_single_app) {
+    if (layout->pages.empty () ||
+        static_cast<int> (layout->pages.back ().size ()) >= eff_page_size) {
+      layout->pages.emplace_back ();
+    }
+    layout->pages.back ().push_back (AppGridSlot{false, kv.second});
+    changed = true;
+  }
+
   // Any valid folder that wasn't referenced on a page gets appended.
   for (const AppGridFolder &f : layout->folders) {
     if (!placed_folders.count (f.id)) {
@@ -846,12 +1108,82 @@ reconcile_app_grid_layout (AppGridLayout *layout,
     }
   }
 
-  // 3. Append newly installed apps (sorted by name) without disturbing user pages.
+  // 3. Clean parked homes: drop uninstalled apps and duplicates.
+  {
+    std::unordered_set<std::string> seen_parked;
+    std::vector<AppGridParkedHome> cleaned_parked;
+    cleaned_parked.reserve (layout->parked.size ());
+    for (const AppGridParkedHome &h : layout->parked) {
+      if (h.id.empty () || !valid_apps.count (h.id) ||
+          !seen_parked.insert (h.id).second) {
+        changed = true;
+        continue;
+      }
+      // If an app is already placed in pages/folders, it no longer needs a
+      // parked home entry.
+      if (seen_apps.count (h.id)) {
+        changed = true;
+        continue;
+      }
+      cleaned_parked.push_back (h);
+    }
+    if (cleaned_parked.size () != layout->parked.size ())
+      changed = true;
+    layout->parked = std::move (cleaned_parked);
+  }
+
+  // 4. Restore unpinned apps from parked homes (in remembered page/index order)
+  //    and append any genuinely newly installed unpinned apps.
+  std::unordered_map<std::string, AppGridParkedHome> parked_by_id;
+  for (const AppGridParkedHome &h : layout->parked)
+    parked_by_id.emplace (h.id, h);
+
+  std::vector<AppGridParkedHome> to_restore;
   std::vector<const AppEntry *> new_apps;
   for (const AppEntry &e : all_apps) {
-    if (!e.id.empty () && !seen_apps.count (e.id))
+    if (e.id.empty () || pinned_ids.count (e.id) || seen_apps.count (e.id))
+      continue;
+    auto pit = parked_by_id.find (e.id);
+    if (pit != parked_by_id.end ()) {
+      to_restore.push_back (pit->second);
+    } else {
       new_apps.push_back (&e);
+    }
   }
+
+  if (!to_restore.empty ()) {
+    std::sort (to_restore.begin (), to_restore.end (),
+               [] (const AppGridParkedHome &a, const AppGridParkedHome &b) {
+                 if (a.page != b.page)
+                   return a.page < b.page;
+                 if (a.index != b.index)
+                   return a.index < b.index;
+                 return a.id < b.id;
+               });
+    for (const AppGridParkedHome &h : to_restore) {
+      erase_parked_home (&layout->parked, h.id);
+      if (!seen_apps.insert (h.id).second)
+        continue;
+      AppGridFolder *target_folder =
+          !h.folder_id.empty ()
+              ? app_grid_layout_find_folder (layout, h.folder_id)
+              : nullptr;
+      if (target_folder != nullptr) {
+        target_folder->apps.push_back (h.id);
+      } else {
+        if (layout->pages.empty ())
+          layout->pages.emplace_back ();
+        int dst_p = std::clamp (
+            h.page, 0, static_cast<int> (layout->pages.size ()) - 1);
+        auto &pg = layout->pages[dst_p];
+        int dst_i = std::clamp (h.index, 0, static_cast<int> (pg.size ()));
+        pg.insert (pg.begin () + dst_i, AppGridSlot{false, h.id});
+        cascade_page_overflow (layout, dst_p, eff_page_size);
+      }
+    }
+    changed = true;
+  }
+
   if (!new_apps.empty ()) {
     std::sort (new_apps.begin (), new_apps.end (),
                [] (const AppEntry *a, const AppEntry *b) {
@@ -895,7 +1227,8 @@ app_grid_layout_enforce_page_size (AppGridLayout *layout, int page_size)
 
 std::vector<std::vector<AppGridItem>>
 resolve_app_grid_pages (const AppGridLayout &layout,
-                        const std::vector<AppEntry> &all_apps)
+                        const std::vector<AppEntry> &all_apps,
+                        const std::vector<std::string> &pinned_apps)
 {
   std::unordered_map<std::string, const AppEntry *> by_id;
   by_id.reserve (all_apps.size () * 2 + 8);
@@ -903,6 +1236,9 @@ resolve_app_grid_pages (const AppGridLayout &layout,
     if (!e.id.empty ())
       by_id.emplace (e.id, &e);
   }
+
+  const std::unordered_set<std::string> pinned_ids =
+      collect_pinned_entry_ids (all_apps, pinned_apps);
 
   std::unordered_map<std::string, const AppGridFolder *> folder_by_id;
   folder_by_id.reserve (layout.folders.size () * 2 + 4);
@@ -925,13 +1261,25 @@ resolve_app_grid_pages (const AppGridLayout &layout,
         item.title = fit->second->name;
         item.children.reserve (fit->second->apps.size ());
         for (const std::string &aid : fit->second->apps) {
+          if (pinned_ids.count (aid))
+            continue;
           auto ait = by_id.find (aid);
           if (ait != by_id.end ())
             item.children.push_back (*ait->second);
         }
-        if (!item.children.empty ())
+        if (item.children.size () == 1) {
+          AppGridItem solo;
+          solo.kind = AppGridItemKind::App;
+          solo.id = item.children[0].id;
+          solo.title = item.children[0].name;
+          solo.app = item.children[0];
+          items.push_back (std::move (solo));
+        } else if (!item.children.empty ()) {
           items.push_back (std::move (item));
+        }
       } else {
+        if (pinned_ids.count (slot.id))
+          continue;
         auto ait = by_id.find (slot.id);
         if (ait == by_id.end ())
           continue;
@@ -1255,6 +1603,88 @@ app_grid_layout_ungroup_folder (AppGridLayout *layout,
                            std::max (page_size, 1));
   }
   prune_empty_pages (layout);
+  return true;
+}
+
+bool
+app_grid_layout_insert_external_app (AppGridLayout *layout,
+                                     const std::string &app_id,
+                                     int target_page,
+                                     int target_idx,
+                                     int page_size)
+{
+  if (layout == nullptr || app_id.empty ())
+    return false;
+  remove_app_everywhere_in_layout (layout, app_id);
+  if (layout->pages.empty ())
+    layout->pages.emplace_back ();
+  if (target_page < 0)
+    target_page = 0;
+  if (target_page >= static_cast<int> (layout->pages.size ()))
+    layout->pages.emplace_back ();
+  target_page = std::clamp (target_page, 0,
+                            static_cast<int> (layout->pages.size ()) - 1);
+  auto &pg = layout->pages[target_page];
+  int idx = (target_idx < 0)
+                ? static_cast<int> (pg.size ())
+                : std::clamp (target_idx, 0, static_cast<int> (pg.size ()));
+  pg.insert (pg.begin () + idx, AppGridSlot{false, app_id});
+  cascade_page_overflow (layout, target_page, std::max (page_size, 1));
+  prune_empty_pages (layout);
+  return true;
+}
+
+bool
+app_grid_layout_insert_external_into_folder (AppGridLayout *layout,
+                                             const std::string &app_id,
+                                             const std::string &folder_id)
+{
+  if (layout == nullptr || app_id.empty () || folder_id.empty ())
+    return false;
+  if (app_grid_layout_find_folder (layout, folder_id) == nullptr)
+    return false;
+  remove_app_everywhere_in_layout (layout, app_id);
+  AppGridFolder *target = app_grid_layout_find_folder (layout, folder_id);
+  if (target == nullptr)
+    return false;
+  if (std::find (target->apps.begin (), target->apps.end (), app_id) ==
+      target->apps.end ()) {
+    target->apps.push_back (app_id);
+  }
+  prune_empty_pages (layout);
+  return true;
+}
+
+bool
+app_grid_layout_insert_external_create_folder (
+    AppGridLayout *layout,
+    const std::string &app_id,
+    const std::string &target_app_id,
+    const std::string &default_name,
+    std::string *out_folder_id)
+{
+  if (layout == nullptr || app_id.empty () || target_app_id.empty () ||
+      app_id == target_app_id) {
+    return false;
+  }
+  remove_app_everywhere_in_layout (layout, app_id);
+  int tp = -1, ti = -1;
+  if (!app_grid_layout_find_slot (*layout, false, target_app_id, &tp, &ti))
+    return false;
+
+  std::string fid = allocate_folder_id (*layout);
+  AppGridFolder folder;
+  folder.id = fid;
+  folder.name = trim_utf8 (default_name);
+  if (folder.name.empty ())
+    folder.name = "Unnamed Folder";
+  folder.apps = {target_app_id, app_id};
+
+  layout->pages[tp][ti] = AppGridSlot{true, fid};
+  layout->folders.push_back (std::move (folder));
+  prune_empty_pages (layout);
+  if (out_folder_id != nullptr)
+    *out_folder_id = fid;
   return true;
 }
 

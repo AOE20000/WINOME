@@ -25,10 +25,21 @@ struct AppGridSlot {
   std::string id;
 };
 
+// Remembered home position of an app that moved from App Grid to Dash
+// favorites, so unpinning reliably restores it to its original page/slot or
+// folder instead of losing user organization.
+struct AppGridParkedHome {
+  std::string id;
+  int page = 0;
+  int index = 0;
+  std::string folder_id;
+};
+
 struct AppGridLayout {
   int version = 1;
   std::vector<AppGridFolder> folders;
   std::vector<std::vector<AppGridSlot>> pages;
+  std::vector<AppGridParkedHome> parked;
 };
 
 enum class AppGridDragZone {
@@ -49,24 +60,38 @@ bool parse_app_grid_layout (const std::string &json, AppGridLayout *out);
 // Disk persistence (atomic write via temp file + MoveFileExW).
 bool load_app_grid_layout (AppGridLayout *out);
 bool save_app_grid_layout (const AppGridLayout &layout);
+uint64_t app_grid_layout_saved_generation ();
 
-// Seed an initial layout once from Windows Start Menu discovery (read-only).
+// Seed an initial layout once from Windows Start Menu discovery (read-only),
+// excluding any app already owned by @pinned_apps (Dash favorites).
 AppGridLayout seed_app_grid_layout (
     const std::vector<AppEntry> &all_apps,
     const std::vector<StartMenuPinnedItem> &pinned_layout,
-    int page_size);
+    int page_size,
+    const std::vector<std::string> &pinned_apps = {});
 
-// Reconcile a saved layout against the live installed app index:
-// drops uninstalled apps, removes empty folders, appends newly installed apps
-// to the last available page without disturbing existing user arrangement.
+// Reconcile a saved layout against the live installed app index and Dash
+// favorites (@pinned_apps):
+// - Enforces strict single-owner partition (DashFavorites ∩ AppGrid == ∅):
+//   apps present in @pinned_apps are parked with their home page/slot/folder
+//   and removed from pages/folders (dissolving 1-item folders cleanly).
+// - Apps removed from @pinned_apps are restored from @parked back to their
+//   remembered folder or (page, slot) position.
+// - Drops uninstalled apps, removes empty folders, appends newly installed
+//   unpinned apps to the last available page without disturbing user layout.
 // Returns true if the layout changed.
-bool reconcile_app_grid_layout (AppGridLayout *layout,
-                                const std::vector<AppEntry> &all_apps,
-                                int page_size);
+bool reconcile_app_grid_layout (
+    AppGridLayout *layout,
+    const std::vector<AppEntry> &all_apps,
+    int page_size,
+    const std::vector<std::string> &pinned_apps = {});
 
-// Resolve pages of AppGridSlot references into concrete AppGridItems for UI rendering.
+// Resolve pages of AppGridSlot references into concrete AppGridItems for UI
+// rendering. Also enforces defense-in-depth exclusion of @pinned_apps.
 std::vector<std::vector<AppGridItem>> resolve_app_grid_pages (
-    const AppGridLayout &layout, const std::vector<AppEntry> &all_apps);
+    const AppGridLayout &layout,
+    const std::vector<AppEntry> &all_apps,
+    const std::vector<std::string> &pinned_apps = {});
 
 // Find folder definition by ID (returns nullptr if missing).
 AppGridFolder *app_grid_layout_find_folder (AppGridLayout *layout,
@@ -118,6 +143,23 @@ bool app_grid_layout_rename_folder (AppGridLayout *layout,
 bool app_grid_layout_ungroup_folder (AppGridLayout *layout,
                                      const std::string &folder_id,
                                      int page_size);
+
+// Insert an app returning from Dash directly onto a specific App Grid page/slot
+// or folder (clears any parked home entry and removes accidental duplicates).
+bool app_grid_layout_insert_external_app (AppGridLayout *layout,
+                                          const std::string &app_id,
+                                          int target_page,
+                                          int target_idx,
+                                          int page_size);
+bool app_grid_layout_insert_external_into_folder (AppGridLayout *layout,
+                                                  const std::string &app_id,
+                                                  const std::string &folder_id);
+bool app_grid_layout_insert_external_create_folder (
+    AppGridLayout *layout,
+    const std::string &app_id,
+    const std::string &target_app_id,
+    const std::string &default_name,
+    std::string *out_folder_id = nullptr);
 
 // Match GNOME IconGridLayout._updatePages / _relocateSurplusItems:
 // cascade any page exceeding page_size onto subsequent pages so no rendered

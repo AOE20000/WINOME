@@ -46,7 +46,7 @@ flowchart LR
 
 **已完成基线（v0.3.1 – v0.4.1+ 已落地）**（详见 [architecture.md](architecture.md) 第 7 节）：
 - **零 GTK 三域进程外 Worker 隔离（v0.4.0）**：`system` / `explorer` / `media` 三域迁出至 `winome-worker.exe`，配备 96MB Job Object、2s 心跳自愈、共享内存双缓冲与 Plan 2B DLL 导入防火墙；
-- **事件驱动与渲染收口**：热角（`WH_MOUSE_LL`）、全屏/工作区（`EVENT_SYSTEM_MINIMIZEEND` + `SPI_SETWORKAREA`）、虚拟桌面观察者与壁纸/主题注册表监听均已事件化；默认采用 `GDK_WIN32_FORCE_DCOMP=1` + `GSK_RENDERER=cairo` + `GSK_DEBUG=full-redraw` 达成 60fps 无黑框合成，`gtk_init` 前预装隔离 Fontconfig 与 CJK 回退链，后台低优线程预建 `CAIRO_FORMAT_RGB24` 壁纸表面并在概览动画期间延迟主题 CSS/重绘；
+- **事件驱动与渲染收口**：热角（`WH_MOUSE_LL`）、全屏/工作区（`EVENT_SYSTEM_MINIMIZEEND` + `SPI_SETWORKAREA`）、虚拟桌面观察者与壁纸/主题注册表监听均已事件化；默认采用双分支 DirectComposition（`GDK_WIN32_FORCE_DCOMP=1` + `GDK_DEBUG=dcomp`）+ `GSK_RENDERER=cairo` + `GSK_DEBUG=full-redraw` 达成 GTK 4.22 / 4.24+ 60fps 无黑框合成，`gtk_init` 前预装隔离 Fontconfig 与 CJK 回退链，后台低优线程预建 `CAIRO_FORMAT_RGB24` 壁纸表面并在概览动画期间延迟主题 CSS/重绘；
 - **双向 IPC、熔断与测试基线**：`\\.\pipe\WINOME_Shell_IPC`（User-SID + Medium-IL DACL）+ `winome-ctl` + `SubsystemId` 熔断健康度 + `winome-tests` 自动化回归均已就绪。
 
 **第二阶段剩余收口方向**：

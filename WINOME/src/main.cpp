@@ -2225,8 +2225,10 @@ main (int argc, char **argv)
   // and frame pacing collapses (measured: 45% dropped frames vs 0.2% with DComp
   // actually on). Neither variable is recognised by the other branch, so set
   // both; each version ignores the one it does not know.
-  if (g_getenv ("GDK_DEBUG") == nullptr)
-    g_setenv ("GDK_DEBUG", "dcomp", FALSE);
+  const std::string gdk_dbg = winome::merge_gdk_debug_dcomp (
+      g_getenv ("GDK_DEBUG"), g_getenv ("GDK_WIN32_FORCE_DCOMP"));
+  if (!gdk_dbg.empty ())
+    g_setenv ("GDK_DEBUG", gdk_dbg.c_str (), TRUE);
   if (g_getenv ("GDK_WIN32_FORCE_DCOMP") == nullptr)
     g_setenv ("GDK_WIN32_FORCE_DCOMP", "1", FALSE);
   if (g_getenv ("GSK_RENDERER") == nullptr)

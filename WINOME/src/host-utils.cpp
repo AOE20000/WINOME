@@ -264,6 +264,13 @@ bool is_overview_default_blacklisted_hwnd(HWND hwnd, bool enabled) {
   if (!enabled || hwnd == nullptr)
     return false;
 
+  // Fast path: app-cloaked / inherited-cloaked windows (suspended UWP ghosts)
+  // are always blacklisted — check before GetWindowTextW / OpenProcess / UTF-8.
+  DWORD cloaked = 0;
+  DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+  if ((cloaked & (DWM_CLOAKED_APP | DWM_CLOAKED_INHERITED)) != 0)
+    return true;
+
   auto wide_to_utf8_buf = [](const wchar_t* w) -> std::string {
     if (w == nullptr || w[0] == L'\0')
       return {};
@@ -277,26 +284,6 @@ bool is_overview_default_blacklisted_hwnd(HWND hwnd, bool enabled) {
 
   wchar_t cls[128] = {};
   GetClassNameW(hwnd, cls, 128);
-
-  wchar_t title[256] = {};
-  GetWindowTextW(hwnd, title, 256);
-
-  std::wstring proc_name;
-  DWORD pid = 0;
-  GetWindowThreadProcessId(hwnd, &pid);
-  if (pid != 0) {
-    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (proc != nullptr) {
-      wchar_t path[MAX_PATH] = {};
-      DWORD len = MAX_PATH;
-      if (QueryFullProcessImageNameW(proc, 0, path, &len) && len > 0)
-        proc_name.assign(path, len);
-      CloseHandle(proc);
-    }
-  }
-
-  DWORD cloaked = 0;
-  DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
 
   bool has_core_window = true;
   if (std::wcscmp(cls, L"ApplicationFrameWindow") == 0) {
@@ -313,6 +300,25 @@ bool is_overview_default_blacklisted_hwnd(HWND hwnd, bool enabled) {
                             sizeof(core_cloaked));
       if ((core_cloaked & (DWM_CLOAKED_APP | DWM_CLOAKED_INHERITED)) != 0)
         has_core_window = false;
+    }
+    if (!has_core_window)
+      return true;
+  }
+
+  wchar_t title[256] = {};
+  GetWindowTextW(hwnd, title, 256);
+
+  std::wstring proc_name;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid != 0) {
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc != nullptr) {
+      wchar_t path[MAX_PATH] = {};
+      DWORD len = MAX_PATH;
+      if (QueryFullProcessImageNameW(proc, 0, path, &len) && len > 0)
+        proc_name.assign(path, len);
+      CloseHandle(proc);
     }
   }
 
@@ -389,15 +395,7 @@ void harden_shell_overlay_hwnd(HWND hwnd) {
 
 namespace {
 
-BOOL CALLBACK sanitize_gdk_gl_enum_proc(HWND hwnd, LPARAM /*lparam*/) {
-  DWORD pid = 0;
-  GetWindowThreadProcessId(hwnd, &pid);
-  if (pid != GetCurrentProcessId())
-    return TRUE;
-  wchar_t cls[32] = L"";
-  if (GetClassNameW(hwnd, cls, 32) != 10 || wcscmp(cls, L"GdkWin32GL") != 0)
-    return TRUE;
-
+void sanitize_single_gdk_gl_window(HWND hwnd) {
   if (GetWindowLongPtrW(hwnd, GWLP_HWNDPARENT) != 0)
     SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
 
@@ -419,13 +417,19 @@ BOOL CALLBACK sanitize_gdk_gl_enum_proc(HWND hwnd, LPARAM /*lparam*/) {
     BOOL cloak = TRUE;
     DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
   }
-  return TRUE;
 }
 
 }  // namespace
 
 void sanitize_gdk_gl_backing_windows() {
-  EnumWindows(sanitize_gdk_gl_enum_proc, 0);
+  const DWORD self_pid = GetCurrentProcessId();
+  HWND hwnd = nullptr;
+  while ((hwnd = FindWindowExW(nullptr, hwnd, L"GdkWin32GL", nullptr)) != nullptr) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(hwnd, &pid);
+    if (pid == self_pid)
+      sanitize_single_gdk_gl_window(hwnd);
+  }
 }
 
 }  // namespace winome
