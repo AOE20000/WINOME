@@ -18,8 +18,11 @@
 #include <oleauto.h>
 
 #include <mmdeviceapi.h>
+#include <devicetopology.h>
 #include <endpointvolume.h>
 #include <audiopolicy.h>
+#include <ks.h>
+#include <propidl.h>
 #ifdef WINOME_NO_GLIB
 #include "glib-compat.h"
 #else
@@ -148,6 +151,215 @@ bool toggle_mute() {
   HRESULT hr = volume->SetMute(!muted, nullptr);
   volume->Release();
   return hr == S_OK;
+}
+
+namespace {
+
+// PKEY_Device_FriendlyName: {a45c254e-df1c-4efd-8020-67d146a850e0}, pid 14.
+const PROPERTYKEY kPkeyDeviceFriendlyName = {
+    {0xa45c254e, 0xdf1c, 0x4efd,
+     {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}},
+    14};
+
+// PKEY_Device_InstanceId: {78c34fc8-104a-4aca-9ea4-524d52996e57}, pid 256.
+const PROPERTYKEY kPkeyDeviceInstanceId = {
+    {0x78c34fc8, 0x104a, 0x4aca,
+     {0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57}},
+    256};
+
+// Windows Audio PolicyConfig COM CLSID/IIDs (Win7/8/10/11).
+const CLSID kClsidPolicyConfigClient = {
+    0x870af99c, 0x171d, 0x4f9e,
+    {0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9}};
+const IID kIidPolicyConfig = {
+    0xf8679f50, 0x850a, 0x41cf,
+    {0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8}};
+
+const CLSID kClsidPolicyConfigVistaClient = {
+    0x294935ce, 0xf637, 0x4e7c,
+    {0xa4, 0x1b, 0xab, 0x25, 0x54, 0x60, 0xb8, 0x62}};
+const IID kIidPolicyConfigVista = {
+    0x568b9108, 0x44bf, 0x40b4,
+    {0x90, 0x06, 0x86, 0xaf, 0xe5, 0xb5, 0xa6, 0x20}};
+
+// KSPROPSETID_BtAudio: {7fa06c40-b8f6-4c7e-8556-e8c33a12e54d}
+// KSPROPERTY_BTAUDIO enum: 0 = KSPROPERTY_ONESHOT_RECONNECT,
+//                          1 = KSPROPERTY_ONESHOT_DISCONNECT.
+const GUID kKsPropSetIdBtAudio = {
+    0x7fa06c40, 0xb8f6, 0x4c7e,
+    {0x85, 0x56, 0xe8, 0xc3, 0x3a, 0x12, 0xe5, 0x4d}};
+constexpr ULONG kKsPropBtAudioOneshotReconnect = 0;
+constexpr ULONG kKsPropBtAudioOneshotDisconnect = 1;
+
+// IOCTL_BTH_DISCONNECT_DEVICE = CTL_CODE(0x41, 0x03, METHOD_BUFFERED, FILE_ANY_ACCESS).
+constexpr DWORD kIoctlBthDisconnectDevice = 0x0041000C;
+
+void wide_to_utf8_local(const wchar_t* src, char* dst, int dst_size) {
+  if (dst == nullptr || dst_size <= 0)
+    return;
+  dst[0] = '\0';
+  if (src == nullptr || src[0] == L'\0')
+    return;
+  int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, dst_size,
+                              nullptr, nullptr);
+  if (n <= 0)
+    dst[0] = '\0';
+}
+
+std::wstring utf8_to_wide_local(const char* src) {
+  if (src == nullptr || src[0] == '\0')
+    return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, nullptr, 0);
+  if (n <= 1)
+    return {};
+  std::wstring out(static_cast<size_t>(n - 1), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, src, -1, out.data(), n);
+  return out;
+}
+
+bool contains_ascii_icase(const wchar_t* haystack, const wchar_t* needle) {
+  if (haystack == nullptr || needle == nullptr || needle[0] == L'\0')
+    return false;
+  const size_t nlen = std::wcslen(needle);
+  for (const wchar_t* p = haystack; *p != L'\0'; ++p) {
+    size_t i = 0;
+    while (i < nlen && p[i] != L'\0') {
+      wchar_t a = p[i];
+      wchar_t b = needle[i];
+      if (a >= L'A' && a <= L'Z') a = static_cast<wchar_t>(a + 32);
+      if (b >= L'A' && b <= L'Z') b = static_cast<wchar_t>(b + 32);
+      if (a != b)
+        break;
+      ++i;
+    }
+    if (i == nlen)
+      return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+int get_audio_output_devices(AudioOutputDevice* out, int max_count) {
+  if (out == nullptr || max_count <= 0)
+    return 0;
+
+  const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+
+  IMMDeviceEnumerator* enumerator = nullptr;
+  int count = 0;
+  if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                                 CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                 reinterpret_cast<void**>(&enumerator))) &&
+      enumerator != nullptr) {
+    LPWSTR default_id = nullptr;
+    IMMDevice* def_dev = nullptr;
+    if (SUCCEEDED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole,
+                                                      &def_dev)) &&
+        def_dev != nullptr) {
+      def_dev->GetId(&default_id);
+      def_dev->Release();
+    }
+
+    IMMDeviceCollection* coll = nullptr;
+    if (SUCCEEDED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE,
+                                                 &coll)) &&
+        coll != nullptr) {
+      UINT total = 0;
+      if (SUCCEEDED(coll->GetCount(&total))) {
+        for (UINT i = 0; i < total && count < max_count; ++i) {
+          IMMDevice* dev = nullptr;
+          if (FAILED(coll->Item(i, &dev)) || dev == nullptr)
+            continue;
+
+          LPWSTR id_w = nullptr;
+          if (SUCCEEDED(dev->GetId(&id_w)) && id_w != nullptr) {
+            AudioOutputDevice& dst = out[count];
+            std::memset(&dst, 0, sizeof(dst));
+            wide_to_utf8_local(id_w, dst.id, static_cast<int>(sizeof(dst.id)));
+            dst.is_default =
+                (default_id != nullptr && _wcsicmp(default_id, id_w) == 0);
+
+            IPropertyStore* store = nullptr;
+            if (SUCCEEDED(dev->OpenPropertyStore(STGM_READ, &store)) &&
+                store != nullptr) {
+              PROPVARIANT pv;
+              PropVariantInit(&pv);
+              if (SUCCEEDED(store->GetValue(kPkeyDeviceFriendlyName, &pv)) &&
+                  pv.vt == VT_LPWSTR && pv.pwszVal != nullptr) {
+                wide_to_utf8_local(pv.pwszVal, dst.name,
+                                   static_cast<int>(sizeof(dst.name)));
+              }
+              PropVariantClear(&pv);
+              store->Release();
+            }
+
+            if (dst.name[0] == '\0')
+              std::snprintf(dst.name, sizeof(dst.name), "%s", dst.id);
+            if (dst.id[0] != '\0')
+              ++count;
+            CoTaskMemFree(id_w);
+          }
+          dev->Release();
+        }
+      }
+      coll->Release();
+    }
+
+    if (default_id != nullptr)
+      CoTaskMemFree(default_id);
+    enumerator->Release();
+  }
+
+  if (need_uninit)
+    CoUninitialize();
+
+  sort_audio_output_devices(out, count);
+  return count;
+}
+
+bool set_default_audio_output_device(const char* device_id) {
+  if (device_id == nullptr || device_id[0] == '\0')
+    return false;
+  const std::wstring id_w = utf8_to_wide_local(device_id);
+  if (id_w.empty())
+    return false;
+
+  const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+
+  // Use raw vtable dispatch (GCC LTO safe: avoids pure-virtual devirtualization).
+  using FnSetDefaultEndpoint = HRESULT(STDMETHODCALLTYPE*)(void*, LPCWSTR, ERole);
+  using FnRelease = ULONG(STDMETHODCALLTYPE*)(void*);
+
+  auto invoke_policy = [&](const CLSID& clsid, const IID& iid,
+                           size_t slot) -> bool {
+    void* obj = nullptr;
+    if (FAILED(CoCreateInstance(clsid, nullptr, CLSCTX_ALL, iid, &obj)) ||
+        obj == nullptr) {
+      return false;
+    }
+    void** vtbl = *reinterpret_cast<void***>(obj);
+    auto set_default = reinterpret_cast<FnSetDefaultEndpoint>(vtbl[slot]);
+    auto release = reinterpret_cast<FnRelease>(vtbl[2]);
+    const HRESULT hr0 = set_default(obj, id_w.c_str(), eConsole);
+    const HRESULT hr1 = set_default(obj, id_w.c_str(), eMultimedia);
+    const HRESULT hr2 = set_default(obj, id_w.c_str(), eCommunications);
+    release(obj);
+    return SUCCEEDED(hr0) || SUCCEEDED(hr1) || SUCCEEDED(hr2);
+  };
+
+  // IPolicyConfig::SetDefaultEndpoint is vtable slot 13; IPolicyConfigVista is slot 12.
+  bool ok = invoke_policy(kClsidPolicyConfigClient, kIidPolicyConfig, 13);
+  if (!ok) {
+    ok = invoke_policy(kClsidPolicyConfigVistaClient,
+                       kIidPolicyConfigVista, 12);
+  }
+
+  if (need_uninit)
+    CoUninitialize();
+  return ok;
 }
 
 bool get_network_connected(bool* out) {
@@ -938,6 +1150,9 @@ using FnBtFindNextDevice  = WINBOOL (WINAPI *)(HBLUETOOTH_DEVICE_FIND, BLUETOOTH
 using FnBtFindDeviceClose = WINBOOL (WINAPI *)(HBLUETOOTH_DEVICE_FIND);
 using FnBtEnableDiscovery = WINBOOL (WINAPI *)(HANDLE, WINBOOL);
 using FnBtEnableIncoming  = WINBOOL (WINAPI *)(HANDLE, WINBOOL);
+using FnBtGetDeviceInfo   = DWORD (WINAPI *)(HANDLE, BLUETOOTH_DEVICE_INFO *);
+using FnBtEnumServices    = DWORD (WINAPI *)(HANDLE, BLUETOOTH_DEVICE_INFO *, DWORD *, GUID *);
+using FnBtSetServiceState = DWORD (WINAPI *)(HANDLE, const BLUETOOTH_DEVICE_INFO *, const GUID *, DWORD);
 
 struct BthApi {
   bool                loaded = false;
@@ -949,6 +1164,9 @@ struct BthApi {
   FnBtFindDeviceClose find_dev_close = nullptr;
   FnBtEnableDiscovery enable_discovery = nullptr;
   FnBtEnableIncoming  enable_incoming = nullptr;
+  FnBtGetDeviceInfo   get_device_info = nullptr;
+  FnBtEnumServices    enum_services = nullptr;
+  FnBtSetServiceState set_service_state = nullptr;
 };
 
 const BthApi &bth_api() {
@@ -960,14 +1178,17 @@ const BthApi &bth_api() {
     if (mod == nullptr)
       return a;
 
-    a.find_first_radio = load_fn<FnBtFindFirstRadio>(mod, "BluetoothFindFirstRadio");
-    a.find_next_radio  = load_fn<FnBtFindNextRadio>(mod, "BluetoothFindNextRadio");
-    a.find_radio_close = load_fn<FnBtFindRadioClose>(mod, "BluetoothFindRadioClose");
-    a.find_first_dev   = load_fn<FnBtFindFirstDevice>(mod, "BluetoothFindFirstDevice");
-    a.find_next_dev    = load_fn<FnBtFindNextDevice>(mod, "BluetoothFindNextDevice");
-    a.find_dev_close   = load_fn<FnBtFindDeviceClose>(mod, "BluetoothFindDeviceClose");
-    a.enable_discovery = load_fn<FnBtEnableDiscovery>(mod, "BluetoothEnableDiscovery");
-    a.enable_incoming  = load_fn<FnBtEnableIncoming>(mod, "BluetoothEnableIncomingConnections");
+    a.find_first_radio  = load_fn<FnBtFindFirstRadio>(mod, "BluetoothFindFirstRadio");
+    a.find_next_radio   = load_fn<FnBtFindNextRadio>(mod, "BluetoothFindNextRadio");
+    a.find_radio_close  = load_fn<FnBtFindRadioClose>(mod, "BluetoothFindRadioClose");
+    a.find_first_dev    = load_fn<FnBtFindFirstDevice>(mod, "BluetoothFindFirstDevice");
+    a.find_next_dev     = load_fn<FnBtFindNextDevice>(mod, "BluetoothFindNextDevice");
+    a.find_dev_close    = load_fn<FnBtFindDeviceClose>(mod, "BluetoothFindDeviceClose");
+    a.enable_discovery  = load_fn<FnBtEnableDiscovery>(mod, "BluetoothEnableDiscovery");
+    a.enable_incoming   = load_fn<FnBtEnableIncoming>(mod, "BluetoothEnableIncomingConnections");
+    a.get_device_info   = load_fn<FnBtGetDeviceInfo>(mod, "BluetoothGetDeviceInfo");
+    a.enum_services     = load_fn<FnBtEnumServices>(mod, "BluetoothEnumerateInstalledServices");
+    a.set_service_state = load_fn<FnBtSetServiceState>(mod, "BluetoothSetServiceState");
     a.loaded = a.find_first_radio && a.find_radio_close &&
                a.find_first_dev && a.find_next_dev && a.find_dev_close &&
                a.enable_discovery && a.enable_incoming;
@@ -1609,12 +1830,13 @@ int get_bluetooth_devices_ex(BluetoothDevice* out, int max_count,
     return 0;
 
   int count = 0;
-  std::vector<ULONGLONG> seen_addrs;
   if (radio != nullptr) {
     BLUETOOTH_DEVICE_SEARCH_PARAMS sp{};
     sp.dwSize = sizeof(sp);
     sp.fReturnAuthenticated = TRUE;
-    sp.fReturnRemembered = TRUE;
+    // Do NOT return unauthenticated "remembered" inquiry cache entries as paired
+    // devices; bonded devices always report fAuthenticated (or fConnected).
+    sp.fReturnRemembered = FALSE;
     sp.fReturnConnected = TRUE;
     sp.fReturnUnknown = issue_inquiry ? TRUE : FALSE;
     sp.fIssueInquiry = issue_inquiry ? TRUE : FALSE;
@@ -1627,23 +1849,35 @@ int get_bluetooth_devices_ex(BluetoothDevice* out, int max_count,
     if (dfind != nullptr) {
       do {
         if (dev.szName[0] != L'\0') {
-          const ULONGLONG addr = dev.Address.ullLong;
-          const bool dup =
-              addr != 0 &&
-              std::find(seen_addrs.begin(), seen_addrs.end(), addr) !=
-                  seen_addrs.end();
-          if (!dup) {
-            if (addr != 0)
-              seen_addrs.push_back(addr);
+          const uint64_t addr = static_cast<uint64_t>(dev.Address.ullLong);
+          const bool is_connected = (dev.fConnected != 0);
+          const bool is_paired = is_bluetooth_device_paired(
+              dev.fAuthenticated != 0, dev.fRemembered != 0, is_connected);
+          int existing = -1;
+          if (addr != 0) {
+            for (int i = 0; i < count; ++i) {
+              if (out[i].address == addr) {
+                existing = i;
+                break;
+              }
+            }
+          }
+          if (existing >= 0) {
+            // Merge flags so an unpaired inquiry hit can never downgrade a paired
+            // or connected entry for the same MAC address.
+            out[existing].connected = out[existing].connected || is_connected;
+            out[existing].paired = out[existing].paired || is_paired;
+          } else if (count < max_count) {
             BluetoothDevice &dst = out[count];
             wide_to_utf8(dev.szName, dst.name, static_cast<int>(sizeof(dst.name)));
-            dst.connected = (dev.fConnected != 0);
-            dst.paired = (dev.fRemembered != 0 || dev.fAuthenticated != 0);
+            dst.address = addr;
+            dst.connected = is_connected;
+            dst.paired = is_paired;
             ++count;
           }
         }
         dev.dwSize = sizeof(dev);
-      } while (count < max_count && api.find_next_dev(dfind, &dev));
+      } while (api.find_next_dev(dfind, &dev));
       api.find_dev_close(dfind);
     }
     CloseHandle(radio);
@@ -1655,6 +1889,221 @@ int get_bluetooth_devices_ex(BluetoothDevice* out, int max_count,
 
 int get_bluetooth_devices(BluetoothDevice* out, int max_count) {
   return get_bluetooth_devices_ex(out, max_count, false);
+}
+
+namespace {
+
+// mingw-w64's devicetopology.h spells IPart::GetTopologyObject as GetTopologyObjects;
+// dispatch via overload resolution so both Windows SDK and mingw-w64 compile cleanly.
+template <typename PartT>
+auto get_part_topology_object(PartT* part, IDeviceTopology** out, int)
+    -> decltype(part->GetTopologyObject(out)) {
+  return part->GetTopologyObject(out);
+}
+
+template <typename PartT>
+auto get_part_topology_object(PartT* part, IDeviceTopology** out, long)
+    -> decltype(part->GetTopologyObjects(out)) {
+  return part->GetTopologyObjects(out);
+}
+
+// Sends KSPROPSETID_BtAudio (KSPROPERTY_ONESHOT_RECONNECT / DISCONNECT) to
+// every Core Audio Bluetooth endpoint whose PnP instance ID or topology filter
+// ID contains the 12-hex MAC address @mac_hex_w. Returns true if at least one
+// Bluetooth audio filter accepted the request.
+bool trigger_bt_audio_oneshot(const wchar_t* mac_hex_w, bool connect) {
+  if (mac_hex_w == nullptr || mac_hex_w[0] == L'\0')
+    return false;
+
+  const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool need_uninit = (hr_co == S_OK || hr_co == S_FALSE);
+
+  bool triggered = false;
+  IMMDeviceEnumerator* enumerator = nullptr;
+  if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
+                                 CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
+                                 reinterpret_cast<void**>(&enumerator))) &&
+      enumerator != nullptr) {
+    IMMDeviceCollection* coll = nullptr;
+    if (SUCCEEDED(enumerator->EnumAudioEndpoints(
+            eAll, DEVICE_STATE_ACTIVE | DEVICE_STATE_UNPLUGGED, &coll)) &&
+        coll != nullptr) {
+      UINT total = 0;
+      if (SUCCEEDED(coll->GetCount(&total))) {
+        for (UINT i = 0; i < total; ++i) {
+          IMMDevice* ep = nullptr;
+          if (FAILED(coll->Item(i, &ep)) || ep == nullptr)
+            continue;
+
+          bool mac_matched = false;
+          IPropertyStore* store = nullptr;
+          if (SUCCEEDED(ep->OpenPropertyStore(STGM_READ, &store)) &&
+              store != nullptr) {
+            PROPVARIANT pv;
+            PropVariantInit(&pv);
+            if (SUCCEEDED(store->GetValue(kPkeyDeviceInstanceId, &pv)) &&
+                pv.vt == VT_LPWSTR && pv.pwszVal != nullptr) {
+              mac_matched = contains_ascii_icase(pv.pwszVal, mac_hex_w);
+            }
+            PropVariantClear(&pv);
+            store->Release();
+          }
+
+          IDeviceTopology* topo = nullptr;
+          if (SUCCEEDED(ep->Activate(__uuidof(IDeviceTopology), CLSCTX_ALL,
+                                     nullptr, reinterpret_cast<void**>(&topo))) &&
+              topo != nullptr) {
+            IConnector* conn = nullptr;
+            if (SUCCEEDED(topo->GetConnector(0, &conn)) && conn != nullptr) {
+              IConnector* peer = nullptr;
+              if (SUCCEEDED(conn->GetConnectedTo(&peer)) && peer != nullptr) {
+                IPart* part = nullptr;
+                if (SUCCEEDED(peer->QueryInterface(
+                        __uuidof(IPart), reinterpret_cast<void**>(&part))) &&
+                    part != nullptr) {
+                  IDeviceTopology* hw_topo = nullptr;
+                  if (SUCCEEDED(get_part_topology_object(part, &hw_topo, 0)) &&
+                      hw_topo != nullptr) {
+                    LPWSTR hw_id = nullptr;
+                    if (SUCCEEDED(hw_topo->GetDeviceId(&hw_id)) &&
+                        hw_id != nullptr) {
+                      if (!mac_matched)
+                        mac_matched = contains_ascii_icase(hw_id, mac_hex_w);
+                      if (mac_matched) {
+                        IMMDevice* hw_dev = nullptr;
+                        if (SUCCEEDED(enumerator->GetDevice(hw_id, &hw_dev)) &&
+                            hw_dev != nullptr) {
+                          IKsControl* ks = nullptr;
+                          if (SUCCEEDED(hw_dev->Activate(
+                                  __uuidof(IKsControl), CLSCTX_ALL, nullptr,
+                                  reinterpret_cast<void**>(&ks))) &&
+                              ks != nullptr) {
+                            KSPROPERTY prop{};
+                            prop.Set = kKsPropSetIdBtAudio;
+                            prop.Id = connect ? kKsPropBtAudioOneshotReconnect
+                                              : kKsPropBtAudioOneshotDisconnect;
+                            prop.Flags = KSPROPERTY_TYPE_GET;
+                            ULONG returned = 0;
+                            if (SUCCEEDED(ks->KsProperty(&prop, sizeof(prop),
+                                                         nullptr, 0,
+                                                         &returned))) {
+                              triggered = true;
+                            }
+                            ks->Release();
+                          }
+                          hw_dev->Release();
+                        }
+                      }
+                      CoTaskMemFree(hw_id);
+                    }
+                    hw_topo->Release();
+                  }
+                  part->Release();
+                }
+                peer->Release();
+              }
+              conn->Release();
+            }
+            topo->Release();
+          }
+          ep->Release();
+        }
+      }
+      coll->Release();
+    }
+    enumerator->Release();
+  }
+
+  if (need_uninit)
+    CoUninitialize();
+  return triggered;
+}
+
+}  // namespace
+
+bool set_bluetooth_device_connected(uint64_t address, bool connect) {
+  if (address == 0)
+    return false;
+
+  char mac_hex[16] = {};
+  format_bluetooth_address(address, mac_hex, static_cast<int>(sizeof(mac_hex)),
+                           /*with_colons=*/false);
+  const std::wstring mac_hex_w = utf8_to_wide_local(mac_hex);
+
+  // 1. Native Bluetooth Audio driver path (A2DP / HFP headsets & speakers).
+  //    Identical to Windows 11's Quick Settings Connect/Disconnect action.
+  const bool audio_ok = trigger_bt_audio_oneshot(mac_hex_w.c_str(), connect);
+
+  const BthApi& api = bth_api();
+  if (!api.loaded)
+    return audio_ok;
+
+  BLUETOOTH_FIND_RADIO_PARAMS rfp{};
+  rfp.dwSize = sizeof(rfp);
+  HANDLE radio = nullptr;
+  HBLUETOOTH_RADIO_FIND rfind = api.find_first_radio(&rfp, &radio);
+  if (rfind == nullptr)
+    return audio_ok;
+
+  bool radio_ok = false;
+  do {
+    if (radio != nullptr) {
+      if (!connect) {
+        // Drop the Classic Bluetooth baseband ACL link directly via IOCTL.
+        ULONGLONG bth_addr = static_cast<ULONGLONG>(address);
+        DWORD bytes = 0;
+        if (DeviceIoControl(radio, kIoctlBthDisconnectDevice, &bth_addr,
+                            sizeof(bth_addr), nullptr, 0, &bytes, nullptr)) {
+          radio_ok = true;
+        }
+      } else if (!audio_ok && api.set_service_state != nullptr) {
+        // Non-audio Classic BT fallback: re-enable installed service bindings
+        // (e.g. HID / SPP / HFP / A2DP) to wake/bind the paired device.
+        BLUETOOTH_DEVICE_INFO info{};
+        info.dwSize = sizeof(info);
+        info.Address.ullLong = static_cast<ULONGLONG>(address);
+        if (api.get_device_info != nullptr)
+          (void)api.get_device_info(radio, &info);
+
+        std::vector<GUID> services;
+        if (api.enum_services != nullptr) {
+          DWORD svc_count = 0;
+          DWORD rc = api.enum_services(radio, &info, &svc_count, nullptr);
+          if ((rc == ERROR_MORE_DATA || rc == ERROR_SUCCESS) &&
+              svc_count > 0 && svc_count <= 32) {
+            services.resize(svc_count);
+            if (api.enum_services(radio, &info, &svc_count, services.data()) ==
+                ERROR_SUCCESS) {
+              services.resize(svc_count);
+            } else {
+              services.clear();
+            }
+          }
+        }
+        if (services.empty()) {
+          // Standard fallback profiles: AudioSink, Handsfree, HID.
+          services.push_back({0x0000110B, 0x0000, 0x1000,
+                              {0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB}});
+          services.push_back({0x0000111E, 0x0000, 0x1000,
+                              {0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB}});
+          services.push_back({0x00001124, 0x0000, 0x1000,
+                              {0x80, 0x00, 0x00, 0x80, 0x5F, 0x9B, 0x34, 0xFB}});
+        }
+        for (const GUID& g : services) {
+          if (api.set_service_state(radio, &info, &g,
+                                    BLUETOOTH_SERVICE_ENABLE) == ERROR_SUCCESS) {
+            radio_ok = true;
+          }
+        }
+      }
+      CloseHandle(radio);
+      radio = nullptr;
+    }
+  } while (api.find_next_radio != nullptr &&
+           api.find_next_radio(rfind, &radio));
+  api.find_radio_close(rfind);
+
+  return audio_ok || radio_ok;
 }
 
 bool get_night_light(bool* out) {
@@ -1920,10 +2369,12 @@ class DeviceNotificationClientImpl final : public IMMNotificationClient {
   }
   HRESULT STDMETHODCALLTYPE OnDeviceAdded(
       LPCWSTR pwstrDeviceId G_GNUC_UNUSED) override {
+    queue_volume_changed_notification();
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnDeviceRemoved(
       LPCWSTR pwstrDeviceId G_GNUC_UNUSED) override {
+    queue_volume_changed_notification();
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnDefaultDeviceChanged(

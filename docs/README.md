@@ -1,6 +1,6 @@
 # WINOME 开发文档中心
 
-本目录统一收口 WINOME 的项目文档、架构设计、构建说明、踩坑记录与阶段开发日志。
+本目录统一收口 WINOME 的项目文档、架构设计、构建说明、踩坑记录与演进规划。
 
 ## 文档导航
 
@@ -14,7 +14,6 @@
 | [roadmap.md](roadmap.md) | 生产级完善开发计划（P0–P5 六阶段路线图、验收标准与已交付汇总） |
 | [long-term-plan.md](long-term-plan.md) | 长期演进蓝图（Shell 闭环、性能事件化、窗口管理与文件/媒体探索参考） |
 | [file-manager-research.md](file-manager-research.md) | Nautilus / Windows 原生文件管理方案调研参考 |
-| `dev-logs/` | 阶段调研与排障日志归档：[2026-10-11](dev-logs/2026-10-11.md)、[2026-10-13](dev-logs/2026-10-13.md)、[2026-11-16](dev-logs/2026-11-16.md) |
 
 ## 项目开发约定
 

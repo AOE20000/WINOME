@@ -882,7 +882,8 @@ quick_slider_connect_value_changed (GtkWidget *slider,
 
 static GtkWidget *
 make_quick_slider (const char *icon_name, GtkWidget **slider_out,
-                   GtkWidget **icon_out, GtkWidget **button_out)
+                   GtkWidget **icon_out, GtkWidget **button_out,
+                   GtkWidget **menu_button_out = NULL)
 {
   GtkWidget *box;
   GtkWidget *icon_button;
@@ -919,6 +920,23 @@ make_quick_slider (const char *icon_name, GtkWidget **slider_out,
   gtk_box_append (GTK_BOX (slider_bin), slider);
 
   gtk_box_append (GTK_BOX (box), slider_bin);
+
+  if (menu_button_out != NULL) {
+    GtkWidget *menu_btn = gtk_button_new ();
+    gtk_widget_add_css_class (menu_btn, "icon-button");
+    gtk_widget_add_css_class (menu_btn, "flat");
+    gtk_widget_set_focus_on_click (menu_btn, FALSE);
+    gtk_widget_set_valign (menu_btn, GTK_ALIGN_CENTER);
+
+    GtkWidget *arrow = gtk_image_new_from_icon_name ("go-next-symbolic");
+    gtk_image_set_pixel_size (GTK_IMAGE (arrow), QUICK_ICON_SIZE);
+    gtk_widget_set_halign (arrow, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign (arrow, GTK_ALIGN_CENTER);
+    gtk_button_set_child (GTK_BUTTON (menu_btn), arrow);
+
+    gtk_box_append (GTK_BOX (box), menu_btn);
+    *menu_button_out = menu_btn;
+  }
 
   if (slider_out)
     *slider_out = slider;
@@ -1355,7 +1373,7 @@ idle_bluetooth_task_done (gpointer user_data)
       auto *bm = static_cast<BluetoothMenu *> (
           g_object_get_data (G_OBJECT (drawer), "bluetooth-menu"));
       if (bm != nullptr)
-        bluetooth_menu_refresh_async (bm, true);
+        bluetooth_menu_refresh_async (bm, false);
     }
     g_object_unref (res->panel);
   }
@@ -3244,6 +3262,281 @@ build_power_mode_menu (gpointer user_data)
   return menu;
 }
 
+// --- Audio Output Device Switcher (js/ui/status/volume.js) ------------------
+
+struct AudioOutputRowTarget {
+  GtkWidget *panel = nullptr;
+  char device_id[128] = "";
+  bool is_default = false;
+};
+
+struct AudioOutputMenu {
+  GtkWidget *panel = nullptr;
+  GtkWidget *menu_root = nullptr;
+  GtkWidget *header_subtitle = nullptr;
+  GtkWidget *items_box = nullptr;
+  GPtrArray *labels = nullptr;
+  GPtrArray *targets = nullptr;
+  std::shared_ptr<std::atomic<bool>> alive;
+};
+
+static void
+audio_output_menu_free (gpointer data)
+{
+  auto *m = static_cast<AudioOutputMenu *> (data);
+  if (m == nullptr)
+    return;
+  if (m->alive)
+    m->alive->store (false, std::memory_order_release);
+  if (m->labels != nullptr)
+    g_ptr_array_free (m->labels, TRUE);
+  if (m->targets != nullptr)
+    g_ptr_array_free (m->targets, TRUE);
+  delete m;
+}
+
+static const char *
+audio_output_icon_name (const char *name)
+{
+  if (name == nullptr || name[0] == '\0')
+    return "audio-speakers-symbolic";
+  std::string lower (name);
+  for (char &ch : lower) {
+    if (ch >= 'A' && ch <= 'Z')
+      ch = static_cast<char> (ch + 32);
+  }
+  if (lower.find ("headphone") != std::string::npos ||
+      lower.find ("headset") != std::string::npos ||
+      lower.find ("airpod") != std::string::npos ||
+      lower.find ("earbud") != std::string::npos ||
+      lower.find ("buds") != std::string::npos ||
+      lower.find ("耳机") != std::string::npos ||
+      lower.find ("耳麦") != std::string::npos) {
+    return "audio-headphones-symbolic";
+  }
+  if (lower.find ("hdmi") != std::string::npos ||
+      lower.find ("display") != std::string::npos ||
+      lower.find ("monitor") != std::string::npos ||
+      lower.find ("显示器") != std::string::npos) {
+    return "video-display-symbolic";
+  }
+  return "audio-speakers-symbolic";
+}
+
+static void
+on_sound_settings_activate (gpointer G_GNUC_UNUSED user_data)
+{
+  std::thread ([] {
+    CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
+    ShellExecuteW (nullptr, L"open", L"ms-settings:sound", nullptr, nullptr,
+                   SW_SHOWNORMAL);
+    CoUninitialize ();
+  }).detach ();
+}
+
+static void
+on_audio_output_device_activate (gpointer user_data)
+{
+  const auto *t = static_cast<const AudioOutputRowTarget *> (user_data);
+  if (t == nullptr || t->device_id[0] == '\0' || t->is_default)
+    return;
+
+  std::string id (t->device_id);
+  GtkWidget *panel = t->panel;
+  if (panel != nullptr)
+    g_object_ref (panel);
+
+  std::thread ([id, panel] () {
+    winome::set_default_audio_output_device (id.c_str ());
+    if (panel != nullptr) {
+      g_idle_add (
+          [] (gpointer ud) -> gboolean {
+            GtkWidget *p = GTK_WIDGET (ud);
+            winome_quick_settings_refresh (p);
+            g_object_unref (p);
+            return G_SOURCE_REMOVE;
+          },
+          panel);
+    }
+  }).detach ();
+}
+
+static void
+audio_output_menu_populate_rows (AudioOutputMenu *m,
+                                 const winome::AudioOutputDevice *devs,
+                                 int count,
+                                 bool loading)
+{
+  if (m == nullptr || m->items_box == nullptr)
+    return;
+
+  while (GtkWidget *ch = gtk_widget_get_first_child (m->items_box))
+    gtk_box_remove (GTK_BOX (m->items_box), ch);
+  if (m->labels != nullptr)
+    g_ptr_array_set_size (m->labels, 0);
+  if (m->targets != nullptr)
+    g_ptr_array_set_size (m->targets, 0);
+
+  const char *active_name = nullptr;
+  for (int i = 0; i < count; ++i) {
+    if (devs[i].is_default && devs[i].name[0] != '\0') {
+      active_name = devs[i].name;
+      break;
+    }
+  }
+  if (m->header_subtitle != nullptr) {
+    if (active_name != nullptr) {
+      gtk_label_set_text (GTK_LABEL (m->header_subtitle), active_name);
+      gtk_widget_set_visible (m->header_subtitle, TRUE);
+    } else if (loading) {
+      gtk_label_set_text (GTK_LABEL (m->header_subtitle),
+                          tr ("Loading…", "正在加载…"));
+      gtk_widget_set_visible (m->header_subtitle, TRUE);
+    } else {
+      gtk_widget_set_visible (m->header_subtitle, FALSE);
+    }
+  }
+
+  if (count <= 0 || devs == nullptr) {
+    WinomeMenuEntry e{};
+    e.label = loading ? tr ("Loading output devices…", "正在加载音频输出设备…")
+                      : tr ("No Output Devices", "未发现音频输出设备");
+    e.icon_name = "audio-speakers-symbolic";
+    gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&e));
+  } else {
+    for (int i = 0; i < count; ++i) {
+      char *lbl = g_strdup (devs[i].name);
+      g_ptr_array_add (m->labels, lbl);
+
+      auto *target = g_new0 (AudioOutputRowTarget, 1);
+      target->panel = m->panel;
+      g_strlcpy (target->device_id, devs[i].id, sizeof (target->device_id));
+      target->is_default = devs[i].is_default;
+      g_ptr_array_add (m->targets, target);
+
+      WinomeMenuEntry entry{};
+      entry.label = lbl;
+      entry.icon_name = audio_output_icon_name (devs[i].name);
+      entry.checked = devs[i].is_default ? TRUE : FALSE;
+      entry.callback = on_audio_output_device_activate;
+      entry.user_data = target;
+      gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&entry));
+    }
+  }
+
+  WinomeMenuEntry sep{};
+  sep.label = nullptr;
+  gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&sep));
+
+  WinomeMenuEntry settings{};
+  settings.label = tr ("Sound Settings", "声音设置");
+  settings.icon_name = "preferences-system-symbolic";
+  settings.callback = on_sound_settings_activate;
+  gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&settings));
+
+  gtk_widget_queue_resize (m->items_box);
+  if (m->panel != nullptr)
+    quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
+}
+
+static GtkWidget *
+build_audio_output_menu (GtkWidget *panel)
+{
+  GtkWidget *menu = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_add_css_class (menu, "quick-toggle-menu");
+  gtk_widget_set_hexpand (menu, TRUE);
+
+  GtkWidget *header = build_quick_menu_header (
+      "audio-volume-high-symbolic", tr ("Sound Output", "声音输出"),
+      tr ("Loading…", "正在加载…"), TRUE);
+  if (header != nullptr)
+    gtk_box_append (GTK_BOX (menu), header);
+
+  GtkWidget *scroll = gtk_scrolled_window_new ();
+  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
+                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_propagate_natural_width (
+      GTK_SCROLLED_WINDOW (scroll), TRUE);
+  gtk_scrolled_window_set_propagate_natural_height (
+      GTK_SCROLLED_WINDOW (scroll), TRUE);
+  gtk_scrolled_window_set_max_content_height (
+      GTK_SCROLLED_WINDOW (scroll), 280);
+
+  GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), items_box);
+  gtk_box_append (GTK_BOX (menu), scroll);
+
+  auto *m = new AudioOutputMenu ();
+  m->panel = panel;
+  m->menu_root = menu;
+  m->header_subtitle = header != nullptr
+                           ? GTK_WIDGET (g_object_get_data (G_OBJECT (header),
+                                                            "header-subtitle"))
+                           : nullptr;
+  m->items_box = items_box;
+  m->labels = g_ptr_array_new_with_free_func (g_free);
+  m->targets = g_ptr_array_new_with_free_func (g_free);
+  m->alive = std::make_shared<std::atomic<bool>> (true);
+
+  audio_output_menu_populate_rows (m, nullptr, 0, true);
+
+  auto alive = m->alive;
+  std::thread ([m, alive] () {
+    struct AudioRefreshPayload {
+      AudioOutputMenu *menu = nullptr;
+      std::shared_ptr<std::atomic<bool>> alive;
+      winome::AudioOutputDevice devs[24] = {};
+      int count = 0;
+    };
+    auto *payload = new AudioRefreshPayload ();
+    payload->menu = m;
+    payload->alive = alive;
+    payload->count = winome::get_audio_output_devices (payload->devs, 24);
+    if (payload->count < 0)
+      payload->count = 0;
+
+    g_idle_add (
+        [] (gpointer ud) -> gboolean {
+          std::unique_ptr<AudioRefreshPayload> p (
+              static_cast<AudioRefreshPayload *> (ud));
+          if (!p->alive->load (std::memory_order_acquire) || p->menu == nullptr)
+            return G_SOURCE_REMOVE;
+          audio_output_menu_populate_rows (p->menu, p->devs, p->count, false);
+          return G_SOURCE_REMOVE;
+        },
+        payload);
+  }).detach ();
+
+  g_object_set_data_full (G_OBJECT (menu), "audio-output-menu", m,
+                          audio_output_menu_free);
+  return menu;
+}
+
+static void
+on_volume_output_menu_clicked (GtkButton *button G_GNUC_UNUSED,
+                               gpointer user_data)
+{
+  GtkWidget *row = GTK_WIDGET (user_data);
+  GtkWidget *root = find_quick_settings_root (row);
+  if (root == nullptr)
+    return;
+  if (quick_settings_is_menu_open_for (root, row)) {
+    winome_quick_settings_close_menu (root, TRUE);
+    return;
+  }
+  GtkWidget *menu = build_audio_output_menu (root);
+  quick_settings_toggle_inline_menu (root, row, menu);
+}
+
+// --- Bluetooth Menu ---------------------------------------------------------
+
+struct BluetoothRowTarget {
+  GtkWidget *panel = nullptr;
+  uint64_t address = 0;
+  bool connected = false;
+  bool paired = false;
+};
+
 struct BluetoothMenu {
   GtkWidget *panel = nullptr;
   GtkWidget *menu_root = nullptr;
@@ -3251,10 +3544,10 @@ struct BluetoothMenu {
   GtkWidget *header_subtitle = nullptr;
   GtkWidget *items_box = nullptr;
   GPtrArray *labels = nullptr;
+  GPtrArray *targets = nullptr;
   std::shared_ptr<std::atomic<bool>> alive;
   std::shared_ptr<std::atomic<bool>> in_flight;
   guint refresh_timer_id = 0;
-  int tick_count = 0;
 };
 
 static void
@@ -3271,14 +3564,80 @@ bluetooth_menu_free (gpointer data)
   }
   if (m->labels != nullptr)
     g_ptr_array_free (m->labels, TRUE);
+  if (m->targets != nullptr)
+    g_ptr_array_free (m->targets, TRUE);
   delete m;
 }
 
 static void
-on_bluetooth_device_activate (gpointer G_GNUC_UNUSED user_data)
+on_bluetooth_settings_activate (gpointer G_GNUC_UNUSED user_data)
 {
-  ShellExecuteW (nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr,
-                 SW_SHOWNORMAL);
+  std::thread ([] {
+    CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
+    ShellExecuteW (nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr,
+                   SW_SHOWNORMAL);
+    CoUninitialize ();
+  }).detach ();
+}
+
+static void
+on_bluetooth_device_activate (gpointer user_data)
+{
+  const auto *t = static_cast<const BluetoothRowTarget *> (user_data);
+  if (t == nullptr || !t->paired || t->address == 0) {
+    // Unpaired nearby devices require Windows Settings pairing flow (PIN/SSP).
+    on_bluetooth_settings_activate (nullptr);
+    return;
+  }
+
+  const uint64_t address = t->address;
+  const bool want_connect = !t->connected;
+  GtkWidget *panel = t->panel;
+  if (panel != nullptr)
+    g_object_ref (panel);
+
+  std::thread ([address, want_connect, panel] () {
+    winome::set_bluetooth_device_connected (address, want_connect);
+    if (panel != nullptr) {
+      g_idle_add (
+          [] (gpointer ud) -> gboolean {
+            GtkWidget *p = GTK_WIDGET (ud);
+            auto refresh_panel_and_drawer = [] (GtkWidget *qs) {
+              winome_quick_settings_refresh (qs);
+              GtkWidget *drawer = quick_settings_open_drawer_child (qs);
+              if (drawer != nullptr) {
+                auto *bm = static_cast<BluetoothMenu *> (
+                    g_object_get_data (G_OBJECT (drawer), "bluetooth-menu"));
+                if (bm != nullptr)
+                  bluetooth_menu_refresh_async (bm, false);
+              }
+            };
+            refresh_panel_and_drawer (p);
+            // Bluetooth audio/ACL handshake often settles ~0.5-1.5s after the
+            // oneshot driver request returns; schedule a follow-up refresh.
+            g_object_ref (p);
+            g_timeout_add (
+                1500,
+                [] (gpointer ud2) -> gboolean {
+                  GtkWidget *p2 = GTK_WIDGET (ud2);
+                  winome_quick_settings_refresh (p2);
+                  GtkWidget *drawer = quick_settings_open_drawer_child (p2);
+                  if (drawer != nullptr) {
+                    auto *bm = static_cast<BluetoothMenu *> (
+                        g_object_get_data (G_OBJECT (drawer), "bluetooth-menu"));
+                    if (bm != nullptr)
+                      bluetooth_menu_refresh_async (bm, false);
+                  }
+                  g_object_unref (p2);
+                  return G_SOURCE_REMOVE;
+                },
+                p);
+            g_object_unref (p);
+            return G_SOURCE_REMOVE;
+          },
+          panel);
+    }
+  }).detach ();
 }
 
 static void
@@ -3287,7 +3646,7 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
                               const char *connected_name,
                               const winome::BluetoothDevice *devs,
                               int count,
-                              bool scanning)
+                              bool loading)
 {
   if (m == nullptr || m->items_box == nullptr)
     return;
@@ -3296,6 +3655,8 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
     gtk_box_remove (GTK_BOX (m->items_box), ch);
   if (m->labels != nullptr)
     g_ptr_array_set_size (m->labels, 0);
+  if (m->targets != nullptr)
+    g_ptr_array_set_size (m->targets, 0);
 
   if (m->header_icon != nullptr) {
     if (bt_enabled)
@@ -3306,12 +3667,18 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
   if (m->header_subtitle != nullptr) {
     const char *sub = (connected_name != nullptr && connected_name[0] != '\0')
                           ? connected_name
-                          : (bt_enabled
-                                 ? (scanning ? tr ("Searching…", "正在搜索…")
-                                             : tr ("On", "已开启"))
-                                 : tr ("Off", "已关闭"));
+                          : (bt_enabled ? tr ("On", "已开启")
+                                        : tr ("Off", "已关闭"));
     gtk_label_set_text (GTK_LABEL (m->header_subtitle), sub);
     gtk_widget_set_visible (m->header_subtitle, TRUE);
+  }
+
+  int paired_count = 0;
+  if (bt_enabled && count > 0 && devs != nullptr) {
+    for (int i = 0; i < count; ++i) {
+      if (devs[i].paired)
+        ++paired_count;
+    }
   }
 
   if (!bt_enabled) {
@@ -3319,19 +3686,28 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
     e.label = tr ("Bluetooth is Off", "蓝牙已关闭");
     e.icon_name = "bluetooth-disabled-symbolic";
     gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&e));
-  } else if (count <= 0 || devs == nullptr) {
+  } else if (paired_count == 0) {
     WinomeMenuEntry e{};
-    e.label = scanning ? tr ("Searching for devices…", "正在搜索蓝牙设备…")
-                       : tr ("No Devices Found", "未发现蓝牙设备");
+    e.label = loading ? tr ("Loading paired devices…", "正在加载已配对设备…")
+                      : tr ("No Paired Devices", "暂无已配对设备");
     e.icon_name = "bluetooth-active-symbolic";
     gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&e));
   } else {
+    // Match upstream GNOME Shell (js/ui/status/bluetooth.js): Quick Settings
+    // lists only paired/known devices with explicit Connected / Paired status,
+    // never conflating paired (disconnected) devices with nearby discovery.
     for (int i = 0; i < count; ++i) {
-      char *lbl = devs[i].paired
-                      ? g_strdup (devs[i].name)
-                      : g_strdup_printf ("%s  (%s)", devs[i].name,
-                                         tr ("Nearby", "附近"));
+      if (!devs[i].paired)
+        continue;
+      char *lbl = g_strdup (devs[i].name);
       g_ptr_array_add (m->labels, lbl);
+
+      auto *target = g_new0 (BluetoothRowTarget, 1);
+      target->panel = m->panel;
+      target->address = devs[i].address;
+      target->connected = devs[i].connected;
+      target->paired = true;
+      g_ptr_array_add (m->targets, target);
 
       WinomeMenuEntry entry{};
       entry.label = lbl;
@@ -3339,7 +3715,25 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
                                           : "bluetooth-symbolic";
       entry.checked = devs[i].connected ? TRUE : FALSE;
       entry.callback = on_bluetooth_device_activate;
-      gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&entry));
+      entry.user_data = target;
+      GtkWidget *row = make_quick_menu_item (&entry);
+      gtk_widget_add_css_class (row, "bt-device-item");
+
+      // Append right-aligned state label inside the row's content box so
+      // paired-but-disconnected devices are clearly distinguished from active
+      // connections (and never mistaken for newly discovered nearby devices).
+      GtkWidget *inner = gtk_widget_get_first_child (row);
+      if (inner != nullptr && GTK_IS_BOX (inner)) {
+        GtkWidget *state_lbl = gtk_label_new (
+            devs[i].connected ? tr ("Connected", "已连接")
+                              : tr ("Paired", "已配对"));
+        gtk_widget_add_css_class (state_lbl, "device-subtitle");
+        gtk_widget_set_valign (state_lbl, GTK_ALIGN_CENTER);
+        gtk_widget_set_halign (state_lbl, GTK_ALIGN_END);
+        gtk_box_append (GTK_BOX (inner), state_lbl);
+      }
+
+      gtk_box_append (GTK_BOX (m->items_box), row);
     }
   }
 
@@ -3350,7 +3744,7 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
   WinomeMenuEntry settings{};
   settings.label = tr ("Bluetooth Settings", "蓝牙设置");
   settings.icon_name = "preferences-system-symbolic";
-  settings.callback = on_bluetooth_device_activate;
+  settings.callback = on_bluetooth_settings_activate;
   gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&settings));
 
   gtk_widget_queue_resize (m->items_box);
@@ -3419,11 +3813,8 @@ on_bluetooth_menu_periodic_refresh (gpointer user_data)
   BluetoothMenu *m = static_cast<BluetoothMenu *> (user_data);
   if (m == nullptr || !m->alive || !m->alive->load (std::memory_order_acquire))
     return G_SOURCE_REMOVE;
-  ++m->tick_count;
-  // Poll paired/connected state every 3s; issue active inquiry every 9s to
-  // discover newly advertised nearby devices without hogging the BT radio.
-  const bool inquiry = (m->tick_count % 3 == 0);
-  bluetooth_menu_refresh_async (m, inquiry);
+  // Refresh paired/connected state without issuing an active radio inquiry.
+  bluetooth_menu_refresh_async (m, false);
   return G_SOURCE_CONTINUE;
 }
 
@@ -3482,18 +3873,19 @@ build_bluetooth_menu (gpointer user_data)
                            : nullptr;
   m->items_box = items_box;
   m->labels = g_ptr_array_new_with_free_func (g_free);
+  m->targets = g_ptr_array_new_with_free_func (g_free);
   m->alive = std::make_shared<std::atomic<bool>> (true);
   m->in_flight = std::make_shared<std::atomic<bool>> (false);
 
   bluetooth_menu_populate_rows (m, bt_enabled, bt_name, devs, count,
                                 bt_enabled && count == 0);
 
-  // Live refresh while open: immediate background inquiry + 3-second periodic
-  // paired/connected status refresh (inquiry every 9s).
+  // Live refresh while open: immediate fast paired-device query + 3-second
+  // periodic paired/connected status refresh (no active nearby inquiry scan).
   m->refresh_timer_id =
       g_timeout_add_seconds (3, on_bluetooth_menu_periodic_refresh, m);
   if (bt_enabled)
-    bluetooth_menu_refresh_async (m, true);
+    bluetooth_menu_refresh_async (m, false);
 
   g_object_set_data_full (G_OBJECT (menu), "bluetooth-menu", m,
                           bluetooth_menu_free);
@@ -4070,13 +4462,18 @@ winome_quick_settings_new (void)
     winome_quick_settings_grid_attach (grid, row, 2);
   }
 
-  // --- Row 1: volume slider, full width ---
+  // --- Row 1: volume slider, full width (with output device menu arrow) ---
   {
+    GtkWidget *volume_menu_btn = NULL;
     GtkWidget *row = make_quick_slider ("audio-volume-high-symbolic",
                                         &volume_slider, &volume_icon,
-                                        &volume_button);
+                                        &volume_button, &volume_menu_btn);
     g_signal_connect (volume_button, "clicked",
                       G_CALLBACK (on_volume_mute_clicked), root);
+    if (volume_menu_btn != NULL) {
+      g_signal_connect (volume_menu_btn, "clicked",
+                        G_CALLBACK (on_volume_output_menu_clicked), row);
+    }
     winome_quick_settings_grid_attach (grid, row, 2);
   }
 

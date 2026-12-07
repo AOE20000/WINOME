@@ -105,35 +105,18 @@ GTK4 没有内置动画框架（无 `GtkAnimation`），而上游广泛依赖 `C
   不能简单按锚点右缘对齐，否则多出的 `margin/2`（约 54px）会让菜单整体左偏。
 
 
-## 5. 全壳 UI 一致性管线（Phase 9–11 汇总）
+## 5. 全壳 UI 组件与视觉对齐现状
 
 - **CSS 转换恢复与 Adwaita 隔离（`tools/convert-st-css.py`）**：
-  - `_clean_subselector()` 按逗号分组子选择器粒度保留 `:ltr` 与同类有效子选择器，修复 `main()` 多行选择器续行误丢弃问题（回归用例见 `tests/test-css-converter.py`）。
+  - `_clean_subselector()` 按逗号分组子选择器粒度保留 `:ltr` 与同类有效子选择器，修复 `main()` 多行选择器续行误丢弃问题（回归用例见 `tests/test-css-converter.py`）；全套上游 St 属性已有 `48 / 83` 进入转换后 GTK4 样式表。
   - `GTK4_BUTTON_OVERRIDE` 补全 Adwaita 按钮样式重置、`.page-indicator` 重置、`switch.toggle-switch` 与 `> slider` 样式、`.quick-settings-popover-window` 与 `.winome-overview` 内嵌滚动条样式，以及 `.winome-overview popover.background`、`window#winomeToastWindow` 透明与 `.quick-toggle-menu { margin-top: 0; }`（保证 `BoxPointer` 箭头紧贴弹出面板）；`tools/check-widget-classes.py` 纳入 `toggle-switch` 可选前缀。
-- **统一字体注入与控件状态对齐**：
-  - 全部 8 处壳层顶层窗口安装点（`shell-panel.cpp`、`notifications.cpp`、`quick-settings.cpp` 密码弹窗、`settings-window.cpp`、`ws-osd.cpp` 与 `overview.cpp` 的 `g_window` / `g_chrome_window` / `g_icon_window`）统一调用 `winome::install_bundled_fonts()`，并移除 `overview-dash.cpp`（`kDashCtxCss`）、`app-grid.cpp`（`kAppGridCss`）及 `#winomeToastWindow` 的内联覆盖 CSS。
-  - Wi-Fi 密码对话框按钮应用 `modal-dialog-linked-button`；`calendar.cpp` 为选中日期应用 `GTK_STATE_FLAG_SELECTED`，`dnd_switch` 启用 `toggle-switch` 与 `set_focus_on_click(FALSE)`。
-- **全壳 `StEngine` 运行时指标与 `BoxPointer` 箭头**：
-  - `shell-panel`、`quick-settings`（`.slider` 与 `.quick-settings-grid`）、`calendar`、`notifications`、`app-grid`（`.icon-grid` 与 `.page-indicator-icon`）、`ws-osd`（`.workspace-switcher` 与 `.ws-switcher-indicator`）及 `overview` / `overview-dash` / `overview-thumbs`（包含 `.window-close` 与 `.window-picker`）均已接入 `StEngine::get()`；因 `StEngine::Node` 以 `G_TYPE_OBJECT` 匹配，含 `StIcon` 等类型选择器的规则（如 `.window-close StIcon`）保留上游常量 fallback。
-  - `shell-panel.cpp` 按 GNOME 42+ 上游 `BoxPointer._drawBorder()` 与 `_popovers.scss` 规则解析 `.popup-menu-boxpointer` 指标（仅当样式规则显式定义了 `-arrow-background-color` 或 `-arrow-border-width > 0` 时才绘制三角形指示角；上游默认值下顶栏快速设置/日历/托盘弹出卡保持无指示角的纯圆角悬浮外观）。
-  - `tests/test-main.cpp` 通过 `test_st_engine_theme_metrics()` 验证 `#panel`、`.quick-settings-grid`、`.slider`、`.window-close`、`.workspace-switcher` 与 `.popup-menu-content` 的主题指标解析。
-
-## 6. 视觉对齐与应用网格迭代（Post-Phase 11 汇总）
-
-- **内置图标资源与占位图（`src/theme/winome.gresource.xml`）**：随包嵌入 13 个上游 GNOME symbolic SVG（`carousel-arrow-*`、`cog-wheel`、`dark-mode`、`group-collapse`、`notification-expand`、`ornament-check`、`preview-close`、`screenshooter`、`background-app-ghost`、`check`、`message-indicator`、`no-notifications`）及 `calendar-today.svg`、`workspace-placeholder.svg`，彻底摆脱外部系统图标主题缺失导致的方块或尺寸错乱。
-- **顶栏、通知与快速设置细化**：`QuickSettings` 电源子菜单支持 `Quit WINOME`、底部新增上游 `.background-apps-quick-toggle` 与 `.background-app-item` 折叠抽屉；Wi-Fi 加密接入改用模态密码弹窗（对齐 `.modal-dialog`）；`SettingsWindow` 采用深色 Adwaita 标题栏与设置页视觉风格；时钟指示器、今日圆点、通知列表空状态与折叠按钮对齐上游节点树。
-- **概览 Chrome 与应用网格 / 文件夹编组对齐**：修复概览悬停标题被 DWM 缩略图遮挡与标题过长省略、`workspace-placeholder` 空桌面占位；为 `AppGrid` 接入自定义 `WinomeAppIcon`（`GSK_SCALING_FILTER_TRILINEAR`）、应用文件夹瓦片（`.overview-tile.app-folder` 2×2 预览）与居中 `.app-folder-dialog`（`.folder-name-container`、`.folder-name-label`、`.icon-grid` 与 `.icon-button`）、应用右键 AppMenu popover（白字对比度、打开的窗口分组、管理员启动、固定到 Dash 与打开位置）以及双击 Win 键平滑切入 `APP_GRID`。
-- **CSS 覆盖与回归校验**：`convert-st-css.py` 扩展了 `APP_GRID`、上下文 popover、模态窗、后台应用折叠按钮与 `QuickToggleMenu` 所需规则，由 `tests/test-css-converter.py` 自动回归保护；全套上游 St 属性已有 `48 / 83` 进入转换后 GTK4 样式表。
-- **阶段 1 新增 UI 组件**：
-  - **EndSession 60 秒确认弹窗**（`src/end-session-dialog.{h,cpp}`）：复用 `.modal-dialog`、`.modal-dialog-content-box`、`.message-dialog-content`、`.message-dialog-title`、`.message-dialog-description` 与 `.modal-dialog-button-box`，内置 1s 倒计时更新、`Esc` 取消、工作区居中置顶及中/英文单复数格式；
-  - **Settings 外观统一与诊断页**（`src/settings-window.cpp`、`src/window-theming.{h,cpp}`）：外观页提供零注入可选开关（`unify_dark_titlebars`、`unify_rounded_corners`），行为页提供 `end_session_confirm`、`developer_mode`（「Open Console」直开控制台）开关与快捷键一览（含 `Alt+F2`），`Diagnostics` 标签页展示实时遥测、`--safe-mode` 提示与 `SubsystemId` 健康熔断状态。
-- **阶段 2–4 新增运维与扩展界面**：
-  - **纯 Win32 崩溃后操作窗口**（`src/crash-dialog.{h,cpp}`）：零 GTK4/OpenGL 依赖的原生 Win32 弹窗，异常退出后立即恢复任务栏、多屏工作区与停泊窗口，并提供安全/正常重启、一键导出排障包及日志目录入口；
-  - **Looking Glass 开发者控制台**（`src/looking-glass.{h,cpp}`，`#LookingGlassDialog`）：无全局调试热键，仅经设置页或 `Alt+F2 -> lg` 打开；包含 Command、Logs（按 `tag` 过滤含 `plugin:<id>`）、Inspector（GTK Inspector / `StEngine` 选择器实时探针 / `%LOCALAPPDATA%\WINOME\user-debug.css` 热重载）、Windows（实况 Z-Order 与强制重排）与 Plugins & Flags 5 页交互；
-  - **GNOME `Alt+F2` 运行弹窗**（`src/run-dialog.{h,cpp}`）：复用 `.modal-dialog.run-dialog` 样式与上/下键 32 条历史、Tab PATH 前缀补全、`Ctrl+Enter` 终端执行；
-  - **声明式插件 UI 槽位**：顶栏 `right_box` 新增 `#panelPlugins` 动态复用 `.panel-button`，快速设置内通过 `WinomeQuickSettingsGrid` 的 `winome_quick_settings_grid_detach()` 与 `create_toggle_capsule()` 动态增删 `.quick-toggle` 卡片。
-- **v0.4.0 – 当前版本视觉与交互演进**：
-  - **GNOME 级应用网格重构（`src/app-grid.cpp`）**：完全对齐上游 `IconGrid` 瓦片尺寸、内边距、溢出级联与底部防裁切；支持完整拖拽排序与合建文件夹、独立分页 `.app-folder-dialog` 弹窗、固定瓦片槽位隔离悬停标签展开（彻底消除网格抖动拉伸）及零重载结构缓存。
-  - **统一置顶 OSD（`src/osd-window.{h,cpp}`）**：将工作区切换指示器与纯状态驱动 GNOME 媒体/音量/WMI 亮度 OSD 合并为单一透明胶囊顶层窗（保留白色 symbolic 图标着色与 0%/100% 边界反馈）。
-  - **动态壳层主题与 Windows 强调色跟随（`src/shell-panel.cpp`、`src/window-theming.cpp`、`src/settings-window.cpp`）**：新增 `shell_theme_mode`（`dark` / `light` / `auto`）与 `follow_windows_accent`，经独立动态 `GtkCssProvider` 注入强调色并自动失效 `QuickSettings` `SliderTheme` 缓存；同时在 `window-theming` 支持 Win10 pre-20H1 暗色标题栏回退、明暗标题栏策略与可选强调色边框（`DWMWA_BORDER_COLOR = 34`）。
-  - **全 6 种壁纸适配与零跳变裁切（`src/overview-layout.cpp`、`src/wallpaper-resolver.cpp`）**：支持 `Fill`/`Fit`/`Stretch`/`Tile`/`Center`/`Span` 六种 Windows 壁纸位置模式，`Fill` 纵向裁切对齐 Explorer 顶部 1/3 锚点并优先直读最新预合成 `CachedImage_<W>_<H>_POS<pos>.jpg`。
+- **内置图标、统一字体注入与 `StEngine` 运行时指标**：
+  - [winome.gresource.xml](../WINOME/src/theme/winome.gresource.xml) 内置 13 个上游 GNOME symbolic SVG（`carousel-arrow-*`、`cog-wheel`、`dark-mode`、`group-collapse`、`notification-expand`、`ornament-check`、`preview-close`、`screenshooter`、`background-app-ghost`、`check`、`message-indicator`、`no-notifications`）及 `calendar-today.svg`、`workspace-placeholder.svg`。
+  - 壳层顶层窗口（`shell-panel.cpp`、`notifications.cpp`、`quick-settings.cpp` 密码弹窗、`settings-window.cpp`、`osd-window.cpp` 与 `overview.cpp` 的 `g_window` / `g_chrome_window` / `g_icon_window`）统一调用 `winome::install_bundled_fonts()`，并全量接入 `StEngine::get()` 解析主题指标（`tests/test-main.cpp` 通过 `test_st_engine_theme_metrics()` 校验）；`shell-panel.cpp` 按 GNOME 42+ `BoxPointer._drawBorder()` 规则在显式定义 `-arrow-background-color` 或 `-arrow-border-width > 0` 时绘制指示角，默认保持纯圆角悬浮卡片外观。
+- **核心交互弹窗与扩展 UI 组件**：
+  - **Quick Settings 与通知**：电源子菜单含 `Quit WINOME`，底部挂载 `.background-apps-quick-toggle` 与 `.background-app-item` 折叠抽屉；Wi-Fi 加密接入使用 `.modal-dialog` 模态密码弹窗（`modal-dialog-linked-button`）；`calendar.cpp` 选中日期应用 `GTK_STATE_FLAG_SELECTED`，`dnd_switch` 启用 `toggle-switch` 与 `set_focus_on_click(FALSE)`。
+  - **GNOME 级应用网格（`src/app-grid.cpp`）**：完全对齐上游 `IconGrid` 瓦片尺寸、内边距、溢出级联与底部防裁切；接入 `WinomeAppIcon`（`GSK_SCALING_FILTER_TRILINEAR`）、完整拖拽排序与合建文件夹（`.overview-tile.app-folder` 2×2 预览）、独立分页居中 `.app-folder-dialog`、固定瓦片槽位隔离悬停标签展开（消除网格拉伸）、Dash ↔ App Grid 双向拖拽、右键 AppMenu popover、零重载缓存与双击 Win 键平滑切入 `APP_GRID`。
+  - **统一置顶 OSD（`src/osd-window.{h,cpp}`）**：合并工作区切换指示器与纯状态驱动 GNOME 媒体/音量/WMI 亮度 OSD 为单一透明胶囊顶层窗（白色 symbolic 图标着色 + 0%/100% 边界反馈）。
+  - **动态壳层主题与 Windows 强调色跟随（`src/shell-panel.cpp`、`src/window-theming.cpp`、`src/settings-window.cpp`）**：支持 `shell_theme_mode`（`dark` / `light` / `auto`）与 `follow_windows_accent`，经独立动态 `GtkCssProvider` 注入强调色并自动失效 `SliderTheme` 缓存；`window-theming` 可选应用零注入 DWM 暗色/浅色标题栏（含 Win10 pre-20H1 回退）、圆角与强调色边框（`DWMWA_BORDER_COLOR = 34`）。
+  - **全 6 种壁纸适配与零跳变裁切（`src/overview-layout.cpp`、`src/wallpaper-resolver.cpp`）**：支持 `Fill`/`Fit`/`Stretch`/`Tile`/`Center`/`Span` 六种 Windows 壁纸适配模式，`Fill` 纵向裁切对齐 Explorer 顶部 1/3 锚点并优先直读最新预合成 `CachedImage_<W>_<H>_POS<pos>.jpg`。
+  - **运维、会话与扩展界面**：60 秒倒计时会话确认弹窗（`src/end-session-dialog.{h,cpp}`，复用 `.modal-dialog`）、纯 Win32 零 GTK 依赖崩溃恢复弹窗（`src/crash-dialog.{h,cpp}`）、Looking Glass 5 页开发者控制台（`src/looking-glass.{h,cpp}`，`#LookingGlassDialog`，支持 `user-debug.css` 热重载）、`Alt+F2` 运行弹窗（`src/run-dialog.{h,cpp}`，`.modal-dialog.run-dialog`）以及顶栏 `#panelPlugins` / 快速设置声明式插件槽位。

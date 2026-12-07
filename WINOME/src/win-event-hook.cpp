@@ -62,10 +62,10 @@ bool belongs_to_process(HWND hwnd, const wchar_t* name) {
   return _wcsicmp(base.c_str(), name) == 0;
 }
 
-// True when @hwnd covers its entire monitor: the Alt-Tab/Task View switcher
-// is a fullscreen XAML island that must NOT be suppressed like the small
-// Explorer flyouts.
-bool covers_its_monitor(HWND hwnd) {
+// True when @hwnd is a fullscreen Alt-Tab/Task View switcher OR a half-screen
+// Snap Assist overlay (Win+Left/Right) that must NOT be suppressed like small
+// Explorer volume/brightness/notification flyouts.
+bool should_preserve_xaml_island(HWND hwnd) {
   RECT r;
   if (!GetWindowRect(hwnd, &r))
     return false;
@@ -76,11 +76,7 @@ bool covers_its_monitor(HWND hwnd) {
   if (!GetMonitorInfo(mon, &mi))
     return false;
 
-  constexpr int kTolerance = 8;
-  return r.left <= mi.rcMonitor.left + kTolerance &&
-         r.top <= mi.rcMonitor.top + kTolerance &&
-         r.right >= mi.rcMonitor.right - kTolerance &&
-         r.bottom >= mi.rcMonitor.bottom - kTolerance;
+  return should_preserve_xaml_island_rect(r, mi.rcMonitor);
 }
 
 // Hides top-level shell flyout @hwnd WITHOUT hiding its child XAML Islands
@@ -136,7 +132,7 @@ void on_window_event(DWORD event, HWND hwnd) {
       // on explorer.exe's untitled XamlExplorerHostIslandWindow.
       if (wcscmp(cls, kXamlIslandClass) == 0 &&
           window_title(hwnd).empty() &&
-          !covers_its_monitor(hwnd) &&
+          !should_preserve_xaml_island(hwnd) &&
           belongs_to_process(hwnd, L"explorer.exe")) {
         suppress_window(hwnd);
       }
@@ -175,9 +171,10 @@ void on_window_event(DWORD event, HWND hwnd) {
         break;
       }
 
-      // Suppress XAML islands (flyouts, notification center) EXCEPT the
-      // fullscreen Alt-Tab/Task View switcher, which must keep working.
-      if (wcscmp(cls, kXamlIslandClass) == 0 && !covers_its_monitor(hwnd))
+      // Suppress XAML islands (flyouts, notification center) EXCEPT fullscreen
+      // Alt-Tab/Task View and half-screen Snap Assist, which must keep working.
+      if (wcscmp(cls, kXamlIslandClass) == 0 &&
+          !should_preserve_xaml_island(hwnd))
         suppress_window(hwnd);
       break;
     }

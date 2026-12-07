@@ -33,10 +33,15 @@ flowchart LR
 - **视觉还原与 CSS 管线**：[theme-and-ui.md](theme-and-ui.md)（`StEngine`、`gnome-shell-dark.css` + `st-compat` + `convert-st-css.py`、`BoxPointer`、动画缓动）
 - **Windows/GTK4 工程硬约束**：[pitfalls.md](pitfalls.md)
 
-**当前阶段重点（功能收口、底座抽离与长期交互补齐）**：
+**已补齐的延伸能力（v0.3 – 当前）**：
+- **会话确认与外观统一**：60 秒倒计时会话确认弹窗（[end-session-dialog.cpp](../WINOME/src/end-session-dialog.cpp)）与零注入 DWM 第三方窗口暗色标题栏/圆角/可选强调色边框（[window-theming.cpp](../WINOME/src/window-theming.cpp)）均已落地；
+- **日常交互与设备控制**：零注入 `Win+←/→/↑/↓` 原生贴靠透传与 Win11 Snap Assist 放行（[overview-trigger.cpp](../WINOME/src/overview-trigger.cpp)、[win-event-hook.cpp](../WINOME/src/win-event-hook.cpp)），快捷面板内置音频输出设备切换（WASAPI + `IPolicyConfig`）与已配对蓝牙设备一键直连/断开（`KSPROPSETID_BtAudio` / `IOCTL_BTH_DISCONNECT_DEVICE` / `BluetoothSetServiceState`）；
+- **进程外扩展协议**：基于子进程 stdio + JSON 的轻量插件宿主机（[plugin-host.cpp](../WINOME/src/plugin-host.cpp)，Job Object 隔离、能力白名单、`30 msg/s` 限流与 60s/3 次崩溃熔断）已覆盖 TopBar 与 Quick Settings 槽位并内置示例插件；
+- **后端域隔离**：原 `WINOME/src/` 中的系统/资源管理器/媒体原生后端已迁入零 GTK 三域 `winome-worker.exe`。
+
+**第一阶段剩余重点（视觉细节与多进程底座复用）**：
 1. **视觉与交互打磨**：持续对照 `upstream/gnome-shell/` 收敛 TopBar、Quick Settings、DateMenu/SMTC 与 Activities Overview 的细节一致性与多屏边缘体验。
-2. **后端底座解耦**：将 `WINOME/src/` 中已验证稳定的系统能力（`monitor-manager.cpp`、`system-status.cpp`、`power-modes.cpp`、`wifi-networks.cpp`、`winrt-bridge.cpp`、`notifications.cpp`、`virtual-desktop.cpp`、`app-index.cpp`）整理为可被后续阶段复用的内部模块或 IPC 服务，避免第三、四阶段重复造轮子。
-3. **高频交互与扩展闭环（长期演进）**：补齐 GNOME 风格 `Alt+Tab` 窗口切换浮层、键盘分屏/窗口平铺、会话电源倒计时弹窗（`EndSessionDialog`）与 `PrintScreen` 全局截图/录屏 UI；通过无注入 API（如 `DwmSetWindowAttribute`）轻度统一第三方 Win32 窗口暗色标题栏与圆角；预留基于子进程/管道 + JSON 的轻量顶栏微件扩展协议（参考 `upstream/astal`），避免用户小组件拖垮主壳。
+2. **后端底座跨进程复用**：将已迁入 `winome-worker.exe` 的原生系统能力（`monitor-manager.cpp`、`system-status.cpp`、`power-modes.cpp`、`wifi-networks.cpp`、`winrt-bridge.cpp`、`notifications.cpp`、`virtual-desktop.cpp`、`app-index.cpp`）从当前强绑定单一宿主 `--parent-pid` 与私有管道的形态进一步解耦，整理为可被第三、四阶段独立进程复用的公共服务或共享模块，避免重复造轮子。
 
 ---
 
@@ -44,13 +49,13 @@ flowchart LR
 
 > 在把文件管理器与设置中心接入桌面生态前，先完成性能收口与资源瘦身，避免多组件上线后放大空闲功耗、启动延迟或内存占用。
 
-**已完成基线（v0.3.1 – v0.4.1+ 已落地）**（详见 [architecture.md](architecture.md) 第 7 节）：
+**已完成基线（v0.3.1 – v0.4.6 已落地）**（详见 [architecture.md](architecture.md) 第 7 节）：
 - **零 GTK 三域进程外 Worker 隔离（v0.4.0）**：`system` / `explorer` / `media` 三域迁出至 `winome-worker.exe`，配备 96MB Job Object、2s 心跳自愈、共享内存双缓冲与 Plan 2B DLL 导入防火墙；
-- **事件驱动与渲染收口**：热角（`WH_MOUSE_LL`）、全屏/工作区（`EVENT_SYSTEM_MINIMIZEEND` + `SPI_SETWORKAREA`）、虚拟桌面观察者与壁纸/主题注册表监听均已事件化；默认采用双分支 DirectComposition（`GDK_WIN32_FORCE_DCOMP=1` + `GDK_DEBUG=dcomp`）+ `GSK_RENDERER=cairo` + `GSK_DEBUG=full-redraw` 达成 GTK 4.22 / 4.24+ 60fps 无黑框合成，`gtk_init` 前预装隔离 Fontconfig 与 CJK 回退链，后台低优线程预建 `CAIRO_FORMAT_RGB24` 壁纸表面并在概览动画期间延迟主题 CSS/重绘；
-- **双向 IPC、熔断与测试基线**：`\\.\pipe\WINOME_Shell_IPC`（User-SID + Medium-IL DACL）+ `winome-ctl` + `SubsystemId` 熔断健康度 + `winome-tests` 自动化回归均已就绪。
+- **事件驱动与渲染收口**：热角（`WH_MOUSE_LL`）、全屏/工作区（`EVENT_SYSTEM_MINIMIZEEND` + `SPI_SETWORKAREA`）、虚拟桌面观察者与壁纸/主题注册表监听均已事件化；默认采用双分支 DirectComposition（`GDK_WIN32_FORCE_DCOMP=1` + `GDK_DEBUG=dcomp`）+ `GSK_RENDERER=cairo` + `GSK_DEBUG=full-redraw` 达成 GTK 4.22 / 4.24+ 60fps 无黑框合成，`gtk_init` 前预装隔离 Fontconfig 与精选 CJK/Emoji 回退链（持久化缓存至 `%LOCALAPPDATA%\WINOME\fontconfig-cache`），后台低优线程预建 `CAIRO_FORMAT_RGB24` 壁纸表面并在概览动画期间延迟主题 CSS/重绘；
+- **双向 IPC、遥测熔断与测试基线**：`\\.\pipe\WINOME_Shell_IPC`（User-SID + Medium-IL DACL）+ `winome-ctl` + 进程内冷启动分阶段计时/按显示器刷新率自适应标定的帧耗时（[perf-metrics.h](../WINOME/src/perf-metrics.h)、支持 60–360Hz 与混刷多屏独立跟踪）/内存与句柄采样 + 外部 ETW/WPR 空闲唤醒率基准脚本（[winome-idle-wakeup.wprp](../WINOME/tools/winome-idle-wakeup.wprp)、[bench-idle-wakeups.ps1](../WINOME/tools/bench-idle-wakeups.ps1)）+ `SubsystemId` 熔断健康度 + `winome-tests` 自动化回归均已就绪。
 
 **第二阶段剩余收口方向**：
-1. **高刷多屏与 PGO 调优**：在 120Hz+/多异构 DPI 环境下持续完善帧时间监控、LTO + PGO 评估与按需延迟加载，确保后续接入第三、四阶段独立进程时不重复复制系统监听与缓存。
+1. **高刷真机实测与 PGO 调优**：接入 120Hz+ 高刷多屏后基于既有自适应帧预算与 ETW/WPR 脚本补充真机压测，并评估 LTO + PGO 与按需延迟加载，确保后续接入第三、四阶段独立进程时不重复复制系统监听与缓存。
 2. **跨版本长跑回归自动化**：扩充 `winome-ctl test` / CI 多 Build 自动化冒烟与长跑内存/句柄泄漏基线。
 
 ---
@@ -111,8 +116,8 @@ flowchart LR
 
 ## 五、前置关键决策与工程补齐项（落地方案前需先定清）
 
-1. **多进程公共底座与发行契约**：第三、四阶段独立进程后，需将现有 `WINOME_ControlWindow` 单向通知演进为双向本机 IPC（如 Named Pipe），统一支撑热键直达目录、Quick Settings 深链接跳转设置面板与 `config.json`/主题变更广播；改造 [WINOME/package.sh](../WINOME/package.sh) 共用同一套 `/ucrt64/bin` GTK4/`libadwaita`/Adwaita 运行时目录，避免多份 DLL 膨胀；明确“普通权限 UI + 按需短生命周期 UAC Helper”提权边界。
-2. **第二阶段可量化基准与 CJK 字体方案**：补齐冷启动分阶段计时、ETW/WPR 空闲唤醒率与 `GskGLRenderer` 高刷多屏帧耗时观测脚本；提前解决 [WINOME/src/fonts.cpp](../WINOME/src/fonts.cpp) 现状（顶栏专用 fontconfig 仅含 4 个 `Cantarell` TTF、缺少中文文件名与系统文本所需 CJK 回退，而默认 DirectWrite 启动全扫开销大）的多进程字体回退与缓存共享方案。
+1. **多进程公共底座与发行契约**：双向 Named Pipe IPC（`\\.\pipe\WINOME_Shell_IPC`，含 `settings.open(page)`、`config.*`、`desktop.*` 等请求-响应原语）已落地；第三、四阶段独立进程前，需在其上补齐**多进程事件广播/订阅通道**（热键直达目录、Quick Settings 深链接跳转与 `config.json`/主题变更推送）；改造 [WINOME/package.sh](../WINOME/package.sh) 纳入 `libadwaita` 并共用同一套 `/ucrt64/bin` 运行时目录，避免多份 DLL 膨胀；将当前启动期 `auto_elevate`（`runas` 整体提权）演进并明确“普通权限 UI + 按需短生命周期 UAC Helper”提权边界。
+2. **跨进程字体复用与外部量化基准**：[WINOME/src/fonts.cpp](../WINOME/src/fonts.cpp) 已落地独立 `FcConfigCreate()` + 8 个精选 Windows CJK/Symbol/Emoji 字体注册与 `%LOCALAPPDATA%\WINOME\fontconfig-cache` 缓存，[WINOME/src/perf-metrics.h](../WINOME/src/perf-metrics.h) 已落地冷启动分阶段计时与按显示器刷新率自适应标定的帧耗时统计，[WINOME/tools/bench-idle-wakeups.ps1](../WINOME/tools/bench-idle-wakeups.ps1) + [WINOME/tools/winome-idle-wakeup.wprp](../WINOME/tools/winome-idle-wakeup.wprp) 已落地 ETW/WPR 与免提权性能计数器空闲唤醒率外部基准，渲染也已固化为双分支 DirectComposition + `GSK_RENDERER=cairo`；剩余需将 `fonts.cpp` 的隔离字体映射与缓存方案抽离复用到第三、四阶段独立进程，并在接入 120Hz+ 真机屏幕后补充实测基线。
 3. **`libadwaita` + Win32 最小 PoC 验证**：大规模移植 `nautilus` 与 `gnome-control-center` UI 前，先用最小示例验证 UCRT64 `libadwaita`（`1.9.3-1`）在 Windows 下的 CSD 圆角阴影/Snap Layout 吸附、中文输入法（IME）重命名/搜索候选框兼容性，以及跨软件拖拽（OLE `IDropSource`/`IDropTarget` ↔ GTK4 `GdkDrag`/`GdkDrop`）。
 4. **WinRT / 未文档化 COM 技术栈抉择**：评估是继续在 MinGW UCRT64 的 [WINOME/src/winrt-bridge.cpp](../WINOME/src/winrt-bridge.cpp) 中手写 `combase.dll` + vtable 槽位桥接（在完整蓝牙配对、CCD 多屏、WASAPI Per-App 路由下维护成本急剧上升），还是允许用 Rust（`windows-rs`）或 MSVC 编译极薄的纯 C-ABI 后端 DLL 供 GTK4 前端调用。
 5. **设置“接管 vs 跳转”清单与破坏性操作沙盒**：针对受 Win11 强保护/高风险项（如 `UserChoice` 默认应用 Hash、系统更新、BitLocker 等）划定“原生读写接管”与“优雅跳转 `ms-settings:*`”边界表；在 [WINOME/tests/](../WINOME/tests/) 扩充隔离目录树测试沙盒，对自写并发 `CopyFile2`、重解析点/OneDrive 占位符与 `$Recycle.Bin` 二进制写入做回归校验。
@@ -121,5 +126,13 @@ flowchart LR
 
 ## 六、跨阶段产品化交付与长期克制边界（Non-Goals）
 
-1. **工程化安装、静默自启与更新体系**：在 [WINOME/package.sh](../WINOME/package.sh) 便携压缩包基础上，长期补齐标准安装包（MSI / Inno Setup / WinGet）、基于 Windows 计划任务（Scheduled Task）的**无 UAC 弹窗静默提权开机自启**，以及依托共享运行时 DLL 的增量自我更新器。
-2. **长期克制清单（Non-Goals）**：坚持**零全局 DLL 注入**（不劫持反作弊、游戏全屏或强改普通第三方 Win32 软件内部控件）；不以无保障退路的方式强制篡改注册表 `Winlogon\Shell`；确保任意阶段均可秒级无损恢复原生 Windows 桌面。
+1. **工程化安装、静默自启与更新体系**：在 [WINOME/package.sh](../WINOME/package.sh) 便携压缩包基础上，长期补齐标准安装包（MSI / Inno Setup / WinGet）、基于 Windows 计划任务（Scheduled Task）的**无 UAC 弹窗静默提权开机自启**（替代当前启动时弹 UAC 的 `auto_elevate`），以及依托共享运行时 DLL 的增量自我更新器。
+2. **长期克制清单（Non-Goals）**：坚持**零全局 DLL 注入**（不劫持反作弊、游戏全屏或强改普通第三方 Win32 软件内部控件）；不以无保障退路的方式强制篡改注册表 `Winlogon\Shell`；**保留并透传 Windows 原生 `Alt+Tab` 与 `Win+←/→/↑/↓` 窗口贴靠**（不以 GNOME 风格浮层或自研平铺器替代原生切换与分屏体验）；确保任意阶段均可秒级无损恢复原生 Windows 桌面。
+
+---
+
+## 七、非必需但有实用价值的低优先级可选项
+
+> 本节记录**当前无须投入实现、但不排除未来闲暇时按需补充**的锦上添花项；不阻塞上述一至四阶段的任何里程碑。
+
+1. **`PrintScreen` 全局截图 / 录屏自绘 UI**：当前快速设置与概览搜索已通过 `ms-screenclip:` 直接唤起 Windows 原生截图工具，日常功能完整；后续若追求全链路 GNOME 视觉统一，可再评估截获 `PrintScreen` 并自绘区域/窗口/全屏截图与录屏浮层。

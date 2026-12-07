@@ -19,6 +19,7 @@ struct MonitorDescriptor {
   RECT work_rect{};
   UINT dpi_x = 96;
   UINT dpi_y = 96;
+  double refresh_hz = 60.0;
   bool is_primary = false;
   std::wstring device_name;
 };
@@ -78,6 +79,11 @@ inline bool compute_os_primary_display_positions(
 
 // Enumerate active display monitors (primary monitor sorted first).
 std::vector<MonitorDescriptor> enumerate_monitors();
+
+// Query active vertical refresh rate (Hz) for @mon (exact CCD rational rate
+// via QueryDisplayConfig when available, falling back to EnumDisplaySettingsExW
+// and finally 60.0 Hz).
+double monitor_manager_refresh_rate_hz(HMONITOR mon);
 
 // Compute monitor work area with the top panel strip reserved.
 RECT compute_panel_work_area(const RECT& monitor_rect, int panel_height);

@@ -311,7 +311,6 @@ guint g_prewarm_timer = 0;
 int g_prewarm_step = 0;
 guint g_post_hide_workarea_timer = 0;
 guint g_app_index_defer_timer = 0;
-FrameTimeTracker g_anim_tracker (20000);
 std::shared_ptr<std::atomic<bool>> g_overview_alive;
 
 static void sync_live_window_watch (bool refresh_if_already_watching = false);
@@ -3054,6 +3053,7 @@ struct OverviewView {
   gint64 m_anim_tick_cpu_max_us = 0;
   gint64 m_anim_dwm_flush_max_us = 0;
   int m_anim_panel_dirty_frames = 0;
+  FrameTimeTracker m_anim_tracker;
   bool m_gl_backing_sanitized = false;
   bool m_open_perf_pending = false;
   gint64 m_open_perf_show_us = 0;
@@ -5699,12 +5699,26 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
   const bool first_frame = !anim.started;
   if (first_frame) {
     anim.started = true;
-    anim.start_us = now - 8000;
+    const double mon_hz = monitor_manager_refresh_rate_hz (resolve_monitor ());
+    double clk_hz = 0.0;
+    if (clock != nullptr) {
+      gint64 refresh_interval_us = 0;
+      gint64 presentation_time_us = 0;
+      gdk_frame_clock_get_refresh_info (clock, now, &refresh_interval_us,
+                                        &presentation_time_us);
+      if (refresh_interval_us > 0)
+        clk_hz = 1000000.0 / static_cast<double> (refresh_interval_us);
+    }
+    m_anim_tracker.set_refresh_rate_hz (
+        resolve_effective_refresh_hz (mon_hz, clk_hz));
+    const gint64 half_frame_us =
+        std::min<gint64> (8000, std::max<gint64> (1000, m_anim_tracker.frame_budget_us () / 2));
+    anim.start_us = now - half_frame_us;
     m_anim_tick_cpu_max_us = 0;
     m_anim_dwm_flush_max_us = 0;
     m_anim_panel_dirty_frames = 0;
   }
-  g_anim_tracker.record_frame_time_us (now);
+  m_anim_tracker.record_frame_time_us (now);
   double t = (now - anim.start_us) / 1000.0 / (double)anim.duration_ms;
   if (t < 0.0)
     t = 0.0;   // frame timestamp can predate the anim start
@@ -5909,14 +5923,16 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
   if (t >= 1.0) {
     anim.source = 0;
     anim.started = false;
-    auto fstats = g_anim_tracker.snapshot ();
+    auto fstats = m_anim_tracker.snapshot ();
     if (fstats.frames > 0) {
       perf_record_overview_frame_stats (fstats);
-      g_print ("[perf] overview anim frames=%llu dropped=%llu avg=%.2fms "
+      g_print ("[perf] overview anim frames=%llu dropped=%llu "
+               "(>%.1fms @ %.0fHz) avg=%.2fms "
                "p95=%.2fms max=%.2fms tick_max=%.2fms dwm_max=%.2fms "
                "panel_draws=%d\n",
                static_cast<unsigned long long> (fstats.frames),
                static_cast<unsigned long long> (fstats.dropped_frames),
+               fstats.drop_threshold_ms, fstats.target_refresh_hz,
                fstats.avg_frame_ms, fstats.p95_frame_ms, fstats.max_frame_ms,
                m_anim_tick_cpu_max_us / 1000.0,
                m_anim_dwm_flush_max_us / 1000.0,
@@ -6563,7 +6579,9 @@ start_state_transition (ControlsState to_state, guint duration_ms)
   }
   m_anim.start_us = g_get_monotonic_time ();
   m_panel_last_push_us = 0;
-  g_anim_tracker.reset ();
+  m_anim_tracker.set_refresh_rate_hz (
+      monitor_manager_refresh_rate_hz (resolve_monitor ()));
+  m_anim_tracker.reset ();
   if (m_anim.source == 0) {
     m_anim.source =
         gtk_widget_add_tick_callback (m_window, anim_tick_cb, this, nullptr);

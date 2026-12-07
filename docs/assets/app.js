@@ -97,7 +97,7 @@
     dl_theme: "Theme & UI Guide",
     dl_pitfalls: "Engineering Notes & Pitfalls",
     dl_road: "Roadmap (v0.1 → v1.0)",
-    dl_log: "Engineering Dev Logs",
+    dl_long_term: "Long-Term Blueprint",
     start_eyebrow: "06 · QUICK START & SHORTCUTS",
     start_title: "Unzip to run, return to classic Windows anytime",
     start_lead:

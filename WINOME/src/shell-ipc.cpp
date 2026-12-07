@@ -488,10 +488,13 @@ std::string build_status_json(const IpcCallbacks& cbs) {
   std::snprintf(
       num, sizeof(num),
       "\"overview_frames\":{\"frames\":%llu,\"dropped\":%llu,"
-      "\"avg_ms\":%.2f,\"p95_ms\":%.2f,\"max_ms\":%.2f},",
+      "\"avg_ms\":%.2f,\"p95_ms\":%.2f,\"max_ms\":%.2f,"
+      "\"refresh_hz\":%.2f,\"budget_ms\":%.2f,\"drop_threshold_ms\":%.2f},",
       static_cast<unsigned long long>(frames.frames),
       static_cast<unsigned long long>(frames.dropped_frames),
-      frames.avg_frame_ms, frames.p95_frame_ms, frames.max_frame_ms);
+      frames.avg_frame_ms, frames.p95_frame_ms, frames.max_frame_ms,
+      frames.target_refresh_hz, frames.frame_budget_ms,
+      frames.drop_threshold_ms);
   out += num;
   out += "\"workers\":" + worker_supervisor_list_json() + ",";
 

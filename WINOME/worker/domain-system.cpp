@@ -175,6 +175,35 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
       *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
       return true;
     }
+    if (op == "audio.outputs") {
+      AudioOutputDevice devs[24] = {};
+      const int n = get_audio_output_devices(devs, 24);
+      std::string out = "{\"devices\":[";
+      for (int i = 0; i < n; ++i) {
+        if (i > 0)
+          out.push_back(',');
+        out += "{\"id\":" + worker_json_escape(devs[i].id) +
+               ",\"name\":" + worker_json_escape(devs[i].name) +
+               ",\"is_default\":" + (devs[i].is_default ? "true" : "false") +
+               "}";
+      }
+      out += "]}";
+      *out_data_json = std::move(out);
+      return true;
+    }
+    if (op == "audio.set_default") {
+      std::string dev_id;
+      if (!worker_json_get_string(params_json, "id", &dev_id) ||
+          dev_id.empty()) {
+        *out_err = "missing_id";
+        return false;
+      }
+      const bool ok = set_default_audio_output_device(dev_id.c_str());
+      request_status_push(false, /*volume_evt=*/true, /*wifi_evt=*/false,
+                          /*bright_evt=*/false);
+      *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
+      return true;
+    }
     if (op == "system.set_brightness") {
       double v = 0.5;
       if (!worker_json_get_double(params_json, "value", &v)) {
@@ -341,11 +370,26 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
         if (i > 0)
           out.push_back(',');
         out += "{\"name\":" + worker_json_escape(devs[i].name) +
+               ",\"address\":" + std::to_string(devs[i].address) +
                ",\"connected\":" + (devs[i].connected ? "true" : "false") +
                ",\"paired\":" + (devs[i].paired ? "true" : "false") + "}";
       }
       out += "]}";
       *out_data_json = std::move(out);
+      return true;
+    }
+    if (op == "bt.set_device_connected") {
+      uint64_t address = 0;
+      bool connect = true;
+      if (!worker_json_get_uint64(params_json, "address", &address) ||
+          address == 0) {
+        *out_err = "missing_address";
+        return false;
+      }
+      (void)worker_json_get_bool(params_json, "connect", &connect);
+      const bool ok = set_bluetooth_device_connected(address, connect);
+      request_status_push(true);
+      *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
       return true;
     }
     if (op == "winrt.media_control") {

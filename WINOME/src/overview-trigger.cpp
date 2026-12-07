@@ -11,12 +11,15 @@
 //   - Win+Tab                               -> open the Start menu
 //   - Win+PageUp / Win+PageDown             -> switch virtual workspace prev/next
 //   - Win+Shift+PageUp / Win+Shift+PageDown -> move active window to workspace
-//   - Win+Ctrl+Left/Right/D/F4              -> forwarded + triggers VD sync
-//   - Win+<anything else> (E, R, ...)       -> forwarded unchanged to Windows
+//   - Win+Ctrl+Left/Right/D/F4              -> handled in-process or forwarded
+//   - Win+<anything else> (Left/Right/Up/Down, E, R, V, ...) -> passed through
+//     natively untouched (zero SendInput / zero LLKHF_INJECTED)
 //   - Esc                                   -> close the overview
-// The Win keydown is swallowed so the system does not open the Start menu;
-// when another key follows, the Win keydown is re-injected (tagged) so the
-// combination still reaches the system, and a tagged Win keyup releases it.
+// Physical Win keydown passes straight through to Windows so native shortcuts
+// such as Windows 11 Win+Left/Right Snap (which drop LLKHF_INJECTED inputs)
+// work identically to native Windows. On bare Win release or after WINOME
+// swallows a combo key, we atomically inject an unassigned vkE8 mask tap before
+// releasing Win so the Start menu never pops up.
 
 #include "overview-trigger.h"
 #include "app-grid.h"
@@ -70,10 +73,10 @@ std::atomic<uint64_t> g_state_seq{0};
 BOOL g_win_down = FALSE;
 WORD g_win_vk = VK_LWIN;
 BOOL g_win_alone = FALSE;
-BOOL g_win_injected = FALSE;
+BOOL g_win_native_combo_used = FALSE;
+BOOL g_win_needs_mask = FALSE;
 ULONGLONG g_win_down_tick = 0;
 ULONGLONG g_win_last_keydown_tick = 0;
-ULONGLONG g_win_inject_tick = 0;
 DWORD g_swallowed_combo_vk = 0;
 ULONGLONG g_combo_swallow_tick = 0;
 BOOL g_alt_f2_down = FALSE;
@@ -375,40 +378,21 @@ INPUT make_synthetic_key_input(WORD vk, WORD scan, DWORD flags) {
   return input;
 }
 
-// Inject a Win keypress (keydown or keyup) into the input stream, tagged so
-// LowLevelKeyboardProc ignores it.
-void inject_win_key(bool key_up, WORD vk = VK_LWIN) {
-  const DWORD flags = KEYEVENTF_EXTENDEDKEY | (key_up ? KEYEVENTF_KEYUP : 0);
-  INPUT input = make_synthetic_key_input(vk, 0, flags);
-  SendInput(1, &input, sizeof(INPUT));
-}
-
-// Atomically inject Win keydown immediately followed by the combo keydown in
-// one SendInput batch so Windows processes Win+<key> (e.g. Win+V, Win+E,
-// Win+R) in strict modifier-before-trigger order rather than letting the
-// original key beat the injected Win keydown.
-bool inject_win_with_combo_key(WORD win_vk, const KBDLLHOOKSTRUCT* state) {
-  const DWORD combo_flags =
-      ((state->flags & LLKHF_EXTENDED) != 0) ? KEYEVENTF_EXTENDEDKEY : 0;
-  INPUT inputs[2] = {
-      make_synthetic_key_input(win_vk, 0, KEYEVENTF_EXTENDEDKEY),
-      make_synthetic_key_input(static_cast<WORD>(state->vkCode),
-                               static_cast<WORD>(state->scanCode),
-                               combo_flags),
-  };
-  return SendInput(2, inputs, sizeof(INPUT)) == 2;
+// Atomically inject [kStartMenuMaskVk down, kStartMenuMaskVk up, win_vk up] so
+// Windows cancels the Start menu before processing Win release.
+bool inject_masked_win_release(WORD win_vk) {
+  auto inputs = make_start_menu_mask_release_inputs(win_vk, kSyntheticWinExtra);
+  return SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
+                   sizeof(INPUT)) == inputs.size();
 }
 
 void reset_win_key_state() {
-  if (g_win_injected) {
-    inject_win_key(true, g_win_vk);
-    g_win_injected = FALSE;
-  }
   g_win_down = FALSE;
   g_win_alone = FALSE;
+  g_win_native_combo_used = FALSE;
+  g_win_needs_mask = FALSE;
   g_win_down_tick = 0;
   g_win_last_keydown_tick = 0;
-  g_win_inject_tick = 0;
   g_swallowed_combo_vk = 0;
   g_combo_swallow_tick = 0;
   g_alt_f2_down = FALSE;
@@ -761,11 +745,13 @@ void maybe_refresh_keyboard_hook(ULONGLONG now_tick,
   HookWatchdogInput in{};
   in.now_tick = now_tick;
   in.win_down = g_win_down != FALSE;
-  in.win_injected = g_win_injected != FALSE;
+  // Physical Win keydown passes through to Windows, so GetAsyncKeyState tracks
+  // its live OS state accurately whenever g_win_down is set.
+  in.win_injected = g_win_down != FALSE;
   in.win_physically_down =
       g_win_down ? ((GetAsyncKeyState(g_win_vk) & 0x8000) != 0) : false;
   in.win_last_keydown_tick = g_win_last_keydown_tick;
-  in.win_inject_tick = g_win_inject_tick;
+  in.win_inject_tick = g_win_down_tick;
   in.swallowed_combo_vk = static_cast<unsigned>(g_swallowed_combo_vk);
   in.combo_swallow_tick = g_combo_swallow_tick;
   in.alt_f2_down = g_alt_f2_down != FALSE;
@@ -941,19 +927,14 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     const bool up = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
 
     // Fallback recovery: if a previous Win keydown lost its matching keyup
-    // (e.g. across secure desktop / UAC / elevated window), clear stale state
-    // before evaluating a non-Win key.
-    // Note: while !g_win_injected, Win keydown was swallowed by this hook so
-    // GetAsyncKeyState(g_win_vk) is ALWAYS 0 even while physically held — only
-    // query GetAsyncKeyState once Win has actually been injected!
+    // (e.g. across secure desktop / UAC / Win+L lock screen), clear stale state
+    // before evaluating a non-Win key. Because physical Win keydown passes
+    // through untouched, GetAsyncKeyState accurately reports whether Win is
+    // still held after a brief 40ms settle window.
     if (g_win_down && state->vkCode != VK_LWIN && state->vkCode != VK_RWIN) {
       const ULONGLONG now_tick = GetTickCount64();
-      if (g_win_injected) {
-        if ((now_tick - g_win_inject_tick) > 40 &&
-            (GetAsyncKeyState(g_win_vk) & 0x8000) == 0) {
-          reset_win_key_state();
-        }
-      } else if ((now_tick - g_win_last_keydown_tick) > 2500) {
+      if ((now_tick - g_win_down_tick) > 40 &&
+          (GetAsyncKeyState(g_win_vk) & 0x8000) == 0) {
         reset_win_key_state();
       }
     }
@@ -971,58 +952,64 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             !g_win_key_overview_enabled.load(std::memory_order_acquire))
           return CallNextHookEx(nullptr, nCode, wParam, lParam);
         const ULONGLONG now_tick = GetTickCount64();
-        // If a previous Win keydown got stuck without a keyup (e.g. UAC),
-        // reset before starting the new press. When g_win_injected is true and
-        // Win is still physically reported down, keep tracking it normally.
-        if (g_win_down &&
-            (g_win_injected
-                 ? ((GetAsyncKeyState(g_win_vk) & 0x8000) == 0)
-                 : ((!g_win_alone && (now_tick - g_win_down_tick) > 2000) ||
-                    (now_tick - g_win_last_keydown_tick) > 2500))) {
+        // If a previous Win keydown got stuck without a keyup (e.g. UAC / Win+L),
+        // reset before starting the new press.
+        if (g_win_down && (now_tick - g_win_down_tick) > 40 &&
+            (GetAsyncKeyState(g_win_vk) & 0x8000) == 0) {
           reset_win_key_state();
         }
-        // Swallow the Win keydown so Windows does not open the Start menu.
-        // Only the first keydown initializes state; typematic auto-repeats keep
-        // updating g_win_last_keydown_tick while physically held.
+        // Pass physical Win keydown through untouched so native Windows 11
+        // shortcuts (including Win+Left/Right Snap) receive genuine non-injected
+        // input. Start menu suppression happens cleanly on Win keyup only if
+        // Win was pressed alone or paired with a WINOME-consumed combo.
         if (!g_win_down) {
           g_win_down = TRUE;
           g_win_vk = static_cast<WORD>(state->vkCode);
           g_win_alone = TRUE;
-          g_win_injected = FALSE;
+          g_win_native_combo_used = FALSE;
+          g_win_needs_mask = FALSE;
           g_win_down_tick = now_tick;
           g_win_last_keydown_tick = now_tick;
-          g_win_inject_tick = 0;
         } else {
-          if (state->vkCode != g_win_vk)
+          if (state->vkCode != g_win_vk) {
             g_win_alone = FALSE;
-          else
+            g_win_needs_mask = TRUE;
+          } else {
             g_win_last_keydown_tick = now_tick;
+          }
         }
-        return 1;
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
       }
       if (up) {
         if (!g_win_down)
           return CallNextHookEx(nullptr, nCode, wParam, lParam);
         if (state->vkCode != g_win_vk)
-          return 1;
+          return CallNextHookEx(nullptr, nCode, wParam, lParam);
         g_win_down = FALSE;
-        const bool bare = g_win_alone;
+        const bool bare = g_win_alone != FALSE;
+        const bool need_mask =
+            should_mask_win_key_release(bare, g_win_needs_mask != FALSE);
+        const WORD released_vk = g_win_vk;
         g_win_alone = FALSE;
+        g_win_native_combo_used = FALSE;
+        g_win_needs_mask = FALSE;
         g_win_down_tick = 0;
         g_win_last_keydown_tick = 0;
-        g_win_inject_tick = 0;
-        if (g_win_injected) {
-          // Release the synthetic Win keydown that enabled the Win+<key> combo.
-          inject_win_key(true, g_win_vk);
-          g_win_injected = FALSE;
-        }
         if (bare) {
           TriggerAction act{};
           act.kind = TriggerActionKind::BareWinUp;
           act.timestamp_us = g_get_monotonic_time();
           enqueue_trigger_action(act);
         }
-        return 1;
+        if (need_mask) {
+          // Atomically send [vkE8 down/up, Win up] and swallow the raw Win up
+          // so Windows cancels the Start menu before seeing Win released. If
+          // SendInput ever fails (e.g. secure desktop), fall through so Win is
+          // never left stuck down.
+          if (inject_masked_win_release(released_vk))
+            return 1;
+        }
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
       }
     }
 
@@ -1042,17 +1029,20 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
       const WinKeyComboAction action = classify_win_key_combo(
           state->vkCode, wParam == WM_SYSKEYDOWN,
-          ctrl_held, shift_held, alt_held, g_win_injected != FALSE);
+          ctrl_held, shift_held, alt_held, g_win_native_combo_used != FALSE);
 
       switch (action) {
         case WinKeyComboAction::ModifierPassthrough:
-          // Let Ctrl/Shift/Alt pass through without prematurely injecting Win
-          // so Win+Shift+PageUp never leaks Win and Win+Shift+S / Win+Ctrl+Arrows
-          // atomically deliver Win right before the non-modifier trigger key.
+          // Let Ctrl/Shift/Alt pass through untouched. Mark needs_mask until a
+          // real native non-modifier key passes through so Win+Shift+PageUp
+          // never pops the Start menu on Win release.
+          if (!g_win_native_combo_used)
+            g_win_needs_mask = TRUE;
           return CallNextHookEx(nullptr, nCode, wParam, lParam);
 
         case WinKeyComboAction::StartMenu:
           // Win+Tab opens the Start menu instead of Task View (ignore auto-repeat).
+          g_win_needs_mask = TRUE;
           if (g_swallowed_combo_vk != VK_TAB) {
             g_swallowed_combo_vk = VK_TAB;
             g_combo_swallow_tick = GetTickCount64();
@@ -1065,6 +1055,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
         case WinKeyComboAction::WorkspacePrev:
         case WinKeyComboAction::WorkspaceNext: {
           // GNOME-style workspace switching & active window move via worker.
+          g_win_needs_mask = TRUE;
           g_swallowed_combo_vk = state->vkCode;
           g_combo_swallow_tick = GetTickCount64();
           TriggerAction act{};
@@ -1077,17 +1068,19 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
         case WinKeyComboAction::PassthroughWithVdHint: {
           // Handle Win+Ctrl+Left/Right/D/F4 in-process via WINOME's workspace /
-          // VD COM worker whenever available so synthetic/rapid combos never get
-          // dropped by Explorer's native hotkey state machine.
+          // VD COM worker whenever available so rapid combos never get dropped
+          // by Explorer's native hotkey state machine.
           const bool indep = ws::is_independent_active();
           const bool native_ready = vd::cached_snapshot().valid;
           const bool can_manage =
               g_native_vd_can_manage.load(std::memory_order_acquire);
           const VdComboInProcessAction vd_act =
               resolve_vd_combo_in_process_action(
-                  state->vkCode, shift_held, alt_held, g_win_injected != FALSE,
+                  state->vkCode, shift_held, alt_held,
+                  g_win_native_combo_used != FALSE,
                   indep, native_ready, can_manage);
           if (vd_act != VdComboInProcessAction::Passthrough) {
+            g_win_needs_mask = TRUE;
             g_swallowed_combo_vk = state->vkCode;
             g_combo_swallow_tick = GetTickCount64();
             TriggerAction act{};
@@ -1118,16 +1111,11 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             act.kind = TriggerActionKind::ShowDesktopHint;
             enqueue_trigger_action(act);
           }
-          if (!g_win_injected) {
-            // Atomically inject [Win down, key down] in strict order and swallow
-            // the original keydown so shortcuts like Win+V, Win+E, Win+R reach
-            // Windows with Win already active.
-            if (inject_win_with_combo_key(g_win_vk, state)) {
-              g_win_injected = TRUE;
-              g_win_inject_tick = GetTickCount64();
-              return 1;
-            }
-          }
+          // Native passthrough: Windows already received physical Win keydown,
+          // so simply let this key pass through untouched with zero SendInput
+          // and clear needs_mask because Windows now sees a real Win+<key>.
+          g_win_native_combo_used = TRUE;
+          g_win_needs_mask = FALSE;
           break;
       }
     } else if (state->vkCode == VK_F2) {

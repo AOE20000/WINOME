@@ -10,7 +10,7 @@
 ```
 .
 ├── WINOME/          # 主工程（meson 构建根，C++ 宿主 + GTK4 UI + St 引擎）
-├── docs/            # 项目开发文档（环境、架构、主题管线、踩坑记录与开发日志）
+├── docs/            # 项目开发文档（环境、架构、主题管线、踩坑记录、路线图与官网）
 ├── extracted/       # 从上游提取、经 WINOME 修改的参考模块（去掉了上游 git）
 │   ├── GMONE-Shell/ # Shell 外观（Sass 主题 + SVG）+ 布局/日期/动画算法参考
 │   └── WinOverview/ # 旧概览方案（DLL 注入，已退役，仅参考）
@@ -133,6 +133,7 @@ ninja -C build
 - 主题管线、St 引擎与 UI 规范：[docs/theme-and-ui.md](docs/theme-and-ui.md)
 - 硬约束与踩坑备忘：[docs/pitfalls.md](docs/pitfalls.md)
 - 生产级开发计划与路线图：[docs/roadmap.md](docs/roadmap.md)
+- 长期演进蓝图：[docs/long-term-plan.md](docs/long-term-plan.md)
 
 ## 权限与数据目录
 

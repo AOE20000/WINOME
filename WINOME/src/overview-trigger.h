@@ -159,10 +159,52 @@ inline bool is_win_combo_modifier_vk(unsigned vk) {
          vk == 0xA5 /* VK_RMENU */;
 }
 
+// Unassigned virtual-key code (vkE8, standard AutoHotkey / PowerToys mask key)
+// injected atomically before releasing Win ONLY when WINOME handled a bare Win
+// tap or swallowed a WINOME-owned Win+<combo>. Passing physical Win keydown and
+// non-conflicting combo keys (such as Win+Left/Right Snap) through untouched
+// avoids LLKHF_INJECTED filtering in Windows 11's Snap manager.
+constexpr WORD kStartMenuMaskVk = 0xE8;
+
+// Returns true when Win keyup must atomically inject [kStartMenuMaskVk down/up,
+// win_vk up] to prevent Windows from opening the Start menu.
+inline bool should_mask_win_key_release(bool win_alone, bool win_needs_mask) {
+  return win_alone || win_needs_mask;
+}
+
+// Builds the 3-event atomic SendInput batch [mask down, mask up, win_vk up]
+// used to suppress the Start menu on Win release without ever swallowing
+// physical Win keydown or re-injecting native Win+<key> combos.
+inline std::array<INPUT, 3> make_start_menu_mask_release_inputs(
+    WORD win_vk,
+    ULONG_PTR extra_info) {
+  std::array<INPUT, 3> inputs{};
+  inputs[0].type = INPUT_KEYBOARD;
+  inputs[0].ki.wVk = kStartMenuMaskVk;
+  inputs[0].ki.wScan = 0;
+  inputs[0].ki.dwFlags = 0;
+  inputs[0].ki.dwExtraInfo = extra_info;
+
+  inputs[1].type = INPUT_KEYBOARD;
+  inputs[1].ki.wVk = kStartMenuMaskVk;
+  inputs[1].ki.wScan = 0;
+  inputs[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  inputs[1].ki.dwExtraInfo = extra_info;
+
+  inputs[2].type = INPUT_KEYBOARD;
+  inputs[2].ki.wVk = win_vk;
+  inputs[2].ki.wScan =
+      static_cast<WORD>(MapVirtualKeyW(win_vk, MAPVK_VK_TO_VSC));
+  inputs[2].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+  inputs[2].ki.dwExtraInfo = extra_info;
+  return inputs;
+}
+
 // Classifies a keydown arriving while Win is held down. WINOME only consumes
 // plain Win+Tab (Start menu) and Win(+Shift)+PageUp/PageDown (workspaces);
-// every non-conflicting Win shortcut (e.g. Win+V clipboard, Win+E, Win+R,
-// Win+Shift+S, Win+Ctrl+Arrows, Win+Alt+Tab) is passed through.
+// every non-conflicting Win shortcut (e.g. Win+Left/Right/Up/Down Snap,
+// Win+V clipboard, Win+E, Win+R, Win+Shift+S, Win+Alt+Tab) passes through
+// natively untouched.
 inline WinKeyComboAction classify_win_key_combo(unsigned vk,
                                                 bool is_syskeydown,
                                                 bool ctrl_held,

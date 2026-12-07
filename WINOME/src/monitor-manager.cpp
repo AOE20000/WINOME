@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -98,6 +99,52 @@ void query_monitor_dpi(HMONITOR hmon, UINT* out_x, UINT* out_y) {
   }
 }
 
+double query_monitor_refresh_hz(const wchar_t* device_name) {
+  if (device_name == nullptr || device_name[0] == L'\0')
+    return 60.0;
+
+  // Prefer exact rational refresh rate (e.g. 59.94, 119.98, 143.98, 239.96 Hz)
+  // from Windows CCD DisplayConfig when available.
+  UINT32 path_count = 0;
+  UINT32 mode_count = 0;
+  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count,
+                                  &mode_count) == ERROR_SUCCESS &&
+      path_count > 0) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(),
+                           &mode_count, modes.data(), nullptr) == ERROR_SUCCESS) {
+      for (UINT32 i = 0; i < path_count; ++i) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME src_name{};
+        src_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        src_name.header.size = sizeof(src_name);
+        src_name.header.adapterId = paths[i].sourceInfo.adapterId;
+        src_name.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&src_name.header) == ERROR_SUCCESS &&
+            _wcsicmp(src_name.viewGdiDeviceName, device_name) == 0) {
+          const auto& rr = paths[i].targetInfo.refreshRate;
+          if (rr.Denominator > 0 && rr.Numerator > 0) {
+            const double hz =
+                static_cast<double>(rr.Numerator) / static_cast<double>(rr.Denominator);
+            if (std::isfinite(hz) && hz >= 24.0 && hz <= 1000.0)
+              return hz;
+          }
+        }
+      }
+    }
+  }
+
+  // Fallback to GDI DEVMODE integer frequency.
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  if (EnumDisplaySettingsExW(device_name, ENUM_CURRENT_SETTINGS, &dm, 0) &&
+      (dm.dmFields & DM_DISPLAYFREQUENCY) != 0 &&
+      dm.dmDisplayFrequency >= 24 && dm.dmDisplayFrequency <= 1000) {
+    return static_cast<double>(dm.dmDisplayFrequency);
+  }
+  return 60.0;
+}
+
 BOOL CALLBACK enum_monitors_proc(HMONITOR hmon,
                                  HDC G_GNUC_UNUSED hdc,
                                  LPRECT G_GNUC_UNUSED lprc,
@@ -114,6 +161,7 @@ BOOL CALLBACK enum_monitors_proc(HMONITOR hmon,
   d.work_rect = mi.rcWork;
   d.is_primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
   d.device_name = mi.szDevice;
+  d.refresh_hz = query_monitor_refresh_hz(mi.szDevice);
   query_monitor_dpi(hmon, &d.dpi_x, &d.dpi_y);
   list->push_back(std::move(d));
   return TRUE;
@@ -542,11 +590,33 @@ bool same_monitor_topology(const std::vector<MonitorDescriptor>& a,
   for (size_t i = 0; i < a.size(); ++i) {
     if (a[i].is_primary != b[i].is_primary ||
         a[i].dpi_x != b[i].dpi_x || a[i].dpi_y != b[i].dpi_y ||
+        std::fabs(a[i].refresh_hz - b[i].refresh_hz) > 0.25 ||
         std::memcmp(&a[i].monitor_rect, &b[i].monitor_rect, sizeof(RECT)) != 0) {
       return false;
     }
   }
   return true;
+}
+
+double monitor_manager_refresh_rate_hz(HMONITOR mon) {
+  const auto monitors = enumerate_monitors();
+  if (mon != nullptr) {
+    for (const auto& m : monitors) {
+      if (m.hmonitor == mon && std::isfinite(m.refresh_hz) &&
+          m.refresh_hz >= 24.0 && m.refresh_hz <= 1000.0) {
+        return m.refresh_hz;
+      }
+    }
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(mon, &mi))
+      return query_monitor_refresh_hz(mi.szDevice);
+  }
+  if (!monitors.empty() && std::isfinite(monitors.front().refresh_hz) &&
+      monitors.front().refresh_hz >= 24.0 && monitors.front().refresh_hz <= 1000.0) {
+    return monitors.front().refresh_hz;
+  }
+  return 60.0;
 }
 
 HMONITOR monitor_manager_os_primary_monitor() {

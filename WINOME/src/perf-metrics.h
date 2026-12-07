@@ -7,6 +7,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -49,6 +51,49 @@ StartupTimings perf_get_startup_timings();
 // Collects current process RSS / private commit and Win32 GDI/USER handles.
 ProcessTelemetry perf_sample_process_telemetry();
 
+// Adaptive frame budget calibrated to a monitor's active refresh rate.
+struct FrameBudgetSpec {
+  double refresh_hz = 60.0;
+  int64_t frame_budget_us = 16667;    // nominal 1e6 / refresh_hz
+  int64_t drop_threshold_us = 20000;  // missed-VSync threshold (1.20x + jitter floor)
+  int64_t idle_gap_us = 250000;       // pauses >= idle_gap_us ignored
+};
+
+inline double sanitize_refresh_rate_hz(double refresh_hz) {
+  if (!std::isfinite(refresh_hz) || refresh_hz < 24.0 || refresh_hz > 1000.0)
+    return 60.0;
+  return refresh_hz;
+}
+
+inline double resolve_effective_refresh_hz(double monitor_hz,
+                                           double frame_clock_hz) {
+  if (std::isfinite(monitor_hz) && monitor_hz >= 24.0 && monitor_hz <= 1000.0)
+    return monitor_hz;
+  if (std::isfinite(frame_clock_hz) && frame_clock_hz >= 24.0 &&
+      frame_clock_hz <= 1000.0) {
+    return frame_clock_hz;
+  }
+  return 60.0;
+}
+
+inline FrameBudgetSpec compute_frame_budget_for_refresh_hz(double refresh_hz) {
+  FrameBudgetSpec spec;
+  spec.refresh_hz = sanitize_refresh_rate_hz(refresh_hz);
+  spec.frame_budget_us =
+      static_cast<int64_t>(std::llround(1000000.0 / spec.refresh_hz));
+  const int64_t scaled = static_cast<int64_t>(
+      std::llround(static_cast<double>(spec.frame_budget_us) * 1.20));
+  // Preserve >= 1ms DWM scheduling jitter headroom on 240Hz/360Hz displays while
+  // staying well below 2x frame period so single missed VSyncs still register.
+  const int64_t jitter_floor = std::min<int64_t>(
+      spec.frame_budget_us + 1000,
+      static_cast<int64_t>(
+          std::llround(static_cast<double>(spec.frame_budget_us) * 1.45)));
+  spec.drop_threshold_us = std::max<int64_t>(scaled, jitter_floor);
+  spec.idle_gap_us = 250000;
+  return spec;
+}
+
 // Lightweight tick-callback frame-time aggregator (no heap allocation per frame).
 class FrameTimeTracker {
  public:
@@ -58,19 +103,31 @@ class FrameTimeTracker {
     double avg_frame_ms = 0.0;
     double max_frame_ms = 0.0;
     double p95_frame_ms = 0.0;
+    double target_refresh_hz = 60.0;
+    double frame_budget_ms = 16.67;
+    double drop_threshold_ms = 20.0;
   };
 
   explicit FrameTimeTracker(int64_t drop_threshold_us = 20000);
+  static FrameTimeTracker for_refresh_rate_hz(double refresh_hz);
+
+  void set_refresh_rate_hz(double refresh_hz);
+  double target_refresh_hz() const { return target_refresh_hz_; }
+  int64_t frame_budget_us() const { return frame_budget_us_; }
+  int64_t drop_threshold_us() const { return drop_threshold_us_; }
 
   void reset();
-  // Pass frame clock timestamp in microseconds. Ignores huge pauses > 250ms
+  // Pass frame clock timestamp in microseconds. Ignores huge pauses >= 250ms
   // so idle gaps between separate animations do not skew frame statistics.
   void record_frame_time_us(int64_t frame_time_us);
   Stats snapshot() const;
 
  private:
   static constexpr int kRingSize = 128;
-  int64_t drop_threshold_us_;
+  double target_refresh_hz_ = 60.0;
+  int64_t frame_budget_us_ = 16667;
+  int64_t drop_threshold_us_ = 20000;
+  int64_t idle_gap_us_ = 250000;
   int64_t prev_frame_us_ = 0;
   uint64_t frames_ = 0;
   uint64_t dropped_ = 0;

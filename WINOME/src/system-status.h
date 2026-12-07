@@ -5,9 +5,55 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
 
 namespace winome {
+
+// Active WASAPI render endpoint (output audio device).
+struct AudioOutputDevice {
+  char id[128];
+  char name[256];
+  bool is_default;
+};
+
+// Pure helper: case-insensitive ASCII compare (locale/platform independent).
+inline int ascii_icmp(const char* a, const char* b) {
+  if (a == nullptr && b == nullptr) return 0;
+  if (a == nullptr) return -1;
+  if (b == nullptr) return 1;
+  while (*a && *b) {
+    unsigned char ca = static_cast<unsigned char>(*a++);
+    unsigned char cb = static_cast<unsigned char>(*b++);
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + 32);
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + 32);
+    if (ca != cb)
+      return static_cast<int>(ca) - static_cast<int>(cb);
+  }
+  return static_cast<int>(static_cast<unsigned char>(*a)) -
+         static_cast<int>(static_cast<unsigned char>(*b));
+}
+
+// Pure sorting helper: default audio output first, then alphabetical by name.
+inline void sort_audio_output_devices(AudioOutputDevice* devs, int count) {
+  if (devs == nullptr || count <= 1)
+    return;
+  std::sort(devs, devs + count,
+            [](const AudioOutputDevice& a, const AudioOutputDevice& b) {
+              if (a.is_default != b.is_default)
+                return a.is_default;
+              return ascii_icmp(a.name, b.name) < 0;
+            });
+}
+
+// Enumerate active audio output devices (sorted: default first).
+int get_audio_output_devices(AudioOutputDevice* out, int max_count);
+
+// Switch the system default audio render endpoint (Console, Multimedia, and
+// Communications roles) by WASAPI endpoint ID string.
+bool set_default_audio_output_device(const char* device_id);
 
 // Battery state, mirroring UPower semantics used by gnome-shell status/system.js.
 struct BatteryStatus {
@@ -100,9 +146,42 @@ bool set_dark_mode(bool dark);
 
 struct BluetoothDevice {
   char name[249];
+  uint64_t address;   // 48-bit Bluetooth MAC (BLUETOOTH_ADDRESS::ullLong)
   bool connected;
   bool paired;
 };
+
+// Pure helper: formats a 48-bit Bluetooth address as "AA:BB:CC:DD:EE:FF"
+// (or 12-hex compact uppercase "AABBCCDDEEFF" when @with_colons is false).
+inline void format_bluetooth_address(uint64_t address,
+                                     char* out,
+                                     int out_size,
+                                     bool with_colons = true) {
+  if (out == nullptr || out_size <= 0)
+    return;
+  const unsigned b5 = static_cast<unsigned>((address >> 40) & 0xFFu);
+  const unsigned b4 = static_cast<unsigned>((address >> 32) & 0xFFu);
+  const unsigned b3 = static_cast<unsigned>((address >> 24) & 0xFFu);
+  const unsigned b2 = static_cast<unsigned>((address >> 16) & 0xFFu);
+  const unsigned b1 = static_cast<unsigned>((address >> 8) & 0xFFu);
+  const unsigned b0 = static_cast<unsigned>(address & 0xFFu);
+  if (with_colons) {
+    std::snprintf(out, static_cast<size_t>(out_size),
+                  "%02X:%02X:%02X:%02X:%02X:%02X", b5, b4, b3, b2, b1, b0);
+  } else {
+    std::snprintf(out, static_cast<size_t>(out_size),
+                  "%02X%02X%02X%02X%02X%02X", b5, b4, b3, b2, b1, b0);
+  }
+}
+
+// Pure helper: classifies whether a Windows BLUETOOTH_DEVICE_INFO entry is
+// genuinely paired/known. Windows sets fRemembered even for cached unpaired
+// inquiry results, whereas fAuthenticated indicates a bonded/paired device.
+inline bool is_bluetooth_device_paired(bool authenticated,
+                                       bool /*remembered*/,
+                                       bool connected) {
+  return authenticated || connected;
+}
 
 // Bluetooth radio state and first connected device name (UTF-8).
 bool get_bluetooth_status(bool* present, bool* enabled,
@@ -111,6 +190,7 @@ bool set_bluetooth_enabled(bool enabled);
 int get_bluetooth_devices(BluetoothDevice* out, int max_count);
 int get_bluetooth_devices_ex(BluetoothDevice* out, int max_count,
                              bool issue_inquiry);
+bool set_bluetooth_device_connected(uint64_t address, bool connect);
 void sort_bluetooth_devices(BluetoothDevice* devs, int count);
 
 // Windows Night Light (Blue Light Reduction) state.

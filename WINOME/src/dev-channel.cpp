@@ -5,6 +5,7 @@
 
 #include "config.h"
 #include "debug-runtime.h"
+#include "monitor-manager.h"
 #include "perf-metrics.h"
 
 #include <gtk/gtk.h>
@@ -1527,7 +1528,8 @@ bool exec_dev_op_inner(const DevOpRequest& req,
     const ProcessTelemetry mem = perf_sample_process_telemetry();
     const StartupTimings st = perf_get_startup_timings();
     const FrameTimeTracker::Stats ov = perf_get_overview_frame_stats();
-    char buf[768];
+    const auto monitors = enumerate_monitors();
+    char buf[1024];
     std::snprintf(
         buf, sizeof(buf),
         "{\"memory\":{\"working_set_mb\":%.2f,\"private_mb\":%.2f,"
@@ -1536,7 +1538,9 @@ bool exec_dev_op_inner(const DevOpRequest& req,
         "\"fontmap_ms\":%.1f,\"panel_ms\":%.1f,\"overview_ms\":%.1f,"
         "\"activate_ms\":%.1f,\"idle_wait_ms\":%.1f},"
         "\"overview_frames\":{\"frames\":%llu,\"dropped\":%llu,"
-        "\"avg_ms\":%.2f,\"p95_ms\":%.2f,\"max_ms\":%.2f}}",
+        "\"avg_ms\":%.2f,\"p95_ms\":%.2f,\"max_ms\":%.2f,"
+        "\"refresh_hz\":%.2f,\"budget_ms\":%.2f,\"drop_threshold_ms\":%.2f},"
+        "\"monitors\":[",
         mem.working_set_bytes / (1024.0 * 1024.0),
         mem.private_bytes / (1024.0 * 1024.0),
         static_cast<unsigned long>(mem.gdi_objects),
@@ -1546,8 +1550,31 @@ bool exec_dev_op_inner(const DevOpRequest& req,
         st.gtk_activate_ms, st.idle_wait_ms,
         static_cast<unsigned long long>(ov.frames),
         static_cast<unsigned long long>(ov.dropped_frames),
-        ov.avg_frame_ms, ov.p95_frame_ms, ov.max_frame_ms);
-    *out_data_json = buf;
+        ov.avg_frame_ms, ov.p95_frame_ms, ov.max_frame_ms,
+        ov.target_refresh_hz, ov.frame_budget_ms, ov.drop_threshold_ms);
+    std::string out = buf;
+    for (size_t i = 0; i < monitors.size(); ++i) {
+      if (i > 0)
+        out.push_back(',');
+      const auto& m = monitors[i];
+      const FrameBudgetSpec spec = compute_frame_budget_for_refresh_hz(m.refresh_hz);
+      out += "{\"device\":";
+      append_json_str(wide_to_utf8(m.device_name.c_str()), &out);
+      std::snprintf(
+          buf, sizeof(buf),
+          ",\"primary\":%s,\"width\":%ld,\"height\":%ld,\"dpi\":%u,"
+          "\"refresh_hz\":%.2f,\"budget_ms\":%.2f,\"drop_threshold_ms\":%.2f}",
+          m.is_primary ? "true" : "false",
+          static_cast<long>(m.monitor_rect.right - m.monitor_rect.left),
+          static_cast<long>(m.monitor_rect.bottom - m.monitor_rect.top),
+          static_cast<unsigned>(m.dpi_x),
+          spec.refresh_hz,
+          static_cast<double>(spec.frame_budget_us) / 1000.0,
+          static_cast<double>(spec.drop_threshold_us) / 1000.0);
+      out += buf;
+    }
+    out += "]}";
+    *out_data_json = std::move(out);
     return true;
   }
 

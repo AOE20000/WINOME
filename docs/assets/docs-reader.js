@@ -34,15 +34,6 @@
         { path: "long-term-plan.md", zh: "长期演进蓝图", en: "Long-Term Blueprint", keywords: "future plan shell ecosystem" },
         { path: "file-manager-research.md", zh: "文件管理方案调研", en: "File Manager Research", keywords: "nautilus explorer files research" }
       ]
-    },
-    {
-      groupZh: "阶段开发日志",
-      groupEn: "Engineering Dev Logs",
-      items: [
-        { path: "dev-logs/2026-11-16.md", zh: "2026-11-16 · 多屏与自愈演进", en: "2026-11-16 · Multi-Monitor & Recovery", keywords: "log 2026-11-16" },
-        { path: "dev-logs/2026-10-13.md", zh: "2026-10-13 · 主题与概览打磨", en: "2026-10-13 · Theme & Overview", keywords: "log 2026-10-13" },
-        { path: "dev-logs/2026-10-11.md", zh: "2026-10-11 · 早期原型与架构选型", en: "2026-10-11 · Early Prototype", keywords: "log 2026-10-11" }
-      ]
     }
   ];
 

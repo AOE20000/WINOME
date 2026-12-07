@@ -144,7 +144,24 @@ ProcessTelemetry perf_sample_process_telemetry() {
 // --- FrameTimeTracker --------------------------------------------------------
 
 FrameTimeTracker::FrameTimeTracker(int64_t drop_threshold_us)
-    : drop_threshold_us_(drop_threshold_us) {}
+    : target_refresh_hz_(60.0),
+      frame_budget_us_(16667),
+      drop_threshold_us_(drop_threshold_us > 0 ? drop_threshold_us : 20000),
+      idle_gap_us_(250000) {}
+
+FrameTimeTracker FrameTimeTracker::for_refresh_rate_hz(double refresh_hz) {
+  FrameTimeTracker tracker;
+  tracker.set_refresh_rate_hz(refresh_hz);
+  return tracker;
+}
+
+void FrameTimeTracker::set_refresh_rate_hz(double refresh_hz) {
+  const FrameBudgetSpec spec = compute_frame_budget_for_refresh_hz(refresh_hz);
+  target_refresh_hz_ = spec.refresh_hz;
+  frame_budget_us_ = spec.frame_budget_us;
+  drop_threshold_us_ = spec.drop_threshold_us;
+  idle_gap_us_ = spec.idle_gap_us;
+}
 
 void FrameTimeTracker::reset() {
   prev_frame_us_ = 0;
@@ -161,7 +178,7 @@ void FrameTimeTracker::record_frame_time_us(int64_t frame_time_us) {
     return;
   if (prev_frame_us_ > 0 && frame_time_us > prev_frame_us_) {
     int64_t dt = frame_time_us - prev_frame_us_;
-    if (dt < 250000) {  // ignore inter-animation idle pauses
+    if (dt < idle_gap_us_) {  // ignore inter-animation idle pauses
       ++frames_;
       if (dt > drop_threshold_us_)
         ++dropped_;
@@ -182,6 +199,9 @@ FrameTimeTracker::Stats FrameTimeTracker::snapshot() const {
   Stats st;
   st.frames = frames_;
   st.dropped_frames = dropped_;
+  st.target_refresh_hz = target_refresh_hz_;
+  st.frame_budget_ms = static_cast<double>(frame_budget_us_) / 1000.0;
+  st.drop_threshold_ms = static_cast<double>(drop_threshold_us_) / 1000.0;
   if (frames_ > 0)
     st.avg_frame_ms = (sum_us_ / static_cast<double>(frames_)) / 1000.0;
   st.max_frame_ms = max_us_ / 1000.0;
@@ -206,6 +226,11 @@ void perf_record_overview_frame_stats(const FrameTimeTracker::Stats& stats) {
   if (stats.frames > 0) {
     s.overview_frames.avg_frame_ms = stats.avg_frame_ms;
     s.overview_frames.p95_frame_ms = stats.p95_frame_ms;
+  }
+  if (stats.target_refresh_hz >= 24.0) {
+    s.overview_frames.target_refresh_hz = stats.target_refresh_hz;
+    s.overview_frames.frame_budget_ms = stats.frame_budget_ms;
+    s.overview_frames.drop_threshold_ms = stats.drop_threshold_ms;
   }
 }
 

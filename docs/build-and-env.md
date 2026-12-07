@@ -109,6 +109,19 @@ python3 WINOME/tools/check-widget-classes.py WINOME/build/src/theme/gnome-shell-
 ./WINOME/package.sh --no-build # 直接复用现有 release 产物
 ```
 
+#### ETW / WPR 空闲唤醒率外部基准脚本
+
+[WINOME/tools/bench-idle-wakeups.ps1](../WINOME/tools/bench-idle-wakeups.ps1) 配合自定义 WPR 配置 [WINOME/tools/winome-idle-wakeup.wprp](../WINOME/tools/winome-idle-wakeup.wprp) 用于量化静置状态下 `winome.exe` 与三域 `winome-worker.exe` 的线程上下文切换（唤醒/秒）、CPU 占比、内存与 GDI/USER 句柄增量：
+
+```powershell
+# 自动模式：管理员权限下使用系统内置 wpr.exe + tracerpt.exe 采集内核 CSwitch/ReadyThread ETW，
+# 非管理员环境自动回退至 Win32_PerfRawData_PerfProc_Thread 累计上下文切换计数器
+powershell -ExecutionPolicy Bypass -File WINOME\tools\bench-idle-wakeups.ps1 -DurationSec 30 -OutJson bench.json
+
+# 显式指定 Verbose 模式（含堆栈与 DWM/Win32k 帧节拍事件，保留 .etl 供 WPA 分析，需管理员权限）
+powershell -ExecutionPolicy Bypass -File WINOME\tools\bench-idle-wakeups.ps1 -Mode etw -ProfileDetail Verbose -KeepEtl
+```
+
 `WINOME/package.sh` 会自动收集 `winome.exe`、GLib 辅助程序（`gdbus.exe`、`gspawn-win64-helper*.exe`）、`ldd` 递归闭包分析出的 `/ucrt64/bin/*.dll`、`gdk-pixbuf` loaders（含 `pixbufloader_svg.dll`）与 `loaders.cache`、`gschemas.compiled`、`Adwaita` symbolic/scalable 图标、`etc/fonts/`、许可声明与 `restore-taskbar.bat` 急救脚本，输出到 `WINOME/dist/WINOME-portable/` 与 `WINOME/dist/WINOME-win64-portable.zip`。
 
 自动化流水线配置见 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 与 [.github/workflows/release.yml](../.github/workflows/release.yml)，在 `windows-latest` + `msys2/setup-msys2@v2`（`UCRT64`、`update: true` 滚动跟踪，不锁 GTK 旧版并在 Step Summary 输出实际解析的工具链版本）上依次执行 `test` 构建、单元测试、样式类检查、`release --no-package` 构建、双向 Plan 2B DLL 导入防火墙与发布版打包验证。

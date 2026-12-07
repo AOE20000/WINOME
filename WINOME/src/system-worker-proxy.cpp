@@ -810,17 +810,88 @@ int get_bluetooth_devices_ex(BluetoothDevice* out,
     if (n >= max_count)
       break;
     std::string name;
+    uint64_t address = 0;
     bool conn = false, paired = false;
     (void)worker_json_get_string(item, "name", &name);
+    (void)worker_json_get_uint64(item, "address", &address);
     (void)worker_json_get_bool(item, "connected", &conn);
     (void)worker_json_get_bool(item, "paired", &paired);
     g_strlcpy(out[n].name, name.c_str(), sizeof(out[n].name));
+    out[n].address = address;
     out[n].connected = conn;
     out[n].paired = paired;
     ++n;
   }
   sort_bluetooth_devices(out, n);
   return n;
+}
+
+bool set_bluetooth_device_connected(uint64_t address, bool connect) {
+  if (address == 0)
+    return false;
+  char params[96];
+  std::snprintf(params, sizeof(params),
+                "{\"address\":%llu,\"connect\":%s}",
+                static_cast<unsigned long long>(address),
+                connect ? "true" : "false");
+  std::string resp;
+  if (!cache().client.request_sync("bt.set_device_connected", params, &resp,
+                                   nullptr, 6000)) {
+    return false;
+  }
+  bool ok = false;
+  (void)worker_json_get_bool(resp, "ok", &ok);
+  return ok;
+}
+
+int get_audio_output_devices(AudioOutputDevice* out, int max_count) {
+  if (out == nullptr || max_count <= 0)
+    return 0;
+  std::string resp;
+  if (!cache().client.request_sync("audio.outputs", "{}", &resp, nullptr,
+                                   3000)) {
+    return 0;
+  }
+  std::string arr_raw;
+  if (!worker_json_get_raw(resp, "devices", &arr_raw))
+    return 0;
+  std::vector<std::string> items;
+  if (!worker_json_split_array(arr_raw, &items))
+    return 0;
+  int n = 0;
+  for (const auto& item : items) {
+    if (n >= max_count)
+      break;
+    std::string id, name;
+    bool is_def = false;
+    (void)worker_json_get_string(item, "id", &id);
+    (void)worker_json_get_string(item, "name", &name);
+    (void)worker_json_get_bool(item, "is_default", &is_def);
+    if (id.empty())
+      continue;
+    g_strlcpy(out[n].id, id.c_str(), sizeof(out[n].id));
+    g_strlcpy(out[n].name, name.empty() ? id.c_str() : name.c_str(),
+              sizeof(out[n].name));
+    out[n].is_default = is_def;
+    ++n;
+  }
+  sort_audio_output_devices(out, n);
+  return n;
+}
+
+bool set_default_audio_output_device(const char* device_id) {
+  if (device_id == nullptr || device_id[0] == '\0')
+    return false;
+  const std::string params =
+      "{\"id\":" + worker_json_escape(device_id) + "}";
+  std::string resp;
+  if (!cache().client.request_sync("audio.set_default", params, &resp, nullptr,
+                                   3000)) {
+    return false;
+  }
+  bool ok = false;
+  (void)worker_json_get_bool(resp, "ok", &ok);
+  return ok;
 }
 
 bool get_night_light(bool* out) {

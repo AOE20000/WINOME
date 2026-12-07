@@ -61,6 +61,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1379,6 +1380,96 @@ void test_perf_metrics_and_isolated_fontmap() {
   CHECK(fstats.frames == 4);
   CHECK(fstats.dropped_frames == 1);
   CHECK(fstats.max_frame_ms >= 29.5 && fstats.max_frame_ms <= 30.5);
+
+  // Refresh-rate sanitization & adaptive frame budget calibration (60Hz..360Hz).
+  CHECK(winome::sanitize_refresh_rate_hz(0.0) == 60.0);
+  CHECK(winome::sanitize_refresh_rate_hz(-120.0) == 60.0);
+  CHECK(winome::sanitize_refresh_rate_hz(10.0) == 60.0);
+  CHECK(winome::sanitize_refresh_rate_hz(2000.0) == 60.0);
+  CHECK(winome::sanitize_refresh_rate_hz(std::numeric_limits<double>::quiet_NaN()) == 60.0);
+  CHECK(winome::resolve_effective_refresh_hz(144.0, 60.0) == 144.0);
+  CHECK(winome::resolve_effective_refresh_hz(0.0, 120.0) == 120.0);
+  CHECK(winome::resolve_effective_refresh_hz(0.0, 0.0) == 60.0);
+
+  const auto b60 = winome::compute_frame_budget_for_refresh_hz(60.0);
+  CHECK(b60.frame_budget_us == 16667);
+  CHECK(b60.drop_threshold_us == 20000);
+  const auto b75 = winome::compute_frame_budget_for_refresh_hz(75.0);
+  CHECK(b75.frame_budget_us == 13333);
+  CHECK(b75.drop_threshold_us == 16000);
+  const auto b120 = winome::compute_frame_budget_for_refresh_hz(120.0);
+  CHECK(b120.frame_budget_us == 8333);
+  CHECK(b120.drop_threshold_us == 10000);
+  const auto b144 = winome::compute_frame_budget_for_refresh_hz(144.0);
+  CHECK(b144.frame_budget_us == 6944);
+  CHECK(b144.drop_threshold_us == 8333);
+  const auto b165 = winome::compute_frame_budget_for_refresh_hz(165.0);
+  CHECK(b165.frame_budget_us == 6061);
+  CHECK(b165.drop_threshold_us == 7273);
+  const auto b240 = winome::compute_frame_budget_for_refresh_hz(240.0);
+  CHECK(b240.frame_budget_us == 4167);
+  CHECK(b240.drop_threshold_us == 5167);
+  CHECK(b240.drop_threshold_us < b240.frame_budget_us * 2);
+  const auto b360 = winome::compute_frame_budget_for_refresh_hz(360.0);
+  CHECK(b360.frame_budget_us == 2778);
+  CHECK(b360.drop_threshold_us == 3778);
+  CHECK(b360.drop_threshold_us < b360.frame_budget_us * 2);
+
+  // Synthetic 120Hz stream: a 16.6ms hitch (1 missed VSync) must be caught as
+  // dropped even though it was below the legacy 20ms hardcoded threshold.
+  {
+    auto t120 = winome::FrameTimeTracker::for_refresh_rate_hz(120.0);
+    t120.record_frame_time_us(1000000);
+    t120.record_frame_time_us(1008333);  // 8.33ms ok
+    t120.record_frame_time_us(1017800);  // 9.47ms ok (<10ms)
+    t120.record_frame_time_us(1034400);  // 16.60ms -> dropped @ 120Hz!
+    const auto s120 = t120.snapshot();
+    CHECK(s120.frames == 3);
+    CHECK(s120.dropped_frames == 1);
+    CHECK(s120.target_refresh_hz == 120.0);
+    CHECK(s120.drop_threshold_ms >= 9.95 && s120.drop_threshold_ms <= 10.05);
+  }
+
+  // Synthetic 144Hz & 240Hz streams + mixed-Hz multi-monitor topology diff.
+  {
+    auto t144 = winome::FrameTimeTracker::for_refresh_rate_hz(144.0);
+    t144.record_frame_time_us(2000000);
+    t144.record_frame_time_us(2006944);  // 6.94ms ok
+    t144.record_frame_time_us(2020833);  // 13.89ms -> dropped @ 144Hz
+    const auto s144 = t144.snapshot();
+    CHECK(s144.frames == 2);
+    CHECK(s144.dropped_frames == 1);
+    CHECK(s144.target_refresh_hz == 144.0);
+
+    auto t240 = winome::FrameTimeTracker::for_refresh_rate_hz(240.0);
+    t240.record_frame_time_us(3000000);
+    t240.record_frame_time_us(3004200);  // 4.20ms ok
+    t240.record_frame_time_us(3009000);  // 4.80ms ok (within 5.17ms jitter headroom)
+    t240.record_frame_time_us(3017400);  // 8.40ms -> dropped @ 240Hz
+    const auto s240 = t240.snapshot();
+    CHECK(s240.frames == 3);
+    CHECK(s240.dropped_frames == 1);
+
+    // Refresh-rate change on an otherwise unchanged monitor breaks topology equality.
+    std::vector<winome::MonitorDescriptor> topo_a(2);
+    topo_a[0].is_primary = true;
+    topo_a[0].dpi_x = 120;
+    topo_a[0].dpi_y = 120;
+    topo_a[0].refresh_hz = 60.0;
+    topo_a[0].monitor_rect = RECT{0, 0, 2560, 1440};
+    topo_a[1].is_primary = false;
+    topo_a[1].dpi_x = 96;
+    topo_a[1].dpi_y = 96;
+    topo_a[1].refresh_hz = 60.0;
+    topo_a[1].monitor_rect = RECT{2560, 0, 4480, 1080};
+    auto topo_b = topo_a;
+    CHECK(winome::same_monitor_topology(topo_a, topo_b));
+    topo_b[0].refresh_hz = 144.0;
+    CHECK(!winome::same_monitor_topology(topo_a, topo_b));
+
+    const double live_hz = winome::monitor_manager_refresh_rate_hz(nullptr);
+    CHECK(live_hz >= 24.0 && live_hz <= 1000.0);
+  }
 
   winome::capability_set(winome::SubsystemId::Wlan, winome::CapabilityState::Active, "test-wlan");
   winome::capability_record_failure(winome::SubsystemId::SysTray, "fail-1", 2);
@@ -2723,7 +2814,15 @@ void test_win_hotkey_passthrough_classification() {
   CHECK(winome::classify_win_key_combo(VK_TAB, false, false, false, false, true) ==
         WinKeyComboAction::PassthroughCombo);
 
-  // Non-conflicting Windows shortcuts (e.g. Win+V clipboard, Win+E, Win+R, Win+Shift+S).
+  // Non-conflicting Windows shortcuts (e.g. Win+Arrows Snap, Win+V clipboard, Win+E, Win+R, Win+Shift+S).
+  CHECK(winome::classify_win_key_combo(VK_LEFT, false, false, false, false, false) ==
+        WinKeyComboAction::PassthroughCombo);
+  CHECK(winome::classify_win_key_combo(VK_RIGHT, false, false, false, false, false) ==
+        WinKeyComboAction::PassthroughCombo);
+  CHECK(winome::classify_win_key_combo(VK_UP, false, false, false, false, false) ==
+        WinKeyComboAction::PassthroughCombo);
+  CHECK(winome::classify_win_key_combo(VK_DOWN, false, false, false, false, false) ==
+        WinKeyComboAction::PassthroughCombo);
   CHECK(winome::classify_win_key_combo('V', false, false, false, false, false) ==
         WinKeyComboAction::PassthroughCombo);
   CHECK(winome::classify_win_key_combo('E', false, false, false, false, false) ==
@@ -2810,6 +2909,39 @@ void test_win_hotkey_passthrough_classification() {
   CHECK(winome::resolve_vd_combo_in_process_action(
             VK_RIGHT, false, false, true, true, true, true) ==
         VdComboInProcessAction::Passthrough);
+
+  // Zero-injection Win key release masking decision and atomic INPUT sequence.
+  CHECK(winome::should_mask_win_key_release(true, false));
+  CHECK(winome::should_mask_win_key_release(false, true));
+  CHECK(winome::should_mask_win_key_release(true, true));
+  CHECK(!winome::should_mask_win_key_release(false, false));
+
+  const ULONG_PTR kExtra = 0x574E4F31u;
+  const auto mask_inputs = winome::make_start_menu_mask_release_inputs(VK_LWIN, kExtra);
+  CHECK(mask_inputs.size() == 3);
+  CHECK(mask_inputs[0].type == INPUT_KEYBOARD);
+  CHECK(mask_inputs[0].ki.wVk == winome::kStartMenuMaskVk);
+  CHECK((mask_inputs[0].ki.dwFlags & KEYEVENTF_KEYUP) == 0);
+  CHECK(mask_inputs[0].ki.dwExtraInfo == kExtra);
+  CHECK(mask_inputs[1].type == INPUT_KEYBOARD);
+  CHECK(mask_inputs[1].ki.wVk == winome::kStartMenuMaskVk);
+  CHECK((mask_inputs[1].ki.dwFlags & KEYEVENTF_KEYUP) != 0);
+  CHECK(mask_inputs[1].ki.dwExtraInfo == kExtra);
+  CHECK(mask_inputs[2].type == INPUT_KEYBOARD);
+  CHECK(mask_inputs[2].ki.wVk == VK_LWIN);
+  CHECK((mask_inputs[2].ki.dwFlags & (KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY)) ==
+        (KEYEVENTF_KEYUP | KEYEVENTF_EXTENDEDKEY));
+  CHECK(mask_inputs[2].ki.dwExtraInfo == kExtra);
+
+  // XamlExplorerHostIslandWindow preservation: keep fullscreen Alt+Tab / Task View
+  // and half-screen Windows 11 Snap Assist, while suppressing small OSDs and narrow flyouts.
+  const RECT mon{0, 0, 1920, 1080};
+  CHECK(winome::should_preserve_xaml_island_rect(RECT{0, 0, 1920, 1080}, mon));
+  CHECK(winome::should_preserve_xaml_island_rect(RECT{960, 32, 1920, 1080}, mon));
+  CHECK(winome::should_preserve_xaml_island_rect(RECT{0, 540, 1920, 1080}, mon));
+  CHECK(!winome::should_preserve_xaml_island_rect(RECT{860, 960, 1060, 1020}, mon));
+  CHECK(!winome::should_preserve_xaml_island_rect(RECT{1520, 340, 1900, 1040}, mon));
+  CHECK(!winome::should_preserve_xaml_island_rect(RECT{0, 0, 0, 0}, mon));
 }
 
 void test_workarea_clamp_guard_and_fullscreen_hysteresis() {
@@ -3490,6 +3622,63 @@ void test_wpn_notifications_and_wifi_bt_sorting() {
     CHECK(std::strcmp(devs[1].name, "Alpha Mouse") == 0);
     CHECK(std::strcmp(devs[2].name, "Paired Keyboard") == 0);
     CHECK(std::strcmp(devs[3].name, "Nearby Speaker") == 0);
+  }
+
+  // 5. Audio output device sorting: default first, then case-insensitive name order.
+  {
+    winome::AudioOutputDevice outs[4] = {};
+    std::strcpy(outs[0].id, "id-2");
+    std::strcpy(outs[0].name, "USB DAC");
+    outs[0].is_default = false;
+
+    std::strcpy(outs[1].id, "id-3");
+    std::strcpy(outs[1].name, "bluetooth headphones");
+    outs[1].is_default = false;
+
+    std::strcpy(outs[2].id, "id-1");
+    std::strcpy(outs[2].name, "Speakers (Realtek)");
+    outs[2].is_default = true;
+
+    std::strcpy(outs[3].id, "id-4");
+    std::strcpy(outs[3].name, "HDMI Monitor");
+    outs[3].is_default = false;
+
+    winome::sort_audio_output_devices(outs, 4);
+    CHECK(std::strcmp(outs[0].id, "id-1") == 0);
+    CHECK(std::strcmp(outs[1].id, "id-3") == 0);
+    CHECK(std::strcmp(outs[2].id, "id-4") == 0);
+    CHECK(std::strcmp(outs[3].id, "id-2") == 0);
+  }
+
+  // 6. Bluetooth address formatting + invalid argument guards + live audio endpoint smoke test.
+  {
+    char formatted[32] = {};
+    winome::format_bluetooth_address(0x001122AABBCCULL, formatted, sizeof(formatted), true);
+    CHECK(std::strcmp(formatted, "00:11:22:AA:BB:CC") == 0);
+    winome::format_bluetooth_address(0x001122AABBCCULL, formatted, sizeof(formatted), false);
+    CHECK(std::strcmp(formatted, "001122AABBCC") == 0);
+
+    CHECK(winome::is_bluetooth_device_paired(true, true, false));
+    CHECK(winome::is_bluetooth_device_paired(true, false, false));
+    CHECK(winome::is_bluetooth_device_paired(false, false, true));
+    CHECK(!winome::is_bluetooth_device_paired(false, true, false));
+    CHECK(!winome::is_bluetooth_device_paired(false, false, false));
+
+    CHECK(!winome::set_default_audio_output_device(nullptr));
+    CHECK(!winome::set_default_audio_output_device(""));
+    CHECK(!winome::set_bluetooth_device_connected(0, true));
+    CHECK(!winome::set_bluetooth_device_connected(0, false));
+
+    winome::AudioOutputDevice live[16] = {};
+    int count = winome::get_audio_output_devices(live, 16);
+    CHECK(count >= 0 && count <= 16);
+    int default_count = 0;
+    for (int i = 0; i < count; ++i) {
+      CHECK(live[i].id[0] != '\0');
+      CHECK(live[i].name[0] != '\0');
+      if (live[i].is_default) ++default_count;
+    }
+    CHECK(default_count <= 1);
   }
 }
 

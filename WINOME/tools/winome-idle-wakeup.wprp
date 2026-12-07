@@ -1,0 +1,137 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SPDX-License-Identifier: GPL-2.0-only
+  Copyright (C) 2026 WINOME contributors
+
+  Windows Performance Recorder (WPR) custom profile for measuring WINOME idle
+  thread wakeups (CSwitch / ReadyThread) and high-refresh-rate DWM pacing.
+
+  Usage (Administrator PowerShell):
+    wpr -start WINOME\tools\winome-idle-wakeup.wprp!WinomeIdleWakeup.Light -filemode
+    Start-Sleep 30
+    wpr -stop winome-idle.etl
+
+  Or run the automated wrapper (supports both ETW/WPR and unprivileged fallback):
+    powershell -ExecutionPolicy Bypass -File WINOME\tools\bench-idle-wakeups.ps1 -DurationSec 30
+-->
+<WindowsPerformanceRecorder Version="1.0" Author="WINOME" Copyright="GPL-2.0-only" Team="WINOME">
+  <Profiles>
+    <!-- Low-overhead kernel collector: process/thread lifecycle + context switches -->
+    <SystemCollector Id="WinomeSystemCollector_Light" Name="NT Kernel Logger">
+      <BufferSize Value="1024" />
+      <Buffers Value="64" />
+    </SystemCollector>
+
+    <SystemCollector Id="WinomeSystemCollector_Verbose" Name="NT Kernel Logger">
+      <BufferSize Value="1024" />
+      <Buffers Value="128" />
+    </SystemCollector>
+
+    <!-- User-mode event collector for DWM / Win32k pacing in Verbose mode -->
+    <EventCollector Id="WinomeEventCollector_Verbose" Name="WinomeDwmEventCollector">
+      <BufferSize Value="512" />
+      <Buffers Value="32" />
+    </EventCollector>
+
+    <SystemProvider Id="WinomeSystemProvider_Light">
+      <Keywords>
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="Loader" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="ReadyThread" />
+      </Keywords>
+    </SystemProvider>
+
+    <SystemProvider Id="WinomeSystemProvider_Verbose">
+      <Keywords>
+        <Keyword Value="ProcessThread" />
+        <Keyword Value="Loader" />
+        <Keyword Value="CSwitch" />
+        <Keyword Value="ReadyThread" />
+        <Keyword Value="SampledProfile" />
+        <Keyword Value="DPC" />
+        <Keyword Value="Interrupt" />
+        <Keyword Value="Timer" />
+      </Keywords>
+      <Stacks>
+        <Stack Value="CSwitch" />
+        <Stack Value="ReadyThread" />
+        <Stack Value="SampledProfile" />
+      </Stacks>
+    </SystemProvider>
+
+    <!-- Microsoft-Windows-Dwm-Core -->
+    <EventProvider Id="WinomeProvider_DwmCore" Name="9e9bba3c-2e38-40cb-99f4-9e8281425164" Level="4">
+      <Keywords>
+        <Keyword Value="0x0000000000000003" />
+      </Keywords>
+    </EventProvider>
+
+    <!-- Microsoft-Windows-Win32k -->
+    <EventProvider Id="WinomeProvider_Win32k" Name="8c416c79-d49b-4f01-a467-e56d3aa8234c" Level="4">
+      <Keywords>
+        <Keyword Value="0x0000000000402000" />
+      </Keywords>
+    </EventProvider>
+
+    <Profile Id="WinomeIdleWakeup.Light.File"
+             Name="WinomeIdleWakeup"
+             Description="Low-overhead WINOME idle wakeup (CSwitch + ReadyThread) trace"
+             LoggingMode="File"
+             DetailLevel="Light">
+      <Collectors>
+        <SystemCollectorId Value="WinomeSystemCollector_Light">
+          <SystemProviderId Value="WinomeSystemProvider_Light" />
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+
+    <Profile Id="WinomeIdleWakeup.Light.Memory"
+             Name="WinomeIdleWakeup"
+             Description="Low-overhead WINOME idle wakeup (CSwitch + ReadyThread) in-memory ring trace"
+             LoggingMode="Memory"
+             DetailLevel="Light">
+      <Collectors>
+        <SystemCollectorId Value="WinomeSystemCollector_Light">
+          <SystemProviderId Value="WinomeSystemProvider_Light" />
+        </SystemCollectorId>
+      </Collectors>
+    </Profile>
+
+    <Profile Id="WinomeIdleWakeup.Verbose.File"
+             Name="WinomeIdleWakeup"
+             Description="Detailed WINOME idle wakeup + stacks + DWM/Win32k frame pacing trace"
+             LoggingMode="File"
+             DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="WinomeSystemCollector_Verbose">
+          <SystemProviderId Value="WinomeSystemProvider_Verbose" />
+        </SystemCollectorId>
+        <EventCollectorId Value="WinomeEventCollector_Verbose">
+          <EventProviders>
+            <EventProviderId Value="WinomeProvider_DwmCore" />
+            <EventProviderId Value="WinomeProvider_Win32k" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+
+    <Profile Id="WinomeIdleWakeup.Verbose.Memory"
+             Name="WinomeIdleWakeup"
+             Description="Detailed WINOME idle wakeup + stacks + DWM/Win32k in-memory ring trace"
+             LoggingMode="Memory"
+             DetailLevel="Verbose">
+      <Collectors>
+        <SystemCollectorId Value="WinomeSystemCollector_Verbose">
+          <SystemProviderId Value="WinomeSystemProvider_Verbose" />
+        </SystemCollectorId>
+        <EventCollectorId Value="WinomeEventCollector_Verbose">
+          <EventProviders>
+            <EventProviderId Value="WinomeProvider_DwmCore" />
+            <EventProviderId Value="WinomeProvider_Win32k" />
+          </EventProviders>
+        </EventCollectorId>
+      </Collectors>
+    </Profile>
+  </Profiles>
+</WindowsPerformanceRecorder>

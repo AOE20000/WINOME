@@ -780,8 +780,9 @@ void populate_diagnostics_box() {
       true);
 
   std::snprintf(buf, sizeof(buf),
-                "Frames: %llu | Dropped (>20ms): %llu | Avg %.2f ms | P95 %.2f ms | Max %.2f ms",
+                "Frames: %llu | Dropped (>%.1fms @ %.0fHz): %llu | Avg %.2f ms | P95 %.2f ms | Max %.2f ms",
                 static_cast<unsigned long long>(fs.frames),
+                fs.drop_threshold_ms, fs.target_refresh_hz,
                 static_cast<unsigned long long>(fs.dropped_frames),
                 fs.avg_frame_ms, fs.p95_frame_ms, fs.max_frame_ms);
   append_row_to_card(
@@ -901,7 +902,7 @@ void on_export_diagnostics_clicked(GtkButton* btn, gpointer ud G_GNUC_UNUSED) {
       "Safe Mode      : %s\n"
       "Memory         : RSS=%.1f MiB, Private=%.1f MiB, GDI=%lu, USER=%lu\n"
       "Startup        : Total=%.1fms (Font=%.1fms [%d/%d], Panel=%.1fms, Overview=%.1fms, IPC=%.1fms)\n"
-      "Overview Anim  : Frames=%llu, Dropped=%llu, Avg=%.2fms, P95=%.2fms, Max=%.2fms\n"
+      "Overview Anim  : Frames=%llu, Dropped=%llu (>%.1fms @ %.0fHz), Avg=%.2fms, P95=%.2fms, Max=%.2fms\n"
       "VD Cache       : %s (count=%d, active=%d)\n",
       is_safe_mode() ? "true" : "false",
       static_cast<double>(tel.working_set_bytes) / (1024.0 * 1024.0),
@@ -912,6 +913,7 @@ void on_export_diagnostics_clicked(GtkButton* btn, gpointer ud G_GNUC_UNUSED) {
       st.fonts_family_count, st.panel_ms, st.overview_init_ms, st.ipc_ms,
       static_cast<unsigned long long>(fs.frames),
       static_cast<unsigned long long>(fs.dropped_frames),
+      fs.drop_threshold_ms, fs.target_refresh_hz,
       fs.avg_frame_ms, fs.p95_frame_ms, fs.max_frame_ms,
       ds.valid ? "ready" : "pending/fallback", ds.count, ds.active_index + 1);
   summary += line;
