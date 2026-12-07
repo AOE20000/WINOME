@@ -544,6 +544,11 @@ void WorkerDomainClient::supervisor_loop() {
                              std::to_wstring(self_pid) + L" --pipe " +
                              quote_arg_w(pipe_name) + L" --generation " +
                              std::to_wstring(gen);
+      if (cfg_.expose_shared_service) {
+        const std::wstring svc_pipe =
+            worker_service_pipe_name(cfg_.domain, cfg_.service_namespace);
+        cmdline += L" --service-pipe " + quote_arg_w(svc_pipe);
+      }
       std::vector<wchar_t> cmd_mut(cmdline.begin(), cmdline.end());
       cmd_mut.push_back(L'\0');
 

@@ -46,6 +46,7 @@
 #include "win-event-hook.h"
 #include "winrt-bridge.h"
 #include "worker-protocol.h"
+#include "worker-service-client.h"
 #include "worker-shm.h"
 #include "worker-supervisor.h"
 
@@ -6201,6 +6202,170 @@ int main() {
     CHECK(st_resp.find("\"workers\":[") != std::string::npos);
     const std::string wk_resp = winome::ipc_dispatch_request_json("{\"cmd\":\"inspect.workers\"}", ipc_cbs);
     CHECK(wk_resp.find("\"ok\":true,\"result\":[") != std::string::npos);
+  }
+
+  // --- Phase 5: Cross-process reusable shared backend service tests ---
+  {
+    // 1. Naming & namespace sanitization helpers.
+    CHECK(winome::worker_service_pipe_name("system") ==
+          L"\\\\.\\pipe\\WINOME_Service_system");
+    CHECK(winome::worker_service_pipe_name("system", "stage4_test") ==
+          L"\\\\.\\pipe\\WINOME_Service_stage4_test_system");
+    CHECK(winome::worker_service_mutex_name("media", "ns1") ==
+          L"Local\\WINOME_ServiceMutex_ns1_media");
+
+    const std::string sup_ns =
+        "sup_" + std::to_string(GetCurrentProcessId());
+
+    // 2. Host-supervised worker exposing a multi-client shared service pipe.
+    std::atomic<int> host_events{0};
+    winome::WorkerDomainConfig sup_cfg;
+    sup_cfg.domain = "echo";
+    sup_cfg.expose_shared_service = true;
+    sup_cfg.service_namespace = sup_ns;
+    sup_cfg.heartbeat_interval_ms = 500;
+    sup_cfg.heartbeat_timeout_ms = 1000;
+    sup_cfg.on_event = [&](const std::string& ev, const std::string&) {
+      if (ev == "test.shared")
+        host_events.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    winome::WorkerDomainClient host;
+    CHECK(host.start(sup_cfg));
+    CHECK(host.wait_until_running(5000));
+    const DWORD worker_pid = host.health().pid;
+    CHECK(worker_pid != 0);
+
+    std::atomic<int> c1_events{0};
+    std::atomic<int> c2_events{0};
+    std::string c1_last_val;
+    std::mutex ev_mu;
+
+    winome::WorkerServiceConnectOptions opt1;
+    opt1.domain = "echo";
+    opt1.service_namespace = sup_ns;
+    opt1.connect_timeout_ms = 3000;
+    opt1.on_event = [&](const std::string& ev, const std::string& data) {
+      if (ev == "test.shared") {
+        std::string v;
+        (void)winome::worker_json_get_string(data, "value", &v);
+        std::lock_guard<std::mutex> lk(ev_mu);
+        c1_last_val = v;
+        c1_events.fetch_add(1, std::memory_order_relaxed);
+      }
+    };
+
+    winome::WorkerServiceConnectOptions opt2 = opt1;
+    opt2.on_event = [&](const std::string& ev, const std::string&) {
+      if (ev == "test.shared")
+        c2_events.fetch_add(1, std::memory_order_relaxed);
+    };
+
+    winome::WorkerServiceClient svc1;
+    winome::WorkerServiceClient svc2;
+    std::string err;
+    CHECK(svc1.connect(opt1, &err));
+    CHECK(svc2.connect(opt2, &err));
+
+    winome::WorkerServiceInfo info{};
+    CHECK(svc1.query_info(&info, &err, 2000));
+    CHECK(info.domain == "echo");
+    CHECK(info.mode == "supervised");
+    CHECK(info.pid == worker_pid);
+    CHECK(info.clients >= 2);
+
+    std::string d1, d2;
+    CHECK(svc1.request_sync("echo", "{\"msg\":\"from-c1\"}", &d1, &err, 2000));
+    CHECK(svc2.request_sync("echo", "{\"msg\":\"from-c2\"}", &d2, &err, 2000));
+    CHECK(d1.find("from-c1") != std::string::npos);
+    CHECK(d2.find("from-c2") != std::string::npos);
+
+    // Security boundary: secondary clients cannot terminate/crash host worker.
+    err.clear();
+    CHECK(!svc1.request_sync("shutdown", "{}", nullptr, &err, 2000));
+    CHECK(err == "forbidden_for_shared_client");
+    err.clear();
+    CHECK(!svc1.request_sync("fault.crash", "{}", nullptr, &err, 2000));
+    CHECK(err == "forbidden_for_shared_client");
+    CHECK(host.health().state == winome::WorkerState::Running);
+
+    // Event pub/sub fan-out from host-supervised worker to both clients.
+    CHECK(svc1.subscribe({"test.shared"}, &err, 2000));
+    CHECK(svc2.subscribe({"*"}, &err, 2000));
+    std::string emit_resp;
+    CHECK(host.request_sync(
+        "emit_event", "{\"event\":\"test.shared\",\"value\":\"fanout-1\"}",
+        &emit_resp, &err, 2000));
+    for (int i = 0; i < 40 && (c1_events.load() < 1 || c2_events.load() < 1); ++i)
+      Sleep(25);
+    CHECK(host_events.load() >= 1);
+    CHECK(c1_events.load() == 1);
+    CHECK(c2_events.load() == 1);
+    {
+      std::lock_guard<std::mutex> lk(ev_mu);
+      CHECK(c1_last_val == "fanout-1");
+    }
+
+    // Unsubscribing c1 stops further events to c1 while c2 still receives them.
+    CHECK(svc1.unsubscribe(&err, 2000));
+    CHECK(host.request_sync(
+        "emit_event", "{\"event\":\"test.shared\",\"value\":\"fanout-2\"}",
+        &emit_resp, &err, 2000));
+    for (int i = 0; i < 40 && c2_events.load() < 2; ++i)
+      Sleep(25);
+    Sleep(50);
+    CHECK(c1_events.load() == 1);
+    CHECK(c2_events.load() == 2);
+
+    svc1.disconnect();
+    svc2.disconnect();
+    host.stop();
+    CHECK(host.health().state == winome::WorkerState::Stopped);
+
+    // 3. Standalone --serve mode (independent of winome.exe): auto-spawn once,
+    // reuse across two independent clients, invoke real `system` backend op,
+    // and cleanly shut down.
+    const std::string sa_ns =
+        "sa_" + std::to_string(GetCurrentProcessId());
+    winome::WorkerServiceConnectOptions sa_opt1;
+    sa_opt1.domain = "system";
+    sa_opt1.service_namespace = sa_ns;
+    sa_opt1.auto_spawn_standalone = true;
+    sa_opt1.standalone_idle_exit_sec = 30;
+    sa_opt1.connect_timeout_ms = 5000;
+
+    winome::WorkerServiceClient sa1;
+    CHECK(sa1.connect(sa_opt1, &err));
+    winome::WorkerServiceInfo sa_info1{};
+    CHECK(sa1.query_info(&sa_info1, &err, 2000));
+    CHECK(sa_info1.domain == "system");
+    CHECK(sa_info1.mode == "standalone");
+    CHECK(sa_info1.pid > 0);
+    CHECK(sa_info1.parent_pid == 0);
+
+    std::string audio_json;
+    CHECK(sa1.request_sync("audio.outputs", "{}", &audio_json, &err, 3000));
+    CHECK(audio_json.find("\"devices\":[") != std::string::npos);
+
+    // Second independent client attaches to the same running standalone worker.
+    winome::WorkerServiceConnectOptions sa_opt2;
+    sa_opt2.domain = "system";
+    sa_opt2.service_namespace = sa_ns;
+    sa_opt2.auto_spawn_standalone = false;
+    sa_opt2.connect_timeout_ms = 3000;
+
+    winome::WorkerServiceClient sa2;
+    CHECK(sa2.connect(sa_opt2, &err));
+    winome::WorkerServiceInfo sa_info2{};
+    CHECK(sa2.query_info(&sa_info2, &err, 2000));
+    CHECK(sa_info2.pid == sa_info1.pid);
+    CHECK(sa_info2.clients >= 2);
+
+    // Cleanly shut down standalone daemon so no background process lingers.
+    std::string shut_resp;
+    CHECK(sa1.request_sync("shutdown", "{}", &shut_resp, &err, 2000));
+    sa2.disconnect();
+    sa1.disconnect();
   }
 
   // --- Regression tests for 2026-12-02 test report (N1, P1-1) ---

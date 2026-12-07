@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -37,6 +38,15 @@ std::wstring worker_shm_name(DWORD parent_pid,
                              const std::string& domain,
                              const std::string& slot,
                              uint64_t generation);
+
+// Well-known per-user shared service pipe and single-owner mutex names for
+// cross-process reuse by independent apps (winome-ctl, Stage 3/4 processes).
+// Pass a non-empty @ns in unit tests to isolate from any live desktop session.
+std::wstring worker_service_pipe_name(const std::string& domain,
+                                      const std::string& ns = {});
+
+std::wstring worker_service_mutex_name(const std::string& domain,
+                                       const std::string& ns = {});
 
 // Builds a per-user SID + Medium-IL SDDL matching WINOME's shell IPC policy.
 std::wstring worker_build_user_sddl();
@@ -80,12 +90,23 @@ class WorkerPipeChannel {
 
   // Server side: create single-instance duplex overlapped pipe and accept once.
   bool create_server(const std::wstring& pipe_name);
+  // Server side: create one instance of a multi-client shared service pipe
+  // (omits FILE_FLAG_FIRST_PIPE_INSTANCE so concurrent clients can connect).
+  bool create_server_multi(const std::wstring& pipe_name,
+                           DWORD max_instances = PIPE_UNLIMITED_INSTANCES);
   bool accept_client(DWORD timeout_ms, HANDLE cancel_event = nullptr);
 
   // Client side: connect to an existing server pipe (retries until timeout_ms).
   bool connect_client(const std::wstring& pipe_name,
                       DWORD timeout_ms = 5000,
                       HANDLE cancel_event = nullptr);
+
+  // Optional hook invoked whenever an async event frame ("type":"event") is
+  // written to this channel, enabling zero-churn fan-out to shared-service
+  // subscribers. When @virtual_sink is true (standalone --serve mode without a
+  // primary host pipe), is_open() stays true and write_frame() succeeds via cb.
+  void set_event_broadcast_cb(std::function<void(const std::string&)> cb,
+                              bool virtual_sink = false);
 
   bool is_open() const;
 
@@ -122,6 +143,8 @@ class WorkerPipeChannel {
   HANDLE read_event_ = nullptr;
   HANDLE write_event_ = nullptr;
   bool is_server_ = false;
+  bool virtual_sink_ = false;
+  std::function<void(const std::string&)> event_broadcast_cb_;
 };
 
 }  // namespace winome

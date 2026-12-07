@@ -464,6 +464,7 @@ void media_worker_init() {
 
   WorkerDomainConfig cfg;
   cfg.domain = "media";
+  cfg.expose_shared_service = true;
   cfg.max_memory_mb = 256;  // Room for WGC double-buffered 4K frames + icon scan
   cfg.heartbeat_interval_ms = 2000;
   cfg.heartbeat_timeout_ms = 2500;

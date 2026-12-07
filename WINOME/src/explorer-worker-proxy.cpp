@@ -369,6 +369,7 @@ void explorer_worker_init() {
 
   WorkerDomainConfig cfg;
   cfg.domain = "explorer";
+  cfg.expose_shared_service = true;
   cfg.max_memory_mb = 96;
   cfg.heartbeat_interval_ms = 2000;
   cfg.heartbeat_timeout_ms = 2000;

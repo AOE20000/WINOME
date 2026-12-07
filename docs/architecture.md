@@ -11,6 +11,8 @@ WINOME 采用 **GTK4 薄外壳（`winome.exe`）+ 零 GTK 多域进程外后端�
 | **`winome-worker.exe --domain explorer`** | `virtual-desktop`（裸 vtable COM）、`systray`（`ToolbarWindow32` + Win11 `IUIAutomation2`） | 专用 Win32 消息泵线程监听 `EVENT_SYSTEM_DESKTOPSWITCH`；托盘 RGBA 图标经 1MB 双缓冲 SHM 零 Base64 交付 |
 | **`winome-worker.exe --domain media`** | `app-index`（开始菜单扫描/`start2.bin` AES 解密/`IShellItemImageFactory` 图标解码）、`live-wallpaper`（D3D11 + WGC 30fps） | 应用图标与 30fps 动态壁纸帧均经双缓冲 `WorkerShmDoubleBuffer` 传递；`winome-ctl inspect workers` / `worker restart|reset` 与 `Settings -> Diagnostics` 实时呈现各域 PID、RTT、RSS 与句柄数 |
 
+- **跨进程共享服务复用（`WorkerServiceHub` + `libwinome-service-client`）**：`winome-worker.exe` 除保留 `winome.exe` 的私有受控宿主管道外，同时以 `User-SID + Medium-IL + PIPE_REJECT_REMOTE_CLIENTS` 暴露多客户端共享管道 `\\.\pipe\WINOME_Service_<domain>`（支持并发 RPC、`service.info`、`service.subscribe`/`unsubscribe` 事件 Pub/Sub 扇出，并禁止共享客户端触发 `shutdown`/`fault.*`）；无宿主时亦可通过 `--serve --domain <d> [--idle-exit-sec N]` 独立运行（单实例互斥）。独立进程（`winome-ctl service` 及未来阶段三/四应用）直接链接零 GTK 静态库 `libwinome-service-client`（`WINOME/src/worker-service-client.h/.cpp`）即可复用，无需重复拉起系统监听。
+
 ---
 
 ## 1. 宿主启动、自愈与退出流程（`src/main.cpp`）
@@ -126,7 +128,7 @@ WINOME 作为独立程序运行，不修改系统文件、不向 `explorer.exe` 
 
 ### 性能优化措施
 
-- **动画走帧时钟与帧预算监控**：概览开合、悬停 chrome、菜单开合均使用 `gtk_widget_add_tick_callback`（对齐显示器 vblank），`overview.cpp` 以 `FrameTimeTracker(20000)` 统计平均/P95/最大帧耗时、掉帧计数、`tick_max`、`dwm_max` 与 `panel_draws`；概览动画期间节流顶栏进度的跨 GL 窗口推送，避免双 Win32 OpenGL Surface 串行 VSync 将帧率腰斩至 30fps。
+- **动画走帧时钟与按刷新率自适应帧预算**：概览开合、悬停 chrome、菜单开合均使用 `gtk_widget_add_tick_callback`（对齐显示器 vblank），`overview.cpp` 为每个显示器视图维护独立的 `FrameTimeTracker`（按 `QueryDisplayConfig` / `EnumDisplaySettingsExW` 查询的当前屏幕刷新率动态标定 `drop_threshold_ms`，覆盖 60–360Hz 与混刷多屏），统计平均/P95/最大帧耗时、掉帧计数、`tick_max`、`dwm_max` 与 `panel_draws`；外部静置唤醒率可通过 `WINOME/tools/bench-idle-wakeups.ps1` + `winome-idle-wakeup.wprp` 量化；概览动画期间节流顶栏进度的跨 GL 窗口推送，避免双 Win32 OpenGL Surface 串行 VSync 将帧率腰斩至 30fps。
 - **z-order 漂移门控与事件化自愈**：`fullscreen-watcher` 接入 `EVENT_SYSTEM_MINIMIZEEND` 与工作区变更即时重断言，并将后台维护巡检 `maintenance_tick` 放宽至 `10s`；重断言前校验 `popover > panel > chrome > overview` 链，链路完整即跳过 `SetWindowPos`。
 - **隔离 Fontconfig 与空闲纹理收缩**：`fonts.cpp` 使用 `FcConfigCreate()` 隔离 Fontconfig 实例并配置 `%LOCALAPPDATA%\WINOME\fontconfig-cache` 持久化缓存目录与精选 CJK/Emoji 回退链；概览关闭闲置后收敛图标缓存至 64 条（按 `128`/`256` 规范分桶并带负缓存）并释放 `WinomeAppGridClip::cached_page0_tex` 与实时壁纸引用。
 - **开发者模式自动化测试与通用调试操作通道（`winome-ctl test` / `winome-ctl dev` / Looking Glass）**：当 `developer_mode` 开启时，`\\.\pipe\WINOME_Shell_IPC` 与 Looking Glass 同时提供：

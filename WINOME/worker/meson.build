@@ -57,3 +57,24 @@ winome_worker = executable('winome-worker',
   win_subsystem: 'windows',
   install: true,
 )
+
+# Zero-GTK reusable cross-process client library for independent Stage 3/4
+# executables (winome-ctl, winome-files, winome-settings) to connect to shared
+# winome-worker domain services without duplicating Win32/COM/WinRT monitors.
+winome_service_client_lib = static_library('winome-service-client',
+  files(
+    '../src/worker-protocol.cpp',
+    '../src/worker-shm.cpp',
+    '../src/worker-service-client.cpp',
+  ),
+  include_directories: [winome_root_inc, include_directories('../src')],
+  cpp_args: ['-DUNICODE', '-D_UNICODE', '-DWINOME_NO_GLIB'],
+)
+
+winome_service_client_dep = declare_dependency(
+  link_with: winome_service_client_lib,
+  dependencies: [
+    worker_cc.find_library('advapi32', required: true),
+  ],
+  include_directories: [winome_root_inc, include_directories('../src')],
+)

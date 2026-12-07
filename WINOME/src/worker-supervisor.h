@@ -52,6 +52,13 @@ struct WorkerDomainConfig {
   int restart_backoff_max_ms = 4000;
   int connect_timeout_ms = 4000;
 
+  // When true, the supervised worker also exposes a multi-client per-user
+  // shared service pipe (\\.\pipe\WINOME_Service_<domain>, or namespaced via
+  // @service_namespace) so independent processes can reuse this domain without
+  // duplicating Win32/COM/WinRT monitors.
+  bool expose_shared_service = false;
+  std::string service_namespace;
+
   // Invoked on the worker reader thread when the worker pushes an async event.
   std::function<void(const std::string& event_name,
                      const std::string& payload_json)>

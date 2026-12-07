@@ -294,6 +294,24 @@ std::wstring worker_shm_name(DWORD parent_pid,
          std::to_wstring(generation);
 }
 
+std::wstring worker_service_pipe_name(const std::string& domain,
+                                      const std::string& ns) {
+  std::wstring name = L"\\\\.\\pipe\\WINOME_Service_";
+  if (!ns.empty())
+    name += sanitize_token_w(ns) + L"_";
+  name += sanitize_token_w(domain);
+  return name;
+}
+
+std::wstring worker_service_mutex_name(const std::string& domain,
+                                       const std::string& ns) {
+  std::wstring name = L"Local\\WINOME_ServiceMutex_";
+  if (!ns.empty())
+    name += sanitize_token_w(ns) + L"_";
+  name += sanitize_token_w(domain);
+  return name;
+}
+
 std::wstring worker_build_user_sddl() {
   HANDLE token = nullptr;
   std::wstring user_sid;
@@ -516,6 +534,52 @@ bool WorkerPipeChannel::create_server(const std::wstring& pipe_name) {
   return true;
 }
 
+bool WorkerPipeChannel::create_server_multi(const std::wstring& pipe_name,
+                                            DWORD max_instances) {
+  close();
+
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.bInheritHandle = FALSE;
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  const std::wstring sddl = worker_build_user_sddl();
+  if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+    sa.lpSecurityDescriptor = sd;
+  }
+
+  const DWORD clamped_instances =
+      (max_instances == 0) ? 1u : max_instances;
+  HANDLE h = CreateNamedPipeW(
+      pipe_name.c_str(),
+      PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+          PIPE_REJECT_REMOTE_CLIENTS,
+      clamped_instances, 65536, 65536, 0, sd ? &sa : nullptr);
+
+  if (sd != nullptr)
+    LocalFree(sd);
+
+  if (h == INVALID_HANDLE_VALUE)
+    return false;
+
+  HANDLE rev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  HANDLE wev = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  if (rev == nullptr || wev == nullptr) {
+    if (rev != nullptr) CloseHandle(rev);
+    if (wev != nullptr) CloseHandle(wev);
+    CloseHandle(h);
+    return false;
+  }
+
+  std::lock_guard<std::mutex> lk(state_mu_);
+  pipe_ = h;
+  read_event_ = rev;
+  write_event_ = wev;
+  is_server_ = true;
+  return true;
+}
+
 bool WorkerPipeChannel::accept_client(DWORD timeout_ms, HANDLE cancel_event) {
   HANDLE pipe = INVALID_HANDLE_VALUE;
   HANDLE rev = nullptr;
@@ -598,9 +662,17 @@ bool WorkerPipeChannel::connect_client(const std::wstring& pipe_name,
   return true;
 }
 
+void WorkerPipeChannel::set_event_broadcast_cb(
+    std::function<void(const std::string&)> cb,
+    bool virtual_sink) {
+  std::lock_guard<std::mutex> lk(state_mu_);
+  event_broadcast_cb_ = std::move(cb);
+  virtual_sink_ = virtual_sink && static_cast<bool>(event_broadcast_cb_);
+}
+
 bool WorkerPipeChannel::is_open() const {
   std::lock_guard<std::mutex> lk(state_mu_);
-  return pipe_ != INVALID_HANDLE_VALUE;
+  return pipe_ != INVALID_HANDLE_VALUE || virtual_sink_;
 }
 
 bool WorkerPipeChannel::read_exact(void* dst,
@@ -758,6 +830,24 @@ bool WorkerPipeChannel::read_frame(std::string* out_payload,
 bool WorkerPipeChannel::write_frame(const std::string& payload,
                                     DWORD timeout_ms,
                                     HANDLE cancel_event) {
+  std::function<void(const std::string&)> bcast;
+  bool has_pipe = false;
+  bool virtual_only = false;
+  {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    bcast = event_broadcast_cb_;
+    has_pipe = (pipe_ != INVALID_HANDLE_VALUE);
+    virtual_only = (!has_pipe && virtual_sink_);
+  }
+
+  if (bcast && payload.find("\"type\":\"event\"") != std::string::npos)
+    bcast(payload);
+
+  if (virtual_only)
+    return true;
+  if (!has_pipe)
+    return false;
+
   std::string wire;
   if (!worker_frame_encode(payload, &wire))
     return false;
@@ -779,6 +869,7 @@ void WorkerPipeChannel::close() {
     read_event_ = nullptr;
     write_event_ = nullptr;
     is_server_ = false;
+    virtual_sink_ = false;
   }
   if (pipe != INVALID_HANDLE_VALUE) {
     CancelIoEx(pipe, nullptr);

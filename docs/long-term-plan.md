@@ -37,11 +37,10 @@ flowchart LR
 - **会话确认与外观统一**：60 秒倒计时会话确认弹窗（[end-session-dialog.cpp](../WINOME/src/end-session-dialog.cpp)）与零注入 DWM 第三方窗口暗色标题栏/圆角/可选强调色边框（[window-theming.cpp](../WINOME/src/window-theming.cpp)）均已落地；
 - **日常交互与设备控制**：零注入 `Win+←/→/↑/↓` 原生贴靠透传与 Win11 Snap Assist 放行（[overview-trigger.cpp](../WINOME/src/overview-trigger.cpp)、[win-event-hook.cpp](../WINOME/src/win-event-hook.cpp)），快捷面板内置音频输出设备切换（WASAPI + `IPolicyConfig`）与已配对蓝牙设备一键直连/断开（`KSPROPSETID_BtAudio` / `IOCTL_BTH_DISCONNECT_DEVICE` / `BluetoothSetServiceState`）；
 - **进程外扩展协议**：基于子进程 stdio + JSON 的轻量插件宿主机（[plugin-host.cpp](../WINOME/src/plugin-host.cpp)，Job Object 隔离、能力白名单、`30 msg/s` 限流与 60s/3 次崩溃熔断）已覆盖 TopBar 与 Quick Settings 槽位并内置示例插件；
-- **后端域隔离**：原 `WINOME/src/` 中的系统/资源管理器/媒体原生后端已迁入零 GTK 三域 `winome-worker.exe`。
+- **后端域隔离与跨进程复用底座**：原 `WINOME/src/` 中的系统/资源管理器/媒体原生后端已迁入零 GTK 三域 `winome-worker.exe`；`winome-worker.exe` 已支持**宿主托管共享**（`--service-pipe \\.\pipe\WINOME_Service_<domain>`，支持多客户端并发 RPC、事件 Pub/Sub 扇出与越权操作隔离）与**独立 `--serve` 模式**（脱离 `--parent-pid` 独立运行、单实例互斥与空闲自动退出），并导出零 GTK 静态客户端库 `libwinome-service-client`（[worker-service-client.h](../WINOME/src/worker-service-client.h)）及 `winome-ctl service` 直连子命令，供第三、四阶段独立进程直接复用。
 
-**第一阶段剩余重点（视觉细节与多进程底座复用）**：
+**第一阶段剩余重点（视觉细节持续收敛）**：
 1. **视觉与交互打磨**：持续对照 `upstream/gnome-shell/` 收敛 TopBar、Quick Settings、DateMenu/SMTC 与 Activities Overview 的细节一致性与多屏边缘体验。
-2. **后端底座跨进程复用**：将已迁入 `winome-worker.exe` 的原生系统能力（`monitor-manager.cpp`、`system-status.cpp`、`power-modes.cpp`、`wifi-networks.cpp`、`winrt-bridge.cpp`、`notifications.cpp`、`virtual-desktop.cpp`、`app-index.cpp`）从当前强绑定单一宿主 `--parent-pid` 与私有管道的形态进一步解耦，整理为可被第三、四阶段独立进程复用的公共服务或共享模块，避免重复造轮子。
 
 ---
 
@@ -116,7 +115,7 @@ flowchart LR
 
 ## 五、前置关键决策与工程补齐项（落地方案前需先定清）
 
-1. **多进程公共底座与发行契约**：双向 Named Pipe IPC（`\\.\pipe\WINOME_Shell_IPC`，含 `settings.open(page)`、`config.*`、`desktop.*` 等请求-响应原语）已落地；第三、四阶段独立进程前，需在其上补齐**多进程事件广播/订阅通道**（热键直达目录、Quick Settings 深链接跳转与 `config.json`/主题变更推送）；改造 [WINOME/package.sh](../WINOME/package.sh) 纳入 `libadwaita` 并共用同一套 `/ucrt64/bin` 运行时目录，避免多份 DLL 膨胀；将当前启动期 `auto_elevate`（`runas` 整体提权）演进并明确“普通权限 UI + 按需短生命周期 UAC Helper”提权边界。
+1. **多进程公共底座与发行契约**：双向 Named Pipe IPC（`\\.\pipe\WINOME_Shell_IPC`，含 `settings.open(page)`、`config.*`、`desktop.*` 等请求-响应原语）以及跨进程共享后端服务底座（`\\.\pipe\WINOME_Service_{system,explorer,media}` + 多客户端 Pub/Sub 事件扇出 + 独立 `--serve` 模式 + 零 GTK `libwinome-service-client` 客户端库）均已落地；第三、四阶段独立进程前，只需按需在 Shell IPC 上补充前端主题/`config.json` 变更广播、改造 [WINOME/package.sh](../WINOME/package.sh) 纳入 `libadwaita` 共用 `/ucrt64/bin` 运行时目录，并明确“普通权限 UI + 按需短生命周期 UAC Helper”提权边界。
 2. **跨进程字体复用与外部量化基准**：[WINOME/src/fonts.cpp](../WINOME/src/fonts.cpp) 已落地独立 `FcConfigCreate()` + 8 个精选 Windows CJK/Symbol/Emoji 字体注册与 `%LOCALAPPDATA%\WINOME\fontconfig-cache` 缓存，[WINOME/src/perf-metrics.h](../WINOME/src/perf-metrics.h) 已落地冷启动分阶段计时与按显示器刷新率自适应标定的帧耗时统计，[WINOME/tools/bench-idle-wakeups.ps1](../WINOME/tools/bench-idle-wakeups.ps1) + [WINOME/tools/winome-idle-wakeup.wprp](../WINOME/tools/winome-idle-wakeup.wprp) 已落地 ETW/WPR 与免提权性能计数器空闲唤醒率外部基准，渲染也已固化为双分支 DirectComposition + `GSK_RENDERER=cairo`；剩余需将 `fonts.cpp` 的隔离字体映射与缓存方案抽离复用到第三、四阶段独立进程，并在接入 120Hz+ 真机屏幕后补充实测基线。
 3. **`libadwaita` + Win32 最小 PoC 验证**：大规模移植 `nautilus` 与 `gnome-control-center` UI 前，先用最小示例验证 UCRT64 `libadwaita`（`1.9.3-1`）在 Windows 下的 CSD 圆角阴影/Snap Layout 吸附、中文输入法（IME）重命名/搜索候选框兼容性，以及跨软件拖拽（OLE `IDropSource`/`IDropTarget` ↔ GTK4 `GdkDrag`/`GdkDrop`）。
 4. **WinRT / 未文档化 COM 技术栈抉择**：评估是继续在 MinGW UCRT64 的 [WINOME/src/winrt-bridge.cpp](../WINOME/src/winrt-bridge.cpp) 中手写 `combase.dll` + vtable 槽位桥接（在完整蓝牙配对、CCD 多屏、WASAPI Per-App 路由下维护成本急剧上升），还是允许用 Rust（`windows-rs`）或 MSVC 编译极薄的纯 C-ABI 后端 DLL 供 GTK4 前端调用。

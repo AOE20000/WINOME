@@ -7,6 +7,7 @@
 
 #include "ctl-protocol.h"
 #include "winome-version.h"
+#include "worker-service-client.h"
 
 #include <windows.h>
 
@@ -160,6 +161,9 @@ void print_usage() {
       "  dev batch (--ops \"op1; op2\" | --json '[...]') [--logs] [--stop-on-error] [--tag T]\n"
       "                                        [Dev] Execute multi-step universal op pipeline\n"
       "  cmd <json|cmd_name>                   Send raw JSON request to IPC server\n"
+      "  service <domain> <op> [json] [--spawn] [--ns N] [--timeout ms]\n"
+      "                                        Call shared winome-worker domain directly\n"
+      "                                        (domains: system|explorer|media|echo; op 'info' -> service.info)\n"
       "  --version / version                   Print winome-ctl build version\n"
       "  quit                                  Gracefully exit WINOME\n");
 }
@@ -260,6 +264,68 @@ int handle_status_watch(const std::vector<std::string>& args) {
   }
 }
 
+int handle_service_command(const std::vector<std::string>& args) {
+  if (args.size() < 3) {
+    std::fprintf(stderr,
+                 "winome-ctl: usage: winome-ctl service <domain> <op> "
+                 "[json_params] [--spawn] [--ns <ns>] [--timeout <ms>]\n");
+    return 2;
+  }
+  const std::string& domain = args[1];
+  std::string op = args[2];
+  if (op == "info")
+    op = "service.info";
+
+  std::string params_json = "{}";
+  bool auto_spawn = false;
+  std::string ns;
+  int timeout_ms = 3000;
+  int idle_exit_sec = 30;
+  for (size_t i = 3; i < args.size(); ++i) {
+    if (args[i] == "--spawn") {
+      auto_spawn = true;
+    } else if (args[i] == "--ns" && i + 1 < args.size()) {
+      ns = args[++i];
+    } else if (args[i] == "--timeout" && i + 1 < args.size()) {
+      timeout_ms = std::max(200, std::atoi(args[++i].c_str()));
+    } else if (args[i] == "--idle-exit-sec" && i + 1 < args.size()) {
+      idle_exit_sec = std::max(0, std::atoi(args[++i].c_str()));
+    } else if (!args[i].empty() && args[i][0] == '{') {
+      params_json = args[i];
+    }
+  }
+
+  winome::WorkerServiceConnectOptions opts;
+  opts.domain = domain;
+  opts.service_namespace = ns;
+  opts.auto_spawn_standalone = auto_spawn;
+  opts.standalone_idle_exit_sec = idle_exit_sec;
+  opts.connect_timeout_ms = std::min(timeout_ms, 5000);
+
+  winome::WorkerServiceClient client;
+  std::string err;
+  if (!client.connect(opts, &err)) {
+    std::fprintf(stderr, "{\"ok\":false,\"error\":%s}\n",
+                 winome::worker_json_escape(err).c_str());
+    return 1;
+  }
+
+  std::string data_json;
+  const bool ok =
+      client.request_sync(op, params_json, &data_json, &err, timeout_ms);
+  client.disconnect();
+  if (ok) {
+    std::printf("{\"ok\":true,\"data\":%s}\n",
+                data_json.empty() ? "{}" : data_json.c_str());
+    std::fflush(stdout);
+    return 0;
+  }
+  std::fprintf(stderr, "{\"ok\":false,\"error\":%s}\n",
+               winome::worker_json_escape(err).c_str());
+  std::fflush(stderr);
+  return 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -286,6 +352,8 @@ int main(int argc, char** argv) {
     return handle_logs_command(args);
   if (args[0] == "status")
     return handle_status_watch(args);
+  if (args[0] == "service")
+    return handle_service_command(args);
 
   std::string req;
   std::string err;
