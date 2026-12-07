@@ -4,6 +4,7 @@
 #include "domain-media.h"
 
 #include "app-index.h"
+#include "host-utils.h"
 #include "live-wallpaper.h"
 #include "worker-shm.h"
 
@@ -79,6 +80,69 @@ std::string serialize_app_entry(const AppEntry& e) {
   return out;
 }
 
+std::wstring app_index_cache_path() {
+  wchar_t override_dir[MAX_PATH] = {};
+  const DWORD len =
+      GetEnvironmentVariableW(L"WINOME_CONFIG_DIR", override_dir, MAX_PATH);
+  if (len > 0 && len < MAX_PATH) {
+    CreateDirectoryW(override_dir, nullptr);
+    return std::wstring(override_dir) + L"\\app-index-cache.json";
+  }
+  const std::wstring dir = app_data_dir();
+  if (dir.empty())
+    return {};
+  return dir + L"\\app-index-cache.json";
+}
+
+std::string read_app_index_cache() {
+  const std::wstring path = app_index_cache_path();
+  if (path.empty())
+    return {};
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE)
+    return {};
+  LARGE_INTEGER sz{};
+  std::string out;
+  if (GetFileSizeEx(f, &sz) && sz.QuadPart >= 24 &&
+      sz.QuadPart <= 4LL * 1024 * 1024) {
+    out.resize(static_cast<size_t>(sz.QuadPart));
+    DWORD got = 0;
+    if (!ReadFile(f, out.data(), static_cast<DWORD>(sz.QuadPart), &got,
+                  nullptr) ||
+        got != static_cast<DWORD>(sz.QuadPart)) {
+      out.clear();
+    }
+  }
+  CloseHandle(f);
+  if (out.empty() || out.front() != '{' || out.back() != '}' ||
+      out.find("\"entries\":[") == std::string::npos) {
+    return {};
+  }
+  return out;
+}
+
+void write_app_index_cache_atomic(const std::string& data) {
+  if (data.size() < 24 || data.size() > 4u * 1024u * 1024u)
+    return;
+  const std::wstring path = app_index_cache_path();
+  if (path.empty())
+    return;
+  const std::wstring tmp = path + L".tmp";
+  HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE)
+    return;
+  DWORD written = 0;
+  const bool ok =
+      WriteFile(f, data.data(), static_cast<DWORD>(data.size()), &written,
+                nullptr) &&
+      written == static_cast<DWORD>(data.size());
+  CloseHandle(f);
+  if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+    DeleteFileW(tmp.c_str());
+}
+
 class MediaDomainHandler final : public IWorkerDomainHandler {
  public:
   MediaDomainHandler(DWORD parent_pid, uint64_t generation)
@@ -103,6 +167,21 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
       lw_thumb_shm_name_utf8_ = wide_to_utf8_local(thumb_shm_w);
 
     app_index_set_on_snapshot_changed(on_app_index_changed_cb, this);
+    // Push last cached Start Menu / UWP snapshot immediately (< 2ms) so the
+    // shell can prewarm Dash favorites and App Grid icons while GTK4 boots,
+    // while the live Start Menu rescan runs quietly in the background.
+    if (pipe_ != nullptr && pipe_->is_open()) {
+      const std::string cached = read_app_index_cache();
+      if (!cached.empty()) {
+        std::lock_guard<std::mutex> plk(push_mu_);
+        if (pipe_ != nullptr && pipe_->is_open()) {
+          pipe_->write_frame(
+              "{\"type\":\"event\",\"event\":\"media.app_index\",\"data\":" +
+                  cached + "}",
+              2500);
+        }
+      }
+    }
     app_index_refresh_async(nullptr, nullptr);
   }
 
@@ -324,6 +403,8 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
       data += serialize_pinned_item(pinned[i]);
     }
     data += "]}";
+    if (!entries.empty())
+      write_app_index_cache_atomic(data);
     pipe_->write_frame(
         "{\"type\":\"event\",\"event\":\"media.app_index\",\"data\":" + data +
             "}",

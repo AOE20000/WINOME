@@ -1789,11 +1789,25 @@ bool dev_parse_batch_shorthand(const std::string& text,
   if (out_err != nullptr)
     out_err->clear();
 
-  // Split on ';' outside quotes.
+  size_t start_pos = 0;
+  if (text.size() >= 3 &&
+      static_cast<unsigned char>(text[0]) == 0xEF &&
+      static_cast<unsigned char>(text[1]) == 0xBB &&
+      static_cast<unsigned char>(text[2]) == 0xBF) {
+    start_pos = 3;
+  }
+
+  // Split on ';', '\n', or '\r' outside quotes; skip empty and '#' comment lines.
   std::vector<std::string> segments;
   std::string cur;
   char quote = '\0';
-  for (size_t i = 0; i < text.size(); ++i) {
+  auto flush_segment = [&]() {
+    const std::string t = trim_ws(cur);
+    if (!t.empty() && t[0] != '#')
+      segments.push_back(t);
+    cur.clear();
+  };
+  for (size_t i = start_pos; i < text.size(); ++i) {
     char c = text[i];
     if (quote != '\0') {
       cur.push_back(c);
@@ -1808,17 +1822,13 @@ bool dev_parse_batch_shorthand(const std::string& text,
       cur.push_back(c);
       continue;
     }
-    if (c == ';') {
-      const std::string t = trim_ws(cur);
-      if (!t.empty())
-        segments.push_back(t);
-      cur.clear();
+    if (c == ';' || c == '\n' || c == '\r') {
+      flush_segment();
       continue;
     }
     cur.push_back(c);
   }
-  if (!trim_ws(cur).empty())
-    segments.push_back(trim_ws(cur));
+  flush_segment();
 
   if (segments.empty()) {
     if (out_err != nullptr)
@@ -1898,23 +1908,29 @@ std::string dev_channel_exec_batch(const std::vector<DevOpRequest>& ops,
                                    bool capture_logs,
                                    const std::string& tag_filter,
                                    bool stop_on_error,
-                                   const DevShellOpCallback& shell_cb) {
+                                   const DevShellOpCallback& shell_cb,
+                                   bool summary_only) {
   if (!get_config().developer_mode)
     return json_err("developer_mode is disabled");
   if (ops.empty())
     return json_err("empty batch ops");
+
+  // Cap step-detail payload below shell-ipc's 256 KB Named Pipe frame limit so
+  // large high-FPS batches never clip mid-JSON on the wire.
+  constexpr size_t kMaxStepsJsonBytes = 196608;
 
   const int64_t t0 = g_get_monotonic_time();
   const uint64_t seq0 = debug_latest_log_seq();
   const ProcessTelemetry mem0 = perf_sample_process_telemetry();
 
   std::string steps_json = "[";
+  bool first_step_emitted = true;
   bool all_ok = true;
+  bool steps_truncated = false;
   size_t executed = 0;
+  size_t failed_count = 0;
 
   for (size_t i = 0; i < ops.size(); ++i) {
-    if (i > 0)
-      steps_json.push_back(',');
     const int64_t st_t0 = g_get_monotonic_time();
     const uint64_t st_seq0 = debug_latest_log_seq();
     std::string data_json;
@@ -1923,26 +1939,38 @@ std::string dev_channel_exec_batch(const std::vector<DevOpRequest>& ops,
     const double st_ms =
         static_cast<double>(g_get_monotonic_time() - st_t0) / 1000.0;
     ++executed;
-    if (!ok)
-      all_ok = false;
-
-    char head[128];
-    std::snprintf(head, sizeof(head),
-                  "{\"index\":%zu,\"ok\":%s,\"elapsed_ms\":%.2f,\"op\":",
-                  i, ok ? "true" : "false", st_ms);
-    steps_json += head;
-    append_json_str(ops[i].op, &steps_json);
-    steps_json += ",\"data\":" + (data_json.empty() ? "{}" : data_json);
     if (!ok) {
-      steps_json += ",\"error\":";
-      append_json_str(err, &steps_json);
+      all_ok = false;
+      ++failed_count;
     }
-    if (capture_logs) {
-      const auto st_logs = debug_get_logs_since(st_seq0, tag_filter, 256);
-      steps_json += ",\"logs\":";
-      append_logs_json(st_logs, t0, &steps_json);
+
+    const bool want_emit = (!summary_only || !ok);
+    if (want_emit) {
+      if (steps_json.size() >= kMaxStepsJsonBytes) {
+        steps_truncated = true;
+      } else {
+        if (!first_step_emitted)
+          steps_json.push_back(',');
+        first_step_emitted = false;
+        char head[128];
+        std::snprintf(head, sizeof(head),
+                      "{\"index\":%zu,\"ok\":%s,\"elapsed_ms\":%.2f,\"op\":",
+                      i, ok ? "true" : "false", st_ms);
+        steps_json += head;
+        append_json_str(ops[i].op, &steps_json);
+        steps_json += ",\"data\":" + (data_json.empty() ? "{}" : data_json);
+        if (!ok) {
+          steps_json += ",\"error\":";
+          append_json_str(err, &steps_json);
+        }
+        if (capture_logs) {
+          const auto st_logs = debug_get_logs_since(st_seq0, tag_filter, 256);
+          steps_json += ",\"logs\":";
+          append_logs_json(st_logs, t0, &steps_json);
+        }
+        steps_json.push_back('}');
+      }
     }
-    steps_json.push_back('}');
     if (!ok && stop_on_error)
       break;
   }
@@ -1959,16 +1987,18 @@ std::string dev_channel_exec_batch(const std::vector<DevOpRequest>& ops,
   const int64_t delta_user =
       static_cast<int64_t>(mem1.user_objects) - static_cast<int64_t>(mem0.user_objects);
 
-  char head[256];
+  char head[320];
   std::snprintf(
       head, sizeof(head),
-      "{\"ok\":%s,\"result\":{\"executed\":%zu,\"total\":%zu,"
+      "{\"ok\":%s,\"result\":{\"executed\":%zu,\"total\":%zu,\"failed\":%zu,"
       "\"elapsed_ms\":%.2f,\"delta_private_kb\":%lld,"
-      "\"delta_gdi\":%lld,\"delta_user\":%lld,\"steps\":",
-      all_ok ? "true" : "false", executed, ops.size(), total_ms,
+      "\"delta_gdi\":%lld,\"delta_user\":%lld%s%s,\"steps\":",
+      all_ok ? "true" : "false", executed, ops.size(), failed_count, total_ms,
       static_cast<long long>(delta_kb),
       static_cast<long long>(delta_gdi),
-      static_cast<long long>(delta_user));
+      static_cast<long long>(delta_user),
+      summary_only ? ",\"summary_only\":true" : "",
+      steps_truncated ? ",\"steps_truncated\":true" : "");
   std::string out = head;
   out += steps_json;
   if (capture_logs) {

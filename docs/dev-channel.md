@@ -71,10 +71,16 @@ winome-ctl.exe dev help
 # 执行单个 op（wait_ms 上限 15000ms；--logs / --tag 捕获操作期间产生的日志）
 winome-ctl.exe dev op <op> [k=v ...] [--wait <ms>] [--logs] [--tag <T>]
 
-# 执行串行批处理流水线（以分号 ; 分隔；自动汇报耗时与私有内存/GDI/USER 句柄增量）
-winome-ctl.exe dev batch --ops "<op1 args; op2 args; ...>" [--logs] [--stop-on-error] [--tag <T>]
-winome-ctl.exe dev batch --json '[{"op":"gtk.windows"},{"op":"sleep","args":{"ms":50}}]' [--logs] [--stop-on-error]
+# 执行串行批处理流水线（支持 ; 或换行分隔、忽略空行与 # 注释行；自动汇报耗时与私有内存/GDI/USER 句柄增量）
+winome-ctl.exe dev batch --ops "<op1 args; op2 args; ...>" [--logs] [--stop-on-error] [--summary-only] [--tag <T>]
+winome-ctl.exe dev batch --json '[{"op":"gtk.windows"},{"op":"sleep","args":{"ms":50}}]' [--logs] [--stop-on-error] [--summary-only]
+
+# 从管道 stdin 或脚本文件读取（自动识别 '[' 为 JSON 数组，否则按每行/; 分隔简写；绕开 Windows 32 KB 命令行上限，单包上限 256 KB）
+$cmds -join "`n" | winome-ctl.exe dev batch --summary-only
+winome-ctl.exe dev batch --file script.ops [--logs] [--stop-on-error] [--summary-only]
 ```
+
+> **大批量高频操作提示**：单条 Named Pipe 请求与响应上限为 `256 KB`。执行数百至上千条指令时建议附加 `--summary-only`（仅返回汇总统计与失败步骤，避免成功步骤明细占满响应体）；未加 `--summary-only` 时若明细超过 `192 KB` 会自动截断后续明细并标记 `"steps_truncated":true`（所有步骤仍会完整执行）。
 
 **简写位置参数规则（`dev_parse_op_shorthand`）**：在 `dev op` 与 `dev batch --ops` 中，若第 1 个实参不含 `=`，将按 op 自动映射默认键名：
 

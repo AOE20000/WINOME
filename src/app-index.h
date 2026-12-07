@@ -178,6 +178,11 @@ void app_index_set_remote_hooks (
 #endif
 
 #ifndef WINOME_NO_GLIB
+// Persistent shell-side change listeners invoked on the GTK main loop whenever
+// the app index snapshot updates (including out-of-process media-worker pushes).
+void app_index_add_change_listener (void (*cb) (void *), void *user_data);
+void app_index_remove_change_listener (void (*cb) (void *), void *user_data);
+
 // GdkTexture conversion & bounded LRU icon cache.
 GdkTexture *hicon_to_texture (HICON icon);
 GdkTexture *texture_from_hbitmap (HBITMAP bmp);
@@ -186,6 +191,7 @@ GdkTexture *app_icon_cache_lookup (const std::string &cache_key, int size);
 void app_icon_cache_store (const std::string &cache_key, int size,
                            GdkTexture *texture);
 void app_icon_cache_clear (void);
+void app_icon_neg_cache_clear (void);
 void app_icon_cache_trim (size_t max_keep);
 size_t app_icon_cache_count (void);
 size_t app_icon_cache_capacity (void);

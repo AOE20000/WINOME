@@ -79,6 +79,7 @@ meson test -C build --print-errorlogs
 ```text
 .
 ├── src/            # GTK4 桌面外壳（winome.exe：顶栏、概览、弹窗、设置、插件宿主与 IPC）
+├── fonts/          # 独立跨进程隔离字体库（libwinome-fonts：默认 Windows 原生字体，内置可选 GNOME 48+ Adwaita Sans 实时切换与共享缓存）
 ├── worker/         # 独立后台进程（winome-worker.exe：系统状态、资源管理器交互、媒体索引与共享服务）
 ├── ctl/            # 非提权命令行工具（winome-ctl.exe：状态查看、调试指令与后台服务直连）
 ├── st-compat/      # GNOME St CSS 样式解析引擎

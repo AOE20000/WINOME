@@ -39,7 +39,8 @@ bool dev_parse_op_shorthand(const std::string& text,
                             DevOpRequest* out,
                             std::string* out_err = nullptr);
 
-// Pure helper: split a ';'-delimited batch shorthand string into DevOpRequests.
+// Pure helper: split a ';'- or newline-delimited batch shorthand string into
+// DevOpRequests (strips UTF-8 BOM, skips blank lines and '#'-prefixed comments).
 bool dev_parse_batch_shorthand(const std::string& text,
                                std::vector<DevOpRequest>* out_ops,
                                std::string* out_err = nullptr);
@@ -57,11 +58,14 @@ std::string dev_channel_exec_op(const DevOpRequest& req,
 
 // Executes a sequence of developer-mode debug operations, optionally capturing
 // per-step + aggregated logs, animation telemetry, and memory deltas.
+// When @summary_only is true, omits succeeded step details from `steps` (only
+// failed steps are included) so high-count batches stay well under the IPC cap.
 std::string dev_channel_exec_batch(const std::vector<DevOpRequest>& ops,
                                    bool capture_logs,
                                    const std::string& tag_filter,
                                    bool stop_on_error,
-                                   const DevShellOpCallback& shell_cb);
+                                   const DevShellOpCallback& shell_cb,
+                                   bool summary_only = false);
 
 // Cleanup live injected debug CSS provider on shell shutdown (safe if unused).
 void dev_channel_shutdown();

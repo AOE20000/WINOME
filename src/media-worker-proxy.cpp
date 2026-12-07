@@ -331,7 +331,9 @@ void on_media_worker_event(const std::string& ev, const std::string& data) {
 }
 
 void on_media_worker_state(WorkerState st, const std::string& detail) {
-  if (st == WorkerState::Restarting || st == WorkerState::Tripped) {
+  if (st == WorkerState::Running) {
+    app_icon_neg_cache_clear();
+  } else if (st == WorkerState::Restarting || st == WorkerState::Tripped) {
     g_print("[worker] media state=%s (%s)\n", worker_state_name(st),
             detail.c_str());
     auto& s = mstate();
@@ -355,6 +357,13 @@ void on_media_worker_state(WorkerState st, const std::string& detail) {
 
 void remote_app_refresh(void (*on_ready)(void*), void* user_data) {
   auto& s = mstate();
+  // If media-worker already delivered an initial snapshot during early boot,
+  // fire on_ready immediately without triggering a redundant Start Menu scan.
+  if (on_ready != nullptr && app_index_revision() > 0) {
+    auto* list = new std::vector<PendingRefreshCb>{PendingRefreshCb{on_ready, user_data}};
+    g_idle_add(idle_dispatch_refresh_cbs, list);
+    return;
+  }
   if (on_ready != nullptr) {
     std::lock_guard<std::mutex> lk(s.mu);
     s.pending_refresh_cbs.push_back(PendingRefreshCb{on_ready, user_data});

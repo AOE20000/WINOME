@@ -182,6 +182,52 @@ has_recovery_file (void)
 }
 
 static bool
+is_native_taskbar_docked_top (void)
+{
+  HWND primary = FindWindowW (L"Shell_TrayWnd", nullptr);
+  if (primary == nullptr || !IsWindow (primary) || !IsWindowVisible (primary))
+    return false;
+  APPBARDATA abd {};
+  abd.cbSize = sizeof (APPBARDATA);
+  abd.hWnd = primary;
+  if (SHAppBarMessage (ABM_GETTASKBARPOS, &abd) == 0)
+    return false;
+  return abd.uEdge == ABE_TOP;
+}
+
+static void
+verify_and_clear_lingering_top_workarea (const RECT &monitor_rect)
+{
+  RECT ref_mon = monitor_rect;
+  if (ref_mon.right <= ref_mon.left || ref_mon.bottom <= ref_mon.top) {
+    HMONITOR mon = MonitorFromPoint (POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi {};
+    mi.cbSize = sizeof (mi);
+    if (mon != nullptr && GetMonitorInfoW (mon, &mi))
+      ref_mon = mi.rcMonitor;
+  }
+  if (ref_mon.right <= ref_mon.left || ref_mon.bottom <= ref_mon.top)
+    return;
+
+  // Give Explorer a short window after ABM_SETSTATE + ShowWindowAsync to
+  // finish recalculating the taskbar workarea, then verify no stale top
+  // panel strip (work.top > monitor.top) was carried over.
+  for (int pass = 0; pass < 2; ++pass) {
+    Sleep (pass == 0 ? 60 : 80);
+    RECT cur {};
+    if (!SystemParametersInfoW (SPI_GETWORKAREA, 0, &cur, 0))
+      break;
+    RECT fixed {};
+    if (winome::compute_repaired_workarea_after_exit (
+            ref_mon, cur, is_native_taskbar_docked_top (), &fixed)) {
+      SystemParametersInfoW (SPI_SETWORKAREA, 0, &fixed, SPIF_SENDCHANGE);
+    } else {
+      break;
+    }
+  }
+}
+
+static bool
 apply_recovery_keep_or_clear (bool force_taskbar_restore, bool clear_files,
                               bool *out_had_parked_ws = nullptr,
                               bool override_saved_state_always_on_top = false)
@@ -234,6 +280,7 @@ apply_recovery_keep_or_clear (bool force_taskbar_restore, bool clear_files,
     taskbar_visible = winome::NativeTaskbar::force_restore_all (
         override_saved_state_always_on_top ? ABS_ALWAYSONTOP : desired_state);
   }
+  verify_and_clear_lingering_top_workarea (g_primary_monitor);
   winome::restore_suppressed_shell_windows ();
 
   if (clear_files)
@@ -492,9 +539,20 @@ spawn_watchdog (void)
   STARTUPINFOW si {};
   si.cb = sizeof (si);
   PROCESS_INFORMATION pi {};
-  if (CreateProcessW (exe_path, cmd.data (), nullptr, nullptr, FALSE,
-                      CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr,
-                      &si, &pi)) {
+  // Break away from any parent Job Object (e.g. terminal/IDE/launcher jobs
+  // with KILL_ON_JOB_CLOSE) so external termination of winome.exe does not
+  // kill the watchdog simultaneously before it can restore SPI_SETWORKAREA.
+  const DWORD base_flags =
+      CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+  BOOL spawned = CreateProcessW (
+      exe_path, cmd.data (), nullptr, nullptr, FALSE,
+      base_flags | CREATE_BREAKAWAY_FROM_JOB, nullptr, nullptr, &si, &pi);
+  if (!spawned) {
+    spawned = CreateProcessW (
+        exe_path, cmd.data (), nullptr, nullptr, FALSE,
+        base_flags, nullptr, nullptr, &si, &pi);
+  }
+  if (spawned) {
     g_watchdog_pid.store (pi.dwProcessId, std::memory_order_relaxed);
     CloseHandle (pi.hThread);
     CloseHandle (pi.hProcess);
@@ -690,26 +748,24 @@ position_panel (GtkWidget *panel)
   SetWindowPos (hwnd, HWND_TOPMOST,
                 mi.rcMonitor.left, mi.rcMonitor.top,
                 width, height,
-                SWP_SHOWWINDOW);
+                SWP_SHOWWINDOW | SWP_NOACTIVATE);
 
-  // The panel is shell chrome: keep it out of Alt-Tab and the taskbar. Set
-  // this last so GDK's configure handling (triggered above) cannot overwrite
-  // it; fullscreen-watcher re-asserts it periodically for the same reason.
+  // The panel is shell chrome: keep it out of Alt-Tab and the taskbar, and
+  // never steal focus from pre-existing fullscreen apps during startup.
   LONG_PTR ex_style = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
   ex_style &= ~WS_EX_APPWINDOW;
-  ex_style |= WS_EX_TOOLWINDOW;
+  ex_style |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
   SetWindowLongPtrW (hwnd, GWL_EXSTYLE, ex_style);
 
-  // Reserve the panel strip in the primary work area (session-only). Maximized
-  // windows and apps that fill the work area now stop below the panel instead
-  // of sliding their title bars underneath it.
+  // Record primary monitor bounds for crash recovery before overview and
+  // fullscreen-watcher initialize. Actual SPI_SETWORKAREA reservation is
+  // performed by start_fullscreen_watcher() AFTER checking whether a
+  // pre-existing fullscreen window already owns the primary monitor, and
+  // immediately refits any pre-existing normal maximized windows.
   if (g_primary_monitor.right <= g_primary_monitor.left) {
     g_primary_monitor = mi.rcMonitor;
     save_recovery_workarea (g_primary_monitor);
   }
-  RECT work = g_primary_monitor;
-  work.top += height;
-  SystemParametersInfoW (SPI_SETWORKAREA, 0, &work, 0);
 
   // Create the in-host Activities overview, z-ordered below the panel.
   const gint64 ov_t0 = g_get_monotonic_time ();
@@ -820,6 +876,8 @@ constexpr UINT WINOME_CMD_OPEN_SETTINGS = WM_APP + 104;
 static HWND g_control_hwnd = nullptr;
 static UINT g_msg_taskbar_created = 0;
 static guint g_deferred_plugins_idle = 0;
+static guint g_startup_overview_idle = 0;
+static gint64 g_startup_overview_gate_start_us = 0;
 static bool g_open_overview_on_start = false;
 static bool g_open_settings_on_start = false;
 
@@ -827,6 +885,32 @@ static gboolean
 idle_open_overview (gpointer G_GNUC_UNUSED data)
 {
   winome::open_overview ("cli");
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
+idle_open_overview_startup (gpointer G_GNUC_UNUSED data)
+{
+  g_startup_overview_idle = 0;
+  if (g_startup_overview_gate_start_us == 0)
+    g_startup_overview_gate_start_us = g_get_monotonic_time ();
+  const int64_t elapsed_ms =
+      (g_get_monotonic_time () - g_startup_overview_gate_start_us) / 1000;
+  const bool vd_ready = winome::vd::cached_snapshot ().valid;
+  const bool app_ready = winome::app_index_revision () > 0;
+  if (winome::should_wait_for_startup_overview_ready (
+          vd_ready, app_ready, elapsed_ms, 800)) {
+    g_startup_overview_idle =
+        g_timeout_add (25, idle_open_overview_startup, nullptr);
+    return G_SOURCE_REMOVE;
+  }
+  g_print ("[boot] startup overview ready wait=%lldms vd=%d app_rev=%llu\n",
+           static_cast<long long> (elapsed_ms),
+           vd_ready ? 1 : 0,
+           static_cast<unsigned long long> (winome::app_index_revision ()));
+  if (app_ready)
+    winome::overview_prewarm_app_grid_now ();
+  winome::open_overview ("startup");
   return G_SOURCE_REMOVE;
 }
 
@@ -1041,6 +1125,8 @@ apply_config_set_kv (const std::string &key, const std::string &val)
     ok = parse_bool (&cfg.hot_corner_enabled);
   else if (key == "win_key_overview")
     ok = parse_bool (&cfg.win_key_overview);
+  else if (key == "start_in_overview")
+    ok = parse_bool (&cfg.start_in_overview);
   else if (key == "overview_window_blacklist")
     ok = parse_bool (&cfg.overview_window_blacklist);
   else if (key == "multi_monitor_panels")
@@ -1073,6 +1159,9 @@ apply_config_set_kv (const std::string &key, const std::string &val)
     ok = true;
   } else if (key == "multi_monitor_workspace_mode") {
     cfg.multi_monitor_workspace_mode = val;
+    ok = true;
+  } else if (key == "font_profile") {
+    cfg.font_profile = val;
     ok = true;
   }
   if (!ok)
@@ -1197,12 +1286,14 @@ on_activate (GtkApplication      *app,
     // Validate on caller thread; execute listener updates on GTK main thread.
     static const char *const kAllowed[] = {
         "developer_mode", "hot_corner_enabled", "win_key_overview",
-        "overview_window_blacklist", "multi_monitor_panels",
-        "multi_monitor_overview_linked", "sync_windows_primary_display",
-        "end_session_confirm", "unify_dark_titlebars", "unify_rounded_corners",
+        "start_in_overview", "overview_window_blacklist",
+        "multi_monitor_panels", "multi_monitor_overview_linked",
+        "sync_windows_primary_display", "end_session_confirm",
+        "unify_dark_titlebars", "unify_rounded_corners",
         "clock_show_seconds", "show_battery_percentage",
         "hot_corner_cooldown_ms", "language", "clock_format",
-        "live_wallpaper_mode", "multi_monitor_workspace_mode"};
+        "live_wallpaper_mode", "multi_monitor_workspace_mode",
+        "font_profile"};
     bool known = false;
     for (const char *k : kAllowed) {
       if (key == k) {
@@ -1770,7 +1861,8 @@ on_activate (GtkApplication      *app,
 
   if (g_open_overview_on_start) {
     g_open_overview_on_start = false;
-    g_idle_add (idle_open_overview, nullptr);
+    g_startup_overview_gate_start_us = 0;
+    g_startup_overview_idle = g_idle_add (idle_open_overview_startup, nullptr);
   }
   if (g_open_settings_on_start) {
     g_open_settings_on_start = false;
@@ -1809,6 +1901,10 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
     g_source_remove (g_deferred_plugins_idle);
     g_deferred_plugins_idle = 0;
   }
+  if (g_startup_overview_idle != 0) {
+    g_source_remove (g_startup_overview_idle);
+    g_startup_overview_idle = 0;
+  }
   if (g_theme_wallpaper_check_timer != 0) {
     g_source_remove (g_theme_wallpaper_check_timer);
     g_theme_wallpaper_check_timer = 0;
@@ -1830,10 +1926,14 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome::osd_shutdown ();
   winome::window_theming_shutdown ();
   winome::app_icon_cache_clear ();
+  // Stop workarea-asserting watchers & hooks BEFORE releasing monitor workareas
+  // so no late retry timer or WinEvent can re-reserve the top 32px strip during
+  // shutdown.
+  winome::stop_fullscreen_watcher ();
+  winome::stop_win_event_hook ();
+  winome::stop_hot_corner ();
   winome::overview_shutdown ();
   winome::monitor_manager_shutdown ();
-  winome::stop_hot_corner ();
-  winome::stop_fullscreen_watcher ();
   winome::app_index_stop_watch ();
   winome::media_worker_shutdown ();
   winome::background_apps_shutdown ();
@@ -1852,7 +1952,6 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   }
 
   winome::stop_overview_trigger ();
-  winome::stop_win_event_hook ();
   winome::ws::shutdown ();
   winome::vd::shutdown ();
   winome::explorer_worker_shutdown ();
@@ -1862,8 +1961,10 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   if (g_primary_monitor.right > g_primary_monitor.left)
     SystemParametersInfoW (SPI_SETWORKAREA, 0, &g_primary_monitor, SPIF_SENDCHANGE);
 
-  // Restore the native taskbar on exit (only if we hid it).
+  // Restore the native taskbar on exit (only if we hid it), then verify
+  // Explorer did not preserve a stale top panel-strip reservation.
   winome::NativeTaskbar::restore ();
+  verify_and_clear_lingering_top_workarea (g_primary_monitor);
   clear_recovery_file ();
   clear_crash_state_file ();
   winome::debug_flush_log_repeats ();
@@ -2049,6 +2150,7 @@ main (int argc, char **argv)
 
   // Forward single-instance CLI commands to an already-running WINOME shell.
   bool want_overview = false;
+  bool no_overview = false;
   bool want_settings = false;
   UINT remote_cmd = 0;
   for (int i = 1; i < argc; ++i) {
@@ -2056,6 +2158,8 @@ main (int argc, char **argv)
     if (arg == "--show-overview") {
       remote_cmd = WINOME_CMD_SHOW_OVERVIEW;
       want_overview = true;
+    } else if (arg == "--no-overview") {
+      no_overview = true;
     } else if (arg == "--reload") {
       remote_cmd = WINOME_CMD_RELOAD_CONFIG;
     } else if (arg == "--quit") {
@@ -2074,7 +2178,6 @@ main (int argc, char **argv)
     if (remote_cmd == WINOME_CMD_RELOAD_CONFIG || remote_cmd == WINOME_CMD_QUIT)
       return 0;
   }
-  g_open_overview_on_start = want_overview;
   g_open_settings_on_start = want_settings;
 
   // Check if a shell instance is already alive before prompting for UAC, so a
@@ -2090,7 +2193,13 @@ main (int argc, char **argv)
   }
 
   // Load user configuration before self-elevation & subsystem initialization.
-  (void)winome::get_config ();
+  const auto &boot_cfg = winome::get_config ();
+  g_open_overview_on_start = winome::should_open_overview_on_startup (
+      boot_cfg.start_in_overview,
+      want_overview,
+      no_overview,
+      want_settings,
+      wait_prev_pid != 0);
 
   bool auto_elevate_failed = false;
   DWORD auto_elevate_err = ERROR_SUCCESS;
@@ -2196,6 +2305,13 @@ main (int argc, char **argv)
   winome::start_win_event_hook ();
   winome::start_overview_trigger ();
 
+  // Spawn all 3 out-of-process worker domains EARLY (before fontconfig + GTK4
+  // + panel creation) so Virtual Desktop COM probing, Start Menu app indexing,
+  // and system telemetry warm up completely in parallel with shell UI boot.
+  winome::system_worker_init ();
+  winome::explorer_worker_init ();
+  winome::media_worker_init ();
+
   // GTK 4.22+ on Win32 selects GskGLRenderer when DirectComposition is enabled
   // without GSK_RENDERER. GskGLRenderer (and GskVulkanRenderer) use
   // CreateSurfaceFromHwnd on auxiliary GdkWin32GL HWNDs without per-pixel alpha,
@@ -2262,6 +2378,11 @@ main (int argc, char **argv)
   winome::perf_record_phase_ms (
       "pre_gtk", (g_startup_gtk_run_t0_us - proc_t0) / 1000.0);
   int status = g_application_run (G_APPLICATION (app), 1, argv);
+
+  // Idempotent safety teardown if the app exited before on_shutdown ran.
+  winome::media_worker_shutdown ();
+  winome::explorer_worker_shutdown ();
+  winome::system_worker_shutdown ();
 
   g_object_unref (app);
   if (instance_mutex != nullptr)

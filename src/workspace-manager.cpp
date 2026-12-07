@@ -234,13 +234,42 @@ void execute_batch_moves(const std::vector<BatchMoveIntent>& intents) {
   std::vector<bool> ok = vd::move_windows_batch(ops);
   g_ws.internal_vd_op.store(false, std::memory_order_release);
 
-  std::lock_guard<std::mutex> lk(g_ws.mu);
-  for (size_t i = 0; i < intents.size() && i < ok.size(); ++i) {
-    if (!ok[i] && intents[i].native_desktop == IndependentWorkspaceModel::kParkingDesktop) {
-      // Window refused MoveViewToDesktop (e.g. elevated/protected); treat as
-      // sticky on this monitor so it never glitches or gets lost.
-      g_ws.model.mark_sticky(intents[i].hwnd);
+  {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    for (size_t i = 0; i < intents.size() && i < ok.size(); ++i) {
+      if (!ok[i] && intents[i].native_desktop == IndependentWorkspaceModel::kParkingDesktop) {
+        // Window refused MoveViewToDesktop (e.g. elevated/protected); treat as
+        // sticky on this monitor so it never glitches or gets lost.
+        g_ws.model.mark_sticky(intents[i].hwnd);
+      }
     }
+  }
+
+  // Re-assert top-down Z-order for windows just brought onto kLiveDesktop so
+  // Explorer's sequential MoveViewToDesktop calls cannot leave windows
+  // scrambled. intents stores live-desktop windows back-to-front, so iterating
+  // in reverse places the frontmost/promoted window at HWND_TOP first and
+  // chains lower windows behind it (never flashing lower windows on top).
+  std::vector<HWND> live_top_down;
+  for (size_t i = intents.size(); i > 0; --i) {
+    const size_t idx = i - 1;
+    if (intents[idx].native_desktop != IndependentWorkspaceModel::kLiveDesktop)
+      continue;
+    if (idx < ok.size() && !ok[idx])
+      continue;
+    HWND h = reinterpret_cast<HWND>(intents[idx].hwnd);
+    if (h == nullptr || !IsWindow(h) || !IsWindowVisible(h) || IsIconic(h))
+      continue;
+    if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0)
+      continue;
+    live_top_down.push_back(h);
+  }
+  HWND prev_after = HWND_TOP;
+  for (HWND h : live_top_down) {
+    SetWindowPos(h, prev_after, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                     SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    prev_after = h;
   }
 }
 
@@ -832,7 +861,7 @@ std::vector<vd::DesktopInfo> desktops_for_monitor(HMONITOR mon) {
   return vd::desktops();
 }
 
-bool switch_to(HMONITOR mon, int target_index) {
+bool switch_to(HMONITOR mon, int target_index, HWND promote_hwnd) {
   const MultiMonitorWorkspaceMode mode = effective_mode();
   mon = resolve_monitor(mon);
 
@@ -840,6 +869,10 @@ bool switch_to(HMONITOR mon, int target_index) {
     if (!ensure_parking_desktop_ready())
       return false;
     const auto live = enumerate_live_windows();
+    std::unordered_map<uintptr_t, int> z_ranks;
+    z_ranks.reserve(live.size());
+    for (size_t i = 0; i < live.size(); ++i)
+      z_ranks[live[i].hwnd] = static_cast<int>(i);
     const uint64_t now_ms = GetTickCount64();
     std::vector<BatchMoveIntent> moves;
     MonitorWorkspaceState st{};
@@ -849,7 +882,9 @@ bool switch_to(HMONITOR mon, int target_index) {
       g_ws.model.reconcile(live, now_ms);
       g_ws.model.ensure_monitor(mon_key(mon));
       old_active = g_ws.model.state_for(mon_key(mon)).active;
-      moves = g_ws.model.switch_monitor(mon_key(mon), target_index, now_ms);
+      moves = g_ws.model.switch_monitor(
+          mon_key(mon), target_index, now_ms, &z_ranks,
+          reinterpret_cast<uintptr_t>(promote_hwnd));
       g_ws.model.sync_dynamic(mon_key(mon));
       st = g_ws.model.state_for(mon_key(mon));
     }

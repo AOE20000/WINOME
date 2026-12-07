@@ -271,6 +271,8 @@ void sanitize_config(WinomeConfig* cfg) {
       cfg->multi_monitor_workspace_mode != "primary_only" &&
       cfg->multi_monitor_workspace_mode != "span")
     cfg->multi_monitor_workspace_mode = "independent";
+  if (cfg->font_profile != "system" && cfg->font_profile != "adwaita")
+    cfg->font_profile = "system";
   cfg->hot_corner_cooldown_ms = std::clamp(cfg->hot_corner_cooldown_ms, 100, 5000);
 }
 
@@ -406,6 +408,12 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += ",";
   out += nl;
   out += ind;
+  out += "\"start_in_overview\":";
+  out += sp;
+  out += cfg.start_in_overview ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
   out += "\"auto_elevate\":";
   out += sp;
   out += cfg.auto_elevate ? "true" : "false";
@@ -481,6 +489,12 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += "\"shell_theme_mode\":";
   out += sp;
   append_escaped_json_string(cfg.shell_theme_mode, &out);
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"font_profile\":";
+  out += sp;
+  append_escaped_json_string(cfg.font_profile, &out);
   out += ",";
   out += nl;
   out += ind;
@@ -563,6 +577,8 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_int(json, &pos, &cfg.hot_corner_cooldown_ms);
     else if (key == "win_key_overview")
       ok = parse_json_bool(json, &pos, &cfg.win_key_overview);
+    else if (key == "start_in_overview")
+      ok = parse_json_bool(json, &pos, &cfg.start_in_overview);
     else if (key == "auto_elevate")
       ok = parse_json_bool(json, &pos, &cfg.auto_elevate);
     else if (key == "overview_window_blacklist")
@@ -589,6 +605,8 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_bool(json, &pos, &cfg.follow_windows_accent);
     else if (key == "shell_theme_mode")
       ok = parse_json_string(json, &pos, &cfg.shell_theme_mode);
+    else if (key == "font_profile")
+      ok = parse_json_string(json, &pos, &cfg.font_profile);
     else if (key == "developer_mode")
       ok = parse_json_bool(json, &pos, &cfg.developer_mode);
     else if (key == "pinned_apps")

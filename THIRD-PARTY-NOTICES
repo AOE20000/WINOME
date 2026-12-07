@@ -9,6 +9,7 @@ WINOME 整体以 GNU General Public License v2.0 only（`GPL-2.0-only`）发布�
 |------|--------------|--------|----------|------|
 | GNOME Shell | 51.beta (`a23b436f`) | GPL-2.0-or-later | https://github.com/GNOME/gnome-shell.git | UI 结构与布局算法参考、主题 CSS |
 | WinOverview | `b36d7f4` (2020-04-28) | GPL-2.0 | https://github.com/valinet/WinOverview.git | GNOME Activities（Overview）复刻 |
+| GNOME Adwaita Fonts (`Adwaita Sans`) | 51.0 | SIL OFL-1.1 | https://gitlab.gnome.org/GNOME/adwaita-fonts | 可选 GNOME 48+ 界面字体（嵌入于 `fonts/data/`，全文许可见 `fonts/data/LICENSE-OFL-1.1.txt`） |
 
 `extracted/GMONE-Shell/` 与 `extracted/WinOverview/` 分别派生自上述项目，按其原始许可
 纳入 WINOME 整体：
@@ -41,3 +42,4 @@ LGPL-2.1 与 GPL-2.0 兼容，可并入 WINOME 整体，但需保留各文件的
 - GPL-2.0 全文见 `LICENSE`。
 - GPL-2.0 全文另见上游 `upstream/gnome-shell/COPYING` 与 `upstream/WinOverview/LICENSE`。
 - LGPL-2.1 全文见 `upstream/gnome-shell/COPYING.LESSER`（若存在）。
+- SIL OFL-1.1 全文见 `fonts/data/LICENSE-OFL-1.1.txt`。

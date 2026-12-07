@@ -49,6 +49,7 @@ enum class WorkareaAssertAction {
   SkipHidden,
   SkipInMoveSize,
   SkipInvalidMonitor,
+  DeferBackgroundFullscreen,
   DeferCooldown,
   DeferBackoff,
   Apply,
@@ -88,7 +89,8 @@ struct WorkareaAssertGuard {
                                 const RECT& current,
                                 bool primary_valid,
                                 bool panel_hidden,
-                                bool in_move_size) {
+                                bool in_move_size,
+                                bool background_fullscreen_present = false) {
     if (!primary_valid || desired.right <= desired.left ||
         desired.bottom <= desired.top) {
       return WorkareaAssertAction::SkipInvalidMonitor;
@@ -117,6 +119,16 @@ struct WorkareaAssertGuard {
     if (in_move_size) {
       pending_after_defer = true;
       return WorkareaAssertAction::SkipInMoveSize;
+    }
+    // When an unminimized borderless/exclusive fullscreen DirectX/Vulkan
+    // window is resident behind normal desktop windows (e.g. Optimus cross-GPU
+    // game at z>0), avoid passive SPI_SETWORKAREA re-assertions after the
+    // initial workarea setup — writing SPI_SETWORKAREA in response to Explorer
+    // Toast/Shell_TrayWnd wakes forces DWM MPO plane reallocation and triggers
+    // 1-2s Plane 0 black flashes on Intel iGPU + dGPU systems.
+    if (background_fullscreen_present && last_apply_ms >= 0) {
+      pending_after_defer = true;
+      return WorkareaAssertAction::DeferBackgroundFullscreen;
     }
     if (now_ms < backoff_until_ms) {
       pending_after_defer = true;
@@ -198,6 +210,41 @@ inline RECT compute_desired_workarea_rect(const RECT& monitor_rect,
   return want;
 }
 
+// Pure helper: after restoring the native taskbar on exit or crash recovery,
+// verify whether a stale top panel-strip reservation is still present in
+// @current_work. Returns true and writes a repaired RECT to @out_fixed (which
+// clears only the lingering top edge back to @monitor_rect.top while keeping
+// Explorer's restored bottom/left/right taskbar edges intact). When the user's
+// native taskbar itself is docked at ABE_TOP (@taskbar_is_top_edge == true),
+// leaves @current_work.top untouched.
+inline bool compute_repaired_workarea_after_exit(const RECT& monitor_rect,
+                                                 const RECT& current_work,
+                                                 bool taskbar_is_top_edge,
+                                                 RECT* out_fixed) {
+  if (out_fixed == nullptr || monitor_rect.right <= monitor_rect.left ||
+      monitor_rect.bottom <= monitor_rect.top) {
+    return false;
+  }
+  const bool valid_cur =
+      current_work.right > current_work.left &&
+      current_work.bottom > current_work.top &&
+      current_work.left >= monitor_rect.left &&
+      current_work.right <= monitor_rect.right &&
+      current_work.top >= monitor_rect.top &&
+      current_work.bottom <= monitor_rect.bottom;
+  if (!valid_cur) {
+    *out_fixed = monitor_rect;
+    return true;
+  }
+  if (taskbar_is_top_edge || current_work.top <= monitor_rect.top)
+    return false;
+
+  RECT fixed = current_work;
+  fixed.top = monitor_rect.top;
+  *out_fixed = fixed;
+  return true;
+}
+
 // Returns true for standard decorated or resizable maximized desktop windows
 // (including custom-chrome Electron/WPF/Chromium frames that omit WS_CAPTION
 // while retaining WS_THICKFRAME + WS_MAXIMIZEBOX).
@@ -259,6 +306,7 @@ struct FullscreenEvalInput {
   bool fg_owned_by_tracked_fs = false;
   bool tracked_fs_still_covering = false;
   bool immediate_unhide = false;
+  bool immediate_hide = false;
   HMONITOR tracked_fs_mon = nullptr;
 };
 
@@ -312,7 +360,7 @@ struct FullscreenHysteresisTracker {
     if (in.raw_fullscreen_mon != nullptr) {
       pending_unhide_deadline_ms = -1;
       out.cancel_unhide_timer = true;
-      if (!in.currently_hidden && hide_debounce_ms > 0) {
+      if (!in.currently_hidden && !in.immediate_hide && hide_debounce_ms > 0) {
         if (pending_hide_deadline_ms < 0 ||
             pending_hide_mon != in.raw_fullscreen_mon) {
           pending_hide_mon = in.raw_fullscreen_mon;
@@ -401,6 +449,20 @@ void set_session_locked(bool locked);
 
 // Re-evaluate all panels immediately (called on display or lock changes).
 void evaluate_fullscreen_state(void);
+
+// Re-evaluate all panels and hide immediately (skipping enter-fullscreen
+// debounce) when uncovering a fullscreen window (e.g. right after Overview
+// finishes hiding).
+void evaluate_fullscreen_state_immediate(void);
+
+// Returns true when @target_hwnd is a visible, non-iconic fullscreen window
+// covering its monitor (excluding shell/overlay/blacklisted windows).
+bool is_fullscreen_target_window(HWND target_hwnd);
+
+// Immediately hide the panel on @target_hwnd's monitor BEFORE activating
+// @target_hwnd if it is a visible, non-iconic fullscreen window, avoiding an
+// extra DWM MPO/FSO transition while the topmost panel still overlaps it.
+void prehide_panel_for_fullscreen_target(HWND target_hwnd);
 
 // Thread-safe hint from global keyboard hook (e.g. Win+D / Win+M) to
 // re-evaluate fullscreen panel visibility shortly after Explorer acts.
@@ -513,11 +575,47 @@ inline bool is_desktop_or_taskbar_focus_class(const wchar_t* cls) {
 }
 
 // Whether an Overview view should keep the shell panel visible on its monitor
-// (already open, or in the middle of its synchronous opening path before
-// start_state_transition() flips m_target_state from HIDDEN).
+// (already open, in the middle of its synchronous opening path, or still mapped
+// during its closing animation).
 inline bool overview_view_requires_panel_visible(bool is_open,
-                                                 bool opening_in_progress) {
-  return is_open || opening_in_progress;
+                                                 bool opening_in_progress,
+                                                 bool is_visible = false) {
+  return is_open || opening_in_progress || is_visible;
+}
+
+// Pure gate deciding whether Overview state must block SPI_SETWORKAREA and
+// idle overview_restack() assertions — stays true throughout the entire close
+// animation until the Overview window is actually unmapped.
+inline bool overview_blocks_workarea_or_restack(bool overview_active,
+                                                bool overview_open,
+                                                bool overview_visible,
+                                                bool overview_animating) {
+  return overview_active || overview_open || overview_visible ||
+         overview_animating;
+}
+
+// Pure predicate identifying an unminimized, non-decorated borderless or
+// exclusive fullscreen window (e.g. DirectX/Vulkan game) covering @monitor_rect
+// while sitting behind foreground desktop apps. Excludes normal maximized
+// desktop windows (which have WS_CAPTION or WS_THICKFRAME+WS_MAXIMIZEBOX /
+// IsZoomed).
+inline bool is_background_fullscreen_candidate(const RECT& window_rect,
+                                               const RECT& monitor_rect,
+                                               bool is_zoomed,
+                                               bool has_standard_frame,
+                                               int tolerance_px = 2) {
+  if (is_zoomed || has_standard_frame)
+    return false;
+  if (monitor_rect.right <= monitor_rect.left ||
+      monitor_rect.bottom <= monitor_rect.top ||
+      window_rect.right <= window_rect.left ||
+      window_rect.bottom <= window_rect.top) {
+    return false;
+  }
+  return window_rect.left <= monitor_rect.left + tolerance_px &&
+         window_rect.top <= monitor_rect.top + tolerance_px &&
+         window_rect.right >= monitor_rect.right - tolerance_px &&
+         window_rect.bottom >= monitor_rect.bottom - tolerance_px;
 }
 
 // Pure gate deciding when an armed Overview open-uncloak should proceed:
@@ -532,6 +630,102 @@ inline bool should_complete_overview_uncloak(bool uncloak_armed,
   if (fallback_timed_out)
     return true;
   return overview_painted && !panel_pending_unhide_paint;
+}
+
+// Top-to-bottom visible non-shell window entry for per-monitor Z-order
+// fullscreen resolution.
+struct ZOrderFullscreenCandidate {
+  HMONITOR monitor = nullptr;
+  bool is_desktop_view = false;
+  bool covers_monitor = false;
+};
+
+// Resolve whether @target_mon is currently owned by a fullscreen window given
+// top-to-bottom visible Z-order @items (excluding own shell windows, system
+// overlays, transient/tool windows, and tiny windows). Returns the index of
+// the winning fullscreen candidate, or static_cast<size_t>(-1) if unobstructed.
+inline size_t resolve_monitor_fullscreen_index_from_zorder(
+    HMONITOR target_mon,
+    const ZOrderFullscreenCandidate* items,
+    size_t count) {
+  if (target_mon == nullptr || items == nullptr || count == 0)
+    return static_cast<size_t>(-1);
+  for (size_t i = 0; i < count; ++i) {
+    if (items[i].is_desktop_view)
+      return static_cast<size_t>(-1);
+    if (items[i].monitor != target_mon)
+      continue;
+    return items[i].covers_monitor ? i : static_cast<size_t>(-1);
+  }
+  return static_cast<size_t>(-1);
+}
+
+inline bool resolve_monitor_fullscreen_from_zorder(
+    HMONITOR target_mon,
+    const ZOrderFullscreenCandidate* items,
+    size_t count) {
+  return resolve_monitor_fullscreen_index_from_zorder(
+             target_mon, items, count) != static_cast<size_t>(-1);
+}
+
+// Decide whether a pre-existing maximized standard window on a monitor whose
+// work area was updated by WINOME needs a targeted refit so it stops sliding
+// under the top panel (or leaving a stale taskbar gap at the bottom) without
+// waiting for a user click.
+inline bool should_refit_maximized_window_to_workarea(
+    const RECT& frame_rect,
+    const RECT& monitor_rect,
+    const RECT& work_rect,
+    bool is_zoomed,
+    bool has_standard_frame,
+    int tolerance_px = 2) {
+  if (!is_zoomed || !has_standard_frame)
+    return false;
+  if (monitor_rect.right <= monitor_rect.left ||
+      monitor_rect.bottom <= monitor_rect.top ||
+      work_rect.right <= work_rect.left ||
+      work_rect.bottom <= work_rect.top ||
+      frame_rect.right <= frame_rect.left ||
+      frame_rect.bottom <= frame_rect.top) {
+    return false;
+  }
+  const bool work_differs_from_monitor =
+      work_rect.left != monitor_rect.left ||
+      work_rect.top != monitor_rect.top ||
+      work_rect.right != monitor_rect.right ||
+      work_rect.bottom != monitor_rect.bottom;
+  if (!work_differs_from_monitor)
+    return false;
+  return frame_rect.top < work_rect.top - tolerance_px ||
+         frame_rect.bottom < work_rect.bottom - 8 ||
+         frame_rect.bottom > work_rect.bottom + tolerance_px ||
+         frame_rect.left < work_rect.left - tolerance_px ||
+         frame_rect.right > work_rect.right + tolerance_px;
+}
+
+// Compute the raw SetWindowPos rectangle that aligns a maximized window's
+// DWM extended frame bounds to @work_rect while preserving its invisible
+// Windows 10/11 resize borders (clamped to [0, 20] px per edge).
+inline RECT compute_maximized_refit_raw_rect(const RECT& raw_rect,
+                                             const RECT& frame_rect,
+                                             const RECT& work_rect) {
+  auto clamp_pad = [](LONG diff) -> LONG {
+    if (diff < 0)
+      return 0;
+    if (diff > 20)
+      return 20;
+    return diff;
+  };
+  const LONG pad_l = clamp_pad(frame_rect.left - raw_rect.left);
+  const LONG pad_t = clamp_pad(frame_rect.top - raw_rect.top);
+  const LONG pad_r = clamp_pad(raw_rect.right - frame_rect.right);
+  const LONG pad_b = clamp_pad(raw_rect.bottom - frame_rect.bottom);
+  return RECT{
+      work_rect.left - pad_l,
+      work_rect.top - pad_t,
+      work_rect.right + pad_r,
+      work_rect.bottom + pad_b,
+  };
 }
 
 }  // namespace winome

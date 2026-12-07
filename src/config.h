@@ -18,6 +18,7 @@ struct WinomeConfig {
   bool hot_corner_enabled = true;
   int hot_corner_cooldown_ms = 500;
   bool win_key_overview = true;
+  bool start_in_overview = true;  // GNOME 40+ default: start directly in Activities Overview
   bool auto_elevate = true;
   bool overview_window_blacklist = true;
   std::string live_wallpaper_mode = "live";  // "live", "snapshot", "off"
@@ -31,6 +32,7 @@ struct WinomeConfig {
   bool unify_rounded_corners = false;
   bool follow_windows_accent = false;
   std::string shell_theme_mode = "dark";  // "dark", "light", "auto"
+  std::string font_profile = "system";    // "system" (Windows native), "adwaita" (GNOME 48+ Adwaita Sans)
   bool developer_mode = false;
   std::vector<std::string> pinned_apps;
   std::vector<std::string> disabled_plugins;

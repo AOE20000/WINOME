@@ -13,6 +13,7 @@
 #include "end-session-dialog.h"
 #include "../ctl/ctl-protocol.h"
 #include "fonts.h"
+#include "winome-fonts.h"
 #include "host-utils.h"
 #include "hot-corner.h"
 #include "i18n.h"
@@ -129,7 +130,9 @@ void test_config_roundtrip() {
   CHECK(def.unify_rounded_corners == false);
   CHECK(def.follow_windows_accent == false);
   CHECK(def.shell_theme_mode == "dark");
+  CHECK(def.font_profile == "system");
   CHECK(def.sync_windows_primary_display == false);
+  CHECK(def.start_in_overview == true);
 
   winome::WinomeConfig src;
   src.language = "zh";
@@ -140,6 +143,7 @@ void test_config_roundtrip() {
   src.hot_corner_enabled = false;
   src.hot_corner_cooldown_ms = 1250;
   src.win_key_overview = false;
+  src.start_in_overview = false;
   src.auto_elevate = false;
   src.overview_window_blacklist = false;
   src.live_wallpaper_mode = "snapshot";
@@ -151,6 +155,7 @@ void test_config_roundtrip() {
   src.unify_rounded_corners = true;
   src.follow_windows_accent = true;
   src.shell_theme_mode = "auto";
+  src.font_profile = "adwaita";
   src.pinned_apps = {
     "C:\\Program Files\\\"Demo\"\\demo.exe",
     "notepad.exe",
@@ -168,6 +173,7 @@ void test_config_roundtrip() {
   CHECK(dst.hot_corner_enabled == src.hot_corner_enabled);
   CHECK(dst.hot_corner_cooldown_ms == src.hot_corner_cooldown_ms);
   CHECK(dst.win_key_overview == src.win_key_overview);
+  CHECK(dst.start_in_overview == src.start_in_overview);
   CHECK(dst.auto_elevate == src.auto_elevate);
   CHECK(dst.overview_window_blacklist == src.overview_window_blacklist);
   CHECK(dst.live_wallpaper_mode == src.live_wallpaper_mode);
@@ -179,12 +185,14 @@ void test_config_roundtrip() {
   CHECK(dst.unify_rounded_corners == src.unify_rounded_corners);
   CHECK(dst.follow_windows_accent == src.follow_windows_accent);
   CHECK(dst.shell_theme_mode == src.shell_theme_mode);
+  CHECK(dst.font_profile == src.font_profile);
   CHECK(dst.pinned_apps == src.pinned_apps);
 
   // Legacy configs without new keys preserve safe defaults.
   winome::WinomeConfig legacy;
   CHECK(winome::parse_config("{\"language\":\"en\"}", &legacy));
   CHECK(legacy.end_session_confirm == true);
+  CHECK(legacy.start_in_overview == true);
   CHECK(legacy.auto_elevate == true);
   CHECK(legacy.overview_window_blacklist == true);
   CHECK(legacy.live_wallpaper_mode == "live");
@@ -194,6 +202,7 @@ void test_config_roundtrip() {
   CHECK(legacy.unify_rounded_corners == false);
   CHECK(legacy.follow_windows_accent == false);
   CHECK(legacy.shell_theme_mode == "dark");
+  CHECK(legacy.font_profile == "system");
 
   // Startup auto-elevation & relaunch command-line quoting helpers.
   CHECK(winome::should_attempt_auto_elevate(true, false, false));
@@ -206,6 +215,23 @@ void test_config_roundtrip() {
   CHECK(winome::build_elevated_relaunch_args(
             {L"--safe-mode", L"C:\\My Folder\\arg\"x", L"--no-elevate"}) ==
         L"--safe-mode \"C:\\My Folder\\arg\\\"x\" --no-elevate");
+
+  // GNOME-style default startup Overview policy & CLI overrides.
+  CHECK(winome::should_open_overview_on_startup(true, false, false, false, false));
+  CHECK(!winome::should_open_overview_on_startup(false, false, false, false, false));
+  CHECK(winome::should_open_overview_on_startup(false, true, false, false, false));
+  CHECK(!winome::should_open_overview_on_startup(true, true, true, false, false));
+  CHECK(!winome::should_open_overview_on_startup(true, false, false, true, false));
+  CHECK(!winome::should_open_overview_on_startup(true, false, false, false, true));
+  CHECK(winome::should_open_overview_on_startup(true, true, false, true, true));
+
+  // Bounded startup Overview readiness gate (VD + App Index).
+  CHECK(!winome::should_wait_for_startup_overview_ready(true, true, 0, 800));
+  CHECK(winome::should_wait_for_startup_overview_ready(false, true, 0, 800));
+  CHECK(winome::should_wait_for_startup_overview_ready(true, false, 200, 800));
+  CHECK(winome::should_wait_for_startup_overview_ready(false, false, 799, 800));
+  CHECK(!winome::should_wait_for_startup_overview_ready(false, false, 800, 800));
+  CHECK(!winome::should_wait_for_startup_overview_ready(true, false, 1200, 800));
 }
 
 void test_config_sanitization_and_unknown_keys() {
@@ -1496,12 +1522,61 @@ void test_perf_metrics_and_isolated_fontmap() {
   CHECK(mem.private_bytes > 0);
   CHECK(mem.working_set_bytes > 0);
 
-  // Verify isolated Fontconfig map initializes cleanly, stays lightweight,
-  // and resolves ASCII + Simplified/Traditional Chinese + UI symbols without
-  // missing glyphs (resources in winome-tests don't bundle gresource TTFs, so
-  // check fallback/system CJK + fontset integrity directly).
+  // Verify isolated Fontconfig map (`libwinome-fonts`) defaults to Windows
+  // native typography (`system`), supports live switching to GNOME 48+
+  // `Adwaita Sans` (`adwaita`, 2 bundled variable TTFs), and resolves Latin +
+  // CJK + Monospace without missing glyphs.
+  {
+    CHECK(winome::fonts::parse_font_profile("system") ==
+          winome::fonts::FontProfile::System);
+    CHECK(winome::fonts::parse_font_profile("adwaita") ==
+          winome::fonts::FontProfile::Adwaita);
+    CHECK(winome::fonts::parse_font_profile("gnome48") ==
+          winome::fonts::FontProfile::Adwaita);
+    CHECK(winome::fonts::parse_font_profile("unknown") ==
+          winome::fonts::FontProfile::System);
+
+    const std::string xml_sys = winome::fonts::build_isolated_fontconfig_xml(
+        "C:\\Temp\\fc&cache", winome::fonts::FontProfile::System);
+    CHECK(xml_sys.find("<cachedir>C:\\Temp\\fc&amp;cache</cachedir>") !=
+          std::string::npos);
+    CHECK(xml_sys.find("<family>Microsoft YaHei UI</family>") !=
+          std::string::npos);
+    CHECK(xml_sys.find("<family>monospace</family>") != std::string::npos);
+    CHECK(xml_sys.find("<dir>") == std::string::npos);
+
+    const std::string xml_adw = winome::fonts::build_isolated_fontconfig_xml(
+        "C:\\Temp\\fc", winome::fonts::FontProfile::Adwaita);
+    CHECK(xml_adw.find("<family>Adwaita Sans</family>") != std::string::npos);
+    CHECK(xml_adw.find("<dir>") == std::string::npos);
+
+    CHECK(winome::fonts::should_skip_materialized_font(12345, 12345));
+    CHECK(!winome::fonts::should_skip_materialized_font(12344, 12345));
+    CHECK(!winome::fonts::should_skip_materialized_font(0, 0));
+    CHECK(winome::fonts::is_pure_ascii_path("C:\\Users\\Public\\.winome-cache"));
+    CHECK(!winome::fonts::is_pure_ascii_path("C:\\Users\\\xE5\xBE\xA1\\WINOME"));
+    CHECK(!winome::fonts::is_pure_ascii_path(""));
+  }
+
   PangoFontMap* fmap = winome::bundled_font_map();
   CHECK(fmap != nullptr);
+  const winome::fonts::FontInitStats font_stats = winome::fonts::get_stats();
+  CHECK(font_stats.initialized);
+  CHECK(font_stats.isolated_mode);
+  CHECK(font_stats.profile == winome::fonts::FontProfile::System);
+  CHECK(font_stats.bundled_files_loaded == 0);
+  CHECK(font_stats.total_files_loaded >= 4);
+  CHECK(font_stats.fontset_entries > 0 && font_stats.fontset_entries <= 64);
+
+  // Live switch to GNOME 48+ Adwaita Sans and verify 2 bundled variable fonts
+  // load cleanly, then switch back to System default.
+  CHECK(winome::fonts::set_font_profile(winome::fonts::FontProfile::Adwaita));
+  const winome::fonts::FontInitStats adw_stats = winome::fonts::get_stats();
+  CHECK(adw_stats.isolated_mode);
+  CHECK(adw_stats.profile == winome::fonts::FontProfile::Adwaita);
+  CHECK(adw_stats.bundled_files_loaded == 2);
+  CHECK(adw_stats.fontset_entries > 0 && adw_stats.fontset_entries <= 64);
+  CHECK(winome::fonts::set_font_profile(winome::fonts::FontProfile::System));
   if (fmap != nullptr) {
     PangoContext* pctx = pango_font_map_create_context(fmap);
     CHECK(pctx != nullptr);
@@ -1516,6 +1591,79 @@ void test_perf_metrics_and_isolated_fontmap() {
       pango_font_description_free(desc);
       g_object_unref(layout);
       g_object_unref(pctx);
+    }
+  }
+
+  // Cross-process concurrency & shared cache test: spawn two standalone
+  // `winome-font-probe.exe` processes simultaneously pointing at one fresh
+  // shared directory to verify atomic TTF materialization + zero shell coupling.
+  {
+    wchar_t exe_buf[MAX_PATH] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+    std::wstring exe_dir(exe_buf, n);
+    const size_t sep = exe_dir.find_last_of(L"\\/");
+    if (sep != std::wstring::npos)
+      exe_dir.resize(sep);
+    const std::wstring probe_exe = exe_dir + L"\\winome-font-probe.exe";
+    if (GetFileAttributesW(probe_exe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+      wchar_t tmp_root[MAX_PATH] = {};
+      GetTempPathW(MAX_PATH, tmp_root);
+      const std::wstring shared_dir =
+          std::wstring(tmp_root) + L"winome-font-shared-" +
+          std::to_wstring(GetCurrentProcessId());
+      CreateDirectoryW(shared_dir.c_str(), nullptr);
+
+      auto spawn_probe = [&]() -> HANDLE {
+        std::wstring cmd = L"\"" + probe_exe + L"\" --profile adwaita --data-dir \"" +
+                           shared_dir + L"\"";
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
+                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+          return nullptr;
+        }
+        CloseHandle(pi.hThread);
+        return pi.hProcess;
+      };
+
+      HANDLE p1 = spawn_probe();
+      HANDLE p2 = spawn_probe();
+      CHECK(p1 != nullptr && p2 != nullptr);
+      if (p1 != nullptr && p2 != nullptr) {
+        HANDLE procs[2] = {p1, p2};
+        CHECK(WaitForMultipleObjects(2, procs, TRUE, 15000) == WAIT_OBJECT_0);
+        DWORD ec1 = 99, ec2 = 99;
+        CHECK(GetExitCodeProcess(p1, &ec1) && ec1 == 0);
+        CHECK(GetExitCodeProcess(p2, &ec2) && ec2 == 0);
+      }
+      if (p1 != nullptr) CloseHandle(p1);
+      if (p2 != nullptr) CloseHandle(p2);
+
+      // Verify shared cache subdirectories were created cleanly.
+      const std::wstring fonts_sub = shared_dir + L"\\fonts";
+      const std::wstring fc_sub = shared_dir + L"\\fontconfig-cache";
+      CHECK(GetFileAttributesW(fonts_sub.c_str()) != INVALID_FILE_ATTRIBUTES);
+      CHECK(GetFileAttributesW(fc_sub.c_str()) != INVALID_FILE_ATTRIBUTES);
+
+      // Clean up temporary directory files.
+      auto wipe_dir = [](const std::wstring& d) {
+        WIN32_FIND_DATAW fd{};
+        HANDLE h = FindFirstFileW((d + L"\\*").c_str(), &fd);
+        if (h != INVALID_HANDLE_VALUE) {
+          do {
+            if (std::wcscmp(fd.cFileName, L".") != 0 &&
+                std::wcscmp(fd.cFileName, L"..") != 0) {
+              DeleteFileW((d + L"\\" + fd.cFileName).c_str());
+            }
+          } while (FindNextFileW(h, &fd));
+          FindClose(h);
+        }
+        RemoveDirectoryW(d.c_str());
+      };
+      wipe_dir(fonts_sub);
+      wipe_dir(fc_sub);
+      RemoveDirectoryW(shared_dir.c_str());
     }
   }
 }
@@ -2961,6 +3109,37 @@ void test_workarea_clamp_guard_and_fullscreen_hysteresis() {
   CHECK(panel_rc.right == 1920);
   CHECK(panel_rc.bottom == 32);
 
+  // Post-exit workarea repair: clears lingering top 32px strip while preserving
+  // Explorer's restored bottom/side taskbar band (and leaves top-docked native
+  // taskbars untouched).
+  {
+    RECT fixed{};
+    CHECK(winome::compute_repaired_workarea_after_exit(
+        mon, RECT{0, 32, 1920, 1032}, false, &fixed));
+    CHECK(fixed.left == 0 && fixed.top == 0 && fixed.right == 1920 &&
+          fixed.bottom == 1032);
+
+    CHECK(winome::compute_repaired_workarea_after_exit(
+        mon, RECT{0, 32, 1920, 1080}, false, &fixed));
+    CHECK(fixed.left == 0 && fixed.top == 0 && fixed.right == 1920 &&
+          fixed.bottom == 1080);
+
+    CHECK(winome::compute_repaired_workarea_after_exit(
+        mon, RECT{64, 32, 1920, 1080}, false, &fixed));
+    CHECK(fixed.left == 64 && fixed.top == 0 && fixed.right == 1920 &&
+          fixed.bottom == 1080);
+
+    CHECK(!winome::compute_repaired_workarea_after_exit(
+        mon, RECT{0, 0, 1920, 1032}, false, &fixed));
+    CHECK(!winome::compute_repaired_workarea_after_exit(
+        mon, RECT{0, 48, 1920, 1080}, true, &fixed));
+
+    CHECK(winome::compute_repaired_workarea_after_exit(
+        mon, RECT{0, 0, 0, 0}, false, &fixed));
+    CHECK(fixed.left == 0 && fixed.top == 0 && fixed.right == 1920 &&
+          fixed.bottom == 1080);
+  }
+
   // WorkareaAssertGuard: skips unchanged, skips hidden, skips mid-drag, and backs off loops.
   winome::WorkareaAssertGuard guard;
   const RECT want{0, 32, 1920, 1080};
@@ -3955,6 +4134,50 @@ void test_independent_per_monitor_workspace_engine() {
   winome::ws::WindowPlacement wp{};
   CHECK(model.find_window(kWin1B, &wp) && wp.monitor == kMon2 && wp.workspace == 1);
 
+  // Deterministic two-phase Z-order switch_monitor:
+  // Phase 1 parks all outgoing workspace windows first; Phase 2 unparks
+  // incoming workspace windows strictly back-to-front by z_order_ranks, with
+  // @promote_hwnd forced last (topmost) regardless of unordered_map hash order.
+  {
+    winome::ws::IndependentWorkspaceModel zm;
+    zm.ensure_monitor(kMon1);
+    const uintptr_t out1 = 0x9001, out2 = 0x9002;
+    const uintptr_t in_front = 0x9101, in_mid = 0x9102, in_back = 0x9103;
+    zm.reconcile({{out1, kMon1, false}, {out2, kMon1, false}});
+    zm.move_window(in_front, kMon1, 1);
+    zm.move_window(in_mid, kMon1, 1);
+    zm.move_window(in_back, kMon1, 1);
+
+    std::unordered_map<uintptr_t, int> ranks = {
+        {in_front, 0},
+        {in_mid, 1},
+        {in_back, 2},
+    };
+    auto m_z = zm.switch_monitor(kMon1, 1, 2000, &ranks, 0);
+    CHECK(m_z.size() == 5);
+    // First two must be outgoing parks (kParkingDesktop == 1).
+    CHECK(m_z[0].native_desktop == winome::ws::IndependentWorkspaceModel::kParkingDesktop);
+    CHECK(m_z[1].native_desktop == winome::ws::IndependentWorkspaceModel::kParkingDesktop);
+    // Last three must be incoming kLiveDesktop (0) in back-to-front order.
+    CHECK(m_z[2].native_desktop == winome::ws::IndependentWorkspaceModel::kLiveDesktop &&
+          m_z[2].hwnd == in_back);
+    CHECK(m_z[3].native_desktop == winome::ws::IndependentWorkspaceModel::kLiveDesktop &&
+          m_z[3].hwnd == in_mid);
+    CHECK(m_z[4].native_desktop == winome::ws::IndependentWorkspaceModel::kLiveDesktop &&
+          m_z[4].hwnd == in_front);
+
+    // Switch back to ws0 then to ws1 with promote_hwnd = in_back:
+    // in_back must be moved VERY LAST (topmost), while in_mid still precedes in_front.
+    (void)zm.switch_monitor(kMon1, 0, 2100);
+    auto m_prom = zm.switch_monitor(kMon1, 1, 2200, &ranks, in_back);
+    CHECK(m_prom.size() == 5);
+    CHECK(m_prom[0].native_desktop == winome::ws::IndependentWorkspaceModel::kParkingDesktop);
+    CHECK(m_prom[1].native_desktop == winome::ws::IndependentWorkspaceModel::kParkingDesktop);
+    CHECK(m_prom[2].hwnd == in_mid);
+    CHECK(m_prom[3].hwnd == in_front);
+    CHECK(m_prom[4].hwnd == in_back);
+  }
+
   // Rapid workspace-switch DWM cloak race protection:
   // After switch_monitor(kMon1, 1, t=1000) parks kWin1A (ws=0), Windows
   // applies DWM_CLOAKED_SHELL asynchronously (~15-60ms). A reconcile() call
@@ -4869,6 +5092,30 @@ int main() {
     CHECK(batch[1].args["ms"] == "10");
     CHECK(batch[2].op == "perf.snapshot");
 
+    // Newline/CRLF-delimited shorthand with UTF-8 BOM, blank lines, '#' comments,
+    // and quoted '#'/'\n' values.
+    CHECK(winome::dev_parse_batch_shorthand(
+        "\xEF\xBB\xBF# batch comment\r\n"
+        "shell.overview open\r\n"
+        "\n"
+        "  # indented comment\n"
+        "sleep 5; gtk.css css=\"label { color: #fff; }\"\n",
+        &batch, &perr));
+    CHECK(batch.size() == 3);
+    CHECK(batch[0].op == "shell.overview");
+    CHECK(batch[1].op == "sleep");
+    CHECK(batch[2].op == "gtk.css");
+    CHECK(batch[2].args["css"] == "label { color: #fff; }");
+
+    // Payload detection & multi-line JSON compaction for stdin / --file.
+    CHECK(winome::ctl::ctl_batch_payload_is_json("\xEF\xBB\xBF \n  [{\"op\":\"sleep\"}]"));
+    CHECK(!winome::ctl::ctl_batch_payload_is_json("sleep 10\nperf.snapshot"));
+    const std::string compacted = winome::ctl::ctl_compact_json_newlines(
+        "\xEF\xBB\xBF[\n  {\"op\": \"sleep\",\r\n   \"args\": {\"ms\": 5}}\n]");
+    CHECK(compacted.find('\n') == std::string::npos);
+    CHECK(compacted.find('\r') == std::string::npos);
+    CHECK(compacted.front() == '[' && compacted.back() == ']');
+
     // CLI translation for winome-ctl dev help / op / batch
     std::string req, err;
     CHECK(winome::ctl::ctl_build_request_json({"dev", "help"}, &req, &err));
@@ -4883,10 +5130,16 @@ int main() {
     CHECK(req.find("\"capture_logs\":true") != std::string::npos);
 
     CHECK(winome::ctl::ctl_build_request_json(
-        {"dev", "batch", "--ops", "sleep 5; perf.snapshot", "--logs", "--stop-on-error"},
+        {"dev", "batch", "--ops", "sleep 5; perf.snapshot", "--logs", "--stop-on-error",
+         "--summary-only"},
         &req, &err));
     CHECK(req.find("\"cmd\":\"dev.batch\"") != std::string::npos);
     CHECK(req.find("\"stop_on_error\":true") != std::string::npos);
+    CHECK(req.find("\"summary_only\":true") != std::string::npos);
+
+    CHECK(winome::ctl::ctl_build_request_json(
+        {"dev", "batch", "--json", "[\n{\"op\":\"sleep\"}\n]"}, &req, &err));
+    CHECK(req.find('\n') == std::string::npos);
 
     // Gate check + live IPC dispatch
     const winome::WinomeConfig saved_cfg = winome::get_config();
@@ -4938,6 +5191,29 @@ int main() {
     CHECK(batch_res.find("\"ok\":false") != std::string::npos);
     CHECK(batch_res.find("\"executed\":3") != std::string::npos);
     CHECK(batch_res.find("\"total\":4") != std::string::npos);
+    CHECK(batch_res.find("\"failed\":1") != std::string::npos);
+
+    // summary_only omits succeeded steps while retaining failed step details.
+    const std::string summary_ok = winome::ipc_dispatch_request_json(
+        "{\"cmd\":\"dev.batch\",\"ops\":\"shell.mock v=1\\nshell.mock v=2\","
+        "\"summary_only\":true}",
+        dev_cbs);
+    CHECK(summary_ok.find("\"ok\":true") != std::string::npos);
+    CHECK(summary_ok.find("\"executed\":2") != std::string::npos);
+    CHECK(summary_ok.find("\"failed\":0") != std::string::npos);
+    CHECK(summary_ok.find("\"summary_only\":true") != std::string::npos);
+    CHECK(summary_ok.find("\"steps\":[]") != std::string::npos);
+
+    const std::string summary_fail = winome::ipc_dispatch_request_json(
+        "{\"cmd\":\"dev.batch\",\"ops\":\"shell.mock v=1\\nshell.bad\\nshell.mock v=2\","
+        "\"summary_only\":true}",
+        dev_cbs);
+    CHECK(summary_fail.find("\"ok\":false") != std::string::npos);
+    CHECK(summary_fail.find("\"executed\":3") != std::string::npos);
+    CHECK(summary_fail.find("\"failed\":1") != std::string::npos);
+    CHECK(summary_fail.find("\"index\":1") != std::string::npos);
+    CHECK(summary_fail.find("\"op\":\"shell.bad\"") != std::string::npos);
+    CHECK(summary_fail.find("\"op\":\"shell.mock\"") == std::string::npos);
 
     winome::update_config(saved_cfg);
   }
@@ -6571,6 +6847,146 @@ int main() {
       // Completely off-screen workspace slot clips out cleanly.
       CHECK(!winome::clip_dwm_thumbnail_to_viewport(
           RECT{-1920, 0, -100, 1048}, RECT{0, 0, 1820, 1048}, 1920, 1048, &cdest, &csrc));
+    }
+
+    // 7. Per-monitor Z-order fullscreen resolution (unfocused / pre-existing
+    //    fullscreen) & pre-existing maximized window workarea refit helpers.
+    {
+      const HMONITOR mon_a = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x1001));
+      const HMONITOR mon_b = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x2002));
+
+      // Empty / null inputs never report fullscreen.
+      CHECK(!winome::resolve_monitor_fullscreen_from_zorder(mon_a, nullptr, 0));
+      CHECK(!winome::resolve_monitor_fullscreen_from_zorder(nullptr, nullptr, 0));
+
+      // Unfocused fullscreen window on mon_a while normal focused window sits
+      // at the top of Z-order on mon_b: mon_a must hide, mon_b must stay visible.
+      const winome::ZOrderFullscreenCandidate dual_items[] = {
+          {mon_b, false, false},  // focused normal window on mon_b
+          {mon_a, false, true},   // unfocused fullscreen window on mon_a
+          {mon_b, false, true},   // buried fullscreen window beneath normal on mon_b
+      };
+      CHECK(winome::resolve_monitor_fullscreen_index_from_zorder(
+                mon_a, dual_items, 3) == 1);
+      CHECK(winome::resolve_monitor_fullscreen_from_zorder(mon_a, dual_items, 3));
+      CHECK(!winome::resolve_monitor_fullscreen_from_zorder(mon_b, dual_items, 3));
+
+      // Normal window above fullscreen window on the same monitor unblocks panel.
+      const winome::ZOrderFullscreenCandidate obstructed_items[] = {
+          {mon_a, false, false},
+          {mon_a, false, true},
+      };
+      CHECK(!winome::resolve_monitor_fullscreen_from_zorder(
+          mon_a, obstructed_items, 2));
+
+      // Raised desktop view (Win+D) above fullscreen window unblocks all monitors.
+      const winome::ZOrderFullscreenCandidate desktop_raised_items[] = {
+          {nullptr, true, false},
+          {mon_a, false, true},
+      };
+      CHECK(!winome::resolve_monitor_fullscreen_from_zorder(
+          mon_a, desktop_raised_items, 2));
+
+      // Immediate hide on startup skips the 80ms hide debounce.
+      winome::FullscreenHysteresisTracker h_imm(80);
+      winome::FullscreenEvalInput in_imm{};
+      in_imm.now_ms = 1000;
+      in_imm.raw_fullscreen_mon = mon_a;
+      in_imm.immediate_hide = true;
+      const auto res_imm = h_imm.step(in_imm);
+      CHECK(res_imm.effective_fullscreen_mon == mon_a);
+      CHECK(!res_imm.schedule_hide_timer);
+
+      // Normal runtime fullscreen entry still respects hide debounce.
+      winome::FullscreenHysteresisTracker h_deb(80);
+      winome::FullscreenEvalInput in_deb{};
+      in_deb.now_ms = 1000;
+      in_deb.raw_fullscreen_mon = mon_a;
+      in_deb.immediate_hide = false;
+      const auto res_deb = h_deb.step(in_deb);
+      CHECK(res_deb.effective_fullscreen_mon == nullptr);
+      CHECK(res_deb.schedule_hide_timer);
+
+      // Pre-existing maximized window refit checks.
+      const RECT mon_rect{0, 0, 1920, 1080};
+      const RECT new_work{0, 32, 1920, 1080};
+      const RECT old_max_frame{0, 0, 1920, 1032};
+      const RECT old_max_raw{-8, -8, 1928, 1040};
+
+      // Stale pre-existing maximized standard window must be refitted.
+      CHECK(winome::should_refit_maximized_window_to_workarea(
+          old_max_frame, mon_rect, new_work, true, true));
+      const RECT refit_raw = winome::compute_maximized_refit_raw_rect(
+          old_max_raw, old_max_frame, new_work);
+      CHECK(refit_raw.left == -8 && refit_raw.top == 24 &&
+            refit_raw.right == 1928 && refit_raw.bottom == 1088);
+
+      // Window with top already at 32 but stale bottom taskbar gap (1032) refits.
+      CHECK(winome::should_refit_maximized_window_to_workarea(
+          RECT{0, 32, 1920, 1032}, mon_rect, new_work, true, true));
+
+      // Already-fitted maximized window is left untouched.
+      CHECK(!winome::should_refit_maximized_window_to_workarea(
+          RECT{0, 32, 1920, 1080}, mon_rect, new_work, true, true));
+
+      // Borderless fullscreen (no standard frame) and non-zoomed windows are
+      // never touched by maximized refit.
+      CHECK(!winome::should_refit_maximized_window_to_workarea(
+          mon_rect, mon_rect, new_work, true, false));
+      CHECK(!winome::should_refit_maximized_window_to_workarea(
+          old_max_frame, mon_rect, new_work, false, true));
+      CHECK(!winome::should_refit_maximized_window_to_workarea(
+          old_max_frame, mon_rect, mon_rect, true, true));
+
+      // Clamps extreme or inverted border differences to [0, 20].
+      const RECT clamped_raw = winome::compute_maximized_refit_raw_rect(
+          RECT{-50, 10, 1980, 1020}, RECT{0, 0, 1920, 1032}, new_work);
+      CHECK(clamped_raw.left == -20 && clamped_raw.top == 32 &&
+            clamped_raw.right == 1940 && clamped_raw.bottom == 1080);
+
+      // Overview close animation must keep workarea/restack gate closed until
+      // the window is actually unmapped, even after logical active/open flips
+      // to false at the start of the 250ms close transition.
+      CHECK(!winome::overview_blocks_workarea_or_restack(false, false, false, false));
+      CHECK(winome::overview_blocks_workarea_or_restack(true, false, false, false));
+      CHECK(winome::overview_blocks_workarea_or_restack(false, true, false, false));
+      CHECK(winome::overview_blocks_workarea_or_restack(false, false, true, false));
+      CHECK(winome::overview_blocks_workarea_or_restack(false, false, false, true));
+      CHECK(winome::overview_view_requires_panel_visible(false, false, true));
+
+      // Background unminimized fullscreen DX/borderless window detection:
+      // accepts non-zoomed non-decorated fullscreen covering monitor, rejects
+      // normal maximized desktop windows and partial rects.
+      CHECK(winome::is_background_fullscreen_candidate(
+          mon_rect, mon_rect, false, false));
+      CHECK(winome::is_background_fullscreen_candidate(
+          RECT{1, 1, 1919, 1079}, mon_rect, false, false));
+      CHECK(!winome::is_background_fullscreen_candidate(
+          mon_rect, mon_rect, true, false));
+      CHECK(!winome::is_background_fullscreen_candidate(
+          mon_rect, mon_rect, false, true));
+      CHECK(!winome::is_background_fullscreen_candidate(
+          RECT{0, 32, 1920, 1080}, mon_rect, false, false));
+
+      // WorkareaAssertGuard with background fullscreen window present:
+      // allows initial apply once (startup), then defers subsequent Explorer
+      // resets (e.g. Toast waking Shell_TrayWnd) until the background game
+      // minimizes or closes, preventing DWM MPO plane-0 black flashes.
+      winome::WorkareaAssertGuard bg_guard;
+      CHECK(bg_guard.evaluate(1000, new_work, mon_rect, true, false, false,
+                              true) == winome::WorkareaAssertAction::Apply);
+      CHECK(bg_guard.evaluate(5000, new_work, mon_rect, true, false, false,
+                              true) ==
+            winome::WorkareaAssertAction::DeferBackgroundFullscreen);
+      CHECK(bg_guard.pending_after_defer);
+      // Unchanged workarea still resolves cleanly while game is in background.
+      CHECK(bg_guard.evaluate(6000, new_work, new_work, true, false, false,
+                              true) ==
+            winome::WorkareaAssertAction::SkipUnchanged);
+      // Once background fullscreen window leaves (minimized/closed), guard
+      // immediately allows restoring the workarea.
+      CHECK(bg_guard.evaluate(7000, new_work, mon_rect, true, false, false,
+                              false) == winome::WorkareaAssertAction::Apply);
     }
   }
 

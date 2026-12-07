@@ -39,6 +39,64 @@ inline void append_json_str(const std::string& s, std::string* out) {
   out->push_back('"');
 }
 
+// Pure helper: returns true when a batch payload (from stdin or --file) starts
+// with '[' after skipping an optional UTF-8 BOM and leading whitespace.
+inline bool ctl_batch_payload_is_json(const std::string& raw) {
+  size_t pos = 0;
+  if (raw.size() >= 3 &&
+      static_cast<unsigned char>(raw[0]) == 0xEF &&
+      static_cast<unsigned char>(raw[1]) == 0xBB &&
+      static_cast<unsigned char>(raw[2]) == 0xBF) {
+    pos = 3;
+  }
+  while (pos < raw.size() &&
+         (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' ||
+          raw[pos] == '\n')) {
+    ++pos;
+  }
+  return pos < raw.size() && raw[pos] == '[';
+}
+
+// Pure helper: strip UTF-8 BOM and collapse unquoted CR/LF in a raw JSON
+// fragment so multi-line pretty-printed JSON arrays remain valid inside the
+// newline-framed Named Pipe protocol.
+inline std::string ctl_compact_json_newlines(const std::string& raw) {
+  size_t start = 0;
+  if (raw.size() >= 3 &&
+      static_cast<unsigned char>(raw[0]) == 0xEF &&
+      static_cast<unsigned char>(raw[1]) == 0xBB &&
+      static_cast<unsigned char>(raw[2]) == 0xBF) {
+    start = 3;
+  }
+  std::string out;
+  out.reserve(raw.size() - start);
+  bool in_str = false;
+  for (size_t i = start; i < raw.size(); ++i) {
+    char c = raw[i];
+    if (in_str) {
+      out.push_back(c);
+      if (c == '\\' && i + 1 < raw.size()) {
+        out.push_back(raw[++i]);
+      } else if (c == '"') {
+        in_str = false;
+      }
+      continue;
+    }
+    if (c == '"') {
+      in_str = true;
+      out.push_back(c);
+    } else if (c == '\r' || c == '\n') {
+      if (!out.empty() && out.back() != ' ')
+        out.push_back(' ');
+    } else {
+      out.push_back(c);
+    }
+  }
+  while (!out.empty() && (out.back() == ' ' || out.back() == '\t'))
+    out.pop_back();
+  return out;
+}
+
 // Map Win32 Named Pipe failure codes and timeout flags to distinct IPC error keys
 // so callers can distinguish sandbox access denial from "shell not running".
 inline const char* ctl_classify_pipe_error(unsigned long win32_err,
@@ -366,7 +424,7 @@ inline bool ctl_build_request_json(const std::vector<std::string>& args,
   if (sub == "dev") {
     if (args.size() < 2) {
       if (out_err != nullptr)
-        *out_err = "dev requires: help | op <op> [k=v ...] | batch (--ops <str> | --json <arr>)";
+        *out_err = "dev requires: help | op <op> [k=v ...] | batch (--ops <str> | --json <arr> | --file <path> | --stdin)";
       return false;
     }
     const std::string& dsub = args[1];
@@ -431,6 +489,7 @@ inline bool ctl_build_request_json(const std::vector<std::string>& args,
       std::string tag;
       bool capture_logs = false;
       bool stop_on_error = false;
+      bool summary_only = false;
       for (size_t i = 2; i < args.size(); ++i) {
         if (args[i] == "--ops" && i + 1 < args.size()) {
           ops_shorthand = args[++i];
@@ -440,27 +499,38 @@ inline bool ctl_build_request_json(const std::vector<std::string>& args,
           capture_logs = true;
         } else if (args[i] == "--stop-on-error") {
           stop_on_error = true;
+        } else if (args[i] == "--summary-only") {
+          summary_only = true;
         } else if (args[i] == "--tag" && i + 1 < args.size()) {
           tag = args[++i];
           capture_logs = true;
+        } else if (args[i] == "--stdin") {
+          // Handled by winome-ctl CLI before JSON translation.
+        } else if (args[i] == "--file" && i + 1 < args.size()) {
+          ++i;
         } else if (ops_shorthand.empty() && ops_json.empty()) {
           ops_shorthand = args[i];
         }
       }
       if (ops_shorthand.empty() && ops_json.empty()) {
-        if (out_err != nullptr)
-          *out_err = "dev batch requires --ops \"op1 ...; op2 ...\" or --json '[...]'";
+        if (out_err != nullptr) {
+          *out_err =
+              "dev batch requires --ops \"op1 ...; op2 ...\", --json '[...]', "
+              "--file <path>, or piped stdin (--stdin)";
+        }
         return false;
       }
       std::string req = "{\"cmd\":\"dev.batch\",\"ops\":";
       if (!ops_json.empty())
-        req += ops_json;
+        req += ctl_compact_json_newlines(ops_json);
       else
         append_json_str(ops_shorthand, &req);
       if (capture_logs)
         req += ",\"capture_logs\":true";
       if (stop_on_error)
         req += ",\"stop_on_error\":true";
+      if (summary_only)
+        req += ",\"summary_only\":true";
       if (!tag.empty()) {
         req += ",\"tag\":";
         append_json_str(tag, &req);

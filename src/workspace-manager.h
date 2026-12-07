@@ -196,18 +196,28 @@ class IndependentWorkspaceModel {
   }
 
   // Switch ONLY @mon from its current workspace to @target_ws.
-  // Returns the exact batch of native desktop moves required (only touching
-  // windows owned by @mon). Other monitors are untouched.
-  std::vector<BatchMoveIntent> switch_monitor(uintptr_t mon, int target_ws,
-                                              uint64_t now_ms = 0) {
-    std::vector<BatchMoveIntent> moves;
+  // Returns a deterministic two-phase batch of native desktop moves (only
+  // touching windows owned by @mon):
+  //   Phase 1: park all outgoing (@old_ws) windows onto kParkingDesktop first.
+  //   Phase 2: bring incoming (@target_ws) windows onto kLiveDesktop in
+  //            back-to-front Z-order (largest z_order_rank first, smallest
+  //            last, with @promote_hwnd very last) so Explorer uncloaking
+  //            preserves window stacking instead of scrambling hash order.
+  std::vector<BatchMoveIntent> switch_monitor(
+      uintptr_t mon,
+      int target_ws,
+      uint64_t now_ms = 0,
+      const std::unordered_map<uintptr_t, int>* z_order_ranks = nullptr,
+      uintptr_t promote_hwnd = 0) {
+    std::vector<BatchMoveIntent> park_moves;
+    std::vector<BatchMoveIntent> live_moves;
     if (mon == 0)
-      return moves;
+      return park_moves;
     ensure_monitor(mon);
     MonitorWorkspaceState& ms = monitors_[mon];
     target_ws = std::clamp(target_ws, 0, std::max(ms.count - 1, 0));
     if (target_ws == ms.active)
-      return moves;
+      return park_moves;
 
     const int old_ws = ms.active;
     ms.active = target_ws;
@@ -218,16 +228,43 @@ class IndependentWorkspaceModel {
       if (sticky_.find(kv.first) != sticky_.end())
         continue;
       if (kv.second.workspace == old_ws) {
-        moves.push_back(BatchMoveIntent{kv.first, kParkingDesktop});
+        park_moves.push_back(BatchMoveIntent{kv.first, kParkingDesktop});
         if (now_ms > 0)
           move_grace_until_ms_[kv.first] = now_ms + kMoveGraceMs;
       } else if (kv.second.workspace == target_ws) {
-        moves.push_back(BatchMoveIntent{kv.first, kLiveDesktop});
+        live_moves.push_back(BatchMoveIntent{kv.first, kLiveDesktop});
         if (now_ms > 0)
           move_grace_until_ms_[kv.first] = now_ms + kMoveGraceMs;
       }
     }
-    return moves;
+
+    auto rank_of = [&](uintptr_t h) -> int {
+      if (z_order_ranks != nullptr) {
+        auto it = z_order_ranks->find(h);
+        if (it != z_order_ranks->end())
+          return it->second;
+      }
+      return 0x3fffffff;
+    };
+    std::sort(live_moves.begin(), live_moves.end(),
+              [&](const BatchMoveIntent& a, const BatchMoveIntent& b) {
+                if (promote_hwnd != 0) {
+                  if (a.hwnd == promote_hwnd)
+                    return false;
+                  if (b.hwnd == promote_hwnd)
+                    return true;
+                }
+                const int ra = rank_of(a.hwnd);
+                const int rb = rank_of(b.hwnd);
+                if (ra != rb)
+                  return ra > rb;  // backmost (larger rank) first, frontmost last
+                return a.hwnd < b.hwnd;
+              });
+
+    park_moves.reserve(park_moves.size() + live_moves.size());
+    for (const auto& m : live_moves)
+      park_moves.push_back(m);
+    return park_moves;
   }
 
   // Move a single window to @target_ws on @mon (auto-growing workspace count
@@ -454,8 +491,9 @@ int count_for_monitor(HMONITOR mon);
 int active_for_monitor(HMONITOR mon);
 std::vector<vd::DesktopInfo> desktops_for_monitor(HMONITOR mon);
 
-// Switch workspace for @mon (nullptr -> active monitor).
-bool switch_to(HMONITOR mon, int target_index);
+// Switch workspace for @mon (nullptr -> active monitor). When @promote_hwnd is
+// non-null, Independent mode brings it last (topmost) onto the live desktop.
+bool switch_to(HMONITOR mon, int target_index, HWND promote_hwnd = nullptr);
 
 // Create or remove a workspace on @mon.
 bool create_workspace(HMONITOR mon);

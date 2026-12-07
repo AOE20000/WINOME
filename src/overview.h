@@ -49,6 +49,10 @@ int overview_is_open();
 bool overview_is_open_for_monitor(HMONITOR monitor);
 bool overview_any_open();
 bool overview_is_animating();
+// True while any overview window is mapped, opening, or animating (including
+// the entire close animation until finish_hide() unmaps the window).
+bool overview_is_visible();
+bool overview_is_visible_for_monitor(HMONITOR monitor);
 bool overview_is_hwnd(HWND hwnd);
 
 // Handle GNOME layered Escape dismissal on the active/preferred open monitor
@@ -106,5 +110,9 @@ void overview_discard_restore_focus();
 // Re-acquire Win32 foreground and restore search-ready keyboard/IME focus
 // when an overlaid panel popover or menu closes while overview remains active.
 void overview_restore_focus_if_active();
+
+// Trigger immediate App Grid layout + page-0 icon prewarm when app index is
+// already populated (e.g. right before startup Overview opens).
+void overview_prewarm_app_grid_now();
 
 }  // namespace winome

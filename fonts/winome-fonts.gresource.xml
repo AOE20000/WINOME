@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<gresources>
+  <gresource prefix="/org/winome/fonts">
+    <file>AdwaitaSans-Regular.ttf</file>
+    <file>AdwaitaSans-Italic.ttf</file>
+  </gresource>
+</gresources>

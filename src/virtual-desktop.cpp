@@ -1905,10 +1905,11 @@ add_change_listener (DesktopChangedCallback cb, void *user_data)
             on_desktop_winevent, 0, 0,
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
       }
-      // Defer initial COM connect briefly (worker is out-of-process so 200ms
-      // avoids cold startup contention while seeding workspace OSD promptly).
+      // Probe Virtual Desktop COM immediately: explorer-worker runs out-of-process
+      // in parallel with GTK startup, so zero artificial delay lets Overview open
+      // with real workspaces already synchronized on frame 1.
       if (s.init_delay_id == 0)
-        s.init_delay_id = g_timeout_add (200, obs_init_delay_cb, nullptr);
+        s.init_delay_id = g_timeout_add (0, obs_init_delay_cb, nullptr);
       // Low-frequency 15s backstop for Win+Tab Task View mutations; normal
       // switches arrive immediately via EVENT_SYSTEM_DESKTOPSWITCH.
       if (s.fallback_timer_id == 0)

@@ -7,6 +7,7 @@
 #include <windows.h>
 
 #include <cctype>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,36 @@ inline bool should_attempt_auto_elevate(bool config_enabled,
                                         bool already_elevated,
                                         bool no_elevate_flag) {
   return config_enabled && !already_elevated && !no_elevate_flag;
+}
+
+// Decide whether WINOME should enter Activities Overview automatically on
+// startup (matching GNOME Shell 40+ default session-start behavior).
+inline bool should_open_overview_on_startup(bool config_start_in_overview,
+                                            bool explicit_show_overview_flag,
+                                            bool no_overview_flag,
+                                            bool open_settings_flag,
+                                            bool is_restart_after_pid) {
+  if (no_overview_flag)
+    return false;
+  if (explicit_show_overview_flag)
+    return true;
+  if (open_settings_flag || is_restart_after_pid)
+    return false;
+  return config_start_in_overview;
+}
+
+// Bounded readiness gate for GNOME-style startup Overview: wait briefly until
+// both the Virtual Desktop worker (so dynamic workspace #2 exists on frame 1)
+// and the App Index worker (so Dash favorites and App Grid icons are ready on
+// frame 1) have delivered their initial snapshots, or until @max_wait_ms has
+// elapsed.
+inline bool should_wait_for_startup_overview_ready(bool vd_ready,
+                                                   bool app_index_ready,
+                                                   int64_t elapsed_ms,
+                                                   int64_t max_wait_ms = 800) {
+  if (vd_ready && app_index_ready)
+    return false;
+  return elapsed_ms < max_wait_ms;
 }
 
 inline std::wstring quote_win32_arg(const std::wstring& arg) {

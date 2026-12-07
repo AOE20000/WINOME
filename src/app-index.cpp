@@ -51,9 +51,17 @@ struct CacheItem {
   GdkTexture *texture = nullptr;
 };
 
+struct IndexListenerEntry {
+  void (*cb) (void *) = nullptr;
+  void *user_data = nullptr;
+};
+
 std::mutex g_cache_mu;
 std::list<CacheItem> g_cache_lru; // front = MRU, back = LRU
 std::unordered_map<std::string, std::list<CacheItem>::iterator> g_cache_map;
+std::mutex g_index_listeners_mu;
+std::vector<IndexListenerEntry> g_index_listeners;
+std::atomic<bool> g_index_listeners_idle_queued{false};
 #endif
 
 std::mutex g_index_mu;
@@ -2299,21 +2307,81 @@ app_icon_decode_path_raw_worker (const std::wstring &path, int size,
 }
 #endif
 
+#ifndef WINOME_NO_GLIB
+gboolean
+idle_fire_index_listeners (gpointer)
+{
+  g_index_listeners_idle_queued.store (false, std::memory_order_release);
+  std::vector<IndexListenerEntry> copy;
+  {
+    std::lock_guard<std::mutex> lk (g_index_listeners_mu);
+    copy = g_index_listeners;
+  }
+  for (const auto &entry : copy) {
+    if (entry.cb != nullptr)
+      entry.cb (entry.user_data);
+  }
+  return G_SOURCE_REMOVE;
+}
+
+void
+queue_index_listeners_async ()
+{
+  bool expected = false;
+  if (g_index_listeners_idle_queued.compare_exchange_strong (
+          expected, true, std::memory_order_acq_rel)) {
+    g_idle_add (idle_fire_index_listeners, nullptr);
+  }
+}
+
+void
+app_index_add_change_listener (void (*cb) (void *), void *user_data)
+{
+  if (cb == nullptr)
+    return;
+  std::lock_guard<std::mutex> lk (g_index_listeners_mu);
+  for (const auto &e : g_index_listeners) {
+    if (e.cb == cb && e.user_data == user_data)
+      return;
+  }
+  g_index_listeners.push_back (IndexListenerEntry{cb, user_data});
+}
+
+void
+app_index_remove_change_listener (void (*cb) (void *), void *user_data)
+{
+  std::lock_guard<std::mutex> lk (g_index_listeners_mu);
+  g_index_listeners.erase (
+      std::remove_if (g_index_listeners.begin (), g_index_listeners.end (),
+                      [cb, user_data] (const IndexListenerEntry &e) {
+                        return e.cb == cb && e.user_data == user_data;
+                      }),
+      g_index_listeners.end ());
+}
+#endif
+
 #ifdef WINOME_SHELL_MEDIA_PROXY
 void
 app_index_apply_remote_snapshot (std::vector<AppEntry> entries,
                                  std::vector<StartMenuPinnedItem> pinned)
 {
-  std::lock_guard<std::mutex> lock (g_index_mu);
-  const bool changed = !g_index_populated ||
-                       !app_entries_equal (g_entries, entries) ||
-                       !pinned_items_equal (g_pinned_layout, pinned);
+  bool changed = false;
+  {
+    std::lock_guard<std::mutex> lock (g_index_mu);
+    changed = !g_index_populated ||
+              !app_entries_equal (g_entries, entries) ||
+              !pinned_items_equal (g_pinned_layout, pinned);
+    if (changed) {
+      g_entries = std::move (entries);
+      g_pinned_layout = std::move (pinned);
+      rebuild_id_index_locked ();
+      g_index_populated = true;
+      g_index_revision.fetch_add (1, std::memory_order_release);
+    }
+  }
   if (changed) {
-    g_entries = std::move (entries);
-    g_pinned_layout = std::move (pinned);
-    rebuild_id_index_locked ();
-    g_index_populated = true;
-    g_index_revision.fetch_add (1, std::memory_order_release);
+    app_icon_neg_cache_clear ();
+    queue_index_listeners_async ();
   }
 }
 
@@ -2950,8 +3018,14 @@ store_neg_icon_cache (const std::string &cache_key, int size)
 {
   if (cache_key.empty () || size <= 0)
     return;
-  const std::string skey = make_sized_key (cache_key, size);
   const uint64_t rev = g_index_revision.load (std::memory_order_acquire);
+#ifdef WINOME_SHELL_MEDIA_PROXY
+  // Never poison the negative icon cache before the out-of-process media worker
+  // has delivered its first app-index snapshot (transient pre-connect failures).
+  if (rev == 0)
+    return;
+#endif
+  const std::string skey = make_sized_key (cache_key, size);
   std::lock_guard<std::mutex> lock (g_cache_mu);
   if (g_neg_icon_cache.size () >= kMaxNegIconCacheEntries)
     g_neg_icon_cache.clear ();
@@ -3012,6 +3086,13 @@ app_icon_cache_clear (void)
     g_clear_object (&item.texture);
   g_cache_lru.clear ();
   g_cache_map.clear ();
+  g_neg_icon_cache.clear ();
+}
+
+void
+app_icon_neg_cache_clear (void)
+{
+  std::lock_guard<std::mutex> lock (g_cache_mu);
   g_neg_icon_cache.clear ();
 }
 

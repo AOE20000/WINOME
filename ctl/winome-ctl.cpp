@@ -23,6 +23,7 @@ namespace {
 
 constexpr wchar_t kPipeName[] = L"\\\\.\\pipe\\WINOME_Shell_IPC";
 constexpr size_t kMaxPayloadBytes = 4 * 1024 * 1024;
+constexpr size_t kMaxIpcRequestBytes = 262144;
 
 bool query_pipe(const std::string& req_json,
                 std::string* out_resp,
@@ -71,15 +72,21 @@ bool query_pipe(const std::string& req_json,
   if (framed.empty() || framed.back() != '\n')
     framed.push_back('\n');
 
-  DWORD written = 0;
-  SetLastError(0);
-  BOOL wok = WriteFile(pipe, framed.data(), static_cast<DWORD>(framed.size()),
-                       &written, nullptr);
-  if (!wok || written != framed.size()) {
-    if (out_last_err != nullptr)
-      *out_last_err = GetLastError();
-    CloseHandle(pipe);
-    return false;
+  size_t total_written = 0;
+  while (total_written < framed.size()) {
+    DWORD chunk = static_cast<DWORD>(
+        std::min<size_t>(framed.size() - total_written, 65536));
+    DWORD written = 0;
+    SetLastError(0);
+    BOOL wok = WriteFile(pipe, framed.data() + total_written, chunk,
+                         &written, nullptr);
+    if (!wok || written == 0) {
+      if (out_last_err != nullptr)
+        *out_last_err = GetLastError();
+      CloseHandle(pipe);
+      return false;
+    }
+    total_written += written;
   }
 
   // Bound waiting on server reply so IPC stalls never leave CLI silent forever.
@@ -158,8 +165,9 @@ void print_usage() {
       "  dev help                              [Dev] List all universal debug channel ops\n"
       "  dev op <op> [k=v ...] [--wait ms] [--logs] [--tag T]\n"
       "                                        [Dev] Execute any input/win/gtk/shell/perf op\n"
-      "  dev batch (--ops \"op1; op2\" | --json '[...]') [--logs] [--stop-on-error] [--tag T]\n"
-      "                                        [Dev] Execute multi-step universal op pipeline\n"
+      "  dev batch (--ops \"op1; op2\" | --json '[...]' | --file <path> | --stdin)\n"
+      "            [--logs] [--stop-on-error] [--summary-only] [--tag T]\n"
+      "                                        [Dev] Execute multi-step op pipeline (also reads piped stdin)\n"
       "  cmd <json|cmd_name>                   Send raw JSON request to IPC server\n"
       "  service <domain> <op> [json] [--spawn] [--ns N] [--timeout ms]\n"
       "                                        Call shared winome-worker domain directly\n"
@@ -326,6 +334,182 @@ int handle_service_command(const std::vector<std::string>& args) {
   return 1;
 }
 
+bool is_stdin_redirected() {
+  HANDLE h = GetStdHandle(STD_INPUT_HANDLE);
+  if (h == nullptr || h == INVALID_HANDLE_VALUE)
+    return false;
+  const DWORD type = GetFileType(h);
+  if (type == FILE_TYPE_PIPE || type == FILE_TYPE_DISK)
+    return true;
+  if (type == FILE_TYPE_CHAR) {
+    DWORD mode = 0;
+    return GetConsoleMode(h, &mode) == FALSE;
+  }
+  return false;
+}
+
+bool read_handle_bounded(HANDLE h,
+                         size_t max_bytes,
+                         std::string* out,
+                         bool* out_too_large,
+                         std::string* out_err) {
+  out->clear();
+  if (out_too_large != nullptr)
+    *out_too_large = false;
+  char buf[8192];
+  for (;;) {
+    DWORD got = 0;
+    if (!ReadFile(h, buf, sizeof(buf), &got, nullptr)) {
+      const DWORD err = GetLastError();
+      if (err == ERROR_BROKEN_PIPE || err == ERROR_HANDLE_EOF)
+        break;
+      if (out_err != nullptr)
+        *out_err = "failed to read input (gle=" + std::to_string(err) + ")";
+      return false;
+    }
+    if (got == 0)
+      break;
+    if (out->size() + got > max_bytes) {
+      if (out_too_large != nullptr)
+        *out_too_large = true;
+      if (out_err != nullptr) {
+        *out_err = "dev batch input exceeds 256 KB IPC limit; split into smaller chunks";
+      }
+      return false;
+    }
+    out->append(buf, got);
+  }
+  return true;
+}
+
+bool read_file_utf8_bounded(const std::string& path_utf8,
+                            size_t max_bytes,
+                            std::string* out,
+                            std::string* out_err) {
+  if (path_utf8.empty()) {
+    if (out_err != nullptr)
+      *out_err = "--file requires a file path";
+    return false;
+  }
+  UINT cp = CP_UTF8;
+  DWORD flags = MB_ERR_INVALID_CHARS;
+  int wlen = MultiByteToWideChar(
+      cp, flags, path_utf8.c_str(), static_cast<int>(path_utf8.size()),
+      nullptr, 0);
+  if (wlen <= 0) {
+    cp = CP_ACP;
+    flags = 0;
+    wlen = MultiByteToWideChar(
+        cp, flags, path_utf8.c_str(), static_cast<int>(path_utf8.size()),
+        nullptr, 0);
+  }
+  if (wlen <= 0) {
+    if (out_err != nullptr)
+      *out_err = "invalid file path encoding";
+    return false;
+  }
+  std::wstring wpath(static_cast<size_t>(wlen), L'\0');
+  MultiByteToWideChar(cp, flags, path_utf8.c_str(),
+                      static_cast<int>(path_utf8.size()), &wpath[0], wlen);
+  HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    if (out_err != nullptr) {
+      *out_err = "failed to open --file '" + path_utf8 + "' (gle=" +
+                 std::to_string(GetLastError()) + ")";
+    }
+    return false;
+  }
+  bool too_large = false;
+  const bool ok = read_handle_bounded(h, max_bytes, out, &too_large, out_err);
+  CloseHandle(h);
+  return ok;
+}
+
+bool resolve_dev_batch_input(std::vector<std::string>* args,
+                             std::string* out_err) {
+  if (args == nullptr || args->size() < 2 || (*args)[0] != "dev" ||
+      (*args)[1] != "batch") {
+    return true;
+  }
+
+  bool has_inline = false;
+  bool explicit_stdin = false;
+  std::string file_path;
+  std::vector<std::string> filtered;
+  filtered.reserve(args->size() + 2);
+  filtered.push_back((*args)[0]);
+  filtered.push_back((*args)[1]);
+
+  for (size_t i = 2; i < args->size(); ++i) {
+    const std::string& a = (*args)[i];
+    if (a == "--ops" || a == "--json") {
+      has_inline = true;
+      filtered.push_back(a);
+      if (i + 1 < args->size())
+        filtered.push_back((*args)[++i]);
+    } else if (a == "--tag") {
+      filtered.push_back(a);
+      if (i + 1 < args->size())
+        filtered.push_back((*args)[++i]);
+    } else if (a == "--logs" || a == "--stop-on-error" ||
+               a == "--summary-only") {
+      filtered.push_back(a);
+    } else if (a == "--stdin") {
+      explicit_stdin = true;
+    } else if (a == "--file") {
+      if (i + 1 >= args->size()) {
+        if (out_err != nullptr)
+          *out_err = "--file requires a file path";
+        return false;
+      }
+      file_path = (*args)[++i];
+    } else {
+      has_inline = true;
+      filtered.push_back(a);
+    }
+  }
+
+  if (has_inline)
+    return true;
+
+  std::string payload;
+  if (!file_path.empty()) {
+    if (!read_file_utf8_bounded(file_path, kMaxIpcRequestBytes, &payload,
+                                out_err)) {
+      return false;
+    }
+  } else if (explicit_stdin || is_stdin_redirected()) {
+    HANDLE hin = GetStdHandle(STD_INPUT_HANDLE);
+    if (hin == nullptr || hin == INVALID_HANDLE_VALUE) {
+      if (out_err != nullptr)
+        *out_err = "stdin handle unavailable";
+      return false;
+    }
+    bool too_large = false;
+    if (!read_handle_bounded(hin, kMaxIpcRequestBytes, &payload, &too_large,
+                             out_err)) {
+      return false;
+    }
+  } else {
+    return true;  // Let ctl_build_request_json emit standard usage error.
+  }
+
+  const bool non_ws = payload.find_first_not_of(" \t\r\n") != std::string::npos;
+  if (!non_ws) {
+    if (out_err != nullptr)
+      *out_err = "dev batch input is empty";
+    return false;
+  }
+
+  filtered.push_back(
+      winome::ctl::ctl_batch_payload_is_json(payload) ? "--json" : "--ops");
+  filtered.push_back(std::move(payload));
+  *args = std::move(filtered);
+  return true;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -357,8 +541,17 @@ int main(int argc, char** argv) {
 
   std::string req;
   std::string err;
-  if (!winome::ctl::ctl_build_request_json(args, &req, &err)) {
+  if (!resolve_dev_batch_input(&args, &err) ||
+      !winome::ctl::ctl_build_request_json(args, &req, &err)) {
     std::fprintf(stderr, "winome-ctl: %s\n", err.c_str());
+    return 2;
+  }
+  if (req.size() + 1 > kMaxIpcRequestBytes) {
+    std::fprintf(
+        stderr,
+        "winome-ctl: request exceeds %zu KB IPC payload limit (%zu bytes); "
+        "split batch into smaller chunks\n",
+        kMaxIpcRequestBytes / 1024, req.size());
     return 2;
   }
 

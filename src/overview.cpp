@@ -334,6 +334,7 @@ restore_and_focus_target_hwnd (HWND target, bool suppress_dwm_transition)
   }
   if (was_iconic)
     ShowWindow (target, SW_RESTORE);
+  winome::prehide_panel_for_fullscreen_target (target);
   AllowSetForegroundWindow (ASFW_ANY);
   SetForegroundWindow (target);
   if (disabled_dwm_anim) {
@@ -344,7 +345,7 @@ restore_and_focus_target_hwnd (HWND target, bool suppress_dwm_transition)
 }
 
 static HWND
-consume_pending_activate_for_monitor (HMONITOR monitor, bool force_all)
+take_pending_activate_for_monitor (HMONITOR monitor, bool force_all)
 {
   HWND target = g_pending_activate_hwnd;
   if (target == nullptr)
@@ -358,7 +359,6 @@ consume_pending_activate_for_monitor (HMONITOR monitor, bool force_all)
     return nullptr;
   }
   g_pending_activate_hwnd = nullptr;
-  restore_and_focus_target_hwnd (target, true);
   return target;
 }
 
@@ -3161,10 +3161,17 @@ struct OverviewView {
            m_target_state != ControlsState::HIDDEN;
   }
 
+  bool is_visible_or_animating () const
+  {
+    return m_opening_in_progress ||
+           (m_window != nullptr && gtk_widget_get_visible (m_window)) ||
+           m_anim.source != 0;
+  }
+
   bool requires_panel_visible () const
   {
-    return winome::overview_view_requires_panel_visible (is_open (),
-                                                         m_opening_in_progress);
+    return winome::overview_view_requires_panel_visible (
+        is_open (), m_opening_in_progress);
   }
 
   bool is_busy_for_live_refresh () const
@@ -3668,6 +3675,37 @@ activate_slot_and_close (int index, const char *reason)
 }
 
 void
+sync_active_workspace_for_activate_close (int target_ws)
+{
+  const int ws_count = std::max (static_cast<int> (m_desktops.size ()), 1);
+  if (target_ws < 0 || target_ws >= ws_count || target_ws == m_desktop_active)
+    return;
+  const int scale =
+      m_window != nullptr ? std::max (gtk_widget_get_scale_factor (m_window), 1)
+                          : 1;
+  m_desktop_active = target_ws;
+  m_ws_full_boxes.resize (static_cast<size_t> (ws_count));
+  for (int d = 0; d < ws_count; ++d) {
+    m_ws_full_boxes[static_cast<size_t> (d)] =
+        full_box_for_desktop (d, target_ws, m_bg_full, m_bg_picker,
+                              m_monitor_w, scale);
+  }
+  for (SlotEntry &s : m_slots) {
+    int d = std::clamp (s.desktop_index, 0, ws_count - 1);
+    const RECT &ws_full_d = m_ws_full_boxes[static_cast<size_t> (d)];
+    s.minimized = (d == target_ws) && s.minimized_any;
+    if (s.minimized) {
+      s.start = compute_minimized_corner_rect (ws_full_d);
+    } else {
+      s.start = (d == target_ws)
+                    ? s.canonical_start
+                    : remap_rect_between_boxes (s.canonical_start, m_bg_full,
+                                                ws_full_d);
+    }
+  }
+}
+
+void
 prepare_slot_for_activate_close (HWND target)
 {
   if (target == nullptr || !IsWindow (target))
@@ -3676,7 +3714,6 @@ prepare_slot_for_activate_close (HWND target)
   for (SlotEntry &s : m_slots) {
     if (s.target != target)
       continue;
-    promote_slot_thumb_to_top (s);
     if (was_iconic) {
       s.minimized = false;
       s.minimized_any = false;
@@ -3688,6 +3725,9 @@ prepare_slot_for_activate_close (HWND target)
     }
     break;
   }
+  // Re-establish back-to-front DWM thumbnail stacking for the active workspace
+  // (above all inactive workspaces) with @target promoted to the very top.
+  reorder_active_workspace_thumbs (target);
 }
 
 
@@ -4246,6 +4286,38 @@ promote_slot_thumb_to_top (SlotEntry &e)
     apply_thumb_rect (e, e.current, e.current_opacity, true);
     DwmUnregisterThumbnail (old_thumb);
   }
+}
+
+void
+reorder_active_workspace_thumbs (HWND promote_top_hwnd = nullptr)
+{
+  if (m_hwnd == nullptr || m_slots.empty ())
+    return;
+  const int ws_count = std::max (static_cast<int> (m_desktops.size ()), 1);
+  const int active_ws = std::clamp (m_desktop_active, 0, ws_count - 1);
+  std::vector<size_t> order;
+  order.reserve (m_slots.size ());
+  for (size_t i = 0; i < m_slots.size (); ++i) {
+    if (m_slots[i].thumb != nullptr &&
+        (m_slots[i].desktop_index == active_ws ||
+         (promote_top_hwnd != nullptr && m_slots[i].target == promote_top_hwnd))) {
+      order.push_back (i);
+    }
+  }
+  if (order.empty ())
+    return;
+  std::stable_sort (order.begin (), order.end (),
+                    [this, promote_top_hwnd] (size_t a, size_t b) {
+                      if (promote_top_hwnd != nullptr) {
+                        if (m_slots[a].target == promote_top_hwnd)
+                          return false;
+                        if (m_slots[b].target == promote_top_hwnd)
+                          return true;
+                      }
+                      return m_slots[a].z_order > m_slots[b].z_order;
+                    });
+  for (size_t idx : order)
+    promote_slot_thumb_to_top (m_slots[idx]);
 }
 
 void
@@ -6347,6 +6419,10 @@ switch_workspace_animated (int to, bool is_internal = false,
                                                 ws_full_d);
     }
   }
+  // Keep newly-active workspace DWM thumbnails registered above outgoing
+  // workspaces so closing from workspace `to` never lets the previous
+  // workspace's thumbnails overlay the active workspace.
+  reorder_active_workspace_thumbs ();
 
   if (m_thumbs != nullptr && m_thumbs_has_pills) {
     int wa_h = std::max (m_monitor_h - m_panel_height, 1);
@@ -6614,20 +6690,90 @@ finish_hide (void)
   set_hover (-1, true);
   cancel_pending_place_idles ();
   cancel_delayed_rebuild ();
+  m_opening_in_progress = false;
   if (m_anim.source != 0) {
     gtk_widget_remove_tick_callback (m_window, m_anim.source);
     m_anim.source = 0;
   }
   bool was_overview_fg =
       (m_hwnd != nullptr && GetForegroundWindow () == m_hwnd);
-  HWND activated_hwnd =
-      consume_pending_activate_for_monitor (resolve_monitor (), false);
-  if (m_window != nullptr && gtk_widget_get_visible (m_window))
-    gtk_widget_set_visible (m_window, FALSE);
-  if (activated_hwnd != nullptr && IsWindow (activated_hwnd) &&
-      GetForegroundWindow () != activated_hwnd) {
-    AllowSetForegroundWindow (ASFW_ANY);
-    SetForegroundWindow (activated_hwnd);
+  // Flip logical state before transferring focus so overview_subclass_wndproc
+  // never fights WM_ACTIVATE(WA_INACTIVE) while activating the target behind
+  // the still-visible topmost Overview window.
+  m_placed = false;
+  m_target_state = ControlsState::HIDDEN;
+
+  const bool other_view_open = (find_any_open_view (this) != nullptr);
+  bool other_view_visible = false;
+  for (const auto &up : g_views) {
+    if (up && up.get () != this && up->is_visible_or_animating ()) {
+      other_view_visible = true;
+      break;
+    }
+  }
+  HWND focus_target =
+      take_pending_activate_for_monitor (resolve_monitor (), false);
+  if (focus_target == nullptr && !other_view_open &&
+      (was_overview_fg || !other_view_visible)) {
+    HWND remaining_activated =
+        !other_view_visible ? take_pending_activate_for_monitor (nullptr, true)
+                            : nullptr;
+    bool was_discarded =
+        g_restore_focus_discarded.exchange (false, std::memory_order_acq_rel);
+    HWND restore_hwnd = g_prev_foreground_hwnd;
+    g_prev_foreground_hwnd = nullptr;
+    if (remaining_activated != nullptr && IsWindow (remaining_activated)) {
+      focus_target = remaining_activated;
+    } else if (!was_discarded && was_overview_fg &&
+               is_external_foreground_target (restore_hwnd) &&
+               IsWindowVisible (restore_hwnd) && !IsIconic (restore_hwnd) &&
+               !is_cloaked (restore_hwnd) &&
+               (m_desktops.empty () ||
+                ws::window_on_active_workspace (restore_hwnd))) {
+      focus_target = restore_hwnd;
+    }
+  }
+
+  bool disabled_dwm_anim = false;
+  if (focus_target != nullptr && IsWindow (focus_target) &&
+      IsIconic (focus_target)) {
+    BOOL force_disable = TRUE;
+    disabled_dwm_anim = SUCCEEDED (DwmSetWindowAttribute (
+        focus_target, DWMWA_TRANSITIONS_FORCEDISABLED, &force_disable,
+        sizeof (force_disable)));
+    ShowWindow (focus_target, SW_RESTORE);
+  }
+
+  const bool target_is_fullscreen =
+      focus_target != nullptr && IsWindow (focus_target) &&
+      winome::is_fullscreen_target_window (focus_target);
+  if (target_is_fullscreen) {
+    // Fullscreen target: hide Overview and pre-hide the topmost DComp panel
+    // BEFORE SetForegroundWindow so DXGI/Optimus enters FSO with zero overlap.
+    if (m_window != nullptr && gtk_widget_get_visible (m_window))
+      gtk_widget_set_visible (m_window, FALSE);
+    winome::prehide_panel_for_fullscreen_target (focus_target);
+    if (GetForegroundWindow () != focus_target) {
+      AllowSetForegroundWindow (ASFW_ANY);
+      SetForegroundWindow (focus_target);
+    }
+  } else {
+    // Normal desktop target: activate @focus_target WHILE the WS_EX_TOPMOST
+    // Overview window still covers the screen so Windows does NOT activate an
+    // unrelated window during ShowWindow(m_hwnd, SW_HIDE) (which otherwise
+    // causes a visible 2-step foreground/Z-order flash).
+    if (focus_target != nullptr && IsWindow (focus_target) &&
+        GetForegroundWindow () != focus_target) {
+      AllowSetForegroundWindow (ASFW_ANY);
+      SetForegroundWindow (focus_target);
+    }
+    if (m_window != nullptr && gtk_widget_get_visible (m_window))
+      gtk_widget_set_visible (m_window, FALSE);
+  }
+  if (disabled_dwm_anim && focus_target != nullptr && IsWindow (focus_target)) {
+    BOOL restore_anim = FALSE;
+    DwmSetWindowAttribute (focus_target, DWMWA_TRANSITIONS_FORCEDISABLED,
+                           &restore_anim, sizeof (restore_anim));
   }
   uncloak_if_needed ();
   winome::sanitize_gdk_gl_backing_windows ();
@@ -6638,8 +6784,6 @@ finish_hide (void)
   destroy_mini_previews ();
   m_slots.shrink_to_fit ();
   m_mini_slots.shrink_to_fit ();
-  m_placed = false;
-  m_target_state = ControlsState::HIDDEN;
   m_pending_show_state = ControlsState::WINDOW_PICKER;
   m_pending_desktop_sync = false;
   m_pending_desktop_target = -1;
@@ -6736,30 +6880,14 @@ finish_hide (void)
   if (m_hwnd != nullptr && IsWindow (m_hwnd))
     apply_ex_styles (m_hwnd);
   const bool still_any_open = overview_any_open ();
-  if (!still_any_open) {
-    HWND remaining_activated =
-        consume_pending_activate_for_monitor (nullptr, true);
-    bool was_discarded =
-        g_restore_focus_discarded.exchange (false, std::memory_order_acq_rel);
-    HWND restore_hwnd = g_prev_foreground_hwnd;
-    g_prev_foreground_hwnd = nullptr;
-    AllowSetForegroundWindow (ASFW_ANY);
-    if (remaining_activated != nullptr && IsWindow (remaining_activated)) {
-      SetForegroundWindow (remaining_activated);
-    } else if (!was_discarded && was_overview_fg &&
-               is_external_foreground_target (restore_hwnd) &&
-               IsWindowVisible (restore_hwnd) && !IsIconic (restore_hwnd) &&
-               !is_cloaked (restore_hwnd) &&
-               (m_desktops.empty () ||
-                ws::window_on_active_workspace (restore_hwnd))) {
-      SetForegroundWindow (restore_hwnd);
-    }
-  } else if (was_overview_fg && g_focused_view != nullptr && g_focused_view->is_open ()) {
+  const bool still_any_visible = overview_is_visible ();
+  if (still_any_open && was_overview_fg && g_focused_view != nullptr &&
+      g_focused_view->is_open ()) {
     g_focused_view->focus_overview_window (false);
   }
   sync_overview_active_state (still_any_open);
-  winome::evaluate_fullscreen_state ();
-  if (!still_any_open && !winome::panel_hidden ())
+  winome::evaluate_fullscreen_state_immediate ();
+  if (!still_any_open && !still_any_visible && !winome::panel_hidden ())
     schedule_post_hide_workarea (180);
   sync_live_window_watch ();
 }
@@ -10630,6 +10758,14 @@ zorder_drifted (const std::vector<HWND> &panels,
         RECT r{};
         if (GetWindowRect (prev, &r) && r.right > r.left && r.bottom > r.top) {
           if (overviews.empty ()) {
+            // Do not fight transient non-activating/tool/transparent topmost
+            // overlays (e.g. Chrome notification toasts, HUD overlays) during
+            // idle desktop — fighting them causes needless DComp Z-order churn.
+            const LONG_PTR prev_ex = GetWindowLongPtrW (prev, GWL_EXSTYLE);
+            if ((prev_ex &
+                 (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW)) != 0) {
+              continue;
+            }
             bool touches_panel = false;
             for (HWND p : panels) {
               RECT pr{};
@@ -10823,8 +10959,11 @@ static gboolean
 post_hide_workarea_cb (gpointer user_data G_GNUC_UNUSED)
 {
   g_post_hide_workarea_timer = 0;
-  if (!overview_active () && overview_is_open () == 0 && !winome::panel_hidden ())
+  if (!overview_active () && overview_is_open () == 0 &&
+      !overview_is_visible () && !overview_is_animating () &&
+      !winome::panel_hidden ()) {
     reassert_panel_workarea_now ();
+  }
   return G_SOURCE_REMOVE;
 }
 
@@ -11171,7 +11310,7 @@ on_app_index_ready (void *user_data G_GNUC_UNUSED)
                up->m_search_fade_source != 0)) {
       if (g_app_index_defer_timer == 0) {
         g_app_index_defer_timer = g_timeout_add_full (
-            G_PRIORITY_LOW, 350, deferred_app_index_ready_cb, nullptr, nullptr);
+            G_PRIORITY_LOW, 120, deferred_app_index_ready_cb, nullptr, nullptr);
       }
       return;
     }
@@ -11179,29 +11318,36 @@ on_app_index_ready (void *user_data G_GNUC_UNUSED)
   if (!has_warm_wallpaper_cache ())
     start_wallpaper_prewarm_async ();
 
-  // Prewarm App Grid layout on the primary view only (other monitors build on demand).
-  OverviewView *v = g_views.front ().get ();
-  if (v == nullptr || v->m_window == nullptr || v->m_app_grid == nullptr)
-    return;
-  HMONITOR monitor = v->resolve_monitor ();
-  MONITORINFO mi{};
-  mi.cbSize = sizeof (mi);
-  if (!GetMonitorInfoW (monitor, &mi))
-    return;
-  int mw = mi.rcMonitor.right - mi.rcMonitor.left;
-  int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
-  int scale = std::max (gtk_widget_get_scale_factor (v->m_window), 1);
-  if (!gtk_widget_get_realized (v->m_window)) {
-    for (const MonitorDescriptor &md : enumerate_monitors ()) {
-      if (md.hmonitor == monitor && md.dpi_x >= 96) {
-        scale = std::max (1, static_cast<int> ((md.dpi_x + 48) / 96));
-        break;
+  // Refresh Dash favorites/icons on any currently open view so late-arriving
+  // app-index snapshots immediately populate pinned apps and icons.
+  for (auto &up : g_views) {
+    if (up && up->is_open ())
+      up->refresh_dash_in_place ();
+  }
+
+  // Prewarm App Grid layout & start async icon decoding on the primary view
+  // (plus any other already-open view whose App Grid exists).
+  auto prewarm_view_grid = [] (OverviewView *v) {
+    if (v == nullptr || v->m_window == nullptr || v->m_app_grid == nullptr)
+      return;
+    HMONITOR monitor = v->resolve_monitor ();
+    MONITORINFO mi{};
+    mi.cbSize = sizeof (mi);
+    if (!GetMonitorInfoW (monitor, &mi))
+      return;
+    int mw = mi.rcMonitor.right - mi.rcMonitor.left;
+    int mh = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    int scale = std::max (gtk_widget_get_scale_factor (v->m_window), 1);
+    if (!gtk_widget_get_realized (v->m_window)) {
+      for (const MonitorDescriptor &md : enumerate_monitors ()) {
+        if (md.hmonitor == monitor && md.dpi_x >= 96) {
+          scale = std::max (1, static_cast<int> ((md.dpi_x + 48) / 96));
+          break;
+        }
       }
     }
-  }
-  int est_w = std::max (std::min (mw / scale - 32, 1820), 320);
-  int est_h = std::max ((int)(mh / scale * 0.58), 180);
-  if (!overview_active () && !gtk_widget_get_visible (v->m_window)) {
+    int est_w = std::max (std::min (mw / scale - 32, 1820), 320);
+    int est_h = std::max ((int)(mh / scale * 0.58), 180);
     int panel_h = winome_shell_panel_height ();
     HWND panel_hwnd = v->panel_hwnd_for_view ();
     RECT pr{};
@@ -11211,15 +11357,25 @@ on_app_index_ready (void *user_data G_GNUC_UNUSED)
     }
     PlacedGeometry geo{};
     if (v->compute_geometry (monitor, mi.rcMonitor, panel_h, &geo)) {
+      est_w = std::max (
+          static_cast<int> (geo.app_grid_box.right - geo.app_grid_box.left) /
+              scale,
+          320);
       est_h = std::max (
           static_cast<int> (geo.app_grid_box.bottom - geo.app_grid_box.top) /
               scale,
           180);
     }
+    app_grid_clip_set_bounds (v->m_app_grid_clip, est_w, est_h);
+    gtk_widget_set_size_request (v->m_app_grid, est_w, est_h);
+    app_grid_prewarm (v->m_app_grid, est_w, est_h);
+  };
+
+  prewarm_view_grid (g_views.front ().get ());
+  for (size_t i = 1; i < g_views.size (); ++i) {
+    if (g_views[i] && g_views[i]->is_open ())
+      prewarm_view_grid (g_views[i].get ());
   }
-  app_grid_clip_set_bounds (v->m_app_grid_clip, est_w, est_h);
-  gtk_widget_set_size_request (v->m_app_grid, est_w, est_h);
-  app_grid_prewarm (v->m_app_grid, est_w, est_h);
 }
 
 static gboolean
@@ -11644,6 +11800,7 @@ overview_init (HWND panel_hwnd)
   g_overview_alive = std::make_shared<std::atomic<bool>> (true);
   g_prewarm_step = 0;
 
+  app_index_add_change_listener (on_app_index_ready, nullptr);
   app_index_refresh_async (on_app_index_ready, nullptr);
 
   chrome_init ();
@@ -11655,6 +11812,11 @@ overview_init (HWND panel_hwnd)
   add_config_listener (on_overview_config_changed_global, nullptr);
   winome_shell_panel_set_unhide_painted_cb (on_panel_unhide_painted_global);
 
+  // Start decoding wallpaper immediately off-thread so startup Overview hits a
+  // warm cache on frame 1 instead of waiting for the 120ms prewarm timer.
+  if (!has_warm_wallpaper_cache ())
+    start_wallpaper_prewarm_async ();
+
   // Pre-create initial view on the primary monitor for fast warm startup.
   HMONITOR initial_mon = monitor_manager_primary_monitor ();
   if (initial_mon == nullptr && panel_hwnd != nullptr && IsWindow (panel_hwnd))
@@ -11662,11 +11824,14 @@ overview_init (HWND panel_hwnd)
   if (initial_mon != nullptr)
     get_or_create_view (initial_mon);
 
+  if (app_index_revision () > 0)
+    on_app_index_ready (nullptr);
+
   if (g_prewarm_timer != 0)
     g_source_remove (g_prewarm_timer);
   g_prewarm_timer = g_timeout_add_full (
       G_PRIORITY_LOW, 120, overview_prewarm_idle_cb, nullptr, nullptr);
-  schedule_dynamic_workspaces_check (1600);
+  schedule_dynamic_workspaces_check (200);
 }
 
 void
@@ -11678,6 +11843,7 @@ overview_shutdown (void)
   if (g_overview_alive)
     g_overview_alive->store (false, std::memory_order_release);
 
+  app_index_remove_change_listener (on_app_index_ready, nullptr);
   ws::remove_change_listener (on_overview_desktop_changed_global, nullptr);
   remove_config_listener (on_overview_config_changed_global, nullptr);
   winome_shell_panel_set_unhide_painted_cb (nullptr);
@@ -11761,6 +11927,13 @@ overview_shutdown (void)
   if (caption_win != nullptr) gtk_window_destroy (GTK_WINDOW (caption_win));
   g_prev_foreground_hwnd = nullptr;
   g_restore_focus_discarded.store (false, std::memory_order_release);
+}
+
+void
+overview_prewarm_app_grid_now (void)
+{
+  if (app_index_revision () > 0)
+    on_app_index_ready (nullptr);
 }
 
 void
@@ -11965,6 +12138,25 @@ overview_is_animating (void)
 }
 
 bool
+overview_is_visible (void)
+{
+  for (const auto &up : g_views) {
+    if (up && up->is_visible_or_animating ())
+      return true;
+  }
+  return false;
+}
+
+bool
+overview_is_visible_for_monitor (HMONITOR monitor)
+{
+  if (monitor == nullptr)
+    return overview_is_visible ();
+  OverviewView *v = find_view (monitor);
+  return v != nullptr && v->is_visible_or_animating ();
+}
+
+bool
 overview_is_hwnd (HWND hwnd)
 {
   if (hwnd == nullptr)
@@ -12025,8 +12217,10 @@ overview_activate_window_and_close (HWND target,
     int target_ws = desktop_index;
     if (target_ws < 0 && vd::available ())
       target_ws = ws::window_workspace (target, win_mon);
-    if (target_ws >= 0 && target_ws != ws::active_for_monitor (win_mon))
-      ws::switch_to (win_mon, target_ws);
+    const bool switched_ws =
+        (target_ws >= 0 && target_ws != ws::active_for_monitor (win_mon));
+    if (switched_ws)
+      ws::switch_to (win_mon, target_ws, target);
 
     target_view = find_open_view (win_mon);
     if (target_view == nullptr)
@@ -12034,13 +12228,17 @@ overview_activate_window_and_close (HWND target,
 
     const bool was_iconic = (IsIconic (target) != FALSE);
     if (target_view != nullptr) {
+      if (target_ws >= 0)
+        target_view->sync_active_workspace_for_activate_close (target_ws);
       target_view->prepare_slot_for_activate_close (target);
       g_pending_activate_hwnd = target;
       // Raise target asynchronously & non-activating to the top of its Z-order
       // band so there is zero old-window flash on hide, while NEVER passing our
       // HWND_TOPMOST Overview handle for a non-topmost window (which in Win32
-      // would promote the user's window to WS_EX_TOPMOST!).
-      if (!was_iconic) {
+      // would promote the user's window to WS_EX_TOPMOST!). When switching
+      // workspaces in Independent mode, ws::switch_to(..., target) already
+      // raises @target on top once MoveViewToDesktop finishes unparking it.
+      if (!was_iconic && !switched_ws) {
         const bool target_is_topmost =
             (GetWindowLongPtrW (target, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
         HWND insert_after =

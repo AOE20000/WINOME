@@ -5,8 +5,7 @@ winome_test_inc = include_directories('../src')
 
 test_deps = [
   gtk4_dep,
-  fontconfig_dep,
-  pangoft2_dep,
+  winome_fonts_dep,
   sqlite3_dep,
   zlib_dep,
   stcompat_dep,
@@ -27,6 +26,14 @@ test_deps = [
 
 winome_mock_plugin = executable('winome-mock-plugin',
   files('mock-plugin.cpp'),
+  win_subsystem: 'console',
+)
+
+# Standalone zero-shell-coupling probe executable proving Stage 3/4 processes
+# can link ONLY `winome_fonts_dep` to share WINOME's isolated Fontconfig map.
+winome_font_probe = executable('winome-font-probe',
+  files('font-probe.cpp'),
+  dependencies: [winome_fonts_dep],
   win_subsystem: 'console',
 )
 
@@ -78,10 +85,14 @@ winome_tests = executable('winome-tests',
 )
 
 test('unit-tests', winome_tests,
-  depends: [winome_mock_plugin, winome_worker],
+  depends: [winome_mock_plugin, winome_font_probe, winome_worker],
   # Spawns GTK4/fontconfig + live mock plugin + 4 worker domains; slower CI VMs
   # running css-converter concurrently can exceed Meson's 30s default timeout.
   timeout: 120,
+)
+
+test('font-lib-standalone', winome_font_probe,
+  timeout: 30,
 )
 
 python3 = find_program('python3', 'python')

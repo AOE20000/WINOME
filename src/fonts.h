@@ -13,10 +13,13 @@ namespace winome {
 // separate toplevel windows, so each must be given this map explicitly.
 PangoFontMap *bundled_font_map (void);
 
-// Apply the bundled Cantarell font map to the given toplevel window so its
-// text renders in Cantarell (GNOME's default UI font). Must be called before
-// the window is shown.
+// Apply the configured UI font map (Windows native by default, or GNOME 48+
+// Adwaita Sans when selected in Settings) to the given toplevel window.
 void install_bundled_fonts (GtkWidget *window);
+
+// Live-sync the process-wide isolated font map with config.json `font_profile`
+// ("system" | "adwaita") and redraw open GTK4 toplevels when changed.
+bool apply_font_profile_from_config (void);
 
 // Introspection helpers for startup telemetry & automated tests.
 int fonts_loaded_file_count (void);

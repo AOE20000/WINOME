@@ -47,11 +47,13 @@ struct SettingsUi {
   GtkWidget* rounded_corners_switch = nullptr;
   GtkWidget* follow_accent_switch = nullptr;
   GtkWidget* shell_theme_drop = nullptr;
+  GtkWidget* font_profile_drop = nullptr;
 
   // Behavior controls
   GtkWidget* hot_corner_switch = nullptr;
   GtkWidget* hot_cooldown_spin = nullptr;
   GtkWidget* win_key_switch = nullptr;
+  GtkWidget* start_in_overview_switch = nullptr;
   GtkWidget* overview_blacklist_switch = nullptr;
   GtkWidget* live_wallpaper_drop = nullptr;
   GtkWidget* dash_scope_drop = nullptr;
@@ -415,6 +417,10 @@ void sync_ui_from_config() {
       sel = 2;
     gtk_drop_down_set_selected(GTK_DROP_DOWN(g_ui.shell_theme_drop), sel);
   }
+  if (g_ui.font_profile_drop != nullptr) {
+    guint sel = (cfg.font_profile == "adwaita") ? 1u : 0u;
+    gtk_drop_down_set_selected(GTK_DROP_DOWN(g_ui.font_profile_drop), sel);
+  }
   if (g_ui.hot_corner_switch != nullptr) {
     gtk_switch_set_active(GTK_SWITCH(g_ui.hot_corner_switch),
                           cfg.hot_corner_enabled ? TRUE : FALSE);
@@ -428,6 +434,10 @@ void sync_ui_from_config() {
   if (g_ui.win_key_switch != nullptr) {
     gtk_switch_set_active(GTK_SWITCH(g_ui.win_key_switch),
                           cfg.win_key_overview ? TRUE : FALSE);
+  }
+  if (g_ui.start_in_overview_switch != nullptr) {
+    gtk_switch_set_active(GTK_SWITCH(g_ui.start_in_overview_switch),
+                          cfg.start_in_overview ? TRUE : FALSE);
   }
   if (g_ui.overview_blacklist_switch != nullptr) {
     gtk_switch_set_active(GTK_SWITCH(g_ui.overview_blacklist_switch),
@@ -574,6 +584,16 @@ void on_shell_theme_changed(GObject* obj, GParamSpec* pspec G_GNUC_UNUSED,
   update_config(cfg);
 }
 
+void on_font_profile_changed(GObject* obj, GParamSpec* pspec G_GNUC_UNUSED,
+                             gpointer ud G_GNUC_UNUSED) {
+  if (g_ui.syncing)
+    return;
+  WinomeConfig cfg = get_config();
+  guint sel = gtk_drop_down_get_selected(GTK_DROP_DOWN(obj));
+  cfg.font_profile = (sel == 1) ? "adwaita" : "system";
+  update_config(cfg);
+}
+
 gboolean on_hot_corner_set(GtkSwitch* sw G_GNUC_UNUSED, gboolean state, gpointer ud G_GNUC_UNUSED) {
   if (g_ui.syncing)
     return FALSE;
@@ -596,6 +616,17 @@ gboolean on_win_key_set(GtkSwitch* sw G_GNUC_UNUSED, gboolean state, gpointer ud
     return FALSE;
   WinomeConfig cfg = get_config();
   cfg.win_key_overview = state != FALSE;
+  update_config(cfg);
+  return FALSE;
+}
+
+gboolean on_start_in_overview_set(GtkSwitch* sw G_GNUC_UNUSED,
+                                  gboolean state,
+                                  gpointer ud G_GNUC_UNUSED) {
+  if (g_ui.syncing)
+    return FALSE;
+  WinomeConfig cfg = get_config();
+  cfg.start_in_overview = state != FALSE;
   update_config(cfg);
   return FALSE;
 }
@@ -1030,8 +1061,11 @@ void on_window_destroy(GtkWidget* widget G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSE
   g_ui.rounded_corners_switch = nullptr;
   g_ui.follow_accent_switch = nullptr;
   g_ui.shell_theme_drop = nullptr;
+  g_ui.font_profile_drop = nullptr;
   g_ui.hot_corner_switch = nullptr;
   g_ui.hot_cooldown_spin = nullptr;
+  g_ui.win_key_switch = nullptr;
+  g_ui.start_in_overview_switch = nullptr;
   g_ui.win_key_switch = nullptr;
   g_ui.overview_blacklist_switch = nullptr;
   g_ui.live_wallpaper_drop = nullptr;
@@ -1071,6 +1105,21 @@ GtkWidget* build_appearance_page() {
                   "即时应用到顶栏、快速设置、日历及偏好设置界面"),
                g_ui.lang_drop),
       false);
+
+  const char* const font_profiles[] = {
+      tr("Windows Native (Default)", "Windows 原生字体（默认）"),
+      tr("GNOME 48+ (Adwaita Sans)", "GNOME 48+ 官方字体（Adwaita Sans）"),
+      nullptr};
+  g_ui.font_profile_drop = gtk_drop_down_new_from_strings(font_profiles);
+  g_signal_connect(g_ui.font_profile_drop, "notify::selected",
+                   G_CALLBACK(on_font_profile_changed), nullptr);
+  append_row_to_card(
+      panel_card,
+      make_row(tr("Interface Font", "界面字体"),
+               tr("Choose Windows native typography or GNOME 48+ Adwaita Sans (applies live)",
+                  "默认使用 Windows 原生字体，可即时切换为 GNOME 48+ 官方 Adwaita Sans 字体"),
+               g_ui.font_profile_drop),
+      true);
 
   const char* const clock_fmts[] = {
       tr("Auto (Windows)", "自动（跟随系统）"),
@@ -1235,6 +1284,17 @@ GtkWidget* build_behavior_page() {
                tr("Map a single tap of the Windows key to Activities Overview",
                   "单按 Windows 徽标键打开或关闭概览界面"),
                g_ui.win_key_switch),
+      true);
+
+  g_ui.start_in_overview_switch = gtk_switch_new();
+  g_signal_connect(g_ui.start_in_overview_switch, "state-set",
+                   G_CALLBACK(on_start_in_overview_set), nullptr);
+  append_row_to_card(
+      trig_card,
+      make_row(tr("Start in Activities Overview", "启动时默认进入概览"),
+               tr("Open Activities Overview automatically on startup, matching GNOME Shell",
+                  "启动 WINOME 后自动进入概览界面（与 GNOME 默认行为一致）"),
+               g_ui.start_in_overview_switch),
       true);
 
   g_ui.overview_blacklist_switch = gtk_switch_new();

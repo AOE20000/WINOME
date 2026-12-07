@@ -167,6 +167,7 @@ struct ParsedRequest {
   std::string batch_ops_shorthand;
   bool capture_logs = false;
   bool stop_on_error = false;
+  bool summary_only = false;
   bool has_value = false;
   bool has_index = false;
   bool has_wait_ms = false;
@@ -381,6 +382,10 @@ bool parse_flat_request(const std::string& json, ParsedRequest* out) {
       std::string b;
       ok = parse_json_scalar_as_string(json, &pos, &b);
       out->stop_on_error = (b == "true" || b == "1");
+    } else if (key == "summary_only") {
+      std::string b;
+      ok = parse_json_scalar_as_string(json, &pos, &b);
+      out->summary_only = (b == "true" || b == "1");
     } else if (key == "value") {
       ok = parse_json_scalar_as_string(json, &pos, &out->value);
       out->has_value = ok;
@@ -1751,7 +1756,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
     if (ops.empty())
       return json_error("dev.batch requires ops array or shorthand string");
     return dev_channel_exec_batch(ops, req.capture_logs, req.tag,
-                                  req.stop_on_error, cbs.dev_shell_op);
+                                  req.stop_on_error, cbs.dev_shell_op,
+                                  req.summary_only);
   }
   if (req.cmd == "quit") {
     if (cbs.quit)

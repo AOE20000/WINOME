@@ -86,6 +86,7 @@ bool belongs_to_process_pid(DWORD pid, const wchar_t* name) {
 
 volatile LONG g_expected_panel_height = 32;
 WorkareaAssertGuard g_workarea_guard;
+bool g_bg_fs_defer_logged = false;
 guint g_workarea_retry_id = 0;
 guint g_workarea_settle_eval_id = 0;
 guint g_unhide_debounce_id = 0;
@@ -604,18 +605,90 @@ void detach_panel_subclass(HWND hwnd) {
   }
 }
 
+// Forward declarations for internal helpers used across sections.
+void refit_maximized_windows_for_monitor(HMONITOR target_mon);
+void evaluate_fullscreen_state_impl(bool immediate_hide);
+bool is_desktop_window(HWND hwnd);
+
+bool is_overview_blocking_workarea() {
+  return overview_blocks_workarea_or_restack(
+      winome::overview_active(), winome::overview_is_open() != 0,
+      winome::overview_is_visible(), winome::overview_is_animating());
+}
+
+bool has_background_fullscreen_window_on_monitor(HMONITOR target_mon) {
+  if (target_mon == nullptr)
+    return false;
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(target_mon, &mi))
+    return false;
+
+  const DWORD self_pid = GetCurrentProcessId();
+  int guard = 0;
+  for (HWND cur = GetTopWindow(nullptr); cur != nullptr && guard < 2048;
+       cur = GetWindow(cur, GW_HWNDNEXT), ++guard) {
+    if (!IsWindowVisible(cur) || IsIconic(cur))
+      continue;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(cur, &pid);
+    if (pid == 0 || pid == self_pid)
+      continue;
+
+    if (is_window_cloaked(cur) || is_desktop_window(cur))
+      continue;
+
+    wchar_t cls[64] = {0};
+    if (GetClassNameW(cur, cls, 64) > 0 &&
+        is_system_zorder_overlay_class(cls)) {
+      continue;
+    }
+
+    const LONG_PTR style = GetWindowLongPtrW(cur, GWL_STYLE);
+    const LONG_PTR ex_style = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+    if ((style & WS_CHILD) != 0 ||
+        (ex_style &
+         (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) {
+      continue;
+    }
+
+    if (is_transient_overlay_window(cur))
+      continue;
+
+    if (winome::is_overview_default_blacklisted_hwnd(cur, true))
+      continue;
+
+    if (MonitorFromWindow(cur, MONITOR_DEFAULTTONULL) != target_mon)
+      continue;
+
+    RECT frame_rc{};
+    if (!get_window_frame_bounds(cur, &frame_rc))
+      continue;
+
+    const bool has_frame = has_standard_maximized_frame_style(style);
+    if (is_background_fullscreen_candidate(frame_rc, mi.rcMonitor,
+                                           IsZoomed(cur) != FALSE, has_frame)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
-                                               bool panel_hidden) {
+                                               bool panel_hidden,
+                                               bool bg_fs_present) {
   if (primary_hwnd == nullptr || !IsWindow(primary_hwnd))
     return;
 
   // Never move/resize a hidden panel or issue SPI_SETWORKAREA while a
   // fullscreen application (possibly at custom resolution), pending fullscreen
-  // hide debounce, lock screen, or Overview animation/session is active.
+  // hide debounce, lock screen, or Overview animation/session (including the
+  // entire close animation until the window is unmapped) is active.
   // Issuing SPI_SETWORKAREA while returning to a fullscreen window or during
-  // Overview causes DWM/Explorer/app layout storms and 1s backoff stalls.
+  // Overview causes DWM/Explorer/app layout storms and MPO plane resets.
   if (panel_hidden || primary_panel_hidden_or_hiding() ||
-      winome::overview_active() || winome::overview_is_open() != 0) {
+      is_overview_blocking_workarea()) {
     g_workarea_guard.pending_after_defer = true;
     cancel_workarea_retry();
     return;
@@ -679,10 +752,12 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
       mi.rcMonitor, current, canonical_h, preserve_external_edges);
   const int64_t now_ms = monotonic_ms();
   const WorkareaAssertAction action = g_workarea_guard.evaluate(
-      now_ms, want_work, current, primary_ok, panel_hidden, is_in_move_size());
+      now_ms, want_work, current, primary_ok, panel_hidden, is_in_move_size(),
+      bg_fs_present);
 
   switch (action) {
     case WorkareaAssertAction::Apply:
+      g_bg_fs_defer_logged = false;
       cancel_workarea_retry();
       // Pass fWinIni=0 (not SPIF_SENDCHANGE): broadcasting WM_SETTINGCHANGE
       // synchronously prompts hidden Shell_TrayWnd to immediately re-assert
@@ -692,10 +767,15 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
                 want_work.left, want_work.top, want_work.right, want_work.bottom,
                 current.left, current.top, current.right, current.bottom,
                 canonical_h);
+        if (!bg_fs_present &&
+            (current.top != want_work.top || current.bottom != want_work.bottom ||
+             current.left != want_work.left || current.right != want_work.right)) {
+          refit_maximized_windows_for_monitor(primary_mon);
+        }
         // Perform one trailing verify on clean transitions; during escalated
-        // backoff let WM_SETTINGCHANGE / maintenance ticks govern retries to
-        // avoid feeding a local SPI_SETWORKAREA ping-pong loop.
-        if (g_workarea_guard.consecutive_backoff_count == 0)
+        // backoff or when a background fullscreen DX window is present, avoid
+        // firing follow-up probes that poke DWM MPO surfaces.
+        if (!bg_fs_present && g_workarea_guard.consecutive_backoff_count == 0)
           schedule_workarea_retry(220);
         if (g_workarea_guard.in_settle_grace(now_ms)) {
           schedule_workarea_settle_eval(
@@ -705,6 +785,17 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
         g_print("[workarea] SPI_SETWORKAREA failed gle=%lu\n", GetLastError());
       }
       monitor_manager_apply_secondary_workareas();
+      break;
+    case WorkareaAssertAction::DeferBackgroundFullscreen:
+      cancel_workarea_retry();
+      if (!g_bg_fs_defer_logged) {
+        g_bg_fs_defer_logged = true;
+        g_print("[workarea] defer: background fullscreen window present "
+                "(current=%ld,%ld,%ld,%ld want=%ld,%ld,%ld,%ld)\n",
+                current.left, current.top, current.right, current.bottom,
+                want_work.left, want_work.top, want_work.right,
+                want_work.bottom);
+      }
       break;
     case WorkareaAssertAction::SkipInMoveSize:
     case WorkareaAssertAction::DeferCooldown:
@@ -717,6 +808,7 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
       schedule_workarea_retry(g_workarea_guard.remaining_defer_ms(now_ms));
       break;
     case WorkareaAssertAction::SkipUnchanged:
+      g_bg_fs_defer_logged = false;
       cancel_workarea_retry();
       monitor_manager_apply_secondary_workareas();
       break;
@@ -744,58 +836,241 @@ bool is_desktop_window(HWND hwnd) {
          wcscmp(cls, L"ForegroundStaging") == 0;
 }
 
-// Compute which monitor (if any) is currently covered by a fullscreen foreground
-// window. When @all_locked is true every panel must hide regardless of monitor.
-void detect_fullscreen_state(bool* all_locked, HMONITOR* fullscreen_mon) {
+struct MonitorFullscreenHit {
+  HMONITOR monitor = nullptr;
+  HWND hwnd = nullptr;
+};
+
+// Scan visible top-level windows in Z-order (top to bottom) to find every
+// panel monitor whose topmost non-shell app window covers the full monitor.
+// Unlike foreground-only detection, this catches unfocused fullscreen windows
+// (other monitor focused, post-Overview/popover return, or fullscreen apps
+// already running before WINOME launched).
+void detect_fullscreen_monitors(bool* all_locked,
+                                std::vector<MonitorFullscreenHit>* out_hits) {
   *all_locked = g_session_locked;
-  *fullscreen_mon = nullptr;
+  out_hits->clear();
 
   if (g_session_locked)
     return;
 
+  std::vector<HMONITOR> panel_mons;
+  panel_mons.reserve(g_panels.size());
+  for (const auto& entry : g_panels) {
+    if (!IsWindow(entry.hwnd))
+      continue;
+    HMONITOR pmon = MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST);
+    if (pmon != nullptr &&
+        std::find(panel_mons.begin(), panel_mons.end(), pmon) ==
+            panel_mons.end()) {
+      panel_mons.push_back(pmon);
+    }
+  }
+  if (panel_mons.empty())
+    return;
+
   HWND fg = GetForegroundWindow();
-  if (fg == nullptr)
-    return;
-
-  DWORD fg_pid = 0;
-  GetWindowThreadProcessId(fg, &fg_pid);
-  if (is_own_shell_window(fg, fg_pid))
-    return;
-
-  if (belongs_to_process_pid(fg_pid, L"LogonUI.exe")) {
-    *all_locked = true;
-    return;
+  if (fg != nullptr) {
+    DWORD fg_pid = 0;
+    GetWindowThreadProcessId(fg, &fg_pid);
+    if (belongs_to_process_pid(fg_pid, L"LogonUI.exe")) {
+      *all_locked = true;
+      return;
+    }
   }
 
-  if (!IsWindowVisible(fg) || IsIconic(fg))
-    return;
+  const DWORD self_pid = GetCurrentProcessId();
+  std::vector<ZOrderFullscreenCandidate> candidates;
+  std::vector<HWND> candidate_hwnds;
+  candidates.reserve(32);
+  candidate_hwnds.reserve(32);
 
-  BOOL cloaked = FALSE;
-  if (SUCCEEDED(DwmGetWindowAttribute(fg, DWMWA_CLOAKED, &cloaked,
-                                      sizeof(cloaked))) &&
-      cloaked != FALSE) {
-    return;
+  std::vector<bool> decided(panel_mons.size(), false);
+  size_t decided_count = 0;
+
+  int guard = 0;
+  for (HWND cur = GetTopWindow(nullptr); cur != nullptr && guard < 2048;
+       cur = GetWindow(cur, GW_HWNDNEXT), ++guard) {
+    if (!IsWindowVisible(cur) || IsIconic(cur))
+      continue;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(cur, &pid);
+    if (pid == 0 || pid == self_pid)
+      continue;
+    if (belongs_to_process_pid(pid, L"LogonUI.exe")) {
+      *all_locked = true;
+      out_hits->clear();
+      return;
+    }
+
+    if (is_window_cloaked(cur))
+      continue;
+
+    if (is_raised_desktop_view_window(cur)) {
+      ZOrderFullscreenCandidate c{};
+      c.is_desktop_view = true;
+      candidates.push_back(c);
+      candidate_hwnds.push_back(cur);
+      break;
+    }
+
+    if (is_desktop_window(cur))
+      continue;
+
+    wchar_t cls[64] = {0};
+    if (GetClassNameW(cur, cls, 64) > 0 &&
+        is_system_zorder_overlay_class(cls)) {
+      continue;
+    }
+
+    const LONG_PTR style = GetWindowLongPtrW(cur, GWL_STYLE);
+    const LONG_PTR ex_style = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+    if ((style & WS_CHILD) != 0 ||
+        (ex_style &
+         (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) {
+      continue;
+    }
+
+    if (is_transient_overlay_window(cur))
+      continue;
+
+    if (winome::is_overview_default_blacklisted_hwnd(cur, true))
+      continue;
+
+    RECT raw_rc{};
+    if (!GetWindowRect(cur, &raw_rc) || (raw_rc.right - raw_rc.left) < 64 ||
+        (raw_rc.bottom - raw_rc.top) < 64) {
+      continue;
+    }
+
+    HMONITOR covered_mon = nullptr;
+    const bool is_fs = covers_monitor(cur, &covered_mon);
+    HMONITOR win_mon =
+        is_fs ? covered_mon : MonitorFromWindow(cur, MONITOR_DEFAULTTONULL);
+    if (win_mon == nullptr)
+      continue;
+
+    auto it = std::find(panel_mons.begin(), panel_mons.end(), win_mon);
+    if (it == panel_mons.end())
+      continue;
+    const size_t mon_idx = static_cast<size_t>(it - panel_mons.begin());
+    if (decided[mon_idx])
+      continue;
+
+    ZOrderFullscreenCandidate c{};
+    c.monitor = win_mon;
+    c.covers_monitor = is_fs;
+    candidates.push_back(c);
+    candidate_hwnds.push_back(cur);
+    decided[mon_idx] = true;
+    ++decided_count;
+    if (decided_count == panel_mons.size())
+      break;
   }
 
-  if (is_desktop_window(fg))
-    return;
-
-  LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
-  LONG_PTR ex_style = GetWindowLongPtrW(fg, GWL_EXSTYLE);
-  if ((style & WS_CHILD) != 0 ||
-      (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) {
-    return;
+  for (HMONITOR pmon : panel_mons) {
+    const size_t idx = resolve_monitor_fullscreen_index_from_zorder(
+        pmon, candidates.data(), candidates.size());
+    if (idx != static_cast<size_t>(-1))
+      out_hits->push_back(MonitorFullscreenHit{pmon, candidate_hwnds[idx]});
   }
+}
 
-  if (winome::is_overview_default_blacklisted_hwnd(fg, true))
+void refit_maximized_windows_for_monitor(HMONITOR target_mon) {
+  if (target_mon == nullptr || panel_hidden_for_monitor(target_mon))
     return;
 
-  HMONITOR covered = nullptr;
-  if (covers_monitor(fg, &covered))
-    *fullscreen_mon = covered;
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (!GetMonitorInfoW(target_mon, &mi))
+    return;
+
+  const DWORD self_pid = GetCurrentProcessId();
+  int refitted = 0;
+  int guard = 0;
+  for (HWND cur = GetTopWindow(nullptr); cur != nullptr && guard < 2048;
+       cur = GetWindow(cur, GW_HWNDNEXT), ++guard) {
+    if (!IsWindowVisible(cur) || IsIconic(cur) || !IsZoomed(cur))
+      continue;
+
+    DWORD pid = 0;
+    GetWindowThreadProcessId(cur, &pid);
+    if (pid == 0 || pid == self_pid)
+      continue;
+
+    if (is_window_cloaked(cur) || is_desktop_window(cur))
+      continue;
+
+    wchar_t cls[64] = {0};
+    if (GetClassNameW(cur, cls, 64) > 0 &&
+        is_system_zorder_overlay_class(cls)) {
+      continue;
+    }
+
+    const LONG_PTR style = GetWindowLongPtrW(cur, GWL_STYLE);
+    const LONG_PTR ex_style = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+    if ((style & WS_CHILD) != 0 ||
+        (ex_style &
+         (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) {
+      continue;
+    }
+
+    if (!has_standard_maximized_frame_style(style))
+      continue;
+
+    if (winome::is_overview_default_blacklisted_hwnd(cur, true))
+      continue;
+
+    if (MonitorFromWindow(cur, MONITOR_DEFAULTTONULL) != target_mon)
+      continue;
+
+    RECT raw_rc{};
+    RECT frame_rc{};
+    if (!GetWindowRect(cur, &raw_rc) || !get_window_frame_bounds(cur, &frame_rc))
+      continue;
+
+    if (!should_refit_maximized_window_to_workarea(
+            frame_rc, mi.rcMonitor, mi.rcWork, true, true)) {
+      continue;
+    }
+
+    const RECT target_raw =
+        compute_maximized_refit_raw_rect(raw_rc, frame_rc, mi.rcWork);
+    // Notify the maximized app directly (never HWND_BROADCAST / Shell_TrayWnd)
+    // and asynchronously refit its frame to the updated work area without
+    // stealing focus or altering Z-order.
+    SendNotifyMessageW(cur, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+    SetWindowPos(cur, nullptr, target_raw.left, target_raw.top,
+                 target_raw.right - target_raw.left,
+                 target_raw.bottom - target_raw.top,
+                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                     SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
+    ++refitted;
+  }
+  if (refitted > 0) {
+    g_print("[workarea] refitted %d maximized window(s) to (%ld,%ld,%ld,%ld)\n",
+            refitted, mi.rcWork.left, mi.rcWork.top, mi.rcWork.right,
+            mi.rcWork.bottom);
+  }
 }
 
 void reassert_primary_workarea_and_styles() {
+  const bool ov_blocking = is_overview_blocking_workarea();
+  HMONITOR primary_mon =
+      MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  bool primary_visible = false;
+  for (const auto& entry : g_panels) {
+    if (entry.is_primary) {
+      primary_visible = !entry.hidden && IsWindow(entry.hwnd) &&
+                        IsWindowVisible(entry.hwnd);
+      break;
+    }
+  }
+  const bool bg_fs_present =
+      primary_visible && !ov_blocking && !primary_panel_hidden_or_hiding() &&
+      has_background_fullscreen_window_on_monitor(primary_mon);
+
   for (const auto& entry : g_panels) {
     if (!IsWindow(entry.hwnd))
       continue;
@@ -806,22 +1081,31 @@ void reassert_primary_workarea_and_styles() {
       SetWindowLongPtrW(entry.hwnd, GWL_EXSTYLE, want);
 
     if (entry.is_primary) {
-      apply_primary_panel_geometry_and_workarea(entry.hwnd, entry.hidden);
+      apply_primary_panel_geometry_and_workarea(entry.hwnd, entry.hidden,
+                                                bg_fs_present);
     } else {
       strip_panel_resize_styles(entry.hwnd);
     }
   }
-  bool has_visible_panel = false;
-  for (const auto& entry : g_panels) {
-    if (entry.is_primary) {
-      has_visible_panel = !entry.hidden && IsWindow(entry.hwnd) &&
-                          IsWindowVisible(entry.hwnd);
-      break;
+  if (primary_visible && !ov_blocking) {
+    if (!bg_fs_present) {
+      winome::overview_restack();
+    } else {
+      // With an unminimized background fullscreen DX/Vulkan window present,
+      // avoid poking DWM's DComp topmost stack on idle ticks/toasts unless a
+      // visible panel actually lost WS_EX_TOPMOST.
+      bool lost_topmost = false;
+      for (const auto& entry : g_panels) {
+        if (!entry.hidden && IsWindow(entry.hwnd) &&
+            IsWindowVisible(entry.hwnd) &&
+            (GetWindowLongPtrW(entry.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+          lost_topmost = true;
+          break;
+        }
+      }
+      if (lost_topmost)
+        winome::overview_restack();
     }
-  }
-  if (has_visible_panel && !winome::overview_active() &&
-      winome::overview_is_open() == 0) {
-    winome::overview_restack();
   }
 }
 
@@ -849,8 +1133,12 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
   if (event == EVENT_OBJECT_HIDE || event == EVENT_OBJECT_CLOAKED ||
       event == EVENT_OBJECT_UNCLOAKED) {
     if (event == EVENT_OBJECT_UNCLOAKED) {
-      if (hwnd != GetForegroundWindow() && !is_tracked_fullscreen_hwnd(hwnd))
-        return;
+      if (hwnd != GetForegroundWindow() && !is_tracked_fullscreen_hwnd(hwnd)) {
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd) ||
+            !covers_monitor(hwnd, nullptr)) {
+          return;
+        }
+      }
     } else if (!is_tracked_fullscreen_hwnd(hwnd)) {
       return;
     }
@@ -859,8 +1147,13 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
   }
   if (event == EVENT_SYSTEM_MINIMIZESTART) {
     evaluate_fullscreen_state();
-    if (any_panel_currently_hidden())
+    if (any_panel_currently_hidden()) {
       schedule_show_desktop_recheck();
+    } else if (g_workarea_guard.pending_after_defer &&
+               !primary_panel_hidden_or_hiding() &&
+               !is_overview_blocking_workarea()) {
+      reassert_primary_workarea_and_styles();
+    }
     return;
   }
   if (event == EVENT_SYSTEM_MOVESIZESTART) {
@@ -869,13 +1162,37 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
   }
   if (event == EVENT_SYSTEM_MOVESIZEEND) {
     overview_on_external_window_drag_end(hwnd);
-    reassert_primary_workarea_and_styles();
+    // Evaluate fullscreen state FIRST so a window moved/resized into fullscreen
+    // immediately arms hide before any SPI_SETWORKAREA / restack can fire.
     evaluate_fullscreen_state();
+    if (!primary_panel_hidden_or_hiding() && !is_overview_blocking_workarea()) {
+      reassert_primary_workarea_and_styles();
+    }
     return;
   }
   if (event == EVENT_OBJECT_LOCATIONCHANGE) {
-    if (hwnd != GetForegroundWindow() && !is_tracked_fullscreen_hwnd(hwnd))
+    if (hwnd != GetForegroundWindow() && !is_tracked_fullscreen_hwnd(hwnd)) {
+      // Fast-path check for unfocused windows entering fullscreen (e.g. on
+      // another monitor without focus): avoid DWM/evaluation churn for normal
+      // non-fullscreen background moves/resizes.
+      if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+        return;
+      RECT r{};
+      if (!GetWindowRect(hwnd, &r))
+        return;
+      HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+      MONITORINFO mi{};
+      mi.cbSize = sizeof(mi);
+      if (mon == nullptr || !GetMonitorInfoW(mon, &mi))
+        return;
+      if (r.left > mi.rcMonitor.left + 2 || r.top > mi.rcMonitor.top + 2 ||
+          r.right < mi.rcMonitor.right - 2 ||
+          r.bottom < mi.rcMonitor.bottom - 2) {
+        return;
+      }
+      schedule_location_eval();
       return;
+    }
     if (is_in_move_size()) {
       overview_on_external_window_drag_move(hwnd);
       schedule_drag_trailing_eval();
@@ -890,26 +1207,22 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
   // fullscreen app immediately arms the hide debounce / hides the panel and
   // never fires SPI_SETWORKAREA onto the active fullscreen window.
   evaluate_fullscreen_state();
-  if (!primary_panel_hidden_or_hiding() && !winome::overview_active() &&
-      winome::overview_is_open() == 0) {
+  if (!primary_panel_hidden_or_hiding() && !is_overview_blocking_workarea()) {
     reassert_primary_workarea_and_styles();
   }
 }
 
 gboolean maintenance_tick(gpointer G_GNUC_UNUSED user_data) {
-  reassert_primary_workarea_and_styles();
+  // Always evaluate fullscreen state BEFORE reasserting workarea/Z-order so a
+  // newly-fullscreen window hides the panel first without a redundant DWM poke.
   evaluate_fullscreen_state();
+  if (!primary_panel_hidden_or_hiding() && !is_overview_blocking_workarea()) {
+    reassert_primary_workarea_and_styles();
+  }
   return G_SOURCE_CONTINUE;
 }
 
-}  // namespace
-
-void set_expected_panel_height(int height) {
-  if (height > 0)
-    InterlockedExchange(&g_expected_panel_height, static_cast<LONG>(height));
-}
-
-void evaluate_fullscreen_state(void) {
+void evaluate_fullscreen_state_impl(bool immediate_hide) {
   if (g_panels.empty()) {
     cancel_unhide_debounce();
     cancel_hide_debounce();
@@ -923,8 +1236,16 @@ void evaluate_fullscreen_state(void) {
   }
 
   bool all_locked = false;
-  HMONITOR raw_fs_mon = nullptr;
-  detect_fullscreen_state(&all_locked, &raw_fs_mon);
+  std::vector<MonitorFullscreenHit> fs_hits;
+  detect_fullscreen_monitors(&all_locked, &fs_hits);
+
+  auto find_fs_hwnd_for_monitor = [&](HMONITOR mon) -> HWND {
+    for (const auto& hit : fs_hits) {
+      if (hit.monitor == mon)
+        return hit.hwnd;
+    }
+    return nullptr;
+  };
 
   HWND fg = GetForegroundWindow();
   DWORD fg_pid = 0;
@@ -949,17 +1270,17 @@ void evaluate_fullscreen_state(void) {
       continue;
     any_valid_panel = true;
     HMONITOR pmon = MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST);
-    const bool ov_open = overview_is_open_for_monitor(pmon);
+    const bool ov_open = overview_is_visible_for_monitor(pmon);
     const bool pop_open =
         winome_shell_panel_top_popover_hwnd_for_monitor(pmon) != nullptr;
-    const HMONITOR raw_for_panel =
-        (!all_locked && !ov_open && !pop_open && raw_fs_mon != nullptr &&
-         pmon == raw_fs_mon)
-            ? pmon
+    HWND raw_fs_hwnd =
+        (!all_locked && !ov_open && !pop_open)
+            ? find_fs_hwnd_for_monitor(pmon)
             : nullptr;
+    const HMONITOR raw_for_panel = (raw_fs_hwnd != nullptr) ? pmon : nullptr;
 
-    if (raw_for_panel != nullptr && fg != nullptr)
-      entry.tracked_fs_hwnd = fg;
+    if (raw_for_panel != nullptr)
+      entry.tracked_fs_hwnd = raw_fs_hwnd;
 
     FullscreenEvalInput eval_in{};
     eval_in.now_ms = now_ms;
@@ -968,6 +1289,7 @@ void evaluate_fullscreen_state(void) {
     eval_in.popover_open = pop_open;
     eval_in.currently_hidden = entry.hidden;
     eval_in.raw_fullscreen_mon = raw_for_panel;
+    eval_in.immediate_hide = immediate_hide;
     eval_in.tracked_fs_mon = (entry.tracked_fs_hwnd != nullptr) ? pmon : nullptr;
     if (raw_for_panel == nullptr && !all_locked && !ov_open && !pop_open &&
         entry.hidden) {
@@ -1088,6 +1410,107 @@ void evaluate_fullscreen_state(void) {
     winome::overview_restack();
 }
 
+}  // namespace
+
+void set_expected_panel_height(int height) {
+  if (height > 0)
+    InterlockedExchange(&g_expected_panel_height, static_cast<LONG>(height));
+}
+
+void evaluate_fullscreen_state(void) {
+  evaluate_fullscreen_state_impl(false);
+}
+
+void evaluate_fullscreen_state_immediate(void) {
+  evaluate_fullscreen_state_impl(true);
+}
+
+namespace {
+
+bool resolve_fullscreen_target_monitor(HWND target_hwnd, HMONITOR* out_mon) {
+  if (target_hwnd == nullptr || !IsWindow(target_hwnd) ||
+      !IsWindowVisible(target_hwnd) || IsIconic(target_hwnd) ||
+      is_window_cloaked(target_hwnd)) {
+    return false;
+  }
+
+  DWORD pid = 0;
+  GetWindowThreadProcessId(target_hwnd, &pid);
+  if (pid == 0 || pid == GetCurrentProcessId())
+    return false;
+  if (is_desktop_window(target_hwnd))
+    return false;
+  wchar_t cls[64] = {0};
+  if (GetClassNameW(target_hwnd, cls, 64) > 0 &&
+      is_system_zorder_overlay_class(cls)) {
+    return false;
+  }
+  const LONG_PTR style = GetWindowLongPtrW(target_hwnd, GWL_STYLE);
+  const LONG_PTR ex_style = GetWindowLongPtrW(target_hwnd, GWL_EXSTYLE);
+  if ((style & WS_CHILD) != 0 ||
+      (ex_style &
+       (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) {
+    return false;
+  }
+  if (is_transient_overlay_window(target_hwnd) ||
+      winome::is_overview_default_blacklisted_hwnd(target_hwnd, true)) {
+    return false;
+  }
+
+  HMONITOR fs_mon = nullptr;
+  if (!covers_monitor(target_hwnd, &fs_mon) || fs_mon == nullptr)
+    return false;
+  if (out_mon != nullptr)
+    *out_mon = fs_mon;
+  return true;
+}
+
+}  // namespace
+
+bool is_fullscreen_target_window(HWND target_hwnd) {
+  return resolve_fullscreen_target_monitor(target_hwnd, nullptr);
+}
+
+void prehide_panel_for_fullscreen_target(HWND target_hwnd) {
+  if (g_panels.empty() || g_session_locked)
+    return;
+
+  HMONITOR fs_mon = nullptr;
+  if (!resolve_fullscreen_target_monitor(target_hwnd, &fs_mon))
+    return;
+
+  if (overview_is_visible_for_monitor(fs_mon) ||
+      winome_shell_panel_top_popover_hwnd_for_monitor(fs_mon) != nullptr) {
+    return;
+  }
+
+  bool all_panels_hidden = true;
+  bool any_valid_panel = false;
+  for (auto& entry : g_panels) {
+    if (!IsWindow(entry.hwnd))
+      continue;
+    any_valid_panel = true;
+    HMONITOR pmon = MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST);
+    if (pmon == fs_mon) {
+      entry.tracked_fs_hwnd = target_hwnd;
+      entry.hysteresis.pending_hide_deadline_ms = -1;
+      entry.hysteresis.pending_hide_mon = nullptr;
+      entry.hysteresis.pending_unhide_deadline_ms = -1;
+      if (!entry.hidden) {
+        entry.hidden = true;
+        ShowWindow(entry.hwnd, SW_HIDE);
+        g_print("[fs] panel pre-hide primary=%d fs_mon=%p target=%p\n",
+                entry.is_primary ? 1 : 0, static_cast<void*>(fs_mon),
+                static_cast<void*>(target_hwnd));
+      }
+    }
+    if (!entry.hidden)
+      all_panels_hidden = false;
+  }
+  if (any_valid_panel && all_panels_hidden)
+    hot_corner_set_suppressed(true);
+}
+
 void notify_show_desktop_hint_async(void) {
   g_main_context_invoke(
       nullptr,
@@ -1113,7 +1536,10 @@ void register_panel_window(HWND panel_hwnd) {
   entry.hwnd = panel_hwnd;
   entry.is_primary = g_panels.empty();
   g_panels.push_back(entry);
-  evaluate_fullscreen_state();
+  evaluate_fullscreen_state_impl(true);
+  HMONITOR pmon = MonitorFromWindow(panel_hwnd, MONITOR_DEFAULTTONEAREST);
+  if (pmon != nullptr && !panel_hidden_for_monitor(pmon))
+    refit_maximized_windows_for_monitor(pmon);
 }
 
 void unregister_panel_window(HWND panel_hwnd) {
@@ -1207,8 +1633,19 @@ void start_fullscreen_watcher(HWND primary_panel_hwnd) {
         fg_win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
   }
 
-  reassert_primary_workarea_and_styles();
-  evaluate_fullscreen_state();
+  // Evaluate Z-order fullscreen state FIRST (with immediate hide) so a
+  // pre-existing fullscreen window hides the panel immediately before
+  // SPI_SETWORKAREA is asserted or settle-grace suppresses zoomed checks.
+  evaluate_fullscreen_state_impl(true);
+  if (!primary_panel_hidden_or_hiding()) {
+    reassert_primary_workarea_and_styles();
+    if (primary_panel_hwnd != nullptr && IsWindow(primary_panel_hwnd)) {
+      HMONITOR pmon =
+          MonitorFromWindow(primary_panel_hwnd, MONITOR_DEFAULTTONEAREST);
+      if (pmon != nullptr)
+        refit_maximized_windows_for_monitor(pmon);
+    }
+  }
   // Low-frequency 10s safety backstop (foreground, location, minimize, lock,
   // and SPI_SETWORKAREA events drive immediate transitions with zero 600ms churn).
   if (g_tick_source == 0)
@@ -1258,6 +1695,7 @@ void stop_fullscreen_watcher(void) {
     detach_panel_subclass(entry.hwnd);
   g_panels.clear();
   g_session_locked = false;
+  g_bg_fs_defer_logged = false;
 }
 
 }  // namespace winome
