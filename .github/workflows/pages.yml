@@ -17,7 +17,7 @@ on:
     branches: [ main ]
     paths:
       - 'docs/**'
-      - 'WINOME/tools/resolve-version.py'
+      - 'tools/resolve-version.py'
       - '.github/scripts/inject-site-version.py'
       - '.github/workflows/pages.yml'
     # Path filters are not evaluated for tag pushes, so release tags always
@@ -87,7 +87,7 @@ jobs:
             tag="$(git describe --tags --abbrev=0 2>/dev/null || true)"
           fi
           if [ -n "$tag" ]; then
-            resolved="$(python3 WINOME/tools/resolve-version.py --version "$tag" | tr -d '\r')"
+            resolved="$(python3 tools/resolve-version.py --version "$tag" | tr -d '\r')"
             display="v$resolved"
           else
             display="dev"

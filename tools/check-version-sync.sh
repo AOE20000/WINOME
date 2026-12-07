@@ -3,23 +3,23 @@
 # Copyright (C) 2026 WINOME contributors
 #
 # Verify that one resolved WINOME version is wired through every build artifact:
-#   - WINOME/build-release/winome-version.h (compile-time WINOME_VERSION)
-#   - winome.exe / winome-ctl.exe Win32 PE VERSIONINFO (FileVersion + ProductVersion)
-#   - winome.exe --version / winome-ctl.exe --version
+#   - build-release/winome-version.h (compile-time WINOME_VERSION)
+#   - winome.exe / winome-ctl.exe / winome-worker.exe Win32 PE VERSIONINFO
+#   - winome.exe --version / winome-ctl.exe --version / winome-worker.exe --version
 #   - portable bundle VERSION.txt and README.txt title
 #
 # Usage:
-#   WINOME/tools/check-version-sync.sh <expected-version> [portable-dir]
-#   WINOME/tools/check-version-sync.sh 0.4.0
-#   WINOME/tools/check-version-sync.sh 20261129-041103 WINOME/dist/WINOME-portable
+#   tools/check-version-sync.sh <expected-version> [portable-dir]
+#   tools/check-version-sync.sh 0.4.0
+#   tools/check-version-sync.sh 20261129-041103 dist/WINOME-portable
 #
 # Exit status: 0 when every location matches, 1 on the first mismatch, 2 on usage error.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-PROJ="$ROOT/WINOME"
+ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+PROJ="$ROOT"
 
 usage() {
   sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'

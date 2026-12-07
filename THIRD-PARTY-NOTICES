@@ -18,8 +18,7 @@ WINOME 整体以 GNU General Public License v2.0 only（`GPL-2.0-only`）发布�
 
 ## 致谢
 
-以下项目启发了 WINOME 的界面隐藏与事件钩子实现，但 WINOME 的相关代码均为独立重写，
-不包含其代码，故不构成法律意义上的派生作品：
+以下项目为 WINOME 的界面隐藏与事件钩子实现提供了参考思路：
 
 | 项目 | 版本/来源提交 | 许可证 | 上游仓库 | 启发内容 |
 |------|--------------|--------|----------|----------|
@@ -34,11 +33,11 @@ LGPL-2.1 与 GPL-2.0 兼容，可并入 WINOME 整体，但需保留各文件的
 
 各提取目录中附有 `NOTICE` 文件，标明对上游源码的修改内容与修改日期（GPL-2.0 §2(a) 要求）。
 
-- `../extracted/GMONE-Shell/NOTICE.md`
-- `../extracted/WinOverview/NOTICE`
+- `extracted/GMONE-Shell/NOTICE.md`
+- `extracted/WinOverview/NOTICE`
 
 ## 许可证全文
 
 - GPL-2.0 全文见 `LICENSE`。
-- GPL-2.0 全文另见上游 `../upstream/gnome-shell/COPYING` 与 `../upstream/WinOverview/LICENSE`。
-- LGPL-2.1 全文见 `../upstream/gnome-shell/COPYING.LESSER`（若存在）。
+- GPL-2.0 全文另见上游 `upstream/gnome-shell/COPYING` 与 `upstream/WinOverview/LICENSE`。
+- LGPL-2.1 全文见 `upstream/gnome-shell/COPYING.LESSER`（若存在）。

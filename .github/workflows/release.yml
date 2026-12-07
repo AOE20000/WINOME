@@ -81,7 +81,7 @@ jobs:
           if [ -n "$DISPATCH_TAG" ]; then
             raw_tag="$DISPATCH_TAG"
           fi
-          resolved="$(python3 WINOME/tools/resolve-version.py --version "$raw_tag" | tr -d '\r')"
+          resolved="$(python3 tools/resolve-version.py --version "$raw_tag" | tr -d '\r')"
           echo "WINOME_VERSION=$resolved" >> "$GITHUB_ENV"
           echo "Resolved WINOME_VERSION=$resolved (raw_tag=${raw_tag:-<timestamp>})"
 
@@ -89,50 +89,52 @@ jobs:
         run: |
           export WINOME_TMP="$(cygpath -w "${RUNNER_TEMP:-/tmp}/winome_tmp")"
           ./build.sh test
-          meson test -C WINOME/build --print-errorlogs
+          meson test -C build --print-errorlogs
 
       - name: Check GTK4 widget class coverage
         run: |
-          python3 WINOME/tools/check-widget-classes.py \
-            WINOME/build/src/theme/gnome-shell-gtk4.css \
-            WINOME/src/*.cpp
+          python3 tools/check-widget-classes.py \
+            build/src/theme/gnome-shell-gtk4.css \
+            src/*.cpp
 
       - name: Build release (LTO) configuration and run release tests
         run: |
           export WINOME_TMP="$(cygpath -w "${RUNNER_TEMP:-/tmp}/winome_tmp")"
           ./build.sh release --no-package
-          meson test -C WINOME/build-release --print-errorlogs
+          meson test -C build-release --print-errorlogs
 
       - name: Package portable bundle, verify DLL closure and version sync
         run: |
-          ./WINOME/package.sh --no-build
-          for bin in winome.exe winome-worker.exe; do
-            if PATH=/usr/bin ldd "WINOME/dist/WINOME-portable/$bin" | grep -qi "not found"; then
-              PATH=/usr/bin ldd "WINOME/dist/WINOME-portable/$bin" | grep -i "not found"
+          ./package.sh --no-build
+          for bin in winome.exe winome-worker.exe winome-ctl.exe; do
+            if PATH=/usr/bin ldd "dist/WINOME-portable/$bin" | grep -qi "not found"; then
+              PATH=/usr/bin ldd "dist/WINOME-portable/$bin" | grep -i "not found"
               exit 1
             fi
           done
-          if objdump -p WINOME/dist/WINOME-portable/winome-worker.exe | grep "DLL Name:" | grep -qiE "gtk|gdk|glib|gobject|gio|cairo|pango|fontconfig|epoxy"; then
-            echo "winome-worker.exe MUST NOT link GTK/GLib/Cairo/Pango!" >&2
-            exit 1
-          fi
-          if objdump -p WINOME/dist/WINOME-portable/winome.exe | grep "DLL Name:" | grep -qiE "sqlite3|powrprof|wininet|bcrypt|wbem|hid\.dll"; then
+          for bin in winome-worker.exe winome-ctl.exe; do
+            if objdump -p "dist/WINOME-portable/$bin" | grep "DLL Name:" | grep -qiE "gtk|gdk|glib|gobject|gio|cairo|pango|fontconfig|epoxy"; then
+              echo "$bin MUST NOT link GTK/GLib/Cairo/Pango!" >&2
+              exit 1
+            fi
+          done
+          if objdump -p dist/WINOME-portable/winome.exe | grep "DLL Name:" | grep -qiE "sqlite3|powrprof|wininet|bcrypt|wbem|hid\.dll"; then
             echo "winome.exe MUST NOT directly import worker-domain DLLs!" >&2
             exit 1
           fi
           [ -n "$WINOME_VERSION" ] || { echo "WINOME_VERSION is empty" >&2; exit 1; }
-          bash WINOME/tools/check-version-sync.sh "$WINOME_VERSION"
-          (cd WINOME/dist && sha256sum WINOME-win64-portable.zip | tee SHA256SUMS.txt > WINOME-win64-portable.zip.sha256)
-          cat WINOME/dist/SHA256SUMS.txt
+          bash tools/check-version-sync.sh "$WINOME_VERSION"
+          (cd dist && sha256sum WINOME-win64-portable.zip | tee SHA256SUMS.txt > WINOME-win64-portable.zip.sha256)
+          cat dist/SHA256SUMS.txt
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: WINOME-win64-portable
           path: |
-            WINOME/dist/WINOME-win64-portable.zip
-            WINOME/dist/WINOME-win64-portable.zip.sha256
-            WINOME/dist/SHA256SUMS.txt
+            dist/WINOME-win64-portable.zip
+            dist/WINOME-win64-portable.zip.sha256
+            dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
 
@@ -145,6 +147,6 @@ jobs:
           prerelease: ${{ startsWith(inputs.tag != '' && inputs.tag || github.ref_name, 'v0.') || contains(inputs.tag != '' && inputs.tag || github.ref_name, '-') }}
           generate_release_notes: true
           files: |
-            WINOME/dist/WINOME-win64-portable.zip
-            WINOME/dist/WINOME-win64-portable.zip.sha256
-            WINOME/dist/SHA256SUMS.txt
+            dist/WINOME-win64-portable.zip
+            dist/WINOME-win64-portable.zip.sha256
+            dist/SHA256SUMS.txt

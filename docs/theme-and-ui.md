@@ -1,6 +1,6 @@
 # 主题管线、St 引擎与 UI 复刻规范
 
-WINOME 以 sassc 编译后的上游样式表 [gnome-shell-dark.css](../WINOME/src/theme/gnome-shell-dark.css) 作为唯一视觉真源，通过“运行时 St 查询 + 构建期 GTK4 转换”双管线驱动 UI。
+WINOME 以 sassc 编译后的上游样式表 [gnome-shell-dark.css](../src/theme/gnome-shell-dark.css) 作为唯一视觉真源，通过“运行时 St 查询 + 构建期 GTK4 转换”双管线驱动 UI。
 
 ---
 
@@ -10,12 +10,12 @@ WINOME 以 sassc 编译后的上游样式表 [gnome-shell-dark.css](../WINOME/sr
 WINOME 直接以上游 GNOME Shell 样式表为视觉基准，结合构建期样式转换与运行时原生样式求值引擎，确保顶栏、快捷面板、日历通知中心与概览界面的间距、圆角和动效与原生 GNOME 保持一致。
 <!-- excerpt:end -->
 
-两份样式表通过 [winome.gresource.xml](../WINOME/src/theme/winome.gresource.xml) 一并打入 GResource（前缀 `/org/winome/theme`）：
+两份样式表通过 [winome.gresource.xml](../src/theme/winome.gresource.xml) 一并打入 GResource（前缀 `/org/winome/theme`）：
 
 1. **原始版 `gnome-shell-dark.css`** → 供运行时 St 引擎查询；
-2. **转换版 `gnome-shell-gtk4.css`** → 由 [convert-st-css.py](../WINOME/tools/convert-st-css.py) 生成，供 GTK4 `GtkCssProvider` 加载（0 解析报错）。
+2. **转换版 `gnome-shell-gtk4.css`** → 由 [convert-st-css.py](../tools/convert-st-css.py) 生成，供 GTK4 `GtkCssProvider` 加载（0 解析报错）。
 
-### 运行时 St CSS 引擎（`WINOME/st-compat/` + `src/st-engine.{h,cpp}`）
+### 运行时 St CSS 引擎（`st-compat/` + `src/st-engine.{h,cpp}`）
 
 完整抽取 GNOME 的 libcroco + `st-theme-node` 样式求值引擎（去除 Clutter / Cogl 依赖），在运行时精确查询无法直接由 GTK4 CSS 表达的 St 专有属性（如 `icon-size`、`spacing`、`-natural-hpadding`、em 换算与父链级联继承）：
 
@@ -51,13 +51,13 @@ WINOME 直接以上游 GNOME Shell 样式表为视觉基准，结合构建期样
 
 ### 构建期与结构自检工具
 
-1. **样式属性覆盖率门禁**（[check-st-css-coverage.py](../WINOME/tools/check-st-css-coverage.py)，经 [convert-then-check.py](../WINOME/tools/convert-then-check.py) 接入 Meson 构建步骤，失败即中止构建）：
+1. **样式属性覆盖率门禁**（[check-st-css-coverage.py](../tools/check-st-css-coverage.py)，经 [convert-then-check.py](../tools/convert-then-check.py) 接入 Meson 构建步骤，失败即中止构建）：
    - `coverage`：上游属性必须全部落在 `RENAME` / `EXPAND` / `DROP` 或显式 `GTK4_NATIVE` 中（三张表直接正则读取 `convert-st-css.py`，禁止隐式透传）；
    - `pass-through`：声明为 GTK4 原生的属性必须真正进入输出；
    - `semantics`：同时设定 `min-width` + `max-width`（或 `min-height` + `max-height`）的规则不可丢失上限；
    - `transitions`：输出中所有带 `transition-duration` 的规则数不得超过带 `transition-property` 的规则数（采用**数量比较**而非存在性检查，防止面板硬编码或残留规则掩盖回归）。
    - 当前基线：`OK  83 upstream properties all accounted for; 48 reached the GTK4 stylesheet.`
-2. **控件类名结构检查**（[check-widget-classes.py](../WINOME/tools/check-widget-classes.py)）：
+2. **控件类名结构检查**（[check-widget-classes.py](../tools/check-widget-classes.py)）：
    - 交叉核对 `gnome-shell-gtk4.css` 中的作用域样式类与 C++ 源码中的 `gtk_widget_*_css_class` 调用，抓出「样式存在但代码未建节点」或「代码加了但样式表未定义的死类」。
    - 当前基线：`OK  139 styled classes; 68 created by the source; 0 optional, 65 styled-but-unused.`
 
@@ -111,7 +111,7 @@ GTK4 没有内置动画框架（无 `GtkAnimation`），而上游广泛依赖 `C
   - `_clean_subselector()` 按逗号分组子选择器粒度保留 `:ltr` 与同类有效子选择器，修复 `main()` 多行选择器续行误丢弃问题（回归用例见 `tests/test-css-converter.py`）；全套上游 St 属性已有 `48 / 83` 进入转换后 GTK4 样式表。
   - `GTK4_BUTTON_OVERRIDE` 补全 Adwaita 按钮样式重置、`.page-indicator` 重置、`switch.toggle-switch` 与 `> slider` 样式、`.quick-settings-popover-window` 与 `.winome-overview` 内嵌滚动条样式，以及 `.winome-overview popover.background`、`window#winomeToastWindow` 透明与 `.quick-toggle-menu { margin-top: 0; }`（保证 `BoxPointer` 箭头紧贴弹出面板）；`tools/check-widget-classes.py` 纳入 `toggle-switch` 可选前缀。
 - **内置图标、统一字体注入与 `StEngine` 运行时指标**：
-  - [winome.gresource.xml](../WINOME/src/theme/winome.gresource.xml) 内置 13 个上游 GNOME symbolic SVG（`carousel-arrow-*`、`cog-wheel`、`dark-mode`、`group-collapse`、`notification-expand`、`ornament-check`、`preview-close`、`screenshooter`、`background-app-ghost`、`check`、`message-indicator`、`no-notifications`）及 `calendar-today.svg`、`workspace-placeholder.svg`。
+  - [winome.gresource.xml](../src/theme/winome.gresource.xml) 内置 13 个上游 GNOME symbolic SVG（`carousel-arrow-*`、`cog-wheel`、`dark-mode`、`group-collapse`、`notification-expand`、`ornament-check`、`preview-close`、`screenshooter`、`background-app-ghost`、`check`、`message-indicator`、`no-notifications`）及 `calendar-today.svg`、`workspace-placeholder.svg`。
   - 壳层顶层窗口（`shell-panel.cpp`、`notifications.cpp`、`quick-settings.cpp` 密码弹窗、`settings-window.cpp`、`osd-window.cpp` 与 `overview.cpp` 的 `g_window` / `g_chrome_window` / `g_icon_window`）统一调用 `winome::install_bundled_fonts()`，并全量接入 `StEngine::get()` 解析主题指标（`tests/test-main.cpp` 通过 `test_st_engine_theme_metrics()` 校验）；`shell-panel.cpp` 按 GNOME 42+ `BoxPointer._drawBorder()` 规则在显式定义 `-arrow-background-color` 或 `-arrow-border-width > 0` 时绘制指示角，默认保持纯圆角悬浮卡片外观。
 - **核心交互弹窗与扩展 UI 组件**：
   - **Quick Settings 与通知**：电源子菜单含 `Quit WINOME`，底部挂载 `.background-apps-quick-toggle` 与 `.background-app-item` 折叠抽屉；Wi-Fi 加密接入使用 `.modal-dialog` 模态密码弹窗（`modal-dialog-linked-button`）；`calendar.cpp` 选中日期应用 `GTK_STATE_FLAG_SELECTED`，`dnd_switch` 启用 `toggle-switch` 与 `set_focus_on_click(FALSE)`。

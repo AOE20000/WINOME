@@ -37,7 +37,7 @@ mkdir -p "$WINOME_TMP" 2>/dev/null || true
 export TMP="$WINOME_TMP" TEMP="$WINOME_TMP" TMPDIR="$WINOME_TMP"
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-PROJ="$ROOT/WINOME"
+PROJ="$ROOT"
 CLI_VERSION=""
 
 resolve_effective_version() {
@@ -183,7 +183,7 @@ do_build() {
       cp -f "$dir/worker/winome-worker.exe" "$dir/src/winome-worker.exe"
     fi
     if [ "$key" = "release" ] && [ -f "$PROJ/package.sh" ] && [ "$SKIP_PACKAGE" = "0" ]; then
-      info "同步更新便携版目录 WINOME/dist/WINOME-portable 与运行时 DLL..."
+      info "同步更新便携版目录 dist/WINOME-portable 与运行时 DLL..."
       WINOME_VERSION="$build_ver" "$PROJ/package.sh" --no-build --skip-zip
     elif [ -d "$PROJ/dist/WINOME-portable" ]; then
       cp -lf "$PROJ/dist/WINOME-portable/"*.dll "$dir/src/" 2>/dev/null || cp -f "$PROJ/dist/WINOME-portable/"*.dll "$dir/src/" 2>/dev/null || true

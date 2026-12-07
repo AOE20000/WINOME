@@ -79,7 +79,7 @@
 
 ## 4. 样式复刻与排查方法论
 
-1. **做浮层前先查主题 CSS**：[gnome-shell-dark.css](../WINOME/src/theme/gnome-shell-dark.css) 已自带 `.popup-menu`、`.quick-toggle-menu`、`.popup-menu-item`、`.header` 等完整规则，通常只需对齐上游 JS 节点树与类名，无需手写补充 CSS。
+1. **做浮层前先查主题 CSS**：[gnome-shell-dark.css](../src/theme/gnome-shell-dark.css) 已自带 `.popup-menu`、`.quick-toggle-menu`、`.popup-menu-item`、`.header` 等完整规则，通常只需对齐上游 JS 节点树与类名，无需手写补充 CSS。
 2. **优先静态对照查证**：比对上游 `.scss` + 上游 `.js` 节点结构 + 产物 `gnome-shell-gtk4.css`，比运行时盲探更准确。
 3. **验证探针有效性**：切勿用 `gtk_style_context_lookup_color` 检测 `:checked` 等状态伪类——它在标准对照组（`GtkToggleButton` + `button.quick-toggle:checked`）上同样返回失败。当探针在对照组上失效时，应立即否定探针而非据此修改业务逻辑。
 4. **验证构建期检查器有效性**：每次为 `check-st-css-coverage.py` 或 `check-widget-classes.py` 添加规则时，必须通过**人为注入已知缺陷**确认脚本确实报错；仅靠“绿灯通过”不能证明检查有效，同时注意增量构建不会重跑未修改的规则，必要时删除产物强行重编。

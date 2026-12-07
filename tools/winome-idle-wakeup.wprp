@@ -7,12 +7,12 @@
   thread wakeups (CSwitch / ReadyThread) and high-refresh-rate DWM pacing.
 
   Usage (Administrator PowerShell):
-    wpr -start WINOME\tools\winome-idle-wakeup.wprp!WinomeIdleWakeup.Light -filemode
+    wpr -start tools\winome-idle-wakeup.wprp!WinomeIdleWakeup.Light -filemode
     Start-Sleep 30
     wpr -stop winome-idle.etl
 
   Or run the automated wrapper (supports both ETW/WPR and unprivileged fallback):
-    powershell -ExecutionPolicy Bypass -File WINOME\tools\bench-idle-wakeups.ps1 -DurationSec 30
+    powershell -ExecutionPolicy Bypass -File tools\bench-idle-wakeups.ps1 -DurationSec 30
 -->
 <WindowsPerformanceRecorder Version="1.0" Author="WINOME" Copyright="GPL-2.0-only" Team="WINOME">
   <Profiles>

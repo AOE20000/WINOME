@@ -1,10 +1,14 @@
 # 开发者调试通道与 `winome-ctl` 指南（Developer Mode）
 
-WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、时序测试接口（`test.*`）与非提权控制端 `winome-ctl.exe`。本文档对应源码 [dev-channel.cpp](../WINOME/src/dev-channel.cpp)、[shell-ipc.cpp](../WINOME/src/shell-ipc.cpp)、[ctl-protocol.h](../WINOME/ctl/ctl-protocol.h)、[winome-ctl.cpp](../WINOME/ctl/winome-ctl.cpp) 与 [main.cpp](../WINOME/src/main.cpp)。
+WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、时序测试接口（`test.*`）与非提权控制端 `winome-ctl.exe`。本文档对应源码 [dev-channel.cpp](../src/dev-channel.cpp)、[shell-ipc.cpp](../src/shell-ipc.cpp)、[ctl-protocol.h](../ctl/ctl-protocol.h)、[winome-ctl.cpp](../ctl/winome-ctl.cpp) 与 [main.cpp](../src/main.cpp)。
 
 ---
 
 ## 1. 前置条件与接入入口
+
+<!-- excerpt:start -->
+在 `Settings -> Behavior` 开启 **Developer Mode** 后，即可通过命令行工具 `winome-ctl.exe` 或 Looking Glass 控制台（`Alt+F2` 输入 `lg`），调用 36 项界面与系统调试指令（`dev.*`）、自动化测试（`test.*`）以及后台服务直连命令（`service`）。
+<!-- excerpt:end -->
 
 ### 1.1 启用开发者模式
 
@@ -15,7 +19,7 @@ WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、
 
 ### 1.2 三种接入方式
 
-1. **非提权 CLI（`WINOME/dist/WINOME-portable/winome-ctl.exe` 或 `WINOME/build/ctl/winome-ctl.exe`）**
+1. **非提权 CLI（`dist/WINOME-portable/winome-ctl.exe` 或 `build/ctl/winome-ctl.exe`）**
    - `winome-ctl.exe` 不含 UAC 提权清单、无 GTK4 依赖；宿主服务端通过 `ipc_build_user_pipe_sddl()` 构造 `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;<USER_SID>)S:(ML;;NW;;;ME)`，允许同用户 Medium-IL 进程直连命名管道 `\\.\pipe\WINOME_Shell_IPC`。
 2. **Looking Glass Command 页**
    - 开启开发者模式后通过 `Alt+F2` 输入 `lg` 或运行 `winome-ctl.exe lg` 打开 Looking Glass，在 Command 页可直接输入 `dev.help`、`dev.op ...`、`dev.batch ...`、`test.trigger ...` 等指令。
@@ -28,7 +32,7 @@ WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、
 
 ### 2.1 Named Pipe 错误码区分
 
-`winome-ctl` 通过 `ctl_classify_pipe_error()`（[ctl-protocol.h](../WINOME/ctl/ctl-protocol.h)）将连接、写入与读取异常区分返回，并附带原始 Win32 错误码 `gle`，避免受限沙箱拦截与“壳体未启动”混淆：
+`winome-ctl` 通过 `ctl_classify_pipe_error()`（[ctl-protocol.h](../ctl/ctl-protocol.h)）将连接、写入与读取异常区分返回，并附带原始 Win32 错误码 `gle`，避免受限沙箱拦截与“壳体未启动”混淆：
 
 | `error` 字段 | 触发条件（Win32 错误码 / 状态） | 典型原因与处理 |
 |---|---|---|

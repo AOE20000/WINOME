@@ -45,38 +45,38 @@ C:\msys64\usr\bin\bash.exe -lc 'export PATH=/ucrt64/bin:$PATH && ...'
 ## 构建方案（`build.sh`）
 
 <!-- excerpt:start -->
-如果你想从源码编译或参与开发，只需准备 Windows 下的 MSYS2（UCRT64 + GTK4）环境，运行仓库根目录的 `./build.sh release` 即可一键编译约 4.8 MB 的发布版程序，并可通过 `./WINOME/package.sh` 直接打出完整绿色便携包。
+如果你想从源码编译或参与开发，只需准备 Windows 下的 MSYS2（UCRT64 + GTK4）环境，运行仓库根目录的 `./build.sh release` 即可一键编译约 4.8 MB 的发布版程序，并可通过 `./package.sh` 直接打出完整绿色便携包。
 <!-- excerpt:end -->
 
-WINOME 主工程在 `WINOME/` 目录下，统一使用仓库根目录的交互式构建脚本 [build.sh](../build.sh)：
+仓库根目录即 Meson 主工程目录，统一使用根目录的交互式构建脚本 [build.sh](../build.sh)：
 
 ```bash
 ./build.sh                  # 交互式菜单（支持按 v 设置版本号）
-./build.sh release          # 生产：release + LTO + NDEBUG -> WINOME/build-release/
+./build.sh release          # 生产：release + LTO + NDEBUG -> build-release/
 ./build.sh release --no-package # 跳过便携包目录同步（CI 单独打包时使用）
 ./build.sh release -v 0.4.5 # 手动指定版本号（也可通过环境变量 WINOME_VERSION=0.4.5）
-./build.sh test             # 测试：debugoptimized         -> WINOME/build/
-./build.sh debug            # 调试：-O0 -g                 -> WINOME/build-debug/
+./build.sh test             # 测试：debugoptimized         -> build/
+./build.sh debug            # 调试：-O0 -g                 -> build-debug/
 ./build.sh run              # 运行最近构建的 winome.exe
 ./build.sh clean            # 清理全部构建目录
 ```
 
 **版本号同步机制**：
-- **本地默认（无固定版本号）**：未指定 `-v` / `--version` 或 `WINOME_VERSION` 时，由 `WINOME/tools/resolve-version.py` 自动生成当前时间戳（`YYYYMMDD-HHMMSS`），因此本地每次构建都会得到新的构建号。
-- **手动指定**：通过 `./build.sh <方案> -v <version>`、`./WINOME/package.sh --version <version>` 或 `meson setup -Dwinome_version=<version>` 传入，允许任意语义化/自定义版本（可选前导 `v` 自动剥离，例如 `v0.4.0` → `0.4.0`）。
+- **本地默认（无固定版本号）**：未指定 `-v` / `--version` 或 `WINOME_VERSION` 时，由 `tools/resolve-version.py` 自动生成当前时间戳（`YYYYMMDD-HHMMSS`），因此本地每次构建都会得到新的构建号。
+- **手动指定**：通过 `./build.sh <方案> -v <version>`、`./package.sh --version <version>` 或 `meson setup -Dwinome_version=<version>` 传入，允许任意语义化/自定义版本（可选前导 `v` 自动剥离，例如 `v0.4.0` → `0.4.0`）。
 - **GitHub 自动注入**：`.github/workflows/ci.yml` 在分支/PR 构建时解析一次时间戳写入 `WINOME_VERSION`，测试与发布两套构建共用同一版本；`v*` 标签触发 `.github/workflows/release.yml` 时，工作流会 checkout 该标签、剥离 `v` 前缀并把标签版本注入 `WINOME_VERSION`；`workflow_dispatch` 也可手动传入 `tag`。
 - **全链路同步位置**：`winome-version.h`、`winome.exe` 与 `winome-ctl.exe` 的 Win32 PE `VERSIONINFO` 资源（FileVersion/ProductVersion 数值与字符串）、`winome.exe --version` / `winome-ctl.exe --version`、IPC `ping` / `status` JSON、`Settings -> About`、排障压缩包 `system-info.txt` 以及便携包 `VERSION.txt` / `README.txt`。
-- **自动校验**：`WINOME/package.sh`（`./build.sh release` 的打包步骤）在生成 zip 前会自动调用 `WINOME/tools/check-version-sync.sh <version>`，逐项比对头文件、两个 EXE 的 PE 资源、两个 CLI 输出与便携包元数据；CI 的两个 workflow 在打包后也执行同一脚本，任意位置不一致即失败。也可手动运行：
+- **自动校验**：`package.sh`（`./build.sh release` 的打包步骤）在生成 zip 前会自动调用 `tools/check-version-sync.sh <version>`，逐项比对头文件、两个 EXE 的 PE 资源、两个 CLI 输出与便携包元数据；CI 的两个 workflow 在打包后也执行同一脚本，任意位置不一致即失败。也可手动运行：
   ```bash
-  bash WINOME/tools/check-version-sync.sh 0.4.0
-  bash WINOME/tools/check-version-sync.sh 20261129-041103
+  bash tools/check-version-sync.sh 0.4.0
+  bash tools/check-version-sync.sh 20261129-041103
   ```
 
 | 方案 | 配置 | 构建目录 | 实测产物基线 | 说明 |
 |------|------|----------|--------------|------|
-| `release` | `release` + LTO + `NDEBUG` | `WINOME/build-release/` | ~4.8MB | 最小体积、最快指令 |
-| `test` | `debugoptimized` | `WINOME/build/` | ~43MB | 项目默认，保留 `g_print` 诊断日志与断言 |
-| `debug` | `debug` (`-O0 -g`) | `WINOME/build-debug/` | — | GDB 友好 |
+| `release` | `release` + LTO + `NDEBUG` | `build-release/` | ~4.8MB | 最小体积、最快指令 |
+| `test` | `debugoptimized` | `build/` | ~43MB | 项目默认，保留 `g_print` 诊断日志与断言 |
+| `debug` | `debug` (`-O0 -g`) | `build-debug/` | — | GDB 友好 |
 
 三方案使用**独立构建目录**，切换互不触发重编；LTO 安全（COM 接口走运行时 `vcall` 裸函数指针，链接器无法去虚拟化）。
 
@@ -98,31 +98,31 @@ WINOME 主工程在 `WINOME/` 目录下，统一使用仓库根目录的交互�
 
 ```bash
 # 运行单元测试（winome:unit-tests）与 CSS 转换测试（winome:css-converter）
-meson test -C WINOME/build --print-errorlogs
-meson test -C WINOME/build-release --print-errorlogs
+meson test -C build --print-errorlogs
+meson test -C build-release --print-errorlogs
 
 # 检查 GTK4 CSS 控件类覆盖率（注意 CSS 文件在前、源码列表在后）
-python3 WINOME/tools/check-widget-classes.py WINOME/build/src/theme/gnome-shell-gtk4.css WINOME/src/*.cpp
+python3 tools/check-widget-classes.py build/src/theme/gnome-shell-gtk4.css src/*.cpp
 
-# 打包自包含便携目录与 zip 安装包（输出至 WINOME/dist/）
-./WINOME/package.sh            # 会先执行 ./build.sh release
-./WINOME/package.sh --no-build # 直接复用现有 release 产物
+# 打包自包含便携目录与 zip 安装包（输出至 dist/）
+./package.sh            # 会先执行 ./build.sh release
+./package.sh --no-build # 直接复用现有 release 产物
 ```
 
 #### ETW / WPR 空闲唤醒率外部基准脚本
 
-[WINOME/tools/bench-idle-wakeups.ps1](../WINOME/tools/bench-idle-wakeups.ps1) 配合自定义 WPR 配置 [WINOME/tools/winome-idle-wakeup.wprp](../WINOME/tools/winome-idle-wakeup.wprp) 用于量化静置状态下 `winome.exe` 与三域 `winome-worker.exe` 的线程上下文切换（唤醒/秒）、CPU 占比、内存与 GDI/USER 句柄增量：
+[tools/bench-idle-wakeups.ps1](../tools/bench-idle-wakeups.ps1) 配合自定义 WPR 配置 [tools/winome-idle-wakeup.wprp](../tools/winome-idle-wakeup.wprp) 用于量化静置状态下 `winome.exe` 与三域 `winome-worker.exe` 的线程上下文切换（唤醒/秒）、CPU 占比、内存与 GDI/USER 句柄增量：
 
 ```powershell
 # 自动模式：管理员权限下使用系统内置 wpr.exe + tracerpt.exe 采集内核 CSwitch/ReadyThread ETW，
 # 非管理员环境自动回退至 Win32_PerfRawData_PerfProc_Thread 累计上下文切换计数器
-powershell -ExecutionPolicy Bypass -File WINOME\tools\bench-idle-wakeups.ps1 -DurationSec 30 -OutJson bench.json
+powershell -ExecutionPolicy Bypass -File tools\bench-idle-wakeups.ps1 -DurationSec 30 -OutJson bench.json
 
 # 显式指定 Verbose 模式（含堆栈与 DWM/Win32k 帧节拍事件，保留 .etl 供 WPA 分析，需管理员权限）
-powershell -ExecutionPolicy Bypass -File WINOME\tools\bench-idle-wakeups.ps1 -Mode etw -ProfileDetail Verbose -KeepEtl
+powershell -ExecutionPolicy Bypass -File tools\bench-idle-wakeups.ps1 -Mode etw -ProfileDetail Verbose -KeepEtl
 ```
 
-`WINOME/package.sh` 会自动收集 `winome.exe`、GLib 辅助程序（`gdbus.exe`、`gspawn-win64-helper*.exe`）、`ldd` 递归闭包分析出的 `/ucrt64/bin/*.dll`、`gdk-pixbuf` loaders（含 `pixbufloader_svg.dll`）与 `loaders.cache`、`gschemas.compiled`、`Adwaita` symbolic/scalable 图标、`etc/fonts/`、许可声明与 `restore-taskbar.bat` 急救脚本，输出到 `WINOME/dist/WINOME-portable/` 与 `WINOME/dist/WINOME-win64-portable.zip`。
+`package.sh` 会自动收集 `winome.exe`、GLib 辅助程序（`gdbus.exe`、`gspawn-win64-helper*.exe`）、`ldd` 递归闭包分析出的 `/ucrt64/bin/*.dll`、`gdk-pixbuf` loaders（含 `pixbufloader_svg.dll`）与 `loaders.cache`、`gschemas.compiled`、`Adwaita` symbolic/scalable 图标、`etc/fonts/`、许可声明与 `restore-taskbar.bat` 急救脚本，输出到 `dist/WINOME-portable/` 与 `dist/WINOME-win64-portable.zip`。
 
 自动化流水线配置见 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 与 [.github/workflows/release.yml](../.github/workflows/release.yml)，在 `windows-latest` + `msys2/setup-msys2@v2`（`UCRT64`、`update: true` 滚动跟踪，不锁 GTK 旧版并在 Step Summary 输出实际解析的工具链版本）上依次执行 `test` 构建、单元测试、样式类检查、`release --no-package` 构建、双向 Plan 2B DLL 导入防火墙与发布版打包验证。
 
@@ -134,13 +134,12 @@ powershell -ExecutionPolicy Bypass -File WINOME\tools\bench-idle-wakeups.ps1 -Mo
 export PATH=/ucrt64/bin:$PATH
 export TMP='C:\tmp_winome' TEMP='C:\tmp_winome' TMPDIR='C:\tmp_winome'
 mkdir -p /c/tmp_winome
-cd WINOME
 meson setup build
 ninja -C build
 ./build/src/winome.exe   # 需管理员权限运行
 ```
 
-> Meson 1.12 下若执行 `meson setup --reconfigure`，必须先 `cd WINOME` 并传相对 builddir（如 `build`）；传绝对路径可能将 builddir 误判为 sourcedir 而失败。
+> Meson 1.12 下若执行 `meson setup --reconfigure`，必须在仓库根目录传相对 builddir（如 `build`）；传绝对路径可能将 builddir 误判为 sourcedir 而失败。
 
 ---
 
@@ -174,4 +173,4 @@ ninja -C build
 
 ### 4. GCC 全程序 LTO `-Wstringop-overread` 误报
 
-- **说明**：`WINOME/src/overview-dash.cpp` 的 `window_exe_path()` 曾因 `return L""` 在完整 LTO 内联链下触发 `-Wstringop-overread`（单文件编译不复现），已改为 `return {}` 消除。
+- **说明**：`src/overview-dash.cpp` 的 `window_exe_path()` 曾因 `return L""` 在完整 LTO 内联链下触发 `-Wstringop-overread`（单文件编译不复现），已改为 `return {}` 消除。

@@ -77,8 +77,13 @@
 
     setPaused(flag) {
       this.paused = Boolean(flag);
-      if (this.paused) this.stop();
-      else this.start();
+      if (this.paused) {
+        this.stop();
+      } else {
+        // Re-apply the freeze rule (>=0.48 keeps the loop stopped) before resuming.
+        this.updateScrollTarget();
+        this.start();
+      }
     }
 
     resize() {
@@ -100,6 +105,17 @@
       if (this.reducedMotion) {
         this.smoothProgress = this.targetProgress;
         this.drawFrame();
+      }
+
+      // The overview demo only covers the first ~48% of the document. Past that,
+      // chapters are long-form reading: freeze the canvas in its settled state
+      // and stop the RAF loop so the page stays cheap while scrolling.
+      if (this.targetProgress >= 0.30) {
+        if (this.smoothProgress < 0.30) this.smoothProgress = 0.30;
+        this.drawFrame();
+        this.stop();
+      } else if (!this.paused) {
+        this.start();
       }
     }
 
@@ -512,27 +528,27 @@
 
     updateHud(t) {
       if (this.hudFillEl) this.hudFillEl.style.width = (t * 100).toFixed(1) + "%";
+
+      const hudEl = document.getElementById("stageHud");
+      if (hudEl) hudEl.classList.toggle("hud-hidden", t >= 0.30);
+      // Past the demo range, fade the canvas so long-form chapters stay readable.
+      document.body.classList.toggle("mg-settled", t >= 0.30);
+
       if (!this.hudPhaseEl || !this.hudHintEl) return;
 
       const zh = this.lang === "zh";
-      if (t < 0.13) {
+      if (t < 0.09) {
         this.hudPhaseEl.textContent = zh ? "桌面待机" : "Desktop Idle";
-        this.hudHintEl.textContent = zh ? "向下滚动展开概览" : "Scroll to open Overview";
-      } else if (t < 0.30) {
+        this.hudHintEl.textContent = zh ? "向下滚动查看概览演示" : "Scroll to preview Overview";
+      } else if (t < 0.15) {
         this.hudPhaseEl.textContent = zh ? "概览展开" : "Overview Open";
-        this.hudHintEl.textContent = zh ? "窗口排布 · 双屏 Dash 升起" : "Windows fan · Dual Dash rises";
-      } else if (t < 0.54) {
-        const modeMap = zh
-          ? { independent: "内置独立", primary: "副屏2升主", span: "全屏联动" }
-          : { independent: "Independent", primary: "M2 Primary", span: "Span Sync" };
-        this.hudPhaseEl.textContent = (zh ? "工作区 · " : "Workspaces · ") + modeMap[this.mode];
-        this.hudHintEl.textContent = zh ? "可实时切换三种副屏模式" : "Interactive 3-mode switch";
-      } else if (t < 0.80) {
-        this.hudPhaseEl.textContent = zh ? "跨屏归类 & 应用网格" : "Cross-Drag & App Grid";
-        this.hudHintEl.textContent = zh ? "窗口拖拽与 Super+A 抽屉" : "Window drag & Super+A";
+        this.hudHintEl.textContent = zh ? "窗口排布 · 双屏 Dash 升起" : "Windows fan · Dash rises on all displays";
+      } else if (t < 0.24) {
+        this.hudPhaseEl.textContent = zh ? "多屏工作区" : "Multi-Monitor";
+        this.hudHintEl.textContent = zh ? "点击按钮对比三种模式" : "Switch between three workspace modes";
       } else {
-        this.hudPhaseEl.textContent = zh ? "概览收起" : "Back to Desktop";
-        this.hudHintEl.textContent = zh ? "无缝回到聚焦工作区" : "Settling into active workspace";
+        this.hudPhaseEl.textContent = zh ? "跨屏拖拽与应用网格" : "Cross-Drag & App Grid";
+        this.hudHintEl.textContent = zh ? "拖拽归类 · 双击 Win 进应用网格" : "Drag across screens · Double-tap Win for apps";
       }
     }
 
@@ -547,15 +563,17 @@
 
       const p = this.getPalette();
 
-      // Continuous scroll-scrubbed Overview choreography curves
-      const enterOv = smoothstep(0.06, 0.22, t);
-      const exitOv = smoothstep(0.84, 0.97, t);
+      // Continuous scroll-scrubbed Overview choreography curves.
+      // Compressed into the first 30% of the document; later chapters are
+      // long-form reading, so the backdrop settles back to the desktop.
+      const enterOv = smoothstep(0.02, 0.09, t);
+      const exitOv = smoothstep(0.24, 0.30, t);
       const overviewAmt = clamp(enterOv * (1 - exitOv), 0, 1);
 
-      const wsPhase = smoothstep(0.26, 0.48, t);
-      const dragPhase = smoothstep(0.50, 0.65, t);
-      const appGridIn = smoothstep(0.62, 0.72, t);
-      const appGridOut = smoothstep(0.77, 0.85, t);
+      const wsPhase = smoothstep(0.09, 0.15, t);
+      const dragPhase = smoothstep(0.15, 0.19, t);
+      const appGridIn = smoothstep(0.17, 0.21, t);
+      const appGridOut = smoothstep(0.23, 0.27, t);
       const appGridAmt = clamp(appGridIn * (1 - appGridOut), 0, 1);
 
       let wsShiftM1 = 0;
@@ -661,3 +679,5 @@
 
   window.WinomeOverviewBackdrop = WinomeOverviewBackdrop;
 })();
+
+

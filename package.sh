@@ -2,23 +2,22 @@
 # =============================================================================
 # WINOME Portable Packager (MSYS2 UCRT64)
 #
-# Packages WINOME/build-release/src/winome.exe along with all transitive
+# Packages build-release/src/winome.exe along with all transitive
 # /ucrt64/bin runtime DLLs, gdk-pixbuf loaders (including SVG), GLib schemas,
 # Adwaita symbolic icons, fontconfig config, licenses, and recovery scripts
 # into a self-contained portable bundle and .zip archive.
 #
 # Usage:
-#   ./WINOME/package.sh [--no-build] [--skip-zip] [--out-dir <dir>] [-v|--version <ver>]
-#   WINOME_VERSION=0.4.0 ./WINOME/package.sh
+#   ./package.sh [--no-build] [--skip-zip] [--out-dir <dir>] [-v|--version <ver>]
+#   WINOME_VERSION=0.4.0 ./package.sh
 # =============================================================================
 
 set -euo pipefail
 
 export PATH=/ucrt64/bin:$PATH
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-PROJ="$ROOT/WINOME"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJ="$ROOT"
 
 NO_BUILD=0
 SKIP_ZIP=0

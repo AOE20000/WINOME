@@ -1314,8 +1314,7 @@ void test_dash_favorites_and_thumbs_summary() {
 void test_st_engine_theme_metrics() {
   const char* candidates[] = {
     "../src/theme/gnome-shell-dark.css",
-    "../WINOME/src/theme/gnome-shell-dark.css",
-    "WINOME/src/theme/gnome-shell-dark.css",
+    "../../src/theme/gnome-shell-dark.css",
     "src/theme/gnome-shell-dark.css",
   };
   const char* css_path = nullptr;

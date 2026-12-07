@@ -30,7 +30,7 @@
 
 | 维度 | 路线 A：彻底不依赖微软高层方案 | 路线 B：只避开导致卡顿的微软方案（推荐务实路线） |
 |---|---|---|
-| **目标定位** | 零 Shell COM、零注册表关联、自研二进制解析与独立生态 | **外科手术式去 Shell**（Total Commander / Double Commander 思路）：砍掉致卡机制，保留快且无害的系统接口 |
+| **目标定位** | 零 Shell COM、零注册表关联、自研二进制解析与独立生态 | **按需绕开 Shell 卡顿路径**（Total Commander / Double Commander 思路）：避开致卡机制，保留快且无害的系统接口 |
 | **UI 层** | **GTK4 + libadwaita**（虚拟化 `GtkColumnView` / `GtkGridView`） | 同左（彻底摆脱 Win11 `explorer.exe` 的 XAML Islands / WinUI 3 跨 `HWND` 同步卡顿） |
 | **目录枚举** | `ntdll!NtQueryDirectoryFile`（`FileIdBothDirectoryInformation`）或 `FindFirstFileExW(FindExInfoBasic)` | 同左（避开 `IShellFolder` 加载第三方扩展、AFTD 自动文件夹类型嗅探与图标覆盖扩展） |
 | **文件监控** | 异步 `OVERLAPPED` / IOCP 驱动 `ReadDirectoryChangesW` | 同左（必须脱离 UI/STA 线程，并做防抖与 Junction 独立监控） |
@@ -63,13 +63,13 @@ Windows Vista 及以上在每个卷 `X:\$Recycle.Bin\<用户SID>\` 下存放成�
 - **PE 图标提取**：解析 `.exe`/`.dll` 的 DOS/NT 头定位 `.rsrc` 节区，遍历 3 级资源树定位 `RT_GROUP_ICON` (`14`) 与 `RT_ICON` (`3`)，在内存中按 ICO 头（6 字节 `ICONDIR` + `ICONDIRENTRY` 数组 + 原始数据块）重拼为标准 `.ico` 字节流直接喂给 `GdkTexture`。
 
 ### 3.4 接管 `Win+E` 的安全边界
-切忌无保护地直接把注册表 `HKEY_CLASSES_ROOT\Folder\shell\open\command` 改写为第三方程序——`explorer.exe` 自身内部导航也走该 `open` 动词，缺失 `DelegateExecute` COM 路由会破坏系统资源管理器内部双击跳转并引发递归死循环。在 WINOME 体系中，可直接复用 [WINOME/src/overview-trigger.cpp](../WINOME/src/overview-trigger.cpp) 已挂载的独立线程 `WH_KEYBOARD_LL` 键盘钩子拦截 `Win+E` 唤醒文件管理器。
+切忌无保护地直接把注册表 `HKEY_CLASSES_ROOT\Folder\shell\open\command` 改写为第三方程序——`explorer.exe` 自身内部导航也走该 `open` 动词，缺失 `DelegateExecute` COM 路由会破坏系统资源管理器内部双击跳转并引发递归死循环。在 WINOME 体系中，可直接复用 [src/overview-trigger.cpp](../src/overview-trigger.cpp) 已挂载的独立线程 `WH_KEYBOARD_LL` 键盘钩子拦截 `Win+E` 唤醒文件管理器。
 
 ---
 
 ## 4. 本机 MSYS2 UCRT64 非微软生态依赖现状
 
-基于本机 `E:\msys64\ucrt64` 实查结果（与 [WINOME/package.sh](../WINOME/package.sh) 打包链路一致）：
+基于本机 `E:\msys64\ucrt64` 实查结果（与 [package.sh](../package.sh) 打包链路一致）：
 
 - **已安装**：`gtk4` (`4.22.4-1`)、`glib2` (`2.88.3-1`)、`adwaita-icon-theme` (`50.0-1`)、`shared-mime-info` (`2.5.1-1`，数据位于 `/ucrt64/share/mime/`，含 `mime.cache`/`globs2`/`magic`/`subclasses`/`icons`)、`librsvg` (`2.62.3-1`)、`libwebp` (`1.6.0-1`)、`gstreamer` (`1.28.6-1`)、`sqlite3` (`3.53.4-1`)、`libcurl` (`8.21.0-1`)、`libssh2` (`1.11.1-1`)
 - **UCRT64 源内可直接安装**：`libadwaita` (`1.9.3-1`)、`libarchive` (`3.8.9-2`)、`poppler` (`26.07.0-1`)、`ffmpeg` (`9.0.1-1`)、`libheif` (`1.23.1-3`)、`libavif` (`1.4.2-1`)、`libraw` (`0.22.2-1`)、`libssh` (`0.12.2-1`)、`libpeas2` (`2.2.1-1`)、`file` (`5.48-1`)、`7zip` (`26.02-1`)
@@ -96,7 +96,7 @@ Windows Vista 及以上在每个卷 `X:\$Recycle.Bin\<用户SID>\` 下存放成�
 
 ## 6. 开源许可证合规提醒（针对 WINOME）
 
-[WINOME 工程](../WINOME/meson.build) 当前声明为 **`GPL-2.0-only`**：
+[WINOME 工程](../meson.build) 当前声明为 **`GPL-2.0-only`**：
 - **不可直接合入或静态链接到 `winome.exe`（`GPL-2.0-only`）**：
   - `upstream/nautilus`（`GPL-3.0-or-later`）
   - `upstream/OpenList`（`AGPL-3.0`）

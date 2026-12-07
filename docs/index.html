@@ -4,15 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="google-site-verification" content="KDNwbrnQGs_3TjjicvcNecAX2chNAJ1Zy_TVIzu6aOY" />
-  <title>WINOME — 原生运行在 Windows 上的 GNOME Shell 桌面环境</title>
-  <meta name="description" content="WINOME 是在 Windows 10/11 上原生打造的 GNOME Shell 桌面环境：流畅的活动概览、副屏独立/仅主屏/同步三种工作区模式、原汁原味的顶栏与快捷面板，零系统注入且崩溃自动恢复原生任务栏。">
-  <meta name="keywords" content="WINOME, GNOME, GNOME Shell, Windows 桌面环境, 副屏独立工作区, 活动概览, GTK4, 开源">
+  <title>WINOME — 运行在 Windows 上的原生 GNOME Shell 桌面环境</title>
+  <meta name="description" content="WINOME 是运行在 Windows 10/11 上的独立 GNOME 桌面环境：基于 GTK4 构建并采用前后台进程隔离，提供活动概览、三种多屏工作区模式、音频输出切换、已配对蓝牙连接、通知中心与快速设置。不注入系统进程，退出或崩溃自动还原原生任务栏。">
+  <meta name="keywords" content="WINOME, GNOME, GNOME Shell, Windows 桌面环境, 多屏工作区, 活动概览, GTK4, 开源">
   <meta name="theme-color" content="#0b0e14">
   <link rel="canonical" href="https://aoe20000.github.io/WINOME/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://aoe20000.github.io/WINOME/">
-  <meta property="og:title" content="WINOME — 原生运行在 Windows 上的 GNOME Shell 桌面环境">
-  <meta property="og:description" content="副屏三模式工作区、流畅活动概览、原汁原味的 GNOME 视觉，零系统注入与自动恢复保障。A native, zero-injection GNOME Shell experience for Windows 10/11.">
+  <meta property="og:title" content="WINOME — 运行在 Windows 上的原生 GNOME Shell 桌面环境">
+  <meta property="og:description" content="独立运行在 Windows 上的 GNOME 桌面环境：活动概览、三种多屏工作区模式、通知中心、音频输出切换与蓝牙连接，不注入系统进程，退出自动还原。">
   <meta property="og:image" content="https://aoe20000.github.io/WINOME/最新状态.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
@@ -57,23 +57,25 @@
           <span class="dot" data-dot="1"></span>
           <span class="dot" data-dot="2"></span>
           <span class="dot" data-dot="3"></span>
+          <span class="dot" data-dot="4"></span>
         </span>
         <span>WINOME</span>
         <!-- Static fallback; .github/workflows/pages.yml injects the release tag at deploy time. -->
-        <span class="brand-tag" id="brandVersionTag">v0.4.1</span>
+        <span class="brand-tag" id="brandVersionTag">v0.4.7</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
         <a href="#overview" data-nav="overview" data-i18n="nav_overview">概览体验</a>
-        <a href="#workspaces" data-nav="workspaces" data-i18n="nav_workspaces">多屏模式</a>
-        <a href="#tour" data-nav="tour" data-i18n="nav_tour">界面与主题</a>
-        <a href="#arch" data-nav="arch" data-i18n="nav_arch">安全与扩展</a>
+        <a href="#workspaces" data-nav="workspaces" data-i18n="nav_workspaces">多屏工作区</a>
+        <a href="#system" data-nav="system" data-i18n="nav_sys">系统与通知</a>
+        <a href="#arch" data-nav="arch" data-i18n="nav_arch">安全与隔离</a>
+        <a href="#extensions" data-nav="extensions" data-i18n="nav_ext">扩展与服务</a>
         <a href="#start" data-nav="start" data-i18n="nav_start">快速上手</a>
         <button type="button" data-open-doc="architecture.md" data-nav="docs" data-i18n="nav_docs">技术文档</button>
       </nav>
 
       <div class="topbar-actions">
-        <button type="button" class="pill-btn icon-only" id="themeToggle" aria-label="切换日间/夜间模式" title="切换日间 / 夜间模式">
+        <button type="button" class="pill-btn icon-only" id="themeToggle" aria-label="切换浅色/深色模式" title="切换至浅色模式">
           <span class="theme-icon-sun" aria-hidden="true">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/></svg>
           </span>
@@ -83,7 +85,7 @@
         </button>
         <button type="button" class="pill-btn" id="langToggle" aria-label="Switch language">English</button>
         <a class="pill-btn gh-link" href="https://github.com/AOE20000/WINOME" target="_blank" rel="noopener">GitHub</a>
-        <a class="pill-btn primary js-download-link" href="https://github.com/AOE20000/WINOME/releases" target="_blank" rel="noopener" data-i18n="nav_download">下载</a>
+        <a class="pill-btn primary js-download-link" href="https://github.com/AOE20000/WINOME/releases" target="_blank" rel="noopener" data-i18n="nav_download">下载便携版</a>
         <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="Menu" aria-expanded="false">
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
         </button>
@@ -93,9 +95,10 @@
 
   <nav class="mobile-drawer" id="mobileDrawer" aria-label="Mobile Navigation">
     <a href="#overview" data-i18n="nav_overview">概览体验</a>
-    <a href="#workspaces" data-i18n="nav_workspaces">多屏模式</a>
-    <a href="#tour" data-i18n="nav_tour">界面与主题</a>
-    <a href="#arch" data-i18n="nav_arch">安全与扩展</a>
+    <a href="#workspaces" data-i18n="nav_workspaces">多屏工作区</a>
+    <a href="#system" data-i18n="nav_sys">系统与通知</a>
+    <a href="#arch" data-i18n="nav_arch">安全与隔离</a>
+    <a href="#extensions" data-i18n="nav_ext">扩展与服务</a>
     <a href="#start" data-i18n="nav_start">快速上手</a>
     <button type="button" data-open-doc="architecture.md" data-i18n="nav_docs">技术文档</button>
   </nav>
@@ -111,7 +114,7 @@
 
   <main id="main">
     <!-- ====================================================================== -->
-    <!-- VIEW 1: SMOOTH ALL-IN-ONE EDITORIAL STREAM OVER SEAMLESS OVERVIEW MG   -->
+    <!-- VIEW 1: EDITORIAL STREAM OVER SEAMLESS OVERVIEW MG                     -->
     <!-- ====================================================================== -->
     <div id="viewHome" class="view-home">
 
@@ -120,66 +123,95 @@
         <div class="editorial-block always-visible">
           <div class="eyebrow">
             <span class="eyebrow-line"></span>
-            <span data-i18n="hero_badge">免费开源 · Windows 10 / 11 · 原生构建 · 零系统侵入</span>
+            <span data-i18n="hero_badge">独立桌面环境 · 不是主题皮肤 · Windows 10 / 11</span>
           </div>
-          <h1 class="hero-title" id="heroTitle" data-i18n="hero_title">把纯粹的 <span class="accent-text">GNOME Shell</span>，原生带到 Windows。</h1>
-          <p class="lead" data-i18n="hero_sub">不是简单的外观皮肤，而是完整重现 GNOME 活动概览、多屏独立工作区与顶栏交互的独立桌面环境。不修改系统文件、不注入系统进程，退出或异常时自动还原 Windows 原生任务栏。</p>
+          <h1 class="hero-title" id="heroTitle" data-i18n="hero_title">把 <span class="accent-text">GNOME 桌面</span>，原样搬到 Windows。</h1>
+          <p class="lead" data-i18n="hero_sub">不是换皮工具，也不是虚拟机。它基于 GTK4 构建，直接调用 Windows 原生系统接口，提供活动概览、每屏独立工作区、音频与蓝牙控制、通知中心和系统托盘。</p>
+
+          <p class="trust-bar" data-i18n="trust_bar"><span>不注入系统进程</span> <span>后台进程隔离</span> <span>退出自动还原任务栏</span> <span>解压即用</span></p>
 
           <div class="cta-row">
             <a class="btn-primary js-download-link" href="https://github.com/AOE20000/WINOME/releases" target="_blank" rel="noopener">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
               <span data-i18n="cta_download">下载便携版</span>
             </a>
-            <button type="button" class="btn-ghost" data-open-doc="architecture.md" data-i18n="cta_docs">阅读技术文档 ↗</button>
-            <a class="btn-ghost" href="#overview" data-i18n="cta_explore">向下探索 ↓</a>
+            <a class="btn-ghost" href="#overview" data-i18n="cta_explore">看它怎么工作 ↓</a>
+            <button type="button" class="btn-ghost" data-open-doc="architecture.md" data-i18n="cta_docs">技术文档 ↗</button>
           </div>
+
+          <p class="prereq-row">
+            <a class="prereq-link" href="#requirements" data-i18n="cta_prereq">下载前须知（权限与系统要求）</a>
+          </p>
 
           <div class="release-meta" id="releaseMeta" aria-live="polite">WINOME-win64-portable.zip</div>
 
           <div class="metrics-row">
             <div>
-              <div class="metric-val">0<span class="unit" data-i18n="m1_u">系统注入</span></div>
-              <div class="metric-lbl" data-i18n="m1_l">不修改系统文件，退出即完整恢复</div>
+              <div class="metric-val">3<span class="unit" data-i18n="m1_u">种多屏模式</span></div>
+              <div class="metric-lbl" data-i18n="m1_l">每屏独立 / 仅主屏 / 全局同步</div>
             </div>
             <div>
-              <div class="metric-val">~2.8<span class="unit">MB</span></div>
-              <div class="metric-lbl" data-i18n="m2_l">轻巧原生单核心，待机几乎零占用</div>
+              <div class="metric-val">4.8<span class="unit">MB</span></div>
+              <div class="metric-lbl" data-i18n="m2_l">核心体积，便携压缩包约 26MB</div>
             </div>
             <div>
-              <div class="metric-val">3<span class="unit" data-i18n="m3_u">种多屏模式</span></div>
-              <div class="metric-lbl" data-i18n="m3_l">独立切换 / 仅主屏 / 全屏同步，支持双屏联动</div>
+              <div class="metric-val">60–360<span class="unit" data-i18n="m3_u">Hz</span></div>
+              <div class="metric-lbl" data-i18n="m3_l">按屏幕刷新率自动适配动画帧率</div>
             </div>
             <div>
-              <div class="metric-val">&lt;100<span class="unit">ms</span></div>
-              <div class="metric-lbl" data-i18n="m4_l">独立守护进程，异常退出瞬间还原任务栏</div>
+              <div class="metric-val">0<span class="unit" data-i18n="m4_u">系统注入</span></div>
+              <div class="metric-lbl" data-i18n="m4_l">退出、崩溃或强杀后自动还原任务栏</div>
             </div>
           </div>
+
+          <p class="metric-note" data-i18n="metric_note">“0 系统注入”指不向系统进程注入 DLL、不改写系统文件。运行时会临时隐藏 Windows 原生任务栏（需管理员权限），退出或异常终止后由独立看门狗自动还原。</p>
         </div>
       </section>
 
-      <!-- CHAPTER 1: SEAMLESS OVERVIEW EXPERIENCE -->
+      <!-- CHAPTER 1: ACTIVITIES OVERVIEW -->
       <section class="stream-chapter" id="overview" data-dot-idx="1" aria-labelledby="ovTitle">
         <div class="editorial-block">
           <div class="eyebrow">
             <span class="eyebrow-line"></span>
             <span data-i18n="ov_eyebrow">01 · ACTIVITIES OVERVIEW</span>
           </div>
-          <h2 class="sec-title" id="ovTitle" data-i18n="ov_title">按下 Win 键，整个桌面在眼前舒展</h2>
-          <p class="lead" data-i18n="ov_lead">向下滚动页面时，右侧背景正顺滑演示 WINOME 的活动概览动效：窗口自动缩放排布、工作区预览条滑入、每块屏幕底部同时升起 Dash 应用栏。</p>
+          <h2 class="sec-title" id="ovTitle" data-i18n="ov_title">按下 Win，整个桌面在眼前展开</h2>
+          <p class="lead" data-i18n="ov_lead">单按 Win 键，当前屏的窗口缩略图、工作区药丸和底部 Dash 同步展开。再按一下收起，展开后直接打字就能搜。</p>
 
-          <div class="feature-stream">
+          <div class="feature-stream feature-grid-2">
             <div class="feature-item">
               <span class="feature-num">01</span>
               <div>
-                <h3 data-i18n="ov_f1_t">极速响应，告别壁纸闪屏</h3>
-                <p data-i18n="ov_f1_d">打开概览时一次性同步全部窗口与桌面状态，渲染就绪后多屏同步呈现，流畅跟手、不卡顿，彻底杜绝壁纸闪到窗口上方。</p>
+                <h3 data-i18n="ov_f1_t">三态切换，随时打断</h3>
+                <p data-i18n="ov_f1_d">隐藏、窗口选择、应用网格共用同一套动画，中途随时反向切换；550ms 内连按两次 Win 直接进入应用网格。</p>
               </div>
             </div>
             <div class="feature-item">
               <span class="feature-num">02</span>
               <div>
-                <h3 data-i18n="ov_f2_t">即打即搜，同步开始菜单分组</h3>
-                <p data-i18n="ov_f2_d">概览支持随时打断切换至分页应用网格，直接键入即可搜索应用与已开窗口，并自动同步你的 Windows 11 开始菜单应用文件夹。</p>
+                <h3 data-i18n="ov_f2_t">展开后直接打字搜索</h3>
+                <p data-i18n="ov_f2_d">无需先点搜索框，直接键入即可匹配桌面应用、Store/UWP 应用、已打开窗口，以及开始菜单文件夹里的应用。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">03</span>
+              <div>
+                <h3 data-i18n="ov_f3_t">同步开始菜单的应用网格</h3>
+                <p data-i18n="ov_f3_d">单向读取开始菜单固定项与自建文件夹，完整支持分页网格、拖拽排序建文件夹与居中弹层；右键可固定到 Dash 或以管理员启动。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">04</span>
+              <div>
+                <h3 data-i18n="ov_f4_t">原生节奏，适配高刷新率屏幕</h3>
+                <p data-i18n="ov_f4_d">沿用 GNOME Shell 的 250ms 过渡曲线，自动匹配每块屏幕 60–360Hz 的刷新率，多屏展开时同步显现、不闪壁纸。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">05</span>
+              <div>
+                <h3 data-i18n="ov_f5_t">保留 Windows 原生分屏与快捷键</h3>
+                <p data-i18n="ov_f5_d">不冲突的系统快捷键直接交由 Windows 处理，<code>Win+←/→/↑/↓</code> 窗口贴靠与 Snap Assist、<code>Alt+Tab</code>、<code>Win+E</code>、<code>Win+V</code>、<code>Win+Shift+S</code> 全部原样可用。</p>
               </div>
             </div>
           </div>
@@ -189,62 +221,134 @@
               <span class="md-source-tag"><span class="md-live-dot" aria-hidden="true"></span>docs/architecture.md · §4</span>
             </div>
             <div class="md-excerpt-body">
-              <p data-i18n="ov_md_fallback">主屏与副屏共用同一套活动概览引擎，在任意屏幕都可直接搜索、拖拽整理窗口，并在底部使用完整的 Dash 应用栏。</p>
+              <p data-i18n="ov_md_fallback">主屏与副屏共用同一套活动概览引擎：展开时一次性同步窗口与桌面状态并多屏同时显现，在任意屏幕都能搜索应用、拖拽窗口，并使用底部完整 Dash 与分页应用网格。</p>
             </div>
             <div class="doc-jump-row">
               <button type="button" class="doc-jump-btn" data-open-doc="architecture.md" data-doc-anchor="4-原生-activities-概览srcoverviewcpp">
                 <span data-i18n="jump_arch_ov">阅读概览设计文档</span><span class="arrow">→</span>
               </button>
+              <a class="doc-jump-btn" href="#shortcuts">
+                <span data-i18n="jump_shortcuts">查看完整快捷键</span><span class="arrow">→</span>
+              </a>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- CHAPTER 2: MULTI-MONITOR 3 WORKSPACE MODES (INTERACTIVE) -->
-      <section class="stream-chapter" id="workspaces" data-dot-idx="1" aria-labelledby="wsTitle">
+      <!-- CHAPTER 2: MULTI-MONITOR WORKSPACES (INTERACTIVE) -->
+      <section class="stream-chapter" id="workspaces" data-dot-idx="2" aria-labelledby="wsTitle">
         <div class="editorial-block">
           <div class="eyebrow">
             <span class="eyebrow-line"></span>
             <span data-i18n="ws_eyebrow">02 · MULTI-MONITOR WORKSPACES</span>
           </div>
-          <h2 class="sec-title" id="wsTitle" data-i18n="ws_title">打破全局切换限制，副屏三种模式随心选</h2>
-          <p class="lead" data-i18n="ws_lead">Windows 默认只能所有屏幕一起切桌面。点击下方按钮，可在右侧背景动画中直接对比 WINOME 提供的三种多屏工作区模式：</p>
+          <h2 class="sec-title" id="wsTitle" data-i18n="ws_title">每块屏幕，都是完整的 GNOME</h2>
+          <p class="lead" data-i18n="ws_lead">Windows 默认只能把所有屏幕绑在一起切桌面。WINOME 给每块屏独立的顶栏、热角、概览和工作区，也可以随时切回全局同步。点击下方按钮可直接预览三种模式：</p>
 
           <div class="mode-pills" id="modePills" role="group" aria-label="Secondary monitor workspace mode">
-            <button type="button" class="mode-pill active" data-mode="independent" data-i18n="mode_ind">内置独立切换</button>
-            <button type="button" class="mode-pill" data-mode="primary" data-i18n="mode_pri">仅主屏 · 副屏2升主</button>
-            <button type="button" class="mode-pill" data-mode="span" data-i18n="mode_span">全屏同步联动</button>
+            <button type="button" class="mode-pill active" data-mode="independent" data-i18n="mode_ind">每屏独立</button>
+            <button type="button" class="mode-pill" data-mode="primary" data-i18n="mode_pri">仅主屏（可指定当前屏）</button>
+            <button type="button" class="mode-pill" data-mode="span" data-i18n="mode_span">全局同步</button>
           </div>
 
-          <p class="lead" id="modeDesc" data-i18n="mode_desc_ind"><strong>内置独立切换（默认）：</strong>每个显示器拥有各自独立的工作区列表，切换屏幕 1 时完全不会打扰屏幕 2 的文档、终端或视频。</p>
+          <p class="lead" id="modeDesc" data-i18n="mode_desc_ind"><strong>每屏独立（默认）：</strong>每块显示器维护独立的工作区列表，屏幕 1 切换桌面不会打断屏幕 2 正在看的内容。</p>
+
+          <div class="feature-stream">
+            <div class="feature-item">
+              <span class="feature-num">01</span>
+              <div>
+                <h3 data-i18n="ws_f1_t">每屏都是完整 Shell</h3>
+                <p data-i18n="ws_f1_d">每块屏都有独立顶栏、左上角热角和当前屏定位弹窗；插拔显示器、调整 DPI 缩放或切换刷新率后自动重排。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">02</span>
+              <div>
+                <h3 data-i18n="ws_f2_t">双屏各自展开，或一键联动</h3>
+                <p data-i18n="ws_f2_d">默认各屏独立开合概览，也可在设置里改为全屏联动；无论选用哪种工作区模式，每块屏底部都有完整 Dash。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">03</span>
+              <div>
+                <h3 data-i18n="ws_f3_t">跨屏拖拽与原生桌面兼容</h3>
+                <p data-i18n="ws_f3_d">支持左右、上下及负坐标多屏间跨屏拖拽窗口；<code>Win+Ctrl</code> 原生桌面快捷键照常可用，概览内可用药丸直接新建或删除桌面。</p>
+              </div>
+            </div>
+          </div>
 
           <div class="md-live-excerpt" data-md-doc="architecture.md" data-md-match="多屏工作区引擎">
             <div class="md-excerpt-head">
               <span class="md-source-tag"><span class="md-live-dot" aria-hidden="true"></span>docs/architecture.md · §5</span>
             </div>
             <div class="md-excerpt-body">
-              <p data-i18n="ws_md_fallback">提供内置独立、仅主屏（支持在副屏选择时将其动态升格为主屏）以及全屏同步联动三种模式，且每块屏幕底部均保留完整 Dash。</p>
+              <p data-i18n="ws_md_fallback">支持每屏独立、仅主屏（在副屏选择时可设为活动主屏，可选同步系统主屏）与全局同步三种工作区模式，随时切换；任意模式下每块屏都保留完整 Dash。</p>
             </div>
             <div class="doc-jump-row">
               <button type="button" class="doc-jump-btn" data-open-doc="architecture.md" data-doc-anchor="5-多屏工作区引擎与虚拟桌面-comsrcworkspace-managercppsrcvirtual-desktopcpp">
-                <span data-i18n="jump_arch_ws">阅读多屏工作区文档</span><span class="arrow">→</span>
+                <span data-i18n="jump_arch_ws">阅读多屏工作区设计</span><span class="arrow">→</span>
               </button>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- CHAPTER 3: LIVE SCREENSHOT & AUTHENTIC GNOME UI -->
-      <section class="stream-chapter" id="tour" data-dot-idx="2" aria-labelledby="tourTitle">
+      <!-- CHAPTER 3: SYSTEM CONTROL & NOTIFICATIONS -->
+      <section class="stream-chapter" id="system" data-dot-idx="3" aria-labelledby="sysTitle">
         <div class="editorial-block">
           <div class="eyebrow">
             <span class="eyebrow-line"></span>
-            <span data-i18n="tour_eyebrow">03 · REAL CAPTURE &amp; VISUAL FIDELITY</span>
+            <span data-i18n="sys_eyebrow">03 · SYSTEM CONTROL &amp; NOTIFICATIONS</span>
           </div>
-          <h2 class="sec-title" id="tourTitle" data-i18n="tour_title">忠实还原 GNOME 视觉，无缝融入 Windows</h2>
-          <p class="lead" data-i18n="tour_lead">不止是活动概览——顶栏、双栏日历与通知中心、常用系统托盘与后台应用、音量/亮度/Wi-Fi/蓝牙/电源快捷面板全部原生集成，并兼容 Wallpaper Engine 等动态壁纸。</p>
+          <h2 class="sec-title" id="sysTitle" data-i18n="sys_title">通知、托盘与系统控制，整合在顶栏</h2>
+          <p class="lead" data-i18n="sys_lead">点顶栏时钟看通知、媒体播放和日历；右侧保留系统托盘与快速设置，直接在面板里切换音频输出设备、连接或断开已配对蓝牙、调节亮度、电源模式与明暗主题，与 Windows 双向同步。</p>
 
-          <figure class="shot-inline" id="shotTrigger" role="button" tabindex="0" aria-label="查看大图">
+          <div class="feature-stream feature-grid-2">
+            <div class="feature-item">
+              <span class="feature-num">01</span>
+              <div>
+                <h3 data-i18n="sys_f1_t">双栏日历与通知中心</h3>
+                <p data-i18n="sys_f1_d">点一下时钟展开双栏面板：左侧放系统通知与 SMTC 媒体播放卡片，右侧放当月日历与世界时钟，底部带勿扰开关。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">02</span>
+              <div>
+                <h3 data-i18n="sys_f2_t">通知可点可清，双向同步</h3>
+                <p data-i18n="sys_f2_d">点击通知或操作按钮直达对应应用页面；在 WINOME 里清除一条，Windows 通知中心里也会同步消失。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">03</span>
+              <div>
+                <h3 data-i18n="sys_f3_t">切换音频输出与连接蓝牙设备</h3>
+                <p data-i18n="sys_f3_d">展开音量右侧菜单即可一键切换播放设备；蓝牙面板直接列出已配对设备，区分“已连接 / 已配对”并支持一键连接或断开。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">04</span>
+              <div>
+                <h3 data-i18n="sys_f4_t">系统托盘与后台应用折叠栏</h3>
+                <p data-i18n="sys_f4_d">同时接管传统托盘、Win11 新版托盘与溢出区图标（右键呼出原应用菜单），并在面板底部统一列出无窗口后台程序，可选合并托盘应用。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">05</span>
+              <div>
+                <h3 data-i18n="sys_f5_t">快速设置与展开面板</h3>
+                <p data-i18n="sys_f5_d">复刻 GNOME 风格的双列快捷按钮与展开面板：支持三档电源模式、笔记本与外接显示器亮度调节、Wi-Fi 列表与加密连接、勿扰、夜间与飞行模式。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">06</span>
+              <div>
+                <h3 data-i18n="sys_f6_t">明暗分开切，不碰壁纸</h3>
+                <p data-i18n="sys_f6_d">应用与系统明暗各自独立切换，支持跟随 Windows 强调色，只修改主题色设置，不会覆盖主题包或幻灯片壁纸。</p>
+              </div>
+            </div>
+          </div>
+
+          <figure class="shot-inline shot-inline--compact" id="shotTrigger" role="button" tabindex="0" aria-label="查看大图">
             <img src="./最新状态.png" alt="WINOME 实机桌面截图：顶栏、活动概览、多工作区预览、Dash 应用栏与快速设置面板" data-i18n-alt="shot_alt" loading="lazy">
             <figcaption class="shot-caption-float" data-i18n="shot_zoom">点击查看高清原图 ⤢</figcaption>
           </figure>
@@ -254,41 +358,83 @@
               <span class="md-source-tag"><span class="md-live-dot" aria-hidden="true"></span>docs/theme-and-ui.md · §1</span>
             </div>
             <div class="md-excerpt-body">
-              <p data-i18n="ui_md_fallback">直接以官方 GNOME Shell 样式表为视觉基准，结合样式转换与原生渲染引擎，确保间距、圆角与动效保持原汁原味。</p>
+              <p data-i18n="sys_md_fallback">直接以上游 GNOME Shell 样式表为真源，配合 St 引擎复刻与转换管线驱动 GTK4 渲染；系统状态通过独立后端域事件驱动同步，外部修改自动反映回顶栏与抽屉。</p>
             </div>
             <div class="doc-jump-row">
               <button type="button" class="doc-jump-btn" data-open-doc="theme-and-ui.md" data-doc-anchor="1-双-css-管线">
-                <span data-i18n="jump_theme_doc">阅读主题与界面规范</span><span class="arrow">→</span>
+                <span data-i18n="jump_theme_doc">阅读主题与 UI 规范</span><span class="arrow">→</span>
+              </button>
+              <button type="button" class="doc-jump-btn" data-open-doc="architecture.md" data-doc-anchor="6-windows-原生数据源与系统集成">
+                <span data-i18n="jump_sys_doc">阅读系统集成细节</span><span class="arrow">→</span>
               </button>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- CHAPTER 4: ZERO-INJECTION SAFETY & EXTENSIBILITY -->
-      <section class="stream-chapter" id="arch" data-dot-idx="2" aria-labelledby="archTitle">
+      <!-- CHAPTER 4: SAFETY, ISOLATION & REVERSIBILITY -->
+      <section class="stream-chapter" id="arch" data-dot-idx="3" aria-labelledby="archTitle">
         <div class="editorial-block">
           <div class="eyebrow">
             <span class="eyebrow-line"></span>
-            <span data-i18n="arch_eyebrow">04 · SAFETY &amp; EXTENSIBILITY</span>
+            <span data-i18n="arch_eyebrow">04 · SAFETY &amp; ISOLATION</span>
           </div>
-          <h2 class="sec-title" id="archTitle" data-i18n="arch_title">像系统组件般顺滑，像普通软件般安全</h2>
-          <p class="lead" data-i18n="arch_lead">绝不向系统核心进程注入代码，也不改动系统文件。内置独立看门狗守护进程，遇到任何异常都能在瞬间恢复 Windows 原生任务栏与全部窗口。</p>
+          <h2 class="sec-title" id="archTitle" data-i18n="arch_title">最坏的情况，也只是回到原来的 Windows</h2>
+          <p class="lead" data-i18n="arch_lead">WINOME 把界面外壳与系统后台拆分为独立进程，不注入系统进程，也不修改系统文件。后台由独立看门狗守护，无论正常退出还是意外崩溃，都会自动还原原生任务栏与工作区。</p>
 
-          <div class="feature-stream">
+          <div class="feature-stream feature-grid-2">
             <div class="feature-item">
               <span class="feature-num">01</span>
               <div>
-                <h3 data-i18n="sf_1_t">原生快捷键无冲突，全屏游戏零干扰</h3>
-                <p data-i18n="sf_1_d">短按 Win 打开概览、双击进入应用网格，而 <code>Win+E</code>、<code>Win+V</code>、<code>Win+Shift+S</code>、<code>Alt+Tab</code> 等系统快捷键全部照常使用；进入全屏游戏或视频时，自动隐藏所在屏幕顶栏并关闭该屏热角。</p>
+                <h3 data-i18n="sf_1_t">前后台进程隔离，不注入系统</h3>
+                <p data-i18n="sf_1_d">将系统接口、托盘与虚拟桌面、应用索引与动态壁纸拆分为独立后台进程运行，配备内存上限与心跳检测，单个模块异常时自动重启，不向 <code>explorer.exe</code> 注入代码。</p>
               </div>
             </div>
             <div class="feature-item">
               <span class="feature-num">02</span>
               <div>
-                <h3 data-i18n="sf_2_t">安全隔离的插件扩展与快捷命令</h3>
-                <p data-i18n="sf_2_d">支持在独立进程中运行的第三方扩展插件、<code>Alt+F2</code> 快捷命令框，以及面向开发者的实时调试控制台与命令行工具。</p>
+                <h3 data-i18n="sf_2_t">四种退出路径全部还原</h3>
+                <p data-i18n="sf_2_d">启动前自动记录原生任务栏与多屏工作区状态；无论是主动退出、程序崩溃、任务管理器强杀还是系统注销，都会自动还原。</p>
               </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">03</span>
+              <div>
+                <h3 data-i18n="sf_3_t">独立的崩溃恢复窗口</h3>
+                <p data-i18n="sf_3_d">主界面异常退出时，看门狗会弹出独立的系统恢复窗口提供 5 项修复动作；各核心模块彼此隔离，单一功能异常只会局部降级。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">04</span>
+              <div>
+                <h3 data-i18n="sf_4_t">一键导出排障包</h3>
+                <p data-i18n="sf_4_d">在设置页或崩溃窗点一下，自动打包版本、系统 Build、多屏拓扑、日志、配置和崩溃转储到桌面 zip，并在资源管理器中选中。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">05</span>
+              <div>
+                <h3 data-i18n="sf_5_t">安全模式与急救命令</h3>
+                <p data-i18n="sf_5_d">怀疑插件或外观选项引起异常时，用 <code>--safe-mode</code> 跳过启动；任务栏未恢复时，运行 <code>--restore</code> 或双击 <code>restore-taskbar.bat</code> 即可救回。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">06</span>
+              <div>
+                <h3 data-i18n="sf_6_t">配置与诊断只留在本地</h3>
+                <p data-i18n="sf_6_d">配置、5MB 自动轮转日志、崩溃转储与插件都存放在 <code>%LOCALAPPDATA%\WINOME</code>，无云端账号依赖，可随时导出或删除。</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="crash-actions">
+            <p class="crash-actions-label" data-i18n="crash_actions_label">崩溃恢复窗 5 个直接动作</p>
+            <div class="crash-chips">
+              <span class="crash-chip" data-i18n="crash_act_1">立即还原任务栏</span>
+              <span class="crash-chip" data-i18n="crash_act_2">安全重启</span>
+              <span class="crash-chip" data-i18n="crash_act_3">常规重启</span>
+              <span class="crash-chip" data-i18n="crash_act_4">导出排障包</span>
+              <span class="crash-chip" data-i18n="crash_act_5">打开数据目录</span>
             </div>
           </div>
 
@@ -297,118 +443,375 @@
               <span class="md-source-tag"><span class="md-live-dot" aria-hidden="true"></span>docs/architecture.md · §1</span>
             </div>
             <div class="md-excerpt-body">
-              <p data-i18n="arch_md_fallback">独立运行、不注入系统进程；启动时自带守护看门狗，正常退出或意外崩溃都会立即恢复原生任务栏与窗口状态。</p>
+              <p data-i18n="arch_md_fallback">独立运行、不修改系统文件、不向 <code>explorer.exe</code> 注入代码。启动时拉起无 GTK 依赖的看门狗进程守护状态，正常退出、崩溃或强杀均自动还原原生任务栏与工作区。</p>
             </div>
             <div class="doc-jump-row">
               <button type="button" class="doc-jump-btn" data-open-doc="architecture.md" data-doc-anchor="1-宿主启动自愈与退出流程srcmaincpp">
-                <span data-i18n="jump_arch_main">阅读安全与自愈架构</span><span class="arrow">→</span>
+                <span data-i18n="jump_arch_main">阅读安全与自愈设计</span><span class="arrow">→</span>
               </button>
               <button type="button" class="doc-jump-btn" data-open-doc="pitfalls.md" data-doc-anchor="1-工程硬约束已踩深坑勿回退">
                 <span data-i18n="jump_pitfalls">查看工程避坑记录</span><span class="arrow">→</span>
               </button>
+              <a class="doc-jump-btn" href="#requirements">
+                <span data-i18n="jump_req">查看权限与系统要求</span><span class="arrow">→</span>
+              </a>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- CHAPTER 5: DEVELOPER DOCS & ROADMAP STREAM -->
-      <section class="stream-chapter compact" id="dev" data-dot-idx="3" aria-labelledby="devTitle">
+      <!-- CHAPTER 5: CAPABILITY MAP -->
+      <section class="stream-chapter" id="features" data-dot-idx="4" aria-labelledby="mapTitle">
         <div class="editorial-block">
           <div class="eyebrow">
             <span class="eyebrow-line"></span>
-            <span data-i18n="dev_eyebrow">05 · OPEN DOCUMENTATION</span>
+            <span data-i18n="map_eyebrow">05 · CAPABILITY MAP</span>
           </div>
-          <h2 class="sec-title" id="devTitle" data-i18n="dev_title">直连项目文档，随时查阅最新架构与构建指南</h2>
-          <p class="lead" data-i18n="dev_lead">官网不另存过期副本——所有技术文档均直接实时读取仓库中的 <code>docs/</code> 目录，方便开发者快速上手构建或参与贡献。</p>
+          <h2 class="sec-title" id="mapTitle" data-i18n="map_title">功能一览</h2>
+          <p class="lead" data-i18n="map_lead">以下 27 项功能均已在当前版本实现，点击任意卡片可查看对应文档。</p>
 
-          <div class="md-live-excerpt" data-md-doc="build-and-env.md" data-md-match="构建方案">
+          <div class="capability-map">
+            <div class="map-group">
+              <h3 class="map-group-title" data-i18n="map_g1">桌面与概览</h3>
+              <div class="map-cards">
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c01_t">Dash 收藏持久化</strong><span data-i18n="map_c01_d">常用应用固定到 Dash，支持右键菜单与重启保留。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c02_t">统一置顶 OSD</strong><span data-i18n="map_c02_d">整合工作区切换指示与音量/亮度边界反馈。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c03_t">原生贴靠与空白窗过滤</strong><span data-i18n="map_c03_d">保留 Win+方向键原生贴靠，自动过滤系统空白窗。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c04_t">动态壁纸兼容</strong><span data-i18n="map_c04_d">兼容 Wallpaper Engine、Lively 与 Sucrose 等动态壁纸。</span>
+                </button>
+              </div>
+            </div>
+            <div class="map-group">
+              <h3 class="map-group-title" data-i18n="map_g2">多屏与工作区</h3>
+              <div class="map-cards">
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c05_t">每屏顶栏与热角</strong><span data-i18n="map_c05_d">每块屏幕都有独立面板与全屏自动抑制热角。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c06_t">双屏同时概览</strong><span data-i18n="map_c06_d">各屏默认独立展开，也可开启全屏联动。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c07_t">全向跨屏拖拽</strong><span data-i18n="map_c07_d">拖到另一屏的概览、药丸或桌面即可归位。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c08_t">桌面药丸管理</strong><span data-i18n="map_c08_d">在概览顶部直接新建或中键关闭虚拟桌面。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c09_t">高刷多屏与缩放适配</strong><span data-i18n="map_c09_d">显示器热插拔自动重排，自适应不同刷新率与 DPI。</span>
+                </button>
+              </div>
+            </div>
+            <div class="map-group">
+              <h3 class="map-group-title" data-i18n="map_g3">系统控制</h3>
+              <div class="map-cards">
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c10_t">电源模式三档</strong><span data-i18n="map_c10_d">节能、均衡、性能三档，与系统设置双向同步。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c11_t">音频输出切换与亮度</strong><span data-i18n="map_c11_d">快速切换音频输出设备，支持内置屏与外接显示器亮度调节。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c12_t">Wi-Fi 与蓝牙连接</strong><span data-i18n="map_c12_d">Wi-Fi 密码窗连接；已配对蓝牙设备一键连接或断开。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c13_t">勿扰、夜间与飞行</strong><span data-i18n="map_c13_d">快捷开关状态与 Windows 系统设置实时联动。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c14_t">明暗与强调色跟随</strong><span data-i18n="map_c14_d">应用与系统明暗独立切换，可选统一第三方窗口标题栏与圆角。</span>
+                </button>
+              </div>
+            </div>
+            <div class="map-group">
+              <h3 class="map-group-title" data-i18n="map_g4">通知与托盘</h3>
+              <div class="map-cards">
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c15_t">双栏日期通知中心</strong><span data-i18n="map_c15_d">点顶栏时钟，通知、媒体播放与日历同屏显示。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c16_t">媒体播放控制</strong><span data-i18n="map_c16_d">直接暂停、继续或切换当前播放的音乐与视频。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c17_t">通知深链与联动清除</strong><span data-i18n="map_c17_d">点通知直达源应用，清除条目同步更新系统中心。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c18_t">托盘原生右键菜单</strong><span data-i18n="map_c18_d">右键托盘图标直接呼出应用自己的菜单。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c19_t">后台应用折叠栏</strong><span data-i18n="map_c19_d">集中管理无可见窗口的常驻程序，支持合并托盘。</span>
+                </button>
+              </div>
+            </div>
+            <div class="map-group">
+              <h3 class="map-group-title" data-i18n="map_g5">隔离与可靠</h3>
+              <div class="map-cards">
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c20_t">进程隔离与看门狗</strong><span data-i18n="map_c20_d">后台模块异常自动恢复，退出或强杀都会还原原生任务栏。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c21_t">崩溃恢复与会话确认</strong><span data-i18n="map_c21_d">独立崩溃恢复窗口 + 60 秒关机/重启确认弹窗。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c22_t">一键导出排障包</strong><span data-i18n="map_c22_d">自动打包版本、屏幕信息、日志、配置与崩溃转储。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c23_t">可复用的系统后台服务</strong><span data-i18n="map_c23_d">支持独立运行与跨进程共享，方便后续组件直接调用。</span>
+                </button>
+              </div>
+            </div>
+            <div class="map-group">
+              <h3 class="map-group-title" data-i18n="map_g6">设置与便携</h3>
+              <div class="map-cards">
+                <button type="button" class="map-card" data-open-doc="theme-and-ui.md">
+                  <strong data-i18n="map_c24_t">原生 GTK4 设置窗</strong><span data-i18n="map_c24_d">涵盖外观、行为、诊断与关于四页，实时查看遥测。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="architecture.md">
+                  <strong data-i18n="map_c25_t">配置修改热重载</strong><span data-i18n="map_c25_d">编辑 <code>config.json</code> 即时生效，无需重启桌面。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="README.md">
+                  <strong data-i18n="map_c26_t">多语言界面</strong><span data-i18n="map_c26_d">默认跟随系统语言，可在设置内手动切换。</span>
+                </button>
+                <button type="button" class="map-card" data-open-doc="build-and-env.md">
+                  <strong data-i18n="map_c27_t">便携免安装分发</strong><span data-i18n="map_c27_d">解压即用，不写安装向导，删除目录即可移除。</span>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="doc-jump-row">
+            <button type="button" class="doc-jump-btn" data-open-doc="README.md">
+              <span data-i18n="map_cta">打开文档中心</span><span class="arrow">→</span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <!-- CHAPTER 6: EXTENSIBILITY, SHARED SERVICES & DEVELOPERS -->
+      <section class="stream-chapter" id="extensions" data-dot-idx="4" aria-labelledby="extTitle">
+        <div class="editorial-block">
+          <div class="eyebrow">
+            <span class="eyebrow-line"></span>
+            <span data-i18n="ext_eyebrow">06 · EXTENSIBILITY &amp; DEVELOPERS</span>
+          </div>
+          <h2 class="sec-title" id="extTitle" data-i18n="ext_title">插件扩展、共享服务与开发者工具</h2>
+          <p class="lead" data-i18n="ext_lead">插件在独立子进程中运行，按权限白名单授权并在频繁崩溃时自动停用；后台服务支持跨进程复用。开启开发者模式后，可使用内建控制台与命令行工具进行检查和自动化测试。</p>
+
+          <div class="feature-stream feature-grid-2">
+            <div class="feature-item">
+              <span class="feature-num">01</span>
+              <div>
+                <h3 data-i18n="ext_f1_t">WINOME 自有插件格式（非 GNOME 扩展）</h3>
+                <p data-i18n="ext_f1_d">采用 <code>manifest.json</code> 与进程外 stdio JSON 协议，支持任意语言编写；<strong>不支持</strong>直接加载原版 GNOME Shell 扩展。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">02</span>
+              <div>
+                <h3 data-i18n="ext_f2_t">能力白名单、限流与熔断</h3>
+                <p data-i18n="ext_f2_d">仅开放 <code>topbar</code>、<code>quicksettings</code>、<code>notify</code>、<code>desktop.read</code> 四类能力；默认限流 <code>30 msg/s</code>，60 秒内崩溃 3 次自动停用。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">03</span>
+              <div>
+                <h3 data-i18n="ext_f3_t">可复用的跨进程后台服务</h3>
+                <p data-i18n="ext_f3_d"><code>winome-worker.exe</code> 支持独立运行（<code>--serve</code>）并通过每用户命名管道向其他进程提供状态查询与事件订阅，附带无 GUI 依赖客户端库与 <code>winome-ctl service</code> 命令。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">04</span>
+              <div>
+                <h3 data-i18n="ext_f4_t">5 页 Looking Glass 控制台</h3>
+                <p data-i18n="ext_f4_d">提供命令、日志、控件检查器、窗口层级与插件管理 5 个页面，支持 <code>user-debug.css</code> 热重载，不占用全局热键。</p>
+              </div>
+            </div>
+            <div class="feature-item">
+              <span class="feature-num">05</span>
+              <div>
+                <h3 data-i18n="ext_f5_t">命令行调试与空闲功耗测试</h3>
+                <p data-i18n="ext_f5_d">非提权工具 <code>winome-ctl</code> 提供 36 项界面与系统调试指令及自动化测试；仓库附带 <code>tools/bench-idle-wakeups.ps1</code> 脚本，用于量化静置时的 CPU 唤醒率。</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="md-live-excerpt" data-md-doc="dev-channel.md" data-md-match="前置条件与接入入口">
             <div class="md-excerpt-head">
-              <span class="md-source-tag"><span class="md-live-dot" aria-hidden="true"></span>docs/build-and-env.md · 编译构建</span>
+              <span class="md-source-tag"><span class="md-live-dot" aria-hidden="true"></span>docs/dev-channel.md · §1</span>
             </div>
             <div class="md-excerpt-body">
-              <p data-i18n="build_md_fallback">准备 MSYS2（UCRT64 + GTK4）环境后，运行仓库根目录的 <code>./build.sh release</code> 即可编译约 4.8 MB 发布版并一键打包绿色便携包。</p>
+              <p data-i18n="ext_md_fallback">开发者模式默认关闭，开启后可通过非提权 <code>winome-ctl</code> 或 Looking Glass 控制台调用 36 个 <code>dev.*</code> 原语与自动化测试流水线，覆盖输入、窗口、GTK 控件树、子系统直调与性能遥测。</p>
             </div>
             <div class="doc-jump-row">
-              <button type="button" class="doc-jump-btn" data-open-doc="build-and-env.md" data-doc-anchor="构建方案buildsh">
-                <span data-i18n="jump_build">阅读编译与打包指南</span><span class="arrow">→</span>
+              <button type="button" class="doc-jump-btn" data-open-doc="dev-channel.md">
+                <span data-i18n="jump_dev_channel">阅读开发者通道</span><span class="arrow">→</span>
               </button>
-              <button type="button" class="doc-jump-btn" data-open-doc="roadmap.md" data-doc-anchor="2-阶段规划总览">
-                <span data-i18n="jump_roadmap">查看开发路线图</span><span class="arrow">→</span>
+              <a class="doc-jump-btn" href="https://github.com/AOE20000/WINOME/tree/main/examples/plugins/sysmon-sample" target="_blank" rel="noopener">
+                <span data-i18n="jump_plugin_sample">查看插件示例 ↗</span>
+              </a>
+              <button type="button" class="doc-jump-btn" data-open-doc="build-and-env.md">
+                <span data-i18n="jump_build">编译与打包指南</span><span class="arrow">→</span>
               </button>
             </div>
           </div>
 
+          <p class="note-body" data-i18n="ext_build_note">准备 MSYS2（UCRT64 + GTK4）后，在仓库根目录运行 <code>./build.sh release</code> 编译约 4.8MB 核心，<code>./package.sh</code> 直接产出便携包；以下技术文档均实时读取自仓库 <code>docs/</code> 目录。</p>
+
           <div class="doc-link-grid" aria-label="Core Documentation Index">
-            <button type="button" class="doc-mini-link" data-open-doc="README.md">
-              <strong data-i18n="dl_readme">文档中心导航</strong>
-              <small>docs/README.md</small>
-            </button>
             <button type="button" class="doc-mini-link" data-open-doc="architecture.md">
               <strong data-i18n="dl_arch">系统架构与模块设计</strong>
               <small>docs/architecture.md</small>
             </button>
             <button type="button" class="doc-mini-link" data-open-doc="theme-and-ui.md">
-              <strong data-i18n="dl_theme">主题与 UI 设计规范</strong>
+              <strong data-i18n="dl_theme">主题管线与 UI 规范</strong>
               <small>docs/theme-and-ui.md</small>
             </button>
+            <button type="button" class="doc-mini-link" data-open-doc="dev-channel.md">
+              <strong data-i18n="dl_dev">开发者通道与调试原语</strong>
+              <small>docs/dev-channel.md</small>
+            </button>
+            <button type="button" class="doc-mini-link" data-open-doc="build-and-env.md">
+              <strong data-i18n="dl_build">编译构建与便携打包</strong>
+              <small>docs/build-and-env.md</small>
+            </button>
             <button type="button" class="doc-mini-link" data-open-doc="pitfalls.md">
-              <strong data-i18n="dl_pitfalls">开发避坑与约束</strong>
+              <strong data-i18n="dl_pitfalls">开发避坑与工程约束</strong>
               <small>docs/pitfalls.md</small>
             </button>
-            <button type="button" class="doc-mini-link" data-open-doc="roadmap.md">
-              <strong data-i18n="dl_road">开发路线图 (v0.1 → v1.0)</strong>
-              <small>docs/roadmap.md</small>
-            </button>
             <button type="button" class="doc-mini-link" data-open-doc="long-term-plan.md">
-              <strong data-i18n="dl_long_term">长期演进蓝图</strong>
+              <strong data-i18n="dl_plan">路线图与长期规划</strong>
               <small>docs/long-term-plan.md</small>
             </button>
           </div>
         </div>
       </section>
 
-      <!-- CHAPTER 6: QUICK START, SHORTCUTS, RESCUE & FAQ -->
-      <section class="stream-chapter" id="start" data-dot-idx="3" aria-labelledby="startTitle">
+      <!-- CHAPTER 7: QUICK START & REQUIREMENTS -->
+      <section class="stream-chapter" id="start" data-dot-idx="4" aria-labelledby="startTitle">
         <div class="editorial-block">
           <div class="eyebrow">
             <span class="eyebrow-line"></span>
-            <span data-i18n="start_eyebrow">06 · QUICK START &amp; SHORTCUTS</span>
+            <span data-i18n="start_eyebrow">07 · QUICK START &amp; REQUIREMENTS</span>
           </div>
-          <h2 class="sec-title" id="startTitle" data-i18n="start_title">解压即用，随时回到原版 Windows 桌面</h2>
-          <p class="lead" data-i18n="start_lead">无需安装向导，也不需要额外安装运行库。下载解压 <code>WINOME-win64-portable.zip</code> 后运行 <code>winome.exe</code> 即可体验；想卸载时直接删除文件夹即可。</p>
+          <h2 class="sec-title" id="startTitle" data-i18n="start_title">解压即用，删掉即走</h2>
+          <p class="lead" data-i18n="start_lead">没有安装向导，也不用额外装运行库。下载压缩包、解压后以管理员身份运行 <code>winome.exe</code> 即可开始；不需要时退出并删掉文件夹。</p>
 
-          <div class="kbd-list">
-            <div class="kbd-item"><span data-i18n="k1">打开 / 关闭活动概览</span><kbd>Win</kbd></div>
-            <div class="kbd-item"><span data-i18n="k2">双击平滑进入应用网格</span><kbd>Win × 2</kbd></div>
-            <div class="kbd-item"><span data-i18n="k3">打开 Windows 开始菜单</span><kbd>Win + Tab</kbd></div>
-            <div class="kbd-item"><span data-i18n="k4">切换当前屏相邻工作区</span><kbd>Win + PgUp / PgDn</kbd></div>
-            <div class="kbd-item"><span data-i18n="k5">带当前窗口切至相邻工作区</span><kbd>Win + Shift + PgUp / PgDn</kbd></div>
-            <div class="kbd-item"><span data-i18n="k6">任意屏幕左上角触发概览</span><kbd data-i18n="k6k">↖ 左上角热角</kbd></div>
+          <div id="requirements" class="anchor-target">
+            <table class="req-table">
+              <tbody>
+                <tr><th data-i18n="req_os_l">操作系统</th><td data-i18n="req_os_v">Windows 10 / Windows 11（64 位）</td></tr>
+                <tr><th data-i18n="req_perm_l">运行权限</th><td data-i18n="req_perm_v">需要管理员权限：隐藏原生任务栏、管理提权窗口与完整虚拟桌面</td></tr>
+                <tr><th data-i18n="req_vd_l">多桌面边界</th><td data-i18n="req_vd_v">Win11 22621 / 24H2+ 支持完整虚拟桌面；更早版本降级为单工作区</td></tr>
+                <tr><th data-i18n="req_size_l">体积</th><td data-i18n="req_size_v">便携 zip 约 25–26MB，解压后约 73MB（核心约 4.8MB）</td></tr>
+                <tr><th data-i18n="req_install_l">安装与自启</th><td data-i18n="req_install_v">便携免安装，默认无开机自启</td></tr>
+                <tr><th data-i18n="req_av_l">安全提示</th><td data-i18n="req_av_v">首次运行可能被 SmartScreen 或杀软拦截，核对 GitHub Release 来源与校验值后选“仍要运行”</td></tr>
+                <tr><th data-i18n="req_data_l">本机数据</th><td data-i18n="req_data_v">配置、日志、转储与插件在 <code>%LOCALAPPDATA%\WINOME</code>，删程序目录不会自动清除</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="steps">
+            <div class="step">
+              <strong data-i18n="step_1_t">1. 下载便携包</strong>
+              <p data-i18n="step_1_d">从 GitHub Releases 获取最新版 <code>WINOME-win64-portable.zip</code>。</p>
+            </div>
+            <div class="step">
+              <strong data-i18n="step_2_t">2. 解压到任意目录</strong>
+              <p data-i18n="step_2_d">无需写入系统盘，放到常用工具目录即可。</p>
+            </div>
+            <div class="step">
+              <strong data-i18n="step_3_t">3. 以管理员运行 winome.exe</strong>
+              <p data-i18n="step_3_d">确认权限提示后，顶栏与后台守护进程会自动启动。</p>
+            </div>
+            <div class="step">
+              <strong data-i18n="step_4_t">4. 退出或卸载</strong>
+              <p data-i18n="step_4_d">在电源菜单点 <code>Quit WINOME</code> 自动还原任务栏；卸载直接删程序目录，彻底清理再删 <code>%LOCALAPPDATA%\WINOME</code>。</p>
+            </div>
+          </div>
+
+          <div id="shortcuts" class="anchor-target">
+            <div class="kbd-list">
+              <div class="kbd-item"><span data-i18n="k1">打开 / 关闭活动概览</span><kbd>Win</kbd></div>
+              <div class="kbd-item"><span data-i18n="k2">550ms 内双击进入应用网格</span><kbd>Win × 2</kbd></div>
+              <div class="kbd-item"><span data-i18n="k3">打开 Windows 开始菜单</span><kbd>Win + Tab</kbd></div>
+              <div class="kbd-item"><span data-i18n="k4">切换当前屏相邻工作区</span><kbd>Win + PgUp / PgDn</kbd></div>
+              <div class="kbd-item"><span data-i18n="k5">带当前窗口切至相邻工作区</span><kbd>Win + Shift + PgUp / PgDn</kbd></div>
+              <div class="kbd-item"><span data-i18n="k6">任意屏幕左上角触发概览</span><kbd data-i18n="k6k">↖ 左上角热角</kbd></div>
+              <div class="kbd-item"><span data-i18n="k7">原生窗口贴靠与切换（系统原生处理）</span><kbd>Win + ←/→/↑/↓ · Alt+Tab</kbd></div>
+              <div class="kbd-item"><span data-i18n="k8">打开运行弹窗 / 逐层退出概览</span><kbd>Alt + F2 · Esc</kbd></div>
+            </div>
           </div>
 
           <div class="cmd-block">
-            <span class="cmd-lang" data-i18n="cmd_lang">命令行工具</span>
+            <span class="cmd-lang" data-i18n="cmd_lang">急救与安全模式</span>
             <button type="button" class="copy-btn" data-copy-target="rescueCmd" data-i18n="copy">复制</button>
-            <pre id="rescueCmd"><span class="cmd-comment" data-i18n="code_c1"># 立即恢复 Windows 原生任务栏与工作区（也可直接双击目录中的 restore-taskbar.bat）</span>
+            <pre id="rescueCmd"><span class="cmd-comment" data-i18n="code_c1"># 任务栏未恢复时先执行这一条（也可直接双击目录中的 restore-taskbar.bat）</span>
 winome.exe --restore
 
-<span class="cmd-comment" data-i18n="code_c2"># 以安全模式启动（跳过第三方插件与窗口外观美化）</span>
+<span class="cmd-comment" data-i18n="code_c2"># 怀疑插件或外观选项引起异常时，以安全模式启动</span>
 winome.exe --safe-mode</pre>
           </div>
 
-          <div class="faq-list">
+          <div class="faq-list faq-grid">
             <details>
-              <summary data-i18n="q1">使用 WINOME 会破坏 Windows 或导致任务栏找不回来吗？</summary>
-              <p data-i18n="a1">不会。WINOME 绝不改动系统文件，也不会注入系统进程。它只在运行时临时隐藏原生任务栏，正常退出或意外崩溃都会由守护进程自动还原，目录中还附带了一键恢复脚本 <code>restore-taskbar.bat</code> 兜底。</p>
+              <summary data-i18n="q1">会破坏 Windows 或让任务栏找不回来吗？</summary>
+              <p data-i18n="a1">不会。WINOME 不修改系统文件，也不注入系统进程，只在运行时临时隐藏原生任务栏。正常退出、崩溃或强杀都会由看门狗自动还原，目录里也附带 restore-taskbar.bat 兜底。</p>
             </details>
             <details>
-              <summary data-i18n="q2">在副屏 2 选择「仅主屏（GNOME 模式）」会发生什么？</summary>
-              <p data-i18n="a2">副屏 2 会立即成为当前的 Shell 主屏：切工作区时只切换屏幕 2、保持屏幕 1 的窗口静止不动，且两块屏幕在概览底部都保留完整的 Dash 应用栏；如有需要，也可以在设置中开启「同时切换 Windows 系统主显示器」。</p>
+              <summary data-i18n="q2">为什么需要管理员权限？不提权会怎样？</summary>
+              <p data-i18n="a2">隐藏原生任务栏、切换工作区时管理已提权窗口，以及调用完整虚拟桌面接口都需要管理员权限。若未提权且系统接口受阻，虚拟桌面会在 8 秒超时后降级为单工作区。</p>
             </details>
             <details>
-              <summary data-i18n="q3">为什么需要管理员权限？会收集个人数据吗？</summary>
-              <p data-i18n="a3">管理员权限仅用于隐藏原生任务栏，以及在切换工作区时正常管理以管理员身份运行的窗口。WINOME 完全离线运行、没有任何数据上报，所有设置与日志都只保存在本地 <code>%LOCALAPPDATA%\WINOME</code>。</p>
+              <summary data-i18n="q3">会收集个人数据或要求登录账号吗？</summary>
+              <p data-i18n="a3">不依赖云端账号。配置、运行日志、本地诊断数据与崩溃转储都只保存在本机 %LOCALAPPDATA%\WINOME 目录中，可随时查看、一键导出或直接删除。</p>
             </details>
+            <details>
+              <summary data-i18n="q4">它和 GNOME 主题包或美化软件有什么区别？</summary>
+              <p data-i18n="a4">主题包只改外观或替换任务栏样式；WINOME 是独立运行的桌面外壳，完整提供活动概览、应用网格、多屏工作区引擎、双栏通知中心、音频/蓝牙快捷控制与进程外插件体系。</p>
+            </details>
+            <details>
+              <summary data-i18n="q5">支持哪些 Windows 版本？</summary>
+              <p data-i18n="a5">支持 64 位 Windows 10 与 Windows 11。完整虚拟桌面创建、删除与切换需 Windows 11 22621 或 24H2 及以上版本；更早版本仍可运行，会自动降级为单工作区。</p>
+            </details>
+            <details>
+              <summary data-i18n="q6">在副屏选择「仅主屏」模式会发生什么？</summary>
+              <p data-i18n="a6">该屏幕会成为当前的活动主屏：切换工作区只作用在这块屏上，其他屏幕窗口保持不动，且所有屏幕仍保留底部 Dash。设置中还可选同步切换 Windows 系统主屏。</p>
+            </details>
+            <details>
+              <summary data-i18n="q7">支持直接安装 GNOME Shell 扩展吗？</summary>
+              <p data-i18n="a7">不支持。WINOME 使用自有的进程外插件格式（manifest.json + stdio JSON），运行在独立的隔离子进程中，与 Linux 上的 GNOME Shell 扩展不通用。</p>
+            </details>
+            <details>
+              <summary data-i18n="q8">首次运行被 SmartScreen 或杀软拦截怎么办？</summary>
+              <p data-i18n="a8">开源独立程序缺少商业代码签名，首次启动可能触发安全提示。请确认压缩包来自官方 GitHub Releases 并核对校验值，再选择“更多信息 → 仍要运行”。</p>
+            </details>
+            <details>
+              <summary data-i18n="q9">后台占用高吗？玩全屏游戏会不会误触？</summary>
+              <p data-i18n="a9">系统状态采用事件触发更新而非定时轮询，后台任务运行在低占用独立进程中，全屏时会自动暂停热角监听，桌面静置时 CPU 占用接近 0%。某块屏进入全屏游戏或视频时，该屏顶栏与热角会自动隐藏。</p>
+            </details>
+            <details>
+              <summary data-i18n="q10">怎么彻底卸载？会自动开机自启吗？</summary>
+              <p data-i18n="a10">不会，当前便携版默认无开机自启。退出 WINOME 后直接删除程序文件夹即完成卸载；如需同时清理配置、日志与插件，再删除 %LOCALAPPDATA%\WINOME 即可。</p>
+            </details>
+          </div>
+
+          <div class="md-live-excerpt" data-md-doc="build-and-env.md" data-md-match="构建方案">
+            <div class="md-excerpt-head">
+              <span class="md-source-tag"><span class="md-live-dot" aria-hidden="true"></span>docs/build-and-env.md · 构建方案</span>
+            </div>
+            <div class="md-excerpt-body">
+              <p data-i18n="build_md_fallback">如需从源码构建，准备好 MSYS2（UCRT64 + GTK4）后在仓库根目录运行 <code>./build.sh release</code> 即可编译约 4.8MB 核心，<code>./package.sh</code> 直接打包便携版。</p>
+            </div>
+            <div class="doc-jump-row">
+              <button type="button" class="doc-jump-btn" data-open-doc="build-and-env.md" data-doc-anchor="构建方案buildsh">
+                <span data-i18n="jump_build">编译与打包指南</span><span class="arrow">→</span>
+              </button>
+            </div>
           </div>
 
           <div class="cta-row">
@@ -419,13 +822,94 @@ winome.exe --safe-mode</pre>
         </div>
       </section>
 
+      <!-- CHAPTER 8: ROADMAP & BOUNDARIES -->
+      <section class="stream-chapter" id="roadmap" data-dot-idx="4" aria-labelledby="roadTitle">
+        <div class="editorial-block">
+          <div class="eyebrow">
+            <span class="eyebrow-line"></span>
+            <span data-i18n="road_eyebrow">08 · ROADMAP &amp; BOUNDARIES</span>
+          </div>
+          <h2 class="sec-title" id="roadTitle" data-i18n="road_title">接下来做什么，以及明确不做什么</h2>
+          <p class="lead" data-i18n="road_lead">WINOME 按四个阶段推进。下方状态严格与仓库文档对齐，尚未动工的调研方向不会提前写成已有功能。</p>
+
+          <div class="roadmap-list">
+            <article class="road-stage">
+              <div class="road-stage-head">
+                <h3 data-i18n="road_s1_t">阶段一 · 桌面外壳与共享后台服务</h3>
+                <span class="status-badge is-partial" data-i18n="road_s1_status">主体完成 · 细节打磨</span>
+              </div>
+              <p data-i18n="road_s1_d">外壳、概览、三种多屏工作区模式、通知托盘、音频输出切换、已配对蓝牙连接、原生 Win+方向键贴靠保留、插件宿主与可复用的跨进程后台服务均已交付；持续打磨视觉与交互细节。</p>
+            </article>
+            <article class="road-stage">
+              <div class="road-stage-head">
+                <h3 data-i18n="road_s2_t">阶段二 · 性能优化与功耗测试</h3>
+                <span class="status-badge is-partial" data-i18n="road_s2_status">主体完成 · 持续调优</span>
+              </div>
+              <p data-i18n="road_s2_d">前后台进程隔离、事件驱动改造、60–360Hz 高刷屏幕适配与空闲唤醒率测试脚本均已落地；后续补充高刷显示器实机压测与编译优化。</p>
+            </article>
+            <article class="road-stage">
+              <div class="road-stage-head">
+                <h3 data-i18n="road_s3_t">阶段三 · GNOME 文件管理器（Files / Nautilus）</h3>
+                <span class="status-badge is-research" data-i18n="road_s3_status">调研归档 · 待启动</span>
+              </div>
+              <p data-i18n="road_s3_d">计划以独立进程实现基于 GTK4 与 libadwaita、减少目录浏览卡顿的文件管理器。目前已完成技术调研归档，工程尚未启动。</p>
+            </article>
+            <article class="road-stage">
+              <div class="road-stage-head">
+                <h3 data-i18n="road_s4_t">阶段四 · GNOME 设置中心（22 面板）</h3>
+                <span class="status-badge is-research" data-i18n="road_s4_status">调研归档 · 待启动</span>
+              </div>
+              <p data-i18n="road_s4_d">复用已落地的后台服务，逐步将上游 gnome-control-center 面板对接至原生 Windows 接口。目前仅完成方案与后端调研，工程尚未启动。</p>
+            </article>
+          </div>
+
+          <h3 class="map-group-title" data-i18n="road_ng_title">明确不做什么</h3>
+          <div class="non-goals">
+            <div class="non-goal">
+              <strong data-i18n="road_ng1_t">不做全局 DLL 注入</strong>
+              <p data-i18n="road_ng1_d">不劫持游戏全屏与反作弊，也不强行改写第三方 Win32 软件内部控件。</p>
+            </div>
+            <div class="non-goal">
+              <strong data-i18n="road_ng2_t">不替代原生 Alt+Tab 与窗口贴靠</strong>
+              <p data-i18n="road_ng2_d">完整保留 Windows 原生的 <code>Alt+Tab</code> 窗口切换与 <code>Win+←/→/↑/↓</code> 分屏贴靠，不重复造一套体验不稳定的窗口平铺器。</p>
+            </div>
+            <div class="non-goal">
+              <strong data-i18n="road_ng3_t">不越过可逆性与许可边界</strong>
+              <p data-i18n="road_ng3_d">不篡改 <code>Winlogon\Shell</code> 注册表，也不把 GPL-3.0 / AGPL-3.0 等不兼容代码并入 <code>GPL-2.0-only</code> 主体。</p>
+            </div>
+          </div>
+
+          <div class="md-live-excerpt" data-md-doc="long-term-plan.md" data-md-match="总体路线图">
+            <div class="md-excerpt-head">
+              <span class="md-source-tag"><span class="md-live-dot" aria-hidden="true"></span>docs/long-term-plan.md · 总体路线图</span>
+            </div>
+            <div class="md-excerpt-body">
+              <p data-i18n="road_md_fallback">长期规划分四个阶段推进：先完成桌面外壳与后台性能优化，再以独立进程探索 GNOME 文件管理器与设置中心；坚持不注入系统进程、保留原生贴靠与退出可还原的原则。</p>
+            </div>
+            <div class="doc-jump-row">
+              <button type="button" class="doc-jump-btn" data-open-doc="long-term-plan.md">
+                <span data-i18n="jump_roadmap">阅读完整路线图</span><span class="arrow">→</span>
+              </button>
+              <button type="button" class="doc-jump-btn" data-open-doc="file-manager-research.md">
+                <span data-i18n="jump_fm_research">查看文件管理器调研</span><span class="arrow">→</span>
+              </button>
+              <a class="doc-jump-btn" href="https://github.com/AOE20000/WINOME/issues" target="_blank" rel="noopener">
+                <span data-i18n="jump_contribute">参与讨论与贡献 ↗</span>
+              </a>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <footer class="site-footer">
-        <p data-i18n="footer_disclaimer">WINOME 是受 GNOME Shell 启发的独立开源项目，与 GNOME Foundation 无隶属或背书关系。遵循 GPL-2.0-only 开源许可。</p>
+        <p data-i18n="footer_disclaimer">WINOME 是受 GNOME Shell 启发的独立开源项目，与 GNOME Foundation 无隶属或背书关系。遵循 GPL-2.0-only 开源许可；运行配置与日志仅保存在本机，无云端账号依赖。</p>
         <div class="footer-links">
           <button type="button" data-open-doc="README.md" data-i18n="footer_docs">文档中心</button>
           <button type="button" data-open-doc="architecture.md" data-i18n="footer_arch">技术架构</button>
           <a href="https://github.com/AOE20000/WINOME/releases" target="_blank" rel="noopener" data-i18n="footer_rel">Releases</a>
-          <a href="https://github.com/AOE20000/WINOME/issues" target="_blank" rel="noopener" data-i18n="footer_issues">问题反馈</a>
+          <a href="#requirements" data-i18n="footer_privacy">隐私与本地数据</a>
+          <a href="https://github.com/AOE20000/WINOME/blob/main/THIRD-PARTY-NOTICES" target="_blank" rel="noopener" data-i18n="footer_notices">第三方声明</a>
+          <a href="https://github.com/AOE20000/WINOME/issues" target="_blank" rel="noopener" data-i18n="footer_issues">问题与贡献</a>
         </div>
       </footer>
     </div>
@@ -466,7 +950,7 @@ winome.exe --safe-mode</pre>
   <div class="stage-hud" id="stageHud" aria-live="polite">
     <span class="stage-phase" id="hudPhase">桌面待机</span>
     <div class="stage-bar"><div class="stage-bar-fill" id="hudFill"></div></div>
-    <span id="hudHint">向下滚动展开概览</span>
+    <span id="hudHint">向下滚动查看概览演示</span>
   </div>
 
   <!-- SLIDE-OVER SIDE DOC DRAWER (Read full docs without leaving scroll stream) -->
