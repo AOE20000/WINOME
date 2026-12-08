@@ -7,111 +7,15 @@ on:
     branches: [ main ]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-and-test:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    defaults:
-      run:
-        shell: msys2 {0}
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
-      - name: Set up MSYS2 UCRT64
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: true
-          install: >-
-            mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-meson
-            mingw-w64-ucrt-x86_64-ninja
-            mingw-w64-ucrt-x86_64-pkgconf
-            mingw-w64-ucrt-x86_64-gtk4
-            mingw-w64-ucrt-x86_64-libepoxy
-            mingw-w64-ucrt-x86_64-librsvg
-            mingw-w64-ucrt-x86_64-sqlite3
-            mingw-w64-ucrt-x86_64-adwaita-icon-theme
-            mingw-w64-ucrt-x86_64-python
-            mingw-w64-ucrt-x86_64-make
-
-      - name: Report resolved toolchain versions
-        run: |
-          # Record what this run actually built against. There is no pinned
-          # baseline on purpose: the build tracks whatever MSYS2 currently
-          # ships, so the version list is diagnostic rather than a gate.
-          for pkg in \
-            mingw-w64-ucrt-x86_64-gtk4 \
-            mingw-w64-ucrt-x86_64-glib2 \
-            mingw-w64-ucrt-x86_64-pango \
-            mingw-w64-ucrt-x86_64-cairo \
-            mingw-w64-ucrt-x86_64-gcc
-          do
-            printf '  %-40s %s\n' "$pkg" "$(pacman -Q "$pkg" | cut -d' ' -f2)"
-          done | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Resolve CI build version
-        run: |
-          raw_ver=""
-          if [[ "${GITHUB_REF:-}" == refs/tags/* ]]; then
-            raw_ver="${GITHUB_REF_NAME:-}"
-          fi
-          resolved="$(python3 tools/resolve-version.py --version "$raw_ver" | tr -d '\r')"
-          echo "WINOME_VERSION=$resolved" >> "$GITHUB_ENV"
-          echo "Resolved WINOME_VERSION=$resolved"
-
-      - name: Build test configuration and run unit tests
-        run: |
-          export WINOME_TMP="$(cygpath -w "${RUNNER_TEMP:-/tmp}/winome_tmp")"
-          ./build.sh test
-          meson test -C build --print-errorlogs
-
-      - name: Check GTK4 widget class coverage
-        run: |
-          python3 tools/check-widget-classes.py \
-            build/src/theme/gnome-shell-gtk4.css \
-            src/*.cpp
-
-      - name: Build release (LTO) configuration and run release tests
-        run: |
-          export WINOME_TMP="$(cygpath -w "${RUNNER_TEMP:-/tmp}/winome_tmp")"
-          ./build.sh release --no-package
-          meson test -C build-release --print-errorlogs
-
-      - name: Package portable bundle, verify DLL closure and version sync
-        run: |
-          ./package.sh --no-build
-          for bin in winome.exe winome-worker.exe winome-ctl.exe; do
-            if PATH=/usr/bin ldd "dist/WINOME-portable/$bin" | grep -qi "not found"; then
-              PATH=/usr/bin ldd "dist/WINOME-portable/$bin" | grep -i "not found"
-              exit 1
-            fi
-          done
-          for bin in winome-worker.exe winome-ctl.exe; do
-            if objdump -p "dist/WINOME-portable/$bin" | grep "DLL Name:" | grep -qiE "gtk|gdk|glib|gobject|gio|cairo|pango|fontconfig|epoxy"; then
-              echo "$bin MUST NOT link GTK/GLib/Cairo/Pango!" >&2
-              exit 1
-            fi
-          done
-          if objdump -p dist/WINOME-portable/winome.exe | grep "DLL Name:" | grep -qiE "sqlite3|powrprof|wininet|bcrypt|wbem|hid\.dll"; then
-            echo "winome.exe MUST NOT directly import worker-domain DLLs!" >&2
-            exit 1
-          fi
-          [ -n "$WINOME_VERSION" ] || { echo "WINOME_VERSION is empty" >&2; exit 1; }
-          bash tools/check-version-sync.sh "$WINOME_VERSION"
-
-      - name: Upload portable release artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: WINOME-win64-portable
-          path: dist/WINOME-win64-portable.zip
-          if-no-files-found: error
-          retention-days: 7
+    uses: ./.github/workflows/_build-win64.yml
+    with:
+      raw_version: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}

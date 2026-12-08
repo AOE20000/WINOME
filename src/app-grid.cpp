@@ -17,6 +17,7 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
+#include "overview-secondary.h"
 #include "st-engine.h"
 
 #include <gdk/win32/gdkwin32.h>
@@ -522,8 +523,8 @@ struct WinomeAppGrid {
   int folder_page = 0;
   int folder_total_pages = 1;
   bool folder_editing_name = false;
-  bool folder_can_scroll = true;
-  guint folder_scroll_timer = 0;
+  gint64 folder_last_scroll_us = 0;
+  double folder_scroll_accum = 0.0;
   guint folder_pos_idle = 0;
   guint folder_fade_source = 0;
   gint64 folder_fade_start_us = 0;
@@ -559,12 +560,12 @@ struct WinomeAppGrid {
   int avail_h = 560;
   int current_page_size = 24;
   bool index_loaded = false;
-  bool can_scroll = true;
+  gint64 last_scroll_us = 0;
+  double scroll_accum = 0.0;
   bool transition_frozen = false;
   bool frozen_dirty_icons = false;
   double transition_opacity = 1.0;
   uint64_t visual_version = 1;
-  guint scroll_timer = 0;
   guint refresh_timer = 0;
 
   void (*on_launch_done) (void *) = nullptr;
@@ -1393,15 +1394,6 @@ on_page_dot_clicked (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
 }
 
 gboolean
-on_scroll_cooldown_cb (gpointer user_data)
-{
-  WinomeAppGrid *self = WINOME_APP_GRID (user_data);
-  self->scroll_timer = 0;
-  self->can_scroll = true;
-  return G_SOURCE_REMOVE;
-}
-
-gboolean
 on_grid_scroll (GtkEventControllerScroll *ctrl G_GNUC_UNUSED, double dx,
                 double dy, gpointer user_data)
 {
@@ -1409,22 +1401,19 @@ on_grid_scroll (GtkEventControllerScroll *ctrl G_GNUC_UNUSED, double dx,
   if (self->folder_window != nullptr)
     return FALSE;
   double delta = (std::abs (dy) >= std::abs (dx)) ? dy : dx;
-  if (std::abs (delta) <= 0.1)
+  if (std::abs (delta) < 1e-4)
     return FALSE;
-  if (!self->can_scroll)
+  const gint64 now_us = g_get_monotonic_time ();
+  const int step = winome::resolve_workspace_scroll_step (
+      delta, now_us - self->last_scroll_us, &self->scroll_accum,
+      150000, 150000);
+  if (step == 0)
     return TRUE;
-
-  if (delta > 0.1)
+  self->last_scroll_us = now_us;
+  if (step > 0)
     app_grid_next_page (GTK_WIDGET (self));
-  else if (delta < -0.1)
+  else
     app_grid_prev_page (GTK_WIDGET (self));
-
-  self->can_scroll = false;
-  if (self->scroll_timer != 0) {
-    g_source_remove (self->scroll_timer);
-    self->scroll_timer = 0;
-  }
-  self->scroll_timer = g_timeout_add (150, on_scroll_cooldown_cb, self);
   return TRUE;
 }
 
@@ -2065,15 +2054,6 @@ on_folder_window_key_pressed (GtkEventControllerKey *ctrl G_GNUC_UNUSED,
 }
 
 gboolean
-on_folder_scroll_cooldown_cb (gpointer user_data)
-{
-  auto *self = WINOME_APP_GRID (user_data);
-  self->folder_scroll_timer = 0;
-  self->folder_can_scroll = true;
-  return G_SOURCE_REMOVE;
-}
-
-gboolean
 on_folder_scroll (GtkEventControllerScroll *ctrl G_GNUC_UNUSED, double dx,
                   double dy, gpointer user_data)
 {
@@ -2081,19 +2061,16 @@ on_folder_scroll (GtkEventControllerScroll *ctrl G_GNUC_UNUSED, double dx,
   if (self->folder_total_pages <= 1)
     return FALSE;
   double delta = (std::abs (dy) >= std::abs (dx)) ? dy : dx;
-  if (std::abs (delta) <= 0.1)
+  if (std::abs (delta) < 1e-4)
     return FALSE;
-  if (!self->folder_can_scroll)
+  const gint64 now_us = g_get_monotonic_time ();
+  const int step = winome::resolve_workspace_scroll_step (
+      delta, now_us - self->folder_last_scroll_us, &self->folder_scroll_accum,
+      150000, 150000);
+  if (step == 0)
     return TRUE;
-  if (delta > 0.1)
-    folder_switch_to_page (self, self->folder_page + 1);
-  else if (delta < -0.1)
-    folder_switch_to_page (self, self->folder_page - 1);
-  self->folder_can_scroll = false;
-  if (self->folder_scroll_timer != 0)
-    g_source_remove (self->folder_scroll_timer);
-  self->folder_scroll_timer =
-      g_timeout_add (150, on_folder_scroll_cooldown_cb, self);
+  self->folder_last_scroll_us = now_us;
+  folder_switch_to_page (self, self->folder_page + step);
   return TRUE;
 }
 
@@ -2437,10 +2414,6 @@ close_folder_dialog (WinomeAppGrid *self)
     g_source_remove (self->folder_pos_idle);
     self->folder_pos_idle = 0;
   }
-  if (self->folder_scroll_timer != 0) {
-    g_source_remove (self->folder_scroll_timer);
-    self->folder_scroll_timer = 0;
-  }
   if (self->folder_fade_source != 0 && self->folder_window != nullptr) {
     gtk_widget_remove_tick_callback (self->folder_window,
                                      self->folder_fade_source);
@@ -2464,7 +2437,8 @@ close_folder_dialog (WinomeAppGrid *self)
   self->folder_hwnd = nullptr;
   self->open_folder_id.clear ();
   self->folder_editing_name = false;
-  self->folder_can_scroll = true;
+  self->folder_last_scroll_us = 0;
+  self->folder_scroll_accum = 0.0;
   gtk_widget_set_visible (win, FALSE);
   gtk_window_destroy (GTK_WINDOW (win));
 
@@ -3960,10 +3934,6 @@ winome_app_grid_dispose (GObject *object)
     self->async->pending_jobs.clear ();
     clear_icon_targets (self->async);
   }
-  if (self->scroll_timer != 0) {
-    g_source_remove (self->scroll_timer);
-    self->scroll_timer = 0;
-  }
   if (self->refresh_timer != 0) {
     g_source_remove (self->refresh_timer);
     self->refresh_timer = 0;
@@ -4034,8 +4004,10 @@ winome_app_grid_init (WinomeAppGrid *self)
   self->avail_h = 560;
   self->current_page_size = 24;
   self->layout_version = 1;
-  self->can_scroll = true;
-  self->folder_can_scroll = true;
+  self->last_scroll_us = 0;
+  self->scroll_accum = 0.0;
+  self->folder_last_scroll_us = 0;
+  self->folder_scroll_accum = 0.0;
   self->transition_opacity = 1.0;
   self->visual_version = 1;
 

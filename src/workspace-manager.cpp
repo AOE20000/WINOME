@@ -57,6 +57,7 @@ struct RuntimeState {
   std::mutex move_queue_mu;
   std::condition_variable move_queue_cv;
   std::deque<std::vector<BatchMoveIntent>> move_queue;
+  int pending_native_switch_target = -1;
   bool move_worker_stop = false;
   std::thread move_worker_thread;
 };
@@ -276,21 +277,44 @@ void execute_batch_moves(const std::vector<BatchMoveIntent>& intents) {
 void move_worker_loop() {
   for (;;) {
     std::vector<BatchMoveIntent> batch;
+    int native_switch_target = -1;
     {
       std::unique_lock<std::mutex> lk(g_ws.move_queue_mu);
       g_ws.move_queue_cv.wait(lk, []() {
-        return g_ws.move_worker_stop || !g_ws.move_queue.empty();
+        return g_ws.move_worker_stop || !g_ws.move_queue.empty() ||
+               g_ws.pending_native_switch_target >= 0;
       });
-      if (g_ws.move_queue.empty()) {
-        if (g_ws.move_worker_stop)
-          break;
-        continue;
+      if (g_ws.move_worker_stop && g_ws.move_queue.empty() &&
+          g_ws.pending_native_switch_target < 0) {
+        break;
       }
-      batch = std::move(g_ws.move_queue.front());
-      g_ws.move_queue.pop_front();
+      if (g_ws.pending_native_switch_target >= 0) {
+        native_switch_target = g_ws.pending_native_switch_target;
+        g_ws.pending_native_switch_target = -1;
+      } else if (!g_ws.move_queue.empty()) {
+        batch = std::move(g_ws.move_queue.front());
+        g_ws.move_queue.pop_front();
+      }
     }
-    execute_batch_moves(batch);
+    if (native_switch_target >= 0)
+      vd::switch_to(native_switch_target);
+    if (!batch.empty())
+      execute_batch_moves(batch);
   }
+}
+
+void enqueue_native_switch_async(int target_index) {
+  if (target_index < 0)
+    return;
+  {
+    std::lock_guard<std::mutex> lk(g_ws.move_queue_mu);
+    if (!g_ws.move_worker_thread.joinable()) {
+      g_ws.move_worker_stop = false;
+      g_ws.move_worker_thread = std::thread(move_worker_loop);
+    }
+    g_ws.pending_native_switch_target = target_index;
+  }
+  g_ws.move_queue_cv.notify_one();
 }
 
 void enqueue_batch_moves_async(std::vector<BatchMoveIntent> intents) {
@@ -313,6 +337,7 @@ void stop_move_worker_and_drain() {
     std::lock_guard<std::mutex> lk(g_ws.move_queue_mu);
     g_ws.move_worker_stop = true;
     g_ws.move_queue.clear();
+    g_ws.pending_native_switch_target = -1;
     worker = std::move(g_ws.move_worker_thread);
   }
   g_ws.move_queue_cv.notify_all();
@@ -906,6 +931,21 @@ bool switch_to(HMONITOR mon, int target_index, HWND promote_hwnd) {
   }
 
   return vd::switch_to(target_index);
+}
+
+bool switch_to_async(HMONITOR mon, int target_index) {
+  const MultiMonitorWorkspaceMode mode = effective_mode();
+  mon = resolve_monitor(mon);
+  if (mode == MultiMonitorWorkspaceMode::Independent)
+    return switch_to(mon, target_index, nullptr);
+  if (mode == MultiMonitorWorkspaceMode::PrimaryOnly &&
+      mon != monitor_manager_primary_monitor()) {
+    return false;
+  }
+  if (target_index < 0)
+    return false;
+  enqueue_native_switch_async(target_index);
+  return true;
 }
 
 bool create_workspace(HMONITOR mon) {

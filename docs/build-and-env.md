@@ -124,7 +124,7 @@ powershell -ExecutionPolicy Bypass -File tools\bench-idle-wakeups.ps1 -Mode etw 
 
 `package.sh` 会自动收集 `winome.exe`、GLib 辅助程序（`gdbus.exe`、`gspawn-win64-helper*.exe`）、`ldd` 递归闭包分析出的 `/ucrt64/bin/*.dll`、`gdk-pixbuf` loaders（含 `pixbufloader_svg.dll`）与 `loaders.cache`、`gschemas.compiled`、`Adwaita` symbolic/scalable 图标、`etc/fonts/`、许可声明与 `restore-taskbar.bat` 急救脚本，输出到 `dist/WINOME-portable/` 与 `dist/WINOME-win64-portable.zip`。
 
-自动化流水线配置见 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 与 [.github/workflows/release.yml](../.github/workflows/release.yml)，在 `windows-latest` + `msys2/setup-msys2@v2`（`UCRT64`、`update: true` 滚动跟踪，不锁 GTK 旧版并在 Step Summary 输出实际解析的工具链版本）上依次执行 `test` 构建、单元测试、样式类检查、`release --no-package` 构建、双向 Plan 2B DLL 导入防火墙与发布版打包验证。
+自动化流水线配置见 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 与 [.github/workflows/release.yml](../.github/workflows/release.yml)，两者共享同一个可复用工作流 [.github/workflows/_build-win64.yml](../.github/workflows/_build-win64.yml)，在 `windows-latest` + `msys2/setup-msys2@v2`（`UCRT64`、`update: true` 滚动跟踪，不锁 GTK 旧版并在 Step Summary 输出实际解析的工具链版本）上依次执行 `test` 构建、单元测试、样式类检查、`release --no-package` 构建、双向 Plan 2B DLL 导入防火墙、校验和生成与发布版打包验证；`release.yml` 仅在独立的 `publish-release` 任务中声明 `contents: write` 权限并发布 GitHub Release。
 
 ### 手动调用 Meson / Ninja
 

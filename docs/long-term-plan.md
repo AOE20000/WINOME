@@ -43,8 +43,9 @@ flowchart LR
 - **进程外扩展协议**：基于子进程 stdio + JSON 的轻量插件宿主机（[plugin-host.cpp](../src/plugin-host.cpp)，Job Object 隔离、能力白名单、`30 msg/s` 限流与 60s/3 次崩溃熔断）已覆盖 TopBar 与 Quick Settings 槽位并内置示例插件；
 - **后端域隔离与跨进程复用**：原 `src/` 中的系统/资源管理器/媒体原生后端已迁入零 GTK 三域 `winome-worker.exe`；`winome-worker.exe` 已支持**宿主托管共享**（`--service-pipe \\.\pipe\WINOME_Service_<domain>`，支持多客户端并发 RPC、事件 Pub/Sub 扇出与越权操作隔离）与**独立 `--serve` 模式**（脱离 `--parent-pid` 独立运行、单实例互斥与空闲自动退出），并导出零 GTK 静态客户端库 `libwinome-service-client`（[worker-service-client.h](../src/worker-service-client.h)）及 `winome-ctl service` 直连子命令，供第三、四阶段独立进程直接复用。
 
-**第一阶段剩余重点（视觉细节持续收敛）**：
+**第一阶段剩余重点（视觉与手势交互收敛）**：
 1. **视觉与交互打磨**：持续对照 `upstream/gnome-shell/` 收敛 TopBar、Quick Settings、DateMenu/SMTC 与 Activities Overview 的细节一致性与多屏边缘体验。
+2. **GNOME 40+ 多指触控板与触屏手势适配**：补齐 Windows 精准触控板（Precision Touchpad，基于 Raw Input `RIDEV_INPUTSINK` + `HID_USAGE_PAGE_DIGITIZER`/`HID_USAGE_DIGITIZER_TOUCH_PAD` 与遵循 Plan 2B 防火墙隔离的 `hid.dll` 解析）及触屏（`WM_POINTER*`）手势体系，覆盖三指上/下滑（桌面 ↔ Activities 概览 ↔ 应用网格 1:1 跟手进度）、三指左右滑（全局与概览内连续跟手切工作区）、触屏边缘滑动（下拉通知中心/上滑概览/侧边切工作区）及概览/应用网格水平轻扫，并妥善处理与 Windows 原生三指手势（任务视图/显示桌面）的冲突提示或避让策略。
 
 ---
 

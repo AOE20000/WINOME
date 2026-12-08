@@ -1471,7 +1471,8 @@ bool is_fullscreen_target_window(HWND target_hwnd) {
   return resolve_fullscreen_target_monitor(target_hwnd, nullptr);
 }
 
-void prehide_panel_for_fullscreen_target(HWND target_hwnd) {
+void prehide_panel_for_fullscreen_target(HWND target_hwnd,
+                                         bool allow_during_overview_hide) {
   if (g_panels.empty() || g_session_locked)
     return;
 
@@ -1479,7 +1480,7 @@ void prehide_panel_for_fullscreen_target(HWND target_hwnd) {
   if (!resolve_fullscreen_target_monitor(target_hwnd, &fs_mon))
     return;
 
-  if (overview_is_visible_for_monitor(fs_mon) ||
+  if ((!allow_during_overview_hide && overview_is_visible_for_monitor(fs_mon)) ||
       winome_shell_panel_top_popover_hwnd_for_monitor(fs_mon) != nullptr) {
     return;
   }

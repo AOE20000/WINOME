@@ -462,7 +462,10 @@ bool is_fullscreen_target_window(HWND target_hwnd);
 // Immediately hide the panel on @target_hwnd's monitor BEFORE activating
 // @target_hwnd if it is a visible, non-iconic fullscreen window, avoiding an
 // extra DWM MPO/FSO transition while the topmost panel still overlaps it.
-void prehide_panel_for_fullscreen_target(HWND target_hwnd);
+// Pass @allow_during_overview_hide = true when called from Overview's
+// finish_hide() immediately before unmapping the Overview window.
+void prehide_panel_for_fullscreen_target(HWND target_hwnd,
+                                         bool allow_during_overview_hide = false);
 
 // Thread-safe hint from global keyboard hook (e.g. Win+D / Win+M) to
 // re-evaluate fullscreen panel visibility shortly after Explorer acts.

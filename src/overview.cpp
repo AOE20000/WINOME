@@ -212,7 +212,6 @@ enum class ControlsState {
 constexpr double kGridSlideOffsetPx = 48.0;
 constexpr guint kSearchFadeMs = 200;
 constexpr guint kSwitchMs = 250;
-constexpr guint kWorkspaceScrollTimeoutMs = 150;
 
 std::atomic<bool> g_atomic_can_shift_app_grid{false};
 std::atomic<bool> g_pending_shift_app_grid{false};
@@ -3035,6 +3034,12 @@ struct OverviewView {
   int m_desktop_active = -1;
   bool m_pending_desktop_sync = false;
   int m_pending_desktop_target = -1;
+  int m_pending_open_ws_delta = 0;
+  double m_ws_scroll_accum = 0.0;
+  guint m_ws_commit_timer = 0;
+  int m_ws_commit_target = -1;
+  gint64 m_ws_commit_burst_until_us = 0;
+  bool m_thumbs_zorder_dirty = false;
   guint m_place_opening_source = 0;
   guint m_place_idle_source = 0;
   guint m_close_rebuild_timer = 0;
@@ -3216,17 +3221,25 @@ struct OverviewView {
         m_target_state == ControlsState::HIDDEN) {
       return;
     }
-    winome::vd::pin_window_async (m_hwnd);
-    HWND chrome_layers[] = {g_chrome_hwnd, g_icon_hwnd, g_caption_hwnd,
-                            active_folder_hwnd ()};
-    for (HWND ch : chrome_layers) {
-      if (is_visible_hwnd (ch))
-        winome::vd::pin_window_async (ch);
-    }
-
     DWORD cloaked = 0;
     DwmGetWindowAttribute (m_hwnd, DWMWA_CLOAKED, &cloaked, sizeof (cloaked));
-    if (should_rescue_overview_vd_cloak (cloaked, true, true)) {
+    const bool shell_cloaked =
+        should_rescue_overview_vd_cloak (cloaked, true, true);
+    HWND chrome_layers[] = {g_chrome_hwnd, g_icon_hwnd, g_caption_hwnd,
+                            active_folder_hwnd ()};
+    // In Independent mode all monitors remain on native Desktop 0, so avoid
+    // spamming redundant vd::pin_window_async() COM RPCs on every switch
+    // unless Explorer actually shell-cloaked the window.
+    if (ws::effective_mode () != ws::MultiMonitorWorkspaceMode::Independent ||
+        shell_cloaked) {
+      winome::vd::pin_window_async (m_hwnd);
+      for (HWND ch : chrome_layers) {
+        if (is_visible_hwnd (ch))
+          winome::vd::pin_window_async (ch);
+      }
+    }
+
+    if (shell_cloaked) {
       const auto snap = winome::vd::cached_snapshot ();
       int target_vd = resolve_native_desktop_for_overview_rescue (
           ws::effective_mode (), reported_active_index,
@@ -3492,6 +3505,12 @@ struct OverviewView {
     self->ensure_overview_visible_on_active_desktop (-1);
     return G_SOURCE_REMOVE;
   }
+  static gboolean ws_commit_static_cb (gpointer ud) {
+    auto *self = static_cast<OverviewView *> (ud);
+    self->m_ws_commit_timer = 0;
+    self->flush_pending_ws_commit (false, nullptr);
+    return G_SOURCE_REMOVE;
+  }
   static gboolean hover_anim_tick_cb (GtkWidget *w, GdkFrameClock *c, gpointer ud) {
     return static_cast<OverviewView *> (ud)->hover_anim_tick (w, c, nullptr);
   }
@@ -3728,6 +3747,7 @@ prepare_slot_for_activate_close (HWND target)
   // Re-establish back-to-front DWM thumbnail stacking for the active workspace
   // (above all inactive workspaces) with @target promoted to the very top.
   reorder_active_workspace_thumbs (target);
+  m_thumbs_zorder_dirty = false;
 }
 
 
@@ -5274,6 +5294,7 @@ place_overview_locked (bool opening, int switch_dir = 0,
   }
   m_pending_desktop_sync = false;
   m_pending_desktop_target = -1;
+  m_thumbs_zorder_dirty = false;
   m_last_internal_switch_us = 0;
   m_last_internal_switch_from = -1;
   m_last_internal_switch_to = -1;
@@ -5611,6 +5632,7 @@ place_overview_locked (bool opening, int switch_dir = 0,
         focus_overview_window (false);
       }
       start_state_transition (desired, kOpenMs);
+      apply_pending_open_ws_delta_if_any ();
       ensure_overview_visible_on_active_desktop (m_desktop_active);
       if (m_cloaked_for_open) {
         arm_uncloak_after_paint ();
@@ -6086,6 +6108,10 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
       m_grid_cur_slide_y = 0.0;
       if (g_live_wallpaper_owner == this && !m_search_mode)
         live_wallpaper_set_paused (false);
+      if (m_thumbs_zorder_dirty) {
+        reorder_active_workspace_thumbs ();
+        m_thumbs_zorder_dirty = false;
+      }
       apply_pending_desktop_sync_if_any ();
       recheck_overview_search_focus_on_settle ("app-grid");
       return G_SOURCE_REMOVE;
@@ -6114,6 +6140,10 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
       } else {
         set_mini_opacity (255);
       }
+    }
+    if (m_thumbs_zorder_dirty) {
+      reorder_active_workspace_thumbs ();
+      m_thumbs_zorder_dirty = false;
     }
     if (m_pending_desktop_sync)
       apply_pending_desktop_sync_if_any ();
@@ -6171,6 +6201,10 @@ switch_finish (bool restore_hover)
     if (m_app_grid_mode && m_folder_dialog_open && op > 0)
       op = 76;
     apply_thumb_rect (s, s.rect, op);
+  }
+  if (m_thumbs_zorder_dirty) {
+    reorder_active_workspace_thumbs ();
+    m_thumbs_zorder_dirty = false;
   }
   if (winome::get_config ().dash_isolate_workspaces)
     refresh_dash_in_place ();
@@ -6316,24 +6350,85 @@ panel_scroll_target_monitor (void) const
   return resolve_monitor ();
 }
 
-bool
-switch_workspace_from_user (int target)
+void
+cancel_ws_commit (void)
 {
-  if (!ws::switch_to (resolve_monitor (), target))
-    return false;
-  ensure_overview_visible_on_active_desktop (target);
-  schedule_vd_cloak_guard (60);
-  switch_workspace_animated (target, true);
-  if (ws::effective_mode () == ws::MultiMonitorWorkspaceMode::Span) {
-    sync_sibling_views_workspace_switch (
-        this, target, static_cast<int> (m_desktops.size ()));
-    for (auto &up : g_views) {
-      if (up && up.get () != this && up->is_open ()) {
-        up->ensure_overview_visible_on_active_desktop (target);
-        up->schedule_vd_cloak_guard (60);
+  if (m_ws_commit_timer != 0) {
+    g_source_remove (m_ws_commit_timer);
+    m_ws_commit_timer = 0;
+  }
+  m_ws_commit_target = -1;
+}
+
+void
+flush_pending_ws_commit (bool synchronous, HWND promote_hwnd)
+{
+  if (m_ws_commit_timer != 0) {
+    g_source_remove (m_ws_commit_timer);
+    m_ws_commit_timer = 0;
+  }
+  const int target = m_ws_commit_target;
+  m_ws_commit_target = -1;
+  if (target < 0)
+    return;
+  HMONITOR mon = resolve_monitor ();
+  const bool ok = (synchronous || promote_hwnd != nullptr)
+                      ? ws::switch_to (mon, target, promote_hwnd)
+                      : ws::switch_to_async (mon, target);
+  if (ok && ws::effective_mode () != ws::MultiMonitorWorkspaceMode::Independent) {
+    ensure_overview_visible_on_active_desktop (target);
+    schedule_vd_cloak_guard (60);
+    if (ws::effective_mode () == ws::MultiMonitorWorkspaceMode::Span) {
+      for (auto &up : g_views) {
+        if (up && up.get () != this && up->is_open ()) {
+          up->ensure_overview_visible_on_active_desktop (target);
+          up->schedule_vd_cloak_guard (60);
+        }
       }
     }
   }
+}
+
+void
+schedule_ws_commit (int target, guint delay_ms = 45)
+{
+  m_ws_commit_target = target;
+  m_ws_commit_burst_until_us = g_get_monotonic_time () + 550000;
+  if (m_ws_commit_timer != 0)
+    g_source_remove (m_ws_commit_timer);
+  m_ws_commit_timer = g_timeout_add (delay_ms, ws_commit_static_cb, this);
+}
+
+void
+apply_pending_open_ws_delta_if_any (void)
+{
+  if (m_pending_open_ws_delta == 0)
+    return;
+  const int delta = m_pending_open_ws_delta;
+  m_pending_open_ws_delta = 0;
+  const int count = static_cast<int> (m_desktops.size ());
+  if (count <= 1 || m_desktop_active < 0)
+    return;
+  const int target = std::clamp (m_desktop_active + delta, 0, count - 1);
+  if (target != m_desktop_active)
+    switch_workspace_from_user (target);
+}
+
+bool
+switch_workspace_from_user (int target)
+{
+  const int count = static_cast<int> (m_desktops.size ());
+  if (target < 0 || target >= count || target == m_desktop_active)
+    return false;
+  // Drive Overview's visual transition IMMEDIATELY (0ms lag, zero synchronous
+  // Explorer COM roundtrips on the GTK main thread) and coalesce rapid OS
+  // desktop switches onto a 45ms latest-target-wins async commit (flushed
+  // immediately if Overview starts closing).
+  switch_workspace_animated (target, true, count);
+  if (ws::effective_mode () == ws::MultiMonitorWorkspaceMode::Span) {
+    sync_sibling_views_workspace_switch (this, target, count);
+  }
+  schedule_ws_commit (target, 45);
   return true;
 }
 
@@ -6350,17 +6445,10 @@ switch_workspace_animated (int to, bool is_internal = false,
   }
   if (to < 0 || to == m_desktop_active)
     return;
-  if (m_anim.source != 0) {
-    // Open or picker<->grid transition is in flight; defer desktop sync until
-    // anim_tick completes so the workspace switch is never silently dropped.
-    m_pending_desktop_sync = true;
-    m_pending_desktop_target = to;
-    return;
-  }
 
   // Validate against live virtual desktop count (reusing known_desktop_count
-  // from a Span sibling broadcast or external callback to avoid redundant
-  // synchronous COM roundtrips on the GTK main thread).
+  // from user switches, Span sibling broadcasts, or external callbacks to
+  // avoid redundant synchronous COM roundtrips on the GTK main thread).
   int fresh_count = known_desktop_count;
   if (fresh_count <= 0) {
     HMONITOR mon = resolve_monitor ();
@@ -6369,24 +6457,21 @@ switch_workspace_animated (int to, bool is_internal = false,
   if (fresh_count <= 0 || to >= fresh_count)
     return;
 
-  const bool was_switching = (m_switch_source != 0);
-  const int prev_active = m_desktop_active;
-  const double from_pos =
-      was_switching ? m_switch_cur_pos
-                    : static_cast<double> (std::max (m_desktop_active, 0));
-  switch_cancel ();
-
-  set_hover (-1, true);
-  reset_drag_state ();
-
   if (fresh_count != static_cast<int> (m_desktops.size ())) {
+    if (m_anim.source != 0) {
+      m_pending_desktop_sync = true;
+      m_pending_desktop_target = to;
+      return;
+    }
     place_overview_locked (false, 0);
     return;
   }
 
-  m_desktop_active = to;
+  const int prev_active = m_desktop_active;
   const int ws_count = std::max (static_cast<int> (m_desktops.size ()), 1);
   const int scale = std::max (gtk_widget_get_scale_factor (m_window), 1);
+  m_desktop_active = to;
+  m_thumbs_zorder_dirty = true;
   m_ws_picker_boxes.resize (static_cast<size_t> (ws_count));
   m_ws_full_boxes.resize (static_cast<size_t> (ws_count));
   for (int d = 0; d < ws_count; ++d) {
@@ -6419,36 +6504,13 @@ switch_workspace_animated (int to, bool is_internal = false,
                                                 ws_full_d);
     }
   }
-  // Keep newly-active workspace DWM thumbnails registered above outgoing
-  // workspaces so closing from workspace `to` never lets the previous
-  // workspace's thumbnails overlay the active workspace.
-  reorder_active_workspace_thumbs ();
 
-  if (m_thumbs != nullptr && m_thumbs_has_pills) {
-    int wa_h = std::max (m_monitor_h - m_panel_height, 1);
-    int box_h = (int)(wa_h * kMaxThumbnailScale) / scale;
-    bool can_manage = ws::can_manage_workspaces ();
-    const double panel_ratio =
-        (m_panel_height > 0 && wa_h > 0)
-            ? (static_cast<double> (m_panel_height) / static_cast<double> (wa_h))
-            : 0.0;
-    overview_thumbs_repopulate (
-        m_thumbs, (int)m_desktops.size (), m_desktop_active, box_h,
-        (double)m_monitor_w / scale, (double)m_monitor_w, (double)wa_h,
-        active_wallpaper_thumb_texture (),
-        can_manage, false, panel_ratio);
-    sync_thumbs_wallpapers ();
-  }
+  if (m_thumbs != nullptr && m_thumbs_has_pills)
+    overview_thumbs_set_active (m_thumbs, m_desktop_active);
 
-  if (g_live_wallpaper_owner == this) live_wallpaper_set_paused (true);
-  m_switch_from = from_pos;
-  m_switch_to = static_cast<double> (to);
-  m_switch_cur_pos = from_pos;
-  m_switch_width = m_ws_box.right - m_ws_box.left;
-  m_switch_started = false;
-  m_switch_start_us = g_get_monotonic_time ();
+  const gint64 now_us = g_get_monotonic_time ();
   if (is_internal) {
-    m_last_internal_switch_us = m_switch_start_us;
+    m_last_internal_switch_us = now_us;
     m_last_internal_switch_from = prev_active;
     m_last_internal_switch_to = to;
   } else {
@@ -6456,10 +6518,72 @@ switch_workspace_animated (int to, bool is_internal = false,
     m_last_internal_switch_from = -1;
     m_last_internal_switch_to = -1;
   }
+
+  // If the Overview open (or picker<->grid) animation is currently in flight,
+  // retarget it LIVE from its current interpolated geometry straight onto the
+  // new workspace instead of freezing for up to 250ms waiting for settle!
+  if (m_anim.source != 0) {
+    set_hover (-1, true);
+    reset_drag_state ();
+    m_anim.from_state = m_target_state;
+    m_anim.bg_from = m_bg_cur;
+    m_ws_anim_from_boxes =
+        (m_ws_cur_boxes.size () == static_cast<size_t> (ws_count))
+            ? m_ws_cur_boxes
+            : m_ws_picker_boxes;
+    m_ws_anim_to_boxes =
+        (m_target_state == ControlsState::APP_GRID) ? m_ws_grid_boxes
+                                                    : m_ws_picker_boxes;
+    m_anim.radius_from = m_bg_radius;
+    m_anim.thumbs_from = m_thumbs_cur_opacity;
+    m_anim.thumbs_scale_from = m_thumbs_cur_scale;
+    m_anim.thumbs_ty_from = m_thumbs_cur_ty;
+    m_anim.grid_opacity_from = m_grid_cur_opacity;
+    m_anim.grid_slide_from = m_grid_cur_slide_y;
+    m_anim.panel_from = m_panel_cur_progress;
+    for (SlotEntry &s : m_slots) {
+      s.anim_from = s.current;
+      s.anim_from_opacity = s.current_opacity;
+      if (m_target_state == ControlsState::APP_GRID) {
+        s.anim_to = s.grid_rect;
+        s.anim_to_opacity = s.grid_opacity;
+      } else {
+        s.anim_to = s.picker_rect;
+        s.anim_to_opacity = 255;
+      }
+    }
+    m_anim.duration_ms = kSwitchMs;
+    m_anim.started = false;
+    m_anim.start_us = now_us;
+    if (m_thumbs != nullptr)
+      overview_thumbs_set_indicator_value (m_thumbs, -1.0);
+    winome_shell_panel_set_workspace_scroll_for_monitor (
+        panel_scroll_target_monitor (), ws_count, static_cast<double> (to));
+    g_print ("[ov] mon=%p workspace switch %d -> %d (live-retarget%s)\n",
+             static_cast<void *> (m_monitor), prev_active, to,
+             is_internal ? "" : ", external");
+    return;
+  }
+
+  const bool was_switching = (m_switch_source != 0);
+  const double from_pos =
+      was_switching ? m_switch_cur_pos
+                    : static_cast<double> (std::max (prev_active, 0));
+  switch_cancel ();
+
+  set_hover (-1, true);
+  reset_drag_state ();
+
+  if (g_live_wallpaper_owner == this) live_wallpaper_set_paused (true);
+  m_switch_from = from_pos;
+  m_switch_to = static_cast<double> (to);
+  m_switch_cur_pos = from_pos;
+  m_switch_width = m_ws_box.right - m_ws_box.left;
+  m_switch_started = false;
+  m_switch_start_us = now_us;
   overview_thumbs_set_indicator_value (m_thumbs, from_pos);
   winome_shell_panel_set_workspace_scroll_for_monitor (
-      panel_scroll_target_monitor (),
-      std::max (static_cast<int> (m_desktops.size ()), 1), from_pos);
+      panel_scroll_target_monitor (), ws_count, from_pos);
   m_switch_source =
       gtk_widget_add_tick_callback (m_window, switch_tick_cb, this, nullptr);
   g_print ("[ov] mon=%p workspace switch %.2f -> %d (animated%s)\n",
@@ -6601,6 +6725,10 @@ start_state_transition (ControlsState to_state, guint duration_ms)
   } else {
     m_pending_desktop_sync = false;
     m_pending_desktop_target = -1;
+    if (m_thumbs_zorder_dirty) {
+      reorder_active_workspace_thumbs ();
+      m_thumbs_zorder_dirty = false;
+    }
     m_anim.bg_to = m_bg_full;
     m_ws_anim_to_boxes = m_ws_full_boxes;
     m_anim.radius_to = 0.0;
@@ -6747,29 +6875,33 @@ finish_hide (void)
   const bool target_is_fullscreen =
       focus_target != nullptr && IsWindow (focus_target) &&
       winome::is_fullscreen_target_window (focus_target);
-  if (target_is_fullscreen) {
-    // Fullscreen target: hide Overview and pre-hide the topmost DComp panel
-    // BEFORE SetForegroundWindow so DXGI/Optimus enters FSO with zero overlap.
-    if (m_window != nullptr && gtk_widget_get_visible (m_window))
-      gtk_widget_set_visible (m_window, FALSE);
-    winome::prehide_panel_for_fullscreen_target (focus_target);
+  if (focus_target != nullptr && IsWindow (focus_target)) {
+    // Raise non-topmost target above other desktop windows (e.g. Window 2)
+    // BEFORE pre-hiding the panel or activating it, while WS_EX_TOPMOST
+    // Overview still covers the screen.
+    if ((GetWindowLongPtrW (focus_target, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+      UINT swp_flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                       SWP_NOOWNERZORDER;
+      if (IsHungAppWindow (focus_target))
+        swp_flags |= SWP_ASYNCWINDOWPOS;
+      SetWindowPos (focus_target, HWND_TOP, 0, 0, 0, 0, swp_flags);
+    }
+    if (target_is_fullscreen) {
+      // Pre-hide the topmost DComp panel BEFORE SetForegroundWindow so
+      // DXGI/Optimus enters FSO with zero 134ms late-hide panel overlap.
+      winome::prehide_panel_for_fullscreen_target (focus_target, true);
+    }
+    // ALWAYS transfer foreground to @focus_target WHILE WS_EX_TOPMOST Overview
+    // is still visible covering the screen: otherwise ShowWindow(m_hwnd,
+    // SW_HIDE) synchronously activates the previously focused desktop window
+    // (Window 2), causing a visible Window 2 flash before @focus_target rises.
     if (GetForegroundWindow () != focus_target) {
       AllowSetForegroundWindow (ASFW_ANY);
       SetForegroundWindow (focus_target);
     }
-  } else {
-    // Normal desktop target: activate @focus_target WHILE the WS_EX_TOPMOST
-    // Overview window still covers the screen so Windows does NOT activate an
-    // unrelated window during ShowWindow(m_hwnd, SW_HIDE) (which otherwise
-    // causes a visible 2-step foreground/Z-order flash).
-    if (focus_target != nullptr && IsWindow (focus_target) &&
-        GetForegroundWindow () != focus_target) {
-      AllowSetForegroundWindow (ASFW_ANY);
-      SetForegroundWindow (focus_target);
-    }
-    if (m_window != nullptr && gtk_widget_get_visible (m_window))
-      gtk_widget_set_visible (m_window, FALSE);
   }
+  if (m_window != nullptr && gtk_widget_get_visible (m_window))
+    gtk_widget_set_visible (m_window, FALSE);
   if (disabled_dwm_anim && focus_target != nullptr && IsWindow (focus_target)) {
     BOOL restore_anim = FALSE;
     DwmSetWindowAttribute (focus_target, DWMWA_TRANSITIONS_FORCEDISABLED,
@@ -6787,6 +6919,10 @@ finish_hide (void)
   m_pending_show_state = ControlsState::WINDOW_PICKER;
   m_pending_desktop_sync = false;
   m_pending_desktop_target = -1;
+  m_pending_open_ws_delta = 0;
+  m_ws_scroll_accum = 0.0;
+  m_thumbs_zorder_dirty = false;
+  flush_pending_ws_commit (false, nullptr);
   m_last_internal_switch_us = 0;
   m_last_internal_switch_from = -1;
   m_last_internal_switch_to = -1;
@@ -7906,12 +8042,33 @@ on_overview_scroll (GtkEventControllerScroll *ctrl G_GNUC_UNUSED, double dx,
                     double dy, gpointer user_data G_GNUC_UNUSED)
 {
   if (m_window == nullptr || !gtk_widget_get_visible (m_window) ||
-      !m_placed || m_target_state == ControlsState::HIDDEN ||
       !overview_active ()) {
     return GDK_EVENT_PROPAGATE;
   }
   if (m_drag_active || m_drag_slot >= 0 || m_drag_snapback_source != 0 ||
       m_search_mode || m_folder_dialog_open)
+    return GDK_EVENT_PROPAGATE;
+
+  double delta = (std::fabs (dy) >= std::fabs (dx)) ? dy : dx;
+  if (std::fabs (delta) < 1e-4)
+    return GDK_EVENT_PROPAGATE;
+
+  // Buffer early scroll notches arriving during the initial pre-placement
+  // frames right after pressing Win so rapid open+scroll never drops input.
+  if (!m_placed) {
+    if (!m_opening_in_progress)
+      return GDK_EVENT_PROPAGATE;
+    const gint64 now_us = g_get_monotonic_time ();
+    const int step = winome::resolve_workspace_scroll_step (
+        delta, now_us - m_last_ws_scroll_us, &m_ws_scroll_accum);
+    if (step != 0) {
+      m_last_ws_scroll_us = now_us;
+      m_pending_open_ws_delta =
+          std::clamp (m_pending_open_ws_delta + step, -8, 8);
+    }
+    return GDK_EVENT_STOP;
+  }
+  if (m_target_state == ControlsState::HIDDEN)
     return GDK_EVENT_PROPAGATE;
 
   // In APP_GRID mode, let the app grid's own scroll controller handle wheel
@@ -7931,17 +8088,12 @@ on_overview_scroll (GtkEventControllerScroll *ctrl G_GNUC_UNUSED, double dx,
   if (m_desktops.size () <= 1 || m_desktop_active < 0)
     return GDK_EVENT_PROPAGATE;
 
-  double delta = (std::fabs (dy) >= std::fabs (dx)) ? dy : dx;
-  if (std::fabs (delta) < 1e-4)
-    return GDK_EVENT_PROPAGATE;
-
   const gint64 now_us = g_get_monotonic_time ();
-  if (now_us - m_last_ws_scroll_us <
-      static_cast<gint64> (kWorkspaceScrollTimeoutMs) * 1000) {
+  const int step = winome::resolve_workspace_scroll_step (
+      delta, now_us - m_last_ws_scroll_us, &m_ws_scroll_accum);
+  if (step == 0)
     return GDK_EVENT_STOP;
-  }
 
-  const int step = (delta > 0.0) ? 1 : -1;
   const int target = m_desktop_active + step;
   if (target < 0 || target >= static_cast<int> (m_desktops.size ()))
     return GDK_EVENT_STOP;
@@ -8595,6 +8747,12 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
         app_grid_next_page (m_app_grid);
       return GDK_EVENT_STOP;
     }
+    if (!m_placed && m_opening_in_progress) {
+      const int step = (keyval == GDK_KEY_Page_Up) ? -1 : 1;
+      m_pending_open_ws_delta =
+          std::clamp (m_pending_open_ws_delta + step, -8, 8);
+      return GDK_EVENT_STOP;
+    }
     if (m_desktops.size () > 1 && m_desktop_active >= 0) {
       int target = m_desktop_active + (keyval == GDK_KEY_Page_Up ? -1 : 1);
       if (target >= 0 && target < (int)m_desktops.size ())
@@ -8909,6 +9067,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       focus_overview_window (false);
     }
     start_state_transition (m_pending_show_state, kOpenMs);
+    apply_pending_open_ws_delta_if_any ();
     ensure_overview_visible_on_active_desktop (m_desktop_active);
     if (m_cloaked_for_open) {
       arm_uncloak_after_paint ();
@@ -9102,6 +9261,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
   {
     g_print ("[ov] hide mon=%p\n", static_cast<void *> (m_monitor));
     m_opening_in_progress = false;
+    m_pending_open_ws_delta = 0;
+    flush_pending_ws_commit (false, nullptr);
     m_overview_painted_for_open = false;
     if (g_focused_view == this) {
       g_atomic_can_shift_app_grid.store (false, std::memory_order_release);
@@ -9324,14 +9485,17 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
         (active_index >= 0 && active_index != m_desktop_active);
     if (!count_changed && !active_changed)
       return;
-    if (!count_changed && active_changed &&
-        should_ignore_stale_desktop_echo (
-            active_index, m_last_internal_switch_from,
-            m_last_internal_switch_to,
-            g_get_monotonic_time () - m_last_internal_switch_us)) {
-      return;
+    if (!count_changed && active_changed) {
+      const gint64 now_us = g_get_monotonic_time ();
+      if (m_ws_commit_timer != 0 || now_us < m_ws_commit_burst_until_us ||
+          should_ignore_stale_desktop_echo (
+              active_index, m_last_internal_switch_from,
+              m_last_internal_switch_to,
+              now_us - m_last_internal_switch_us)) {
+        return;
+      }
     }
-    if (m_anim.source != 0) {
+    if (m_anim.source != 0 && count_changed) {
       m_pending_desktop_sync = true;
       m_pending_desktop_target = active_changed ? active_index : -1;
       return;
@@ -9372,6 +9536,10 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     m_uncloak_on_after_paint = false;
     cancel_uncloak_fallback ();
     cancel_vd_cloak_guard ();
+    cancel_ws_commit ();
+    m_pending_open_ws_delta = 0;
+    m_ws_scroll_accum = 0.0;
+    m_thumbs_zorder_dirty = false;
     uncloak_if_needed ();
     clear_pending_dwm_frame ();
     disconnect_after_paint_hook ();
@@ -12178,6 +12346,37 @@ overview_handle_escape (HMONITOR preferred_monitor)
   return v->handle_escape ();
 }
 
+bool
+overview_switch_workspace_delta (HMONITOR monitor, int delta)
+{
+  if (delta == 0)
+    return false;
+  OverviewView *v = find_open_view (monitor);
+  if (v == nullptr && monitor != nullptr) {
+    OverviewView *cand = find_view (monitor);
+    if (cand != nullptr && cand->m_opening_in_progress &&
+        cand->m_window != nullptr && gtk_widget_get_visible (cand->m_window)) {
+      v = cand;
+    }
+  }
+  if (v == nullptr && monitor == nullptr)
+    v = find_any_open_view ();
+  if (v == nullptr)
+    return false;
+  if (!v->m_placed && v->m_opening_in_progress) {
+    v->m_pending_open_ws_delta =
+        std::clamp (v->m_pending_open_ws_delta + delta, -8, 8);
+    return true;
+  }
+  const int count = static_cast<int> (v->m_desktops.size ());
+  if (count <= 1 || v->m_desktop_active < 0)
+    return true;
+  const int target = v->m_desktop_active + delta;
+  if (target >= 0 && target < count)
+    v->switch_workspace_from_user (target);
+  return true;
+}
+
 void
 overview_refresh_all_open (void)
 {
@@ -12217,14 +12416,19 @@ overview_activate_window_and_close (HWND target,
     int target_ws = desktop_index;
     if (target_ws < 0 && vd::available ())
       target_ws = ws::window_workspace (target, win_mon);
+    target_view = find_open_view (win_mon);
+    if (target_view == nullptr)
+      target_view = active_chrome_or_focused_view ();
+
+    // Cancel any coalesced workspace commit on target_view before running the
+    // explicit window-activating switch below so we never switch twice.
+    if (target_view != nullptr)
+      target_view->cancel_ws_commit ();
+
     const bool switched_ws =
         (target_ws >= 0 && target_ws != ws::active_for_monitor (win_mon));
     if (switched_ws)
       ws::switch_to (win_mon, target_ws, target);
-
-    target_view = find_open_view (win_mon);
-    if (target_view == nullptr)
-      target_view = active_chrome_or_focused_view ();
 
     const bool was_iconic = (IsIconic (target) != FALSE);
     if (target_view != nullptr) {

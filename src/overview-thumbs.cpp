@@ -611,6 +611,18 @@ overview_thumbs_set_indicator_value (GtkWidget *thumbs, double value)
 }
 
 void
+overview_thumbs_set_active (GtkWidget *thumbs, int active)
+{
+  if (thumbs == nullptr)
+    return;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  if (self->active == active)
+    return;
+  self->active = active;
+  gtk_widget_queue_draw (thumbs);
+}
+
+void
 overview_thumbs_set_transform (GtkWidget *thumbs, double scale,
                                double translate_y)
 {

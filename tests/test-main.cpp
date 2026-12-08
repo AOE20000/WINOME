@@ -1613,32 +1613,85 @@ void test_perf_metrics_and_isolated_fontmap() {
           std::to_wstring(GetCurrentProcessId());
       CreateDirectoryW(shared_dir.c_str(), nullptr);
 
-      auto spawn_probe = [&]() -> HANDLE {
+      auto spawn_probe = [&](const std::wstring& err_path) -> HANDLE {
+        SECURITY_ATTRIBUTES sa{};
+        sa.nLength = sizeof(sa);
+        sa.bInheritHandle = TRUE;
+        HANDLE err_file = CreateFileW(
+            err_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        HANDLE nul_in = CreateFileW(L"NUL", GENERIC_READ,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                    OPEN_EXISTING, 0, nullptr);
+        HANDLE nul_out = CreateFileW(L"NUL", GENERIC_WRITE,
+                                     FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                     OPEN_EXISTING, 0, nullptr);
+
         std::wstring cmd = L"\"" + probe_exe + L"\" --profile adwaita --data-dir \"" +
                            shared_dir + L"\"";
         STARTUPINFOW si{};
         si.cb = sizeof(si);
+        bool inherit = false;
+        if (err_file != INVALID_HANDLE_VALUE &&
+            nul_in != INVALID_HANDLE_VALUE &&
+            nul_out != INVALID_HANDLE_VALUE) {
+          si.dwFlags = STARTF_USESTDHANDLES;
+          si.hStdInput = nul_in;
+          si.hStdOutput = nul_out;
+          si.hStdError = err_file;
+          inherit = true;
+        }
         PROCESS_INFORMATION pi{};
-        if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE,
-                            CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr,
+                                 inherit ? TRUE : FALSE, CREATE_NO_WINDOW,
+                                 nullptr, nullptr, &si, &pi);
+        if (err_file != INVALID_HANDLE_VALUE) CloseHandle(err_file);
+        if (nul_in != INVALID_HANDLE_VALUE) CloseHandle(nul_in);
+        if (nul_out != INVALID_HANDLE_VALUE) CloseHandle(nul_out);
+        if (!ok) {
           return nullptr;
         }
         CloseHandle(pi.hThread);
         return pi.hProcess;
       };
 
-      HANDLE p1 = spawn_probe();
-      HANDLE p2 = spawn_probe();
+      const std::wstring err1_path = shared_dir + L"\\probe1.err";
+      const std::wstring err2_path = shared_dir + L"\\probe2.err";
+      HANDLE p1 = spawn_probe(err1_path);
+      HANDLE p2 = spawn_probe(err2_path);
       CHECK(p1 != nullptr && p2 != nullptr);
       if (p1 != nullptr && p2 != nullptr) {
         HANDLE procs[2] = {p1, p2};
         CHECK(WaitForMultipleObjects(2, procs, TRUE, 15000) == WAIT_OBJECT_0);
         DWORD ec1 = 99, ec2 = 99;
-        CHECK(GetExitCodeProcess(p1, &ec1) && ec1 == 0);
-        CHECK(GetExitCodeProcess(p2, &ec2) && ec2 == 0);
+        const bool ok1 = GetExitCodeProcess(p1, &ec1) != FALSE && ec1 == 0;
+        const bool ok2 = GetExitCodeProcess(p2, &ec2) != FALSE && ec2 == 0;
+        auto dump_probe_err = [](const char* tag, DWORD ec,
+                                 const std::wstring& path) {
+          std::fprintf(stderr, "font-probe %s exited with code %lu\n", tag,
+                       static_cast<unsigned long>(ec));
+          HANDLE f = CreateFileW(path.c_str(), GENERIC_READ,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+          if (f != INVALID_HANDLE_VALUE) {
+            char buf[2048];
+            DWORD got = 0;
+            if (ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr) && got > 0) {
+              buf[got] = '\0';
+              std::fprintf(stderr, "font-probe %s stderr:\n%s\n", tag, buf);
+            }
+            CloseHandle(f);
+          }
+        };
+        if (!ok1) dump_probe_err("p1", ec1, err1_path);
+        if (!ok2) dump_probe_err("p2", ec2, err2_path);
+        CHECK(ok1);
+        CHECK(ok2);
       }
       if (p1 != nullptr) CloseHandle(p1);
       if (p2 != nullptr) CloseHandle(p2);
+      DeleteFileW(err1_path.c_str());
+      DeleteFileW(err2_path.c_str());
 
       // Verify shared cache subdirectories were created cleanly.
       const std::wstring fonts_sub = shared_dir + L"\\fonts";
@@ -4385,6 +4438,28 @@ void test_independent_per_monitor_workspace_engine() {
     CHECK(!winome::should_ignore_stale_desktop_echo(0, 0, 1, 650000));
     CHECK(!winome::should_ignore_stale_desktop_echo(0, -1, -1, 50000));
     CHECK(!winome::should_ignore_stale_desktop_echo(1, 1, 1, 50000));
+
+    // Snappy discrete wheel vs accumulated smooth touchpad workspace scroll:
+    double accum = 0.0;
+    // Discrete wheel notch responds immediately after 35ms (was 150ms).
+    CHECK(winome::resolve_workspace_scroll_step(1.0, 40000, &accum) == 1);
+    CHECK(winome::resolve_workspace_scroll_step(-1.0, 50000, &accum) == -1);
+    // Microswitch bounce <35ms is suppressed.
+    CHECK(winome::resolve_workspace_scroll_step(1.0, 20000, &accum) == 0);
+    // Smooth touchpad accumulates fractional deltas and cools down for 90ms.
+    accum = 0.0;
+    CHECK(winome::resolve_workspace_scroll_step(0.4, 200000, &accum) == 0);
+    CHECK(winome::resolve_workspace_scroll_step(0.4, 100000, &accum) == 0);
+    CHECK(winome::resolve_workspace_scroll_step(0.3, 100000, &accum) == 1);
+    // Inertia tail within 90ms after a smooth step is ignored.
+    CHECK(winome::resolve_workspace_scroll_step(0.5, 40000, &accum) == 0);
+    // Direction reversal resets stale accumulator cleanly.
+    accum = 0.6;
+    CHECK(winome::resolve_workspace_scroll_step(-0.6, 120000, &accum) == 0);
+    CHECK(winome::resolve_workspace_scroll_step(-0.5, 120000, &accum) == -1);
+    // Custom 150ms cooldown (used by top-panel Activities and App Grid paging).
+    CHECK(winome::resolve_workspace_scroll_step(1.0, 100000, &accum, 150000, 150000) == 0);
+    CHECK(winome::resolve_workspace_scroll_step(1.0, 160000, &accum, 150000, 150000) == 1);
   }
 
   // 5. Cross-monitor window drop geometry & IndependentWorkspaceModel transfer.

@@ -59,6 +59,11 @@ bool overview_is_hwnd(HWND hwnd);
 // (popover -> dash/app-grid menu -> search query -> folder/app-grid -> close).
 bool overview_handle_escape(HMONITOR preferred_monitor = nullptr);
 
+// Step the active workspace by @delta (-1/+1) on an open Overview view for
+// @monitor (0ms live animation + coalesced backend commit). Returns true if an
+// open/opening Overview view handled the step.
+bool overview_switch_workspace_delta(HMONITOR monitor, int delta);
+
 // Rebuild all currently open overview displays (e.g. after cross-monitor drop,
 // workspace mode change, or Shell Primary switch).
 void overview_refresh_all_open();

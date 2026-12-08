@@ -29,6 +29,7 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -357,11 +358,148 @@ int count_config_families(FcConfig* cfg) {
   return count;
 }
 
+// Lightweight per-directory cross-process mutex to serialize cold-start
+// directory creation, bundled TTF materialization, and initial Fontconfig
+// cache setup across concurrent WINOME processes sharing the same data dir.
+class ScopedDirMutex {
+ public:
+  explicit ScopedDirMutex(const std::wstring& dir_key_w) {
+    if (dir_key_w.empty())
+      return;
+    std::wstring norm = dir_key_w;
+    for (wchar_t& ch : norm) {
+      if (ch == L'/')
+        ch = L'\\';
+      else if (ch >= L'A' && ch <= L'Z')
+        ch = static_cast<wchar_t>(ch - L'A' + L'a');
+    }
+    while (!norm.empty() && norm.back() == L'\\')
+      norm.pop_back();
+
+    uint64_t h = 14695981039346656037ULL;
+    for (wchar_t c : norm) {
+      h ^= static_cast<uint64_t>(static_cast<uint16_t>(c));
+      h *= 1099511628211ULL;
+    }
+
+    static constexpr wchar_t kHex[] = L"0123456789abcdef";
+    std::wstring name = L"Local\\WINOME_Fonts_";
+    name.reserve(name.size() + 16);
+    for (int shift = 60; shift >= 0; shift -= 4)
+      name.push_back(kHex[(h >> shift) & 0xFULL]);
+
+    handle_ = CreateMutexW(nullptr, FALSE, name.c_str());
+    if (handle_ != nullptr) {
+      const DWORD wr = WaitForSingleObject(handle_, 5000);
+      acquired_ = (wr == WAIT_OBJECT_0 || wr == WAIT_ABANDONED);
+    }
+  }
+
+  ~ScopedDirMutex() {
+    if (handle_ != nullptr) {
+      if (acquired_)
+        ReleaseMutex(handle_);
+      CloseHandle(handle_);
+    }
+  }
+
+  ScopedDirMutex(const ScopedDirMutex&) = delete;
+  ScopedDirMutex& operator=(const ScopedDirMutex&) = delete;
+
+ private:
+  HANDLE handle_ = nullptr;
+  bool acquired_ = false;
+};
+
+void mkdir_parents_wide(const std::wstring& path_w) {
+  if (path_w.empty())
+    return;
+  std::wstring cur;
+  cur.reserve(path_w.size());
+  for (size_t i = 0; i < path_w.size(); ++i) {
+    const wchar_t ch = path_w[i];
+    cur.push_back(ch);
+    const bool is_sep = (ch == L'\\' || ch == L'/');
+    const bool is_end = (i + 1 == path_w.size());
+    if (!is_sep && !is_end)
+      continue;
+    if (cur.size() <= 3 && cur.size() >= 2 && cur[1] == L':')
+      continue;
+    CreateDirectoryW(cur.c_str(), nullptr);
+  }
+}
+
+std::wstring join_path_wide(const std::wstring& dir, const std::wstring& leaf) {
+  if (dir.empty())
+    return leaf;
+  if (dir.back() == L'\\' || dir.back() == L'/')
+    return dir + leaf;
+  return dir + L"\\" + leaf;
+}
+
+std::wstring resolve_shared_data_dir_wide(const std::string& override_dir) {
+  if (!override_dir.empty()) {
+    const std::wstring dir_w = utf8_to_wide_local(override_dir);
+    if (!dir_w.empty()) {
+      mkdir_parents_wide(dir_w);
+      return dir_w;
+    }
+  }
+  return default_shared_data_dir_wide();
+}
+
+bool file_size_wide(const std::wstring& path_w, uint64_t* out_size) {
+  if (path_w.empty() || out_size == nullptr)
+    return false;
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (!GetFileAttributesExW(path_w.c_str(), GetFileExInfoStandard, &fad))
+    return false;
+  if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    return false;
+  *out_size = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+              static_cast<uint64_t>(fad.nFileSizeLow);
+  return true;
+}
+
+bool add_app_font_wide_with_retry(FcConfig* config, const std::wstring& path_w) {
+  if (config == nullptr || path_w.empty())
+    return false;
+  // Build ordered unique candidate encodings for Fontconfig:
+  // 1) pure-ASCII / 8.3 short path (safest across all Windows CRT & Fontconfig
+  //    builds), 2) UTF-8 (MSYS2 UCRT64 Fontconfig), 3) CP_ACP fallback.
+  std::string candidates[3];
+  int n_cand = 0;
+  auto push_unique = [&](std::string s) {
+    if (s.empty())
+      return;
+    for (int i = 0; i < n_cand; ++i) {
+      if (candidates[i] == s)
+        return;
+    }
+    if (n_cand < 3)
+      candidates[n_cand++] = std::move(s);
+  };
+  push_unique(try_short_ascii_path(path_w));
+  push_unique(wide_to_utf8_local(path_w));
+  push_unique(wide_to_acp_lossless(path_w));
+
+  for (int attempt = 0; attempt < 6; ++attempt) {
+    for (int i = 0; i < n_cand; ++i) {
+      if (FcConfigAppFontAddFile(
+              config, reinterpret_cast<const FcChar8*>(candidates[i].c_str()))) {
+        return true;
+      }
+    }
+    Sleep(15);
+  }
+  return false;
+}
+
 // Atomically materialize a bundled font from GResource into the shared cache
 // directory so concurrent WINOME processes (shell + files + settings) never
-// observe a partially written or truncated TTF file.
-std::string materialize_resource_font_atomic(const char* resource_path,
-                                             const std::string& fonts_dir) {
+// observe a partially written, truncated, or mid-replacement TTF file.
+std::wstring materialize_resource_font_atomic(const char* resource_path,
+                                              const std::wstring& fonts_dir_w) {
   GBytes* bytes = g_resources_lookup_data(
       resource_path, G_RESOURCE_LOOKUP_FLAGS_NONE, nullptr);
   if (bytes == nullptr)
@@ -373,25 +511,24 @@ std::string materialize_resource_font_atomic(const char* resource_path,
   gsize expected_sz = 0;
   const void* data = g_bytes_get_data(bytes, &expected_sz);
 
-  char* dest_c = g_build_filename(fonts_dir.c_str(), base, nullptr);
-  if (dest_c == nullptr) {
+  const std::wstring dest_w =
+      join_path_wide(fonts_dir_w, utf8_to_wide_local(base));
+  if (dest_w.empty()) {
     g_bytes_unref(bytes);
     return {};
   }
-  const std::string dest(dest_c);
-  g_free(dest_c);
 
-  GStatBuf st{};
-  if (g_stat(dest.c_str(), &st) == 0 &&
-      should_skip_materialized_font(static_cast<uint64_t>(st.st_size),
+  uint64_t existing_sz = 0;
+  if (file_size_wide(dest_w, &existing_sz) &&
+      should_skip_materialized_font(existing_sz,
                                     static_cast<uint64_t>(expected_sz))) {
     g_bytes_unref(bytes);
-    return dest;
+    return dest_w;
   }
 
-  const std::wstring dest_w = utf8_to_wide_local(dest);
   const std::wstring tmp_w =
-      dest_w + L".tmp." + std::to_wstring(GetCurrentProcessId());
+      dest_w + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." +
+      std::to_wstring(GetCurrentThreadId());
   HANDLE f = CreateFileW(tmp_w.c_str(), GENERIC_WRITE, 0, nullptr,
                          CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   bool ok = false;
@@ -403,13 +540,28 @@ std::string materialize_resource_font_atomic(const char* resource_path,
           written == static_cast<DWORD>(expected_sz));
     CloseHandle(f);
     if (ok) {
-      if (!MoveFileExW(tmp_w.c_str(), dest_w.c_str(),
-                       MOVEFILE_REPLACE_EXISTING)) {
-        DeleteFileW(tmp_w.c_str());
-        GStatBuf st2{};
-        ok = (g_stat(dest.c_str(), &st2) == 0 &&
-              should_skip_materialized_font(static_cast<uint64_t>(st2.st_size),
-                                            static_cast<uint64_t>(expected_sz)));
+      // Prefer non-replacing rename first so we never clobber an already
+      // published valid TTF that a peer process may be opening in FreeType.
+      if (!MoveFileExW(tmp_w.c_str(), dest_w.c_str(), 0)) {
+        ok = false;
+        for (int attempt = 0; attempt < 6; ++attempt) {
+          uint64_t cur_sz = 0;
+          if (file_size_wide(dest_w, &cur_sz) &&
+              should_skip_materialized_font(
+                  cur_sz, static_cast<uint64_t>(expected_sz))) {
+            DeleteFileW(tmp_w.c_str());
+            ok = true;
+            break;
+          }
+          if (MoveFileExW(tmp_w.c_str(), dest_w.c_str(),
+                          MOVEFILE_REPLACE_EXISTING)) {
+            ok = true;
+            break;
+          }
+          Sleep(15);
+        }
+        if (!ok)
+          DeleteFileW(tmp_w.c_str());
       }
     } else {
       DeleteFileW(tmp_w.c_str());
@@ -417,7 +569,7 @@ std::string materialize_resource_font_atomic(const char* resource_path,
   }
 
   g_bytes_unref(bytes);
-  return ok ? dest : std::string{};
+  return ok ? dest_w : std::wstring{};
 }
 
 void ensure_fonts_resource_registered() {
@@ -431,31 +583,23 @@ FcConfig* build_fc_config_locked(const FontInitOptions& opts,
                                  bool* out_owns_config,
                                  FontInitStats* out_stats) {
   const gint64 t0 = g_get_monotonic_time();
-  const std::string base_dir =
-      resolve_shared_data_dir_ascii(opts.data_dir_override);
-  std::string fonts_dir;
-  std::string fc_cache_dir;
-  if (!base_dir.empty()) {
-    char* fdir = g_build_filename(base_dir.c_str(), "fonts", nullptr);
-    if (fdir != nullptr) {
-      g_mkdir_with_parents(fdir, 0700);
-      fonts_dir = wide_path_to_fontconfig_path(utf8_to_wide_local(fdir));
-      if (fonts_dir.empty())
-        fonts_dir = fdir;
-      g_free(fdir);
-    }
-    char* cdir = g_build_filename(base_dir.c_str(), "fontconfig-cache", nullptr);
-    if (cdir != nullptr) {
-      g_mkdir_with_parents(cdir, 0700);
-      fc_cache_dir = wide_path_to_fontconfig_path(utf8_to_wide_local(cdir));
-      if (fc_cache_dir.empty())
-        fc_cache_dir = cdir;
-      g_free(cdir);
-    }
+  const std::wstring base_dir_w =
+      resolve_shared_data_dir_wide(opts.data_dir_override);
+  ScopedDirMutex dir_lock(base_dir_w.empty() ? std::wstring(L"winome-fonts")
+                                             : base_dir_w);
+  std::wstring fonts_dir_w;
+  std::wstring fc_cache_dir_w;
+  if (!base_dir_w.empty()) {
+    fonts_dir_w = join_path_wide(base_dir_w, L"fonts");
+    mkdir_parents_wide(fonts_dir_w);
+    fc_cache_dir_w = join_path_wide(base_dir_w, L"fontconfig-cache");
+    mkdir_parents_wide(fc_cache_dir_w);
   } else {
-    fonts_dir = "winome-fonts";
-    g_mkdir_with_parents(fonts_dir.c_str(), 0700);
+    fonts_dir_w = L"winome-fonts";
+    mkdir_parents_wide(fonts_dir_w);
   }
+  const std::string fonts_dir = wide_path_to_fontconfig_path(fonts_dir_w);
+  const std::string fc_cache_dir = wide_path_to_fontconfig_path(fc_cache_dir_w);
 
   const std::string fc_xml =
       build_isolated_fontconfig_xml(fc_cache_dir, opts.profile);
@@ -480,11 +624,9 @@ FcConfig* build_fc_config_locked(const FontInitOptions& opts,
     ensure_fonts_resource_registered();
     for (const char* fname : kBundledAdwaitaFontFiles) {
       const std::string res_path = std::string("/org/winome/fonts/") + fname;
-      const std::string file =
-          materialize_resource_font_atomic(res_path.c_str(), fonts_dir);
-      if (!file.empty() &&
-          FcConfigAppFontAddFile(
-              config, reinterpret_cast<const FcChar8*>(file.c_str()))) {
+      const std::wstring file_w =
+          materialize_resource_font_atomic(res_path.c_str(), fonts_dir_w);
+      if (!file_w.empty() && add_app_font_wide_with_retry(config, file_w)) {
         ++bundled_added;
       }
     }

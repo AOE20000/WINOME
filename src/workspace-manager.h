@@ -495,6 +495,11 @@ std::vector<vd::DesktopInfo> desktops_for_monitor(HMONITOR mon);
 // non-null, Independent mode brings it last (topmost) onto the live desktop.
 bool switch_to(HMONITOR mon, int target_index, HWND promote_hwnd = nullptr);
 
+// Non-blocking variant for UI-driven Overview switches: returns immediately on
+// the GTK main thread and coalesces Span/PrimaryOnly native VD switches onto
+// the background worker (latest target wins).
+bool switch_to_async(HMONITOR mon, int target_index);
+
 // Create or remove a workspace on @mon.
 bool create_workspace(HMONITOR mon);
 bool remove_workspace(HMONITOR mon, int index);

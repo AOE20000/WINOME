@@ -148,6 +148,10 @@ double overview_thumbs_get_scale (GtkWidget *thumbs);
 // snaps back to `active`.
 void overview_thumbs_set_indicator_value (GtkWidget *thumbs, double value);
 
+// Update only the active pill index without rebuilding pills, theme, or
+// wallpaper textures (0ms hot path during rapid workspace switching).
+void overview_thumbs_set_active (GtkWidget *thumbs, int active);
+
 // GPU snapshot transform matching GNOME Shell overviewControls.js
 // _getThumbnailsBoxParams() (pivot 0.5, 0.5: scale 1.0->0.5, translate_y
 // 0->height/2 when transitioning between WINDOW_PICKER and APP_GRID).

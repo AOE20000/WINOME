@@ -29,6 +29,7 @@
 #include "quick-settings.h"
 #include "notifications.h"
 #include "systray.h"
+#include "overview-secondary.h"
 #include "overview-trigger.h"
 #include "overview.h"
 #include "fonts.h"
@@ -595,6 +596,10 @@ on_activities_leave (GtkEventControllerMotion *ctrl G_GNUC_UNUSED,
 }
 
 static gint64 g_last_activities_scroll_us = 0;
+static double g_activities_scroll_accum = 0.0;
+static HMONITOR g_activities_pending_mon = nullptr;
+static int g_activities_pending_ws = -1;
+static gint64 g_activities_pending_until_us = 0;
 
 static gboolean
 on_activities_scroll (GtkEventControllerScroll *ctrl G_GNUC_UNUSED,
@@ -605,18 +610,44 @@ on_activities_scroll (GtkEventControllerScroll *ctrl G_GNUC_UNUSED,
   if (fabs (delta) < 1e-4)
     return GDK_EVENT_PROPAGATE;
   const gint64 now_us = g_get_monotonic_time ();
-  if (now_us - g_last_activities_scroll_us < 150 * 1000)
-    return GDK_EVENT_STOP;
-  HMONITOR mon = widget_monitor_handle (GTK_WIDGET (user_data));
-  const int count = winome::ws::count_for_monitor (mon);
-  const int cur = winome::ws::active_for_monitor (mon);
-  if (count <= 1 || cur < 0)
-    return GDK_EVENT_STOP;
-  const int target = cur + (delta > 0.0 ? 1 : -1);
-  if (target < 0 || target >= count)
+  const int step = winome::resolve_workspace_scroll_step (
+      delta, now_us - g_last_activities_scroll_us, &g_activities_scroll_accum,
+      150000, 150000);
+  if (step == 0)
     return GDK_EVENT_STOP;
   g_last_activities_scroll_us = now_us;
-  winome::ws::switch_to (mon, target);
+
+  HMONITOR mon = widget_monitor_handle (GTK_WIDGET (user_data));
+  // When Overview is open on this monitor, drive OverviewView directly so
+  // scrolling the top bar gets the exact same 0ms live retargeting + coalesced
+  // async workspace commit.
+  if (winome::overview_switch_workspace_delta (mon, step))
+    return GDK_EVENT_STOP;
+
+  const int count = winome::ws::count_for_monitor (mon);
+  const int live_cur = winome::ws::active_for_monitor (mon);
+  if (count <= 1 || live_cur < 0)
+    return GDK_EVENT_STOP;
+  const bool use_pending =
+      (g_activities_pending_mon == mon && g_activities_pending_ws >= 0 &&
+       g_activities_pending_ws < count &&
+       now_us < g_activities_pending_until_us);
+  const int base = use_pending ? g_activities_pending_ws : live_cur;
+  const int target = base + step;
+  if (target < 0 || target >= count)
+    return GDK_EVENT_STOP;
+
+  g_activities_pending_mon = mon;
+  g_activities_pending_ws = target;
+  g_activities_pending_until_us = now_us + 450000;
+  // Immediate visual feedback on the top-bar workspace pill + non-blocking
+  // coalesced OS switch (zero GTK main-thread COM stall).
+  winome_shell_panel_set_workspace_scroll_for_monitor (
+      winome::ws::effective_mode () == winome::ws::MultiMonitorWorkspaceMode::Span
+          ? nullptr
+          : mon,
+      count, static_cast<double> (target));
+  winome::ws::switch_to_async (mon, target);
   return GDK_EVENT_STOP;
 }
 

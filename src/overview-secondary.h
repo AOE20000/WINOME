@@ -231,6 +231,47 @@ inline RECT compute_secondary_workspace_box(const SecondaryOverviewGeometry& g,
               g.picker_box.right + dx, g.picker_box.bottom};
 }
 
+// Resolve discrete mouse-wheel detents vs smooth touchpad scroll events
+// (fractional accumulation + post-step cooldown) into a workspace/page step
+// (-1, 0, +1). Callers can pass custom cooldowns (e.g. 150ms for top panel
+// and App Grid pagination to prevent overshooting multiple pages per flick).
+inline int resolve_workspace_scroll_step(double delta,
+                                         int64_t elapsed_us,
+                                         double* io_accum,
+                                         int64_t discrete_cooldown_us = 35000,
+                                         int64_t smooth_cooldown_us = 90000) {
+  constexpr int64_t kSmoothAccumResetUs = 250000;
+  if (std::fabs(delta) < 1e-4)
+    return 0;
+  const bool discrete = (std::fabs(delta) >= 0.99);
+  if (discrete) {
+    if (io_accum != nullptr)
+      *io_accum = 0.0;
+    if (elapsed_us >= 0 && elapsed_us < discrete_cooldown_us)
+      return 0;
+    return (delta > 0.0) ? 1 : -1;
+  }
+  if (elapsed_us >= 0 && elapsed_us < smooth_cooldown_us)
+    return 0;
+  double accum = (io_accum != nullptr) ? *io_accum : 0.0;
+  if (elapsed_us < 0 || elapsed_us > kSmoothAccumResetUs ||
+      (accum != 0.0 && ((accum > 0.0) != (delta > 0.0)))) {
+    accum = 0.0;
+  }
+  accum += delta;
+  int step = 0;
+  if (accum >= 1.0) {
+    step = 1;
+    accum = 0.0;
+  } else if (accum <= -1.0) {
+    step = -1;
+    accum = 0.0;
+  }
+  if (io_accum != nullptr)
+    *io_accum = accum;
+  return step;
+}
+
 // Guard against a delayed pre-switch Virtual Desktop poll echoing the previous
 // desktop index right after an Overview-initiated switch (e.g. rapid 0 -> 1 -> 2
 // where an async poll for hop 1 reports active=1 right after moving to 2).
