@@ -1346,15 +1346,20 @@ update_page_controls (WinomeAppGrid *self)
   bool has_prev = self->page > 0;
   bool has_next = self->page + 1 < total;
 
-  gtk_widget_set_visible (self->prev_btn, multi_page);
-  gtk_widget_set_visible (self->next_btn, multi_page);
-  gtk_widget_set_sensitive (self->prev_btn, has_prev);
-  gtk_widget_set_can_target (self->prev_btn, has_prev);
-  gtk_widget_set_opacity (self->prev_btn, has_prev ? 1.0 : 0.0);
-  gtk_widget_set_sensitive (self->next_btn, has_next);
-  gtk_widget_set_can_target (self->next_btn, has_next);
-  gtk_widget_set_opacity (self->next_btn, has_next ? 1.0 : 0.0);
-  gtk_widget_set_visible (self->indicators_box, multi_page);
+  if (self->prev_btn != nullptr && GTK_IS_WIDGET (self->prev_btn)) {
+    gtk_widget_set_visible (self->prev_btn, multi_page);
+    gtk_widget_set_sensitive (self->prev_btn, has_prev);
+    gtk_widget_set_can_target (self->prev_btn, has_prev);
+    gtk_widget_set_opacity (self->prev_btn, has_prev ? 1.0 : 0.0);
+  }
+  if (self->next_btn != nullptr && GTK_IS_WIDGET (self->next_btn)) {
+    gtk_widget_set_visible (self->next_btn, multi_page);
+    gtk_widget_set_sensitive (self->next_btn, has_next);
+    gtk_widget_set_can_target (self->next_btn, has_next);
+    gtk_widget_set_opacity (self->next_btn, has_next ? 1.0 : 0.0);
+  }
+  if (self->indicators_box != nullptr && GTK_IS_WIDGET (self->indicators_box))
+    gtk_widget_set_visible (self->indicators_box, multi_page);
 
   for (int p = 0; p < (int)self->page_dots.size (); ++p) {
     GtkWidget *dot_btn = self->page_dots[p];

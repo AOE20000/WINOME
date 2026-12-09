@@ -1128,8 +1128,12 @@ bool ensure_shell_tray_accessible_cloaked(HWND shell_tray,
   NativeTaskbar::suspend_keeper_ms(2000);
   NativeTaskbar::set_primary_cloaked(true);
 
-  if (hidden)
+  if (hidden) {
+    // Allow the shell process to ingest the async explorer.taskbar_op suspend
+    // event before ShowWindowAsync emits EVENT_OBJECT_SHOW to win-event-hook.
+    Sleep(15);
     ShowWindowAsync(shell_tray, SW_SHOWNOACTIVATE);
+  }
 
   // If Explorer parked Shell_TrayWnd off-screen (e.g. ABS_AUTOHIDE bottom strip
   // y >= mon.bottom - 8), temporarily move it back onscreen while DWM-cloaked so
@@ -1168,7 +1172,13 @@ void restore_shell_tray_if_hidden(HWND shell_tray,
   }
   if (st.was_hidden) {
     ShowWindowAsync(shell_tray, SW_HIDE);
-    Sleep(15);
+    // Wait briefly for Explorer to process SW_HIDE while Shell_TrayWnd is still
+    // DWM-cloaked and keeper-suspended, so uncloaking never triggers a spurious
+    // EVENT_OBJECT_UNCLOAKED on a still-visible taskbar.
+    for (int wait_step = 0; wait_step < 8 && IsWindowVisible(shell_tray);
+         ++wait_step) {
+      Sleep(10);
+    }
   }
   NativeTaskbar::set_primary_cloaked(false);
   NativeTaskbar::suspend_keeper_ms(0);
@@ -1193,7 +1203,15 @@ bool has_xaml_tray_bridge(HWND shell_tray) {
   return found;
 }
 
-bool toggle_native_overflow_impl(IUIAutomation* uia) {
+bool toggle_native_overflow_impl(IUIAutomation* uia,
+                                 HWND* out_shell_tray = nullptr,
+                                 ShellTrayCloakGuardState* out_tray_st = nullptr,
+                                 bool* out_owns_tray_st = nullptr) {
+  if (out_shell_tray != nullptr)
+    *out_shell_tray = nullptr;
+  if (out_owns_tray_st != nullptr)
+    *out_owns_tray_st = false;
+
   HWND xaml_overflow = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
   HWND classic_overflow = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
 
@@ -1323,6 +1341,12 @@ bool toggle_native_overflow_impl(IUIAutomation* uia) {
       if (IsWindowVisible(xo))
         SetForegroundWindow(xo);
     }
+    if (out_shell_tray != nullptr && out_tray_st != nullptr &&
+        out_owns_tray_st != nullptr) {
+      *out_shell_tray = shell_tray;
+      *out_tray_st = st;
+      *out_owns_tray_st = true;
+    }
   } else {
     restore_shell_tray_if_hidden(shell_tray, st);
   }
@@ -1378,25 +1402,64 @@ void activate_uia_item_impl(IUIAutomation* uia, const PendingUiaAction& act) {
   };
 
   auto open_and_invoke_overflow = [&]() -> bool {
-    if (toggle_native_overflow_impl(uia)) {
+    HWND opened_tray = nullptr;
+    ShellTrayCloakGuardState tray_st{};
+    bool owns_tray_st = false;
+    if (toggle_native_overflow_impl(uia, &opened_tray, &tray_st, &owns_tray_st)) {
+      bool invoked = false;
+      const char* path_tag = nullptr;
       for (int i = 0; i < 10; ++i) {
         if (HWND xo = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
           if (IsWindowVisible(xo) &&
               invoke_uia_button(uia, xo, act.runtime_id, act.title, false,
                                 act.right_click)) {
-            record_action_telemetry(act, true, qpc_ms_since(act_t0), "xo-opened");
-            return true;
+            invoked = true;
+            path_tag = "xo-opened";
+            break;
           }
         }
         if (HWND co = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) {
           if (IsWindowVisible(co) &&
               invoke_uia_button(uia, co, act.runtime_id, act.title, false,
                                 act.right_click)) {
-            record_action_telemetry(act, true, qpc_ms_since(act_t0), "co-opened");
-            return true;
+            invoked = true;
+            path_tag = "co-opened";
+            break;
           }
         }
         Sleep(25);
+      }
+
+      if (!invoked || !act.right_click) {
+        // Close the transiently opened overflow flyout and restore Shell_TrayWnd
+        // immediately so Shell_TrayWnd is never left visible onscreen (which
+        // causes Explorer to repeatedly reset SPI_SETWORKAREA to (0,0,W,H)).
+        if (HWND xo = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
+          if (IsWindowVisible(xo)) {
+            PostMessageW(xo, WM_KEYDOWN, VK_ESCAPE, 0);
+            PostMessageW(xo, WM_KEYUP, VK_ESCAPE, 0);
+            ShowWindowAsync(xo, SW_HIDE);
+          }
+        }
+        if (HWND co = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) {
+          if (IsWindowVisible(co))
+            ShowWindowAsync(co, SW_HIDE);
+        }
+        if (owns_tray_st && opened_tray != nullptr) {
+          std::lock_guard<std::mutex> shell_lock(g_tray.shell_tray_mu);
+          restore_shell_tray_if_hidden(opened_tray, tray_st);
+        } else {
+          NativeTaskbar::suspend_keeper_ms(0);
+        }
+      } else {
+        // Right-click succeeded: allow brief window for the app's context menu
+        // while NativeTaskbar::is_tray_overflow_open() holds keeper if #32768 opens.
+        NativeTaskbar::suspend_keeper_ms(1500);
+      }
+
+      if (invoked) {
+        record_action_telemetry(act, true, qpc_ms_since(act_t0), path_tag);
+        return true;
       }
     }
     return false;
@@ -1416,26 +1479,40 @@ void activate_uia_item_impl(IUIAutomation* uia, const PendingUiaAction& act) {
   HWND shell_tray = FindWindowW(L"Shell_TrayWnd", nullptr);
   if (shell_tray != nullptr) {
     bool hit = false;
+    bool used_hidden_fast_path = false;
     {
       std::lock_guard<std::mutex> shell_lock(g_tray.shell_tray_mu);
-      ShellTrayCloakGuardState st;
-      ensure_shell_tray_accessible_cloaked(shell_tray, &st, 25);
-      hit = invoke_uia_button(uia, shell_tray, act.runtime_id, act.title,
-                              false, act.right_click);
-      if (hit) {
-        if (!act.right_click) {
-          restore_shell_tray_if_hidden(shell_tray, st);
+      // Fast path for left-click: invoke the UIA button directly on the hidden
+      // Shell_TrayWnd without showing or moving it onscreen, avoiding Explorer
+      // SPI_SETWORKAREA resets to (0,0,W,H) while Overview or maximized windows
+      // are active.
+      if (!act.right_click && IsWindowVisible(shell_tray) == FALSE) {
+        hit = invoke_uia_button(uia, shell_tray, act.runtime_id, act.title,
+                                false, false);
+        used_hidden_fast_path = hit;
+      }
+      if (!hit) {
+        ShellTrayCloakGuardState st;
+        ensure_shell_tray_accessible_cloaked(shell_tray, &st, 25);
+        hit = invoke_uia_button(uia, shell_tray, act.runtime_id, act.title,
+                                false, act.right_click);
+        if (hit) {
+          if (!act.right_click) {
+            restore_shell_tray_if_hidden(shell_tray, st);
+          } else {
+            // Allow brief window for Explorer/app to dispatch context menu, while
+            // NativeTaskbar::is_tray_overflow_open() holds keeper if #32768 opens.
+            NativeTaskbar::suspend_keeper_ms(1500);
+          }
         } else {
-          // Allow brief window for Explorer/app to dispatch context menu, while
-          // NativeTaskbar::is_tray_overflow_open() holds keeper if #32768 opens.
-          NativeTaskbar::suspend_keeper_ms(1500);
+          restore_shell_tray_if_hidden(shell_tray, st);
         }
-      } else {
-        restore_shell_tray_if_hidden(shell_tray, st);
       }
     }
     if (hit) {
-      record_action_telemetry(act, true, qpc_ms_since(act_t0), "shell-tray");
+      record_action_telemetry(
+          act, true, qpc_ms_since(act_t0),
+          used_hidden_fast_path ? "shell-tray-hidden" : "shell-tray");
       return;
     }
   }

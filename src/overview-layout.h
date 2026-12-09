@@ -374,4 +374,44 @@ inline bool clip_dwm_thumbnail_to_viewport(const RECT &dest,
   return true;
 }
 
+// Compute bounded aspect-preserving decode dimensions for a wallpaper image so
+// extreme non-16:9 images (e.g. tall portraits or ultra-wide panoramas) cannot
+// allocate 25-40MB surfaces under cover scaling while preserving exact aspect
+// ratio for Fill/Fit/Stretch/Center/Span draw-rect math.
+inline bool compute_wallpaper_decode_dimensions(int img_w,
+                                                int img_h,
+                                                int target_w,
+                                                int target_h,
+                                                int *out_w,
+                                                int *out_h) {
+  if (out_w == nullptr || out_h == nullptr || img_w <= 0 || img_h <= 0)
+    return false;
+  const int tw = std::max(target_w, 1);
+  const int th = std::max(target_h, 1);
+  double scale = 1.0;
+  if (img_w > tw || img_h > th) {
+    const double cover = std::max(static_cast<double>(tw) / img_w,
+                                  static_cast<double>(th) / img_h);
+    scale = std::min(cover, 1.0);
+  }
+  double sw = std::max(1.0, std::ceil(static_cast<double>(img_w) * scale));
+  double sh = std::max(1.0, std::ceil(static_cast<double>(img_h) * scale));
+
+  // Cap total decoded pixels to 1.5x the target display area (minimum 1.5x
+  // 1080p) so tall/wide wallpapers stay within ~12MB in 32bpp Cairo format.
+  const double max_pixels = static_cast<double>(std::max<int64_t>(
+      (static_cast<int64_t>(tw) * static_cast<int64_t>(th) * 3) / 2,
+      (1920LL * 1080LL * 3) / 2));
+  const double cur_pixels = sw * sh;
+  if (cur_pixels > max_pixels) {
+    const double cap = std::sqrt(max_pixels / cur_pixels);
+    sw = std::max(1.0, std::floor(sw * cap));
+    sh = std::max(1.0, std::floor(sh * cap));
+  }
+
+  *out_w = static_cast<int>(sw);
+  *out_h = static_cast<int>(sh);
+  return true;
+}
+
 }  // namespace winome

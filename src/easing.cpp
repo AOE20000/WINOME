@@ -278,4 +278,17 @@ tween_height (GtkWidget *widget, double from, double to, int duration_ms,
   tween_property (widget, t, duration_ms, ease, std::move (on_complete));
 }
 
+void
+cancel_tween (GtkWidget *widget, TweenTarget::Kind kind)
+{
+  if (widget == nullptr || !GTK_IS_WIDGET (widget))
+    return;
+  const char *key = target_key (kind);
+  guint prev_id = GPOINTER_TO_UINT (g_object_get_data (G_OBJECT (widget), key));
+  if (prev_id != 0) {
+    gtk_widget_remove_tick_callback (widget, prev_id);
+    g_object_set_data (G_OBJECT (widget), key, nullptr);
+  }
+}
+
 }  // namespace winome

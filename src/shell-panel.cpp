@@ -971,8 +971,18 @@ typedef struct {
   gboolean centered;       // calendar: center on the button (quick settings right-aligns)
   RECT anchor_rect;        // the button's screen rect, for the close hook
   int win_x;               // last positioned left edge in physical px
-  int want_px_w;           // desired physical width for WM_GETMINMAXINFO
-  int want_px_h;           // desired physical height for WM_GETMINMAXINFO
+  int want_x;              // desired physical left edge for WM_WINDOWPOSCHANGING
+  int want_y;              // desired physical top edge for WM_WINDOWPOSCHANGING
+  int want_px_w;           // desired physical width for WM_GETMINMAXINFO / WM_WINDOWPOSCHANGING
+  int want_px_h;           // desired physical height for WM_GETMINMAXINFO / WM_WINDOWPOSCHANGING
+  gboolean has_want_pos;   // true once want_x/want_y are populated
+  gboolean cloaked_for_open;     // true while DWMWA_CLOAK hides pre-first-paint map
+  gboolean pending_open_uncloak; // armed to uncloak once Frame 0 paints + raise completes
+  gboolean open_frame_painted;   // set by GdkFrameClock::after-paint for current open
+  gboolean open_raise_done;      // set by popover_raise_idle #0 for current open
+  GdkFrameClock *frame_clock;    // connected frame clock for after-paint uncloak gate
+  gulong after_paint_id;         // signal handler id on frame_clock
+  guint uncloak_fallback_id;     // safety timer so popover can never remain cloaked
   gint raise_attempts;     // post-map re-assert counter (GDK re-lates late)
   guint raise_source_id;   // pending g_idle/g_timeout id for popover_raise_idle
   guint stale_hover_id;    // pending 200ms timer for clear_stale_hover
@@ -995,6 +1005,9 @@ static constexpr const wchar_t *kPopoverPtrProp = L"WINOME_PopoverPtr";
 static LRESULT CALLBACK
 popover_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
+  if (msg == WM_ERASEBKGND)
+    return 1;
+
   if (msg == WM_STYLECHANGING && wParam == static_cast<WPARAM> (GWL_EXSTYLE) &&
       lParam != 0) {
     auto *ss = reinterpret_cast<STYLESTRUCT *> (lParam);
@@ -1006,6 +1019,14 @@ popover_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
       GetPropW (hwnd, kPopoverOrigProcProp));
   PanelPopover *pp = reinterpret_cast<PanelPopover *> (
       GetPropW (hwnd, kPopoverPtrProp));
+
+  if (msg == WM_WINDOWPOSCHANGING && lParam != 0 && pp != nullptr) {
+    auto *wp = reinterpret_cast<WINDOWPOS *> (lParam);
+    winome::clamp_popover_windowpos (
+        pp->open != FALSE, pp->fading_out != FALSE, pp->has_want_pos != FALSE,
+        pp->want_x, pp->want_y, pp->want_px_w, pp->want_px_h,
+        pp->cloaked_for_open != FALSE, wp);
+  }
 
   if (msg == WM_NCDESTROY) {
     RemovePropW (hwnd, kPopoverOrigProcProp);
@@ -1077,6 +1098,144 @@ panel_popover_cancel_raise (PanelPopover *pp)
     g_source_remove (pp->raise_source_id);
     pp->raise_source_id = 0;
   }
+}
+
+static void
+panel_popover_cancel_uncloak_fallback (PanelPopover *pp)
+{
+  if (pp != nullptr && pp->uncloak_fallback_id != 0) {
+    g_source_remove (pp->uncloak_fallback_id);
+    pp->uncloak_fallback_id = 0;
+  }
+}
+
+static void
+panel_popover_disconnect_after_paint (PanelPopover *pp)
+{
+  if (pp == nullptr)
+    return;
+  GdkFrameClock *clock = pp->frame_clock;
+  const gulong hid = pp->after_paint_id;
+  pp->after_paint_id = 0;
+  if (clock != nullptr) {
+    g_object_remove_weak_pointer (
+        G_OBJECT (clock), reinterpret_cast<gpointer *> (&pp->frame_clock));
+    pp->frame_clock = nullptr;
+    if (hid != 0 && g_signal_handler_is_connected (clock, hid))
+      g_signal_handler_disconnect (clock, hid);
+  }
+}
+
+static HWND panel_popover_hwnd (PanelPopover *pp);
+static void panel_popover_sync_size_ex (PanelPopover *pp, gboolean raise_topmost);
+
+static void
+panel_popover_set_cloaked (PanelPopover *pp, gboolean cloak)
+{
+  if (pp == nullptr)
+    return;
+  HWND hwnd = panel_popover_hwnd (pp);
+  if (hwnd != nullptr && IsWindow (hwnd)) {
+    if (!cloak)
+      winome::sanitize_gdk_gl_backing_windows ();
+    BOOL val = cloak ? TRUE : FALSE;
+    DwmSetWindowAttribute (hwnd, DWMWA_CLOAK, &val, sizeof (val));
+    if (!cloak)
+      winome::sanitize_gdk_gl_backing_windows ();
+  }
+  pp->cloaked_for_open = cloak;
+}
+
+static void
+panel_popover_uncloak_if_needed (PanelPopover *pp)
+{
+  if (pp != nullptr && pp->cloaked_for_open)
+    panel_popover_set_cloaked (pp, FALSE);
+}
+
+static void
+complete_popover_open_uncloak (PanelPopover *pp, gboolean fallback_timed_out)
+{
+  if (pp == nullptr)
+    return;
+  if (!winome::should_complete_popover_open_uncloak (
+          pp->pending_open_uncloak != FALSE,
+          pp->open_frame_painted != FALSE,
+          pp->open_raise_done != FALSE,
+          fallback_timed_out != FALSE)) {
+    return;
+  }
+
+  pp->pending_open_uncloak = FALSE;
+  pp->open_frame_painted = FALSE;
+  pp->open_raise_done = FALSE;
+  panel_popover_cancel_uncloak_fallback (pp);
+  panel_popover_disconnect_after_paint (pp);
+
+  if (!pp->open || pp->fading_out || pp->window == nullptr ||
+      !gtk_widget_get_visible (pp->window)) {
+    panel_popover_uncloak_if_needed (pp);
+    return;
+  }
+
+  // Finalize exact size/position/Z-order while still cloaked in case Frame 0
+  // layout adjusted natural bounds, then uncloak a clean transparent Frame 0
+  // and begin the smooth opacity fade-in.
+  panel_popover_sync_size_ex (pp, TRUE);
+  winome::overview_restack ();
+  panel_popover_uncloak_if_needed (pp);
+
+  HWND hwnd = panel_popover_hwnd (pp);
+  if (hwnd != nullptr && IsWindow (hwnd) && GetForegroundWindow () != hwnd)
+    SetForegroundWindow (hwnd);
+
+  if (pp->wrap != nullptr) {
+    const double cur_op = gtk_widget_get_opacity (pp->wrap);
+    winome::tween_opacity (pp->wrap, cur_op, 1.0,
+                           winome::BOXPOPOVER_ANIMATION_TIME,
+                           winome::Ease::ease_out_quad);
+  }
+}
+
+static void
+on_popover_after_paint (GdkFrameClock *clock G_GNUC_UNUSED, gpointer data)
+{
+  PanelPopover *pp = static_cast<PanelPopover *> (data);
+  if (pp == nullptr || !pp->pending_open_uncloak)
+    return;
+  pp->open_frame_painted = TRUE;
+  complete_popover_open_uncloak (pp, FALSE);
+}
+
+static gboolean
+popover_uncloak_fallback_cb (gpointer data)
+{
+  PanelPopover *pp = static_cast<PanelPopover *> (data);
+  if (std::find (g_live_popovers.begin (), g_live_popovers.end (), pp) ==
+      g_live_popovers.end ()) {
+    return G_SOURCE_REMOVE;
+  }
+  pp->uncloak_fallback_id = 0;
+  complete_popover_open_uncloak (pp, TRUE);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+panel_popover_ensure_after_paint_hook (PanelPopover *pp)
+{
+  if (pp == nullptr || pp->window == nullptr)
+    return;
+  GdkFrameClock *clock = gtk_widget_get_frame_clock (pp->window);
+  if (clock == nullptr)
+    return;
+  if (pp->frame_clock == clock && pp->after_paint_id != 0)
+    return;
+  panel_popover_disconnect_after_paint (pp);
+  pp->frame_clock = clock;
+  g_object_add_weak_pointer (
+      G_OBJECT (clock), reinterpret_cast<gpointer *> (&pp->frame_clock));
+  pp->after_paint_id = g_signal_connect (
+      clock, "after-paint", G_CALLBACK (on_popover_after_paint), pp);
 }
 
 // GTK4's popover grab window on Windows leaves the anchor button's :hover
@@ -1347,7 +1506,17 @@ static void
 panel_popover_hide_now (PanelPopover *pp)
 {
   pp->fading_out = FALSE;
+  pp->pending_open_uncloak = FALSE;
+  pp->open_frame_painted = FALSE;
+  pp->open_raise_done = FALSE;
+  panel_popover_cancel_uncloak_fallback (pp);
+  panel_popover_disconnect_after_paint (pp);
+  if (pp->wrap != nullptr) {
+    winome::cancel_tween (pp->wrap, winome::TweenTarget::Kind::opacity);
+    gtk_widget_set_opacity (pp->wrap, 0.0);
+  }
   gtk_widget_set_visible (pp->window, FALSE);
+  panel_popover_uncloak_if_needed (pp);
   HWND hwnd = panel_popover_hwnd (pp);
   if (hwnd != nullptr)
     SetWindowPos (hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
@@ -1500,6 +1669,10 @@ panel_popover_sync_size_ex (PanelPopover *pp, gboolean raise_topmost)
   if (!panel_popover_geometry (pp, px_w, px_h, &x, &y))
     return;
 
+  pp->want_x = x;
+  pp->want_y = y;
+  pp->has_want_pos = TRUE;
+
   if (pp->win_x != x) {
     pp->win_x = x;
     if (pp->arrow_area != nullptr)
@@ -1512,8 +1685,10 @@ panel_popover_sync_size_ex (PanelPopover *pp, gboolean raise_topmost)
       !has_cur || cur.left != x || cur.top != y ||
       (cur.right - cur.left) != px_w || (cur.bottom - cur.top) != px_h;
   if (raise_topmost) {
-    SetWindowPos (hwnd, HWND_TOPMOST, x, y, px_w, px_h,
-                  SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+    UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    if (geom_changed)
+      flags |= SWP_FRAMECHANGED;
+    SetWindowPos (hwnd, HWND_TOPMOST, x, y, px_w, px_h, flags);
   } else if (geom_changed) {
     SetWindowPos (hwnd, nullptr, x, y, px_w, px_h,
                   SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
@@ -1578,8 +1753,13 @@ popover_raise_idle (gpointer data)
   // there is no need to churn SWP_FRAMECHANGED on the panel/overview every
   // 100ms for a full second (that churn made the popover flicker against the
   // overview while opening).
-  if (pp->raise_attempts == 0)
+  if (pp->raise_attempts == 0) {
     winome::overview_restack ();
+    if (pp->pending_open_uncloak) {
+      pp->open_raise_done = TRUE;
+      complete_popover_open_uncloak (pp, FALSE);
+    }
+  }
 
   if (++pp->raise_attempts < 10) {
     pp->raise_source_id = g_timeout_add (100, popover_raise_idle, pp);
@@ -1599,6 +1779,7 @@ on_popover_map (GtkWidget *widget, gpointer data)
   PanelPopover *pp = static_cast<PanelPopover *> (data);
   if (!pp->open)
     return;
+  panel_popover_ensure_after_paint_hook (pp);
   panel_popover_cancel_raise (pp);
   if (pp->stale_hover_id != 0) {
     g_source_remove (pp->stale_hover_id);
@@ -1628,13 +1809,21 @@ panel_popover_open (PanelPopover *pp)
   }
 
   g_print ("[pop] open\n");
+  const gboolean was_visible =
+      (pp->window != nullptr && gtk_widget_get_visible (pp->window));
   pp->open = TRUE;
   pp->fading_out = FALSE;
   ++pp->anim_gen;
   pp->raise_attempts = 0;
+  pp->pending_open_uncloak = FALSE;
+  pp->open_frame_painted = FALSE;
+  pp->open_raise_done = FALSE;
+  panel_popover_cancel_uncloak_fallback (pp);
   gtk_widget_add_css_class (pp->button, "open");
 
   if (pp->child != nullptr) {
+    if (!was_visible && !pp->centered)
+      winome_quick_settings_close_menu (pp->child, FALSE);
     if (pp->centered) {
       winome_calendar_reset_to_today (pp->child);
       winome_calendar_refresh (pp->child);
@@ -1659,13 +1848,15 @@ panel_popover_open (PanelPopover *pp)
                                std::max (nat_w, 1), std::max (nat_h, 1));
   gtk_widget_queue_resize (pp->window);
 
-  // Realize so the HWND exists, then place it at its final rect before
-  // showing, so it never appears at GTK's default placement.
+  // Realize so the HWND exists, then harden, cloak, and place it at its final
+  // rect BEFORE GTK maps it, so DWM never flashes an unpainted frame, stale
+  // pre-close opacity/drawer buffer, native Win11 transition, or GDK default rect.
   gtk_widget_realize (pp->window);
   GdkSurface *surface = gtk_native_get_surface (GTK_NATIVE (pp->window));
   HWND hwnd = surface != nullptr
       ? static_cast<HWND> (gdk_win32_surface_get_handle (surface))
       : nullptr;
+  gboolean use_cloak_gate = FALSE;
   if (hwnd != nullptr) {
     int scale = std::max (1, gdk_surface_get_scale_factor (surface));
     int px_w = nat_w * scale;
@@ -1674,35 +1865,75 @@ panel_popover_open (PanelPopover *pp)
     pp->want_px_h = px_h;
     ensure_popover_subclass (hwnd, pp);
 
+    // Disable Windows 11 native DWM open/close zoom animation so it never
+    // fights GTK's opacity fade-in, and strip native chrome styles before show.
+    BOOL disable_trans = TRUE;
+    DwmSetWindowAttribute (hwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
+                           &disable_trans, sizeof (disable_trans));
+    winome::harden_shell_overlay_hwnd (hwnd);
+
     // Shell chrome: keep the popover out of Alt-Tab and the taskbar.
     LONG_PTR ex = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
-    ex &= ~WS_EX_APPWINDOW;
-    ex |= WS_EX_TOOLWINDOW;
-    SetWindowLongPtrW (hwnd, GWL_EXSTYLE, ex);
+    LONG_PTR want_ex = (ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+    if (want_ex != ex)
+      SetWindowLongPtrW (hwnd, GWL_EXSTYLE, want_ex);
 
     int x = 0, y = 0;
     if (panel_popover_geometry (pp, px_w, px_h, &x, &y)) {
+      pp->want_x = x;
+      pp->want_y = y;
+      pp->has_want_pos = TRUE;
       pp->win_x = x;
       if (pp->arrow_area != nullptr)
         gtk_widget_queue_draw (pp->arrow_area);
-      // Show + raise + activate so the popover is interactive (Esc, clicks).
-      // SWP_FRAMECHANGED so the ex-style changes above take effect on the
-      // banding immediately.
-      SetWindowPos (hwnd, HWND_TOPMOST, x, y, px_w, px_h,
-                    SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+
+      if (!was_visible) {
+        panel_popover_set_cloaked (pp, TRUE);
+        use_cloak_gate = TRUE;
+        // Position while hidden & cloaked (no SWP_SHOWWINDOW yet); GTK's map
+        // below will show the cloaked HWND and paint Frame 0 cleanly before
+        // complete_popover_open_uncloak reveals it.
+        SetWindowPos (hwnd, HWND_TOPMOST, x, y, px_w, px_h,
+                      SWP_NOACTIVATE | SWP_FRAMECHANGED);
+      } else {
+        RECT cur{};
+        const bool geom_changed =
+            !GetWindowRect (hwnd, &cur) || cur.left != x || cur.top != y ||
+            (cur.right - cur.left) != px_w || (cur.bottom - cur.top) != px_h;
+        if (geom_changed) {
+          SetWindowPos (hwnd, HWND_TOPMOST, x, y, px_w, px_h,
+                        SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        }
+      }
     }
   }
 
-  if (pp->wrap != nullptr) {
-    const double start_op =
-        gtk_widget_get_visible (pp->window) ? gtk_widget_get_opacity (pp->wrap) : 0.0;
-    gtk_widget_set_opacity (pp->wrap, start_op);
+  if (use_cloak_gate) {
+    pp->pending_open_uncloak = TRUE;
+    pp->open_frame_painted = FALSE;
+    pp->open_raise_done = FALSE;
+    pp->uncloak_fallback_id =
+        g_timeout_add (90, popover_uncloak_fallback_cb, pp);
+    if (pp->wrap != nullptr) {
+      winome::cancel_tween (pp->wrap, winome::TweenTarget::Kind::opacity);
+      gtk_widget_set_opacity (pp->wrap, 0.0);
+    }
     gtk_widget_set_visible (pp->window, TRUE);
-    winome::tween_opacity (pp->wrap, start_op, 1.0,
-                           winome::BOXPOPOVER_ANIMATION_TIME,
-                           winome::Ease::ease_out_quad);
+    panel_popover_ensure_after_paint_hook (pp);
+    gtk_widget_queue_draw (pp->window);
   } else {
-    gtk_widget_set_visible (pp->window, TRUE);
+    panel_popover_uncloak_if_needed (pp);
+    if (pp->wrap != nullptr) {
+      const double start_op =
+          was_visible ? gtk_widget_get_opacity (pp->wrap) : 0.0;
+      gtk_widget_set_opacity (pp->wrap, start_op);
+      gtk_widget_set_visible (pp->window, TRUE);
+      winome::tween_opacity (pp->wrap, start_op, 1.0,
+                             winome::BOXPOPOVER_ANIMATION_TIME,
+                             winome::Ease::ease_out_quad);
+    } else {
+      gtk_widget_set_visible (pp->window, TRUE);
+    }
   }
 
   if (hwnd != nullptr)
@@ -1899,9 +2130,11 @@ keep_popovers_visible_for_vd (int active_index)
       winome::vd::move_window_to_desktop_async (hwnd, target_vd);
       winome::vd::pin_window_async (hwnd);
     }
-    SetWindowPos (hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
-                      SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+    if (!pp->cloaked_for_open) {
+      SetWindowPos (hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                        SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+    }
   }
 }
 
@@ -2353,8 +2586,14 @@ on_popover_button_destroy (GtkWidget *button, gpointer data)
       g_live_popovers.end ());
   pp->open = FALSE;
   pp->fading_out = FALSE;
+  pp->pending_open_uncloak = FALSE;
+  pp->open_frame_painted = FALSE;
+  pp->open_raise_done = FALSE;
   ++pp->anim_gen;
   panel_popover_cancel_raise (pp);
+  panel_popover_cancel_uncloak_fallback (pp);
+  panel_popover_disconnect_after_paint (pp);
+  panel_popover_uncloak_if_needed (pp);
   if (pp->stale_hover_id != 0) {
     g_source_remove (pp->stale_hover_id);
     pp->stale_hover_id = 0;
@@ -2448,6 +2687,12 @@ make_panel_popover (GtkWidget *button, GtkWidget *child, gboolean centered)
 
   // Raise above the (topmost) overview only after GDK's map completes.
   g_signal_connect (pp->window, "map", G_CALLBACK (on_popover_map), pp);
+  g_signal_connect (
+      pp->window, "unrealize",
+      G_CALLBACK (+[] (GtkWidget *w G_GNUC_UNUSED, gpointer ud) {
+        panel_popover_disconnect_after_paint (static_cast<PanelPopover *> (ud));
+      }),
+      pp);
 
   GtkEventController *keys = gtk_event_controller_key_new ();
   g_signal_connect (keys, "key-pressed", G_CALLBACK (on_popover_key), pp);

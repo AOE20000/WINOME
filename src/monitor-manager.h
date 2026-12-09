@@ -135,6 +135,57 @@ inline POINT clamp_popover_origin_to_monitor(const RECT& mon_rect,
   return out;
 }
 
+// Pure gate deciding when a DWM-cloaked panel popover (Quick Settings,
+// Notification Center / Date Menu, Tray) is ready to uncloak after opening:
+// waits until BOTH Frame 0 has painted (after-paint) AND post-map raise/sync
+// has finished, or until the safety fallback timer elapses.
+inline bool should_complete_popover_open_uncloak(bool pending_uncloak,
+                                                 bool frame_painted,
+                                                 bool raise_done,
+                                                 bool fallback_timed_out) {
+  if (!pending_uncloak)
+    return false;
+  if (fallback_timed_out)
+    return true;
+  return frame_painted && raise_done;
+}
+
+// Pure helper for popover WM_WINDOWPOSCHANGING: while a popover is open (and
+// not fading out), pin GDK's deferred map/resize requests to the anchor-derived
+// target rect so the window never flashes at GTK's default position or stale
+// pre-collapse drawer size.
+inline bool clamp_popover_windowpos(bool open,
+                                    bool fading_out,
+                                    bool has_want_pos,
+                                    int want_x,
+                                    int want_y,
+                                    int want_w,
+                                    int want_h,
+                                    bool cloaked_for_open,
+                                    WINDOWPOS* wp) {
+  if (!open || fading_out || !has_want_pos || want_w <= 0 || want_h <= 0 ||
+      wp == nullptr) {
+    return false;
+  }
+  if ((wp->flags & SWP_HIDEWINDOW) != 0)
+    return false;
+
+  bool clamped = false;
+  if (cloaked_for_open || (wp->flags & SWP_NOMOVE) == 0) {
+    wp->x = want_x;
+    wp->y = want_y;
+    wp->flags &= ~SWP_NOMOVE;
+    clamped = true;
+  }
+  if (cloaked_for_open || (wp->flags & SWP_NOSIZE) == 0) {
+    wp->cx = want_w;
+    wp->cy = want_h;
+    wp->flags &= ~SWP_NOSIZE;
+    clamped = true;
+  }
+  return clamped;
+}
+
 // Pure helper: center a dialog/overlay inside a monitor work area or bounds.
 inline POINT center_rect_in_bounds(const RECT& bounds,
                                    int width,

@@ -85,4 +85,7 @@ void tween_height (GtkWidget *widget, double from, double to,
                    int duration_ms, Ease ease = Ease::ease_out_cubic,
                    std::function<void()> on_complete = nullptr);
 
+// Cancel any active tween for @kind on @widget without invoking its on_complete.
+void cancel_tween (GtkWidget *widget, TweenTarget::Kind kind);
+
 }  // namespace winome

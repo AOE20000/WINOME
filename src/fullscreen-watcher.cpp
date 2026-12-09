@@ -86,6 +86,7 @@ bool belongs_to_process_pid(DWORD pid, const wchar_t* name) {
 
 volatile LONG g_expected_panel_height = 32;
 WorkareaAssertGuard g_workarea_guard;
+MaximizedRefitGuard g_refit_guard;
 bool g_bg_fs_defer_logged = false;
 guint g_workarea_retry_id = 0;
 guint g_workarea_settle_eval_id = 0;
@@ -606,7 +607,8 @@ void detach_panel_subclass(HWND hwnd) {
 }
 
 // Forward declarations for internal helpers used across sections.
-void refit_maximized_windows_for_monitor(HMONITOR target_mon);
+void refit_maximized_windows_for_monitor(HMONITOR target_mon,
+                                         bool bypass_rate_limit = true);
 void evaluate_fullscreen_state_impl(bool immediate_hide);
 bool is_desktop_window(HWND hwnd);
 
@@ -770,7 +772,8 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
         if (!bg_fs_present &&
             (current.top != want_work.top || current.bottom != want_work.bottom ||
              current.left != want_work.left || current.right != want_work.right)) {
-          refit_maximized_windows_for_monitor(primary_mon);
+          g_refit_guard.note_workarea_changed();
+          refit_maximized_windows_for_monitor(primary_mon, true);
         }
         // Perform one trailing verify on clean transitions; during escalated
         // backoff or when a background fullscreen DX window is present, avoid
@@ -810,6 +813,8 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
     case WorkareaAssertAction::SkipUnchanged:
       g_bg_fs_defer_logged = false;
       cancel_workarea_retry();
+      if (!bg_fs_present && !panel_hidden)
+        refit_maximized_windows_for_monitor(primary_mon, false);
       monitor_manager_apply_secondary_workareas();
       break;
     case WorkareaAssertAction::SkipHidden:
@@ -977,7 +982,8 @@ void detect_fullscreen_monitors(bool* all_locked,
   }
 }
 
-void refit_maximized_windows_for_monitor(HMONITOR target_mon) {
+void refit_maximized_windows_for_monitor(HMONITOR target_mon,
+                                         bool bypass_rate_limit) {
   if (target_mon == nullptr || panel_hidden_for_monitor(target_mon))
     return;
 
@@ -987,6 +993,7 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon) {
     return;
 
   const DWORD self_pid = GetCurrentProcessId();
+  const int64_t now_ms = monotonic_ms();
   int refitted = 0;
   int guard = 0;
   for (HWND cur = GetTopWindow(nullptr); cur != nullptr && guard < 2048;
@@ -1034,6 +1041,9 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon) {
             frame_rc, mi.rcMonitor, mi.rcWork, true, true)) {
       continue;
     }
+
+    if (!g_refit_guard.allow_refit(cur, now_ms, bypass_rate_limit))
+      continue;
 
     const RECT target_raw =
         compute_maximized_refit_raw_rect(raw_rc, frame_rc, mi.rcWork);
@@ -1695,6 +1705,7 @@ void stop_fullscreen_watcher(void) {
   for (const auto& entry : g_panels)
     detach_panel_subclass(entry.hwnd);
   g_panels.clear();
+  g_refit_guard.reset();
   g_session_locked = false;
   g_bg_fs_defer_logged = false;
 }

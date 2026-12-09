@@ -7062,6 +7062,149 @@ int main() {
       // immediately allows restoring the workarea.
       CHECK(bg_guard.evaluate(7000, new_work, mon_rect, true, false, false,
                               false) == winome::WorkareaAssertAction::Apply);
+
+      // Slow sustained contention (e.g. external reset every ~2.5s across
+      // virtual desktops) must trigger exponential backoff instead of looping
+      // forever while slipping past the 3s burst window.
+      winome::WorkareaAssertGuard slow_guard;
+      int64_t st = 10000;
+      for (int k = 0; k < winome::WorkareaAssertGuard::kMaxSustainedApplies; ++k) {
+        CHECK(slow_guard.evaluate(st, new_work, mon_rect, true, false, false,
+                                  false) == winome::WorkareaAssertAction::Apply);
+        st += 2400;
+      }
+      CHECK(slow_guard.evaluate(st, new_work, mon_rect, true, false, false,
+                                false) ==
+            winome::WorkareaAssertAction::DeferBackoff);
+      CHECK(slow_guard.consecutive_backoff_count == 1);
+      // After backoff elapses and workarea stays stable for >= kStableResetMs,
+      // sustained contention counters reset cleanly.
+      CHECK(slow_guard.evaluate(st + 4000, new_work, new_work, true, false,
+                                false, false) ==
+            winome::WorkareaAssertAction::SkipUnchanged);
+      CHECK(slow_guard.consecutive_backoff_count == 0);
+      CHECK(slow_guard.sustained_count == 0);
+
+      // MaximizedRefitGuard: allows SkipUnchanged refits for out-of-bounds
+      // maximized windows (e.g. uncloaked after desktop switch or Chromium
+      // snapping back to y=0), enforces min gap and cooldown on stubborn apps,
+      // isolates separate HWNDs, and clears cooldowns on real workarea changes.
+      winome::MaximizedRefitGuard refit_guard;
+      HWND h_a = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x507B4));
+      HWND h_b = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x608C8));
+      CHECK(!refit_guard.allow_refit(nullptr, 1000, false));
+      CHECK(refit_guard.allow_refit(h_a, 1000, false));
+      // Too soon (< kMinGapMs): rejected.
+      CHECK(!refit_guard.allow_refit(h_a, 1050, false));
+      // Second and third attempts within 2s window succeed.
+      CHECK(refit_guard.allow_refit(h_a, 1200, false));
+      CHECK(refit_guard.allow_refit(h_a, 1400, false));
+      // Fourth attempt inside 2s window trips 10s cooldown.
+      CHECK(!refit_guard.allow_refit(h_a, 1600, false));
+      CHECK(!refit_guard.allow_refit(h_a, 5000, false));
+      // Separate HWND is unaffected by h_a's cooldown.
+      CHECK(refit_guard.allow_refit(h_b, 1600, false));
+      // After 10s cooldown elapses, h_a is allowed again.
+      CHECK(refit_guard.allow_refit(h_a, 11600, false));
+      // Real SPI_SETWORKAREA transition clears all cooldowns immediately.
+      CHECK(refit_guard.allow_refit(h_a, 11800, false));
+      CHECK(refit_guard.allow_refit(h_a, 12000, false));
+      CHECK(!refit_guard.allow_refit(h_a, 12200, false));
+      refit_guard.note_workarea_changed();
+      CHECK(refit_guard.allow_refit(h_a, 12250, true));
+    }
+
+    // Wallpaper decode dimension bounding: preserves aspect ratio for 16:9 and
+    // extreme tall/wide images while bounding total decoded pixels <= 1.5x
+    // display area so single wallpapers never balloon to 25-40MB surfaces.
+    {
+      int w = 0, h = 0;
+      CHECK(winome::compute_wallpaper_decode_dimensions(3840, 2160, 1920, 1080,
+                                                        &w, &h));
+      CHECK(w == 1920 && h == 1080);
+
+      // Small image is never upscaled.
+      CHECK(winome::compute_wallpaper_decode_dimensions(1280, 720, 1920, 1080,
+                                                        &w, &h));
+      CHECK(w == 1280 && h == 720);
+
+      // Tall portrait image (2400x4800 on 1920x1080): cover alone would decode
+      // 1920x3840 (29.5MB); pixel cap bounds it to <= 1.5x 1080p (~3.11M px)
+      // while preserving ~1:2 aspect ratio.
+      CHECK(winome::compute_wallpaper_decode_dimensions(2400, 4800, 1920, 1080,
+                                                        &w, &h));
+      CHECK(static_cast<int64_t>(w) * static_cast<int64_t>(h) <=
+            (1920LL * 1080LL * 3) / 2);
+      CHECK(std::fabs((static_cast<double>(h) / static_cast<double>(w)) - 2.0) <
+            0.02);
+
+      // Ultra-wide panorama (7680x1080 on single 1920x1080): bounded within
+      // pixel cap and preserves aspect ratio.
+      CHECK(winome::compute_wallpaper_decode_dimensions(7680, 1080, 1920, 1080,
+                                                        &w, &h));
+      CHECK(static_cast<int64_t>(w) * static_cast<int64_t>(h) <=
+            (1920LL * 1080LL * 3) / 2);
+      CHECK(std::fabs((static_cast<double>(w) / static_cast<double>(h)) -
+                      (7680.0 / 1080.0)) < 0.05);
+
+      // Multi-monitor Span (dual 1920x1080 = 3840x1080 virtual desktop):
+      // preserves full native 3840x1080 resolution without downscaling.
+      CHECK(winome::compute_wallpaper_decode_dimensions(3840, 1080, 3840, 1080,
+                                                        &w, &h));
+      CHECK(w == 3840 && h == 1080);
+
+      // Triple-monitor Span (5760x1080 virtual desktop) with 8K source:
+      // downscales to exact 5760x1080 target instead of crushing to 1-monitor cap.
+      CHECK(winome::compute_wallpaper_decode_dimensions(7680, 1440, 5760, 1080,
+                                                        &w, &h));
+      CHECK(w == 5760 && h == 1080);
+    }
+
+    // Panel popover cloak-until-first-paint uncloak gate & WM_WINDOWPOSCHANGING clamp:
+    // prevents 1-frame stale/unpainted/wrong-rect flashes on Quick Settings & Date Menu.
+    {
+      CHECK(!winome::should_complete_popover_open_uncloak(false, true, true, true));
+      CHECK(!winome::should_complete_popover_open_uncloak(true, false, false, false));
+      CHECK(!winome::should_complete_popover_open_uncloak(true, true, false, false));
+      CHECK(!winome::should_complete_popover_open_uncloak(true, false, true, false));
+      CHECK(winome::should_complete_popover_open_uncloak(true, true, true, false));
+      CHECK(winome::should_complete_popover_open_uncloak(true, false, false, true));
+
+      // Clamps GDK's deferred map/resize requests to the anchor-derived rect.
+      WINDOWPOS wp{};
+      wp.x = 100;
+      wp.y = 200;
+      wp.cx = 500;
+      wp.cy = 700;
+      wp.flags = 0;
+      CHECK(winome::clamp_popover_windowpos(true, false, true, 1494, 34, 414, 484,
+                                            false, &wp));
+      CHECK(wp.x == 1494 && wp.y == 34 && wp.cx == 414 && wp.cy == 484);
+
+      // While cloaked for open, enforces rect even if caller passed SWP_NOMOVE|SWP_NOSIZE.
+      WINDOWPOS wp_cloaked{};
+      wp_cloaked.flags = SWP_NOMOVE | SWP_NOSIZE;
+      CHECK(winome::clamp_popover_windowpos(true, false, true, 1494, 34, 414, 484,
+                                            true, &wp_cloaked));
+      CHECK(wp_cloaked.x == 1494 && wp_cloaked.y == 34 &&
+            wp_cloaked.cx == 414 && wp_cloaked.cy == 484 &&
+            (wp_cloaked.flags & (SWP_NOMOVE | SWP_NOSIZE)) == 0);
+
+      // Steady-state Z-order-only raise (SWP_NOMOVE|SWP_NOSIZE) is left untouched.
+      WINDOWPOS wp_zonly{};
+      wp_zonly.flags = SWP_NOMOVE | SWP_NOSIZE;
+      CHECK(!winome::clamp_popover_windowpos(true, false, true, 1494, 34, 414, 484,
+                                             false, &wp_zonly));
+
+      // Hide / closed / fading-out passes are never clamped.
+      WINDOWPOS wp_hide{};
+      wp_hide.flags = SWP_HIDEWINDOW;
+      CHECK(!winome::clamp_popover_windowpos(true, false, true, 1494, 34, 414, 484,
+                                             true, &wp_hide));
+      WINDOWPOS wp_fade{};
+      wp_fade.flags = 0;
+      CHECK(!winome::clamp_popover_windowpos(true, true, true, 1494, 34, 414, 484,
+                                             false, &wp_fade));
     }
   }
 

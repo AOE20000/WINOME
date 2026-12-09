@@ -1817,7 +1817,7 @@ grid_on_anim_tick (GtkWidget *widget, GdkFrameClock *clock,
   if (finished_phase == DrawerPhase::OpeningHeight) {
     self->drawer_slot_h = self->anim_to;
     self->drawer_opacity = 0.0;
-    if (self->drawer_child != NULL)
+    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child))
       gtk_widget_set_can_target (self->drawer_child, TRUE);
     gtk_widget_queue_resize (widget);
     winome_shell_panel_sync_popover_size (widget);
@@ -1833,7 +1833,7 @@ grid_on_anim_tick (GtkWidget *widget, GdkFrameClock *clock,
     self->drawer_slot_h = self->anim_to;
     self->drawer_opacity = 1.0;
     self->drawer_phase = DrawerPhase::Open;
-    if (self->drawer_child != NULL) {
+    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child)) {
       gtk_widget_set_opacity (self->drawer_child, 1.0);
       gtk_widget_set_can_target (self->drawer_child, TRUE);
     }
@@ -1842,13 +1842,13 @@ grid_on_anim_tick (GtkWidget *widget, GdkFrameClock *clock,
   } else if (finished_phase == DrawerPhase::OpeningFade) {
     self->drawer_phase = DrawerPhase::Open;
     self->drawer_opacity = 1.0;
-    if (self->drawer_child != NULL) {
+    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child)) {
       gtk_widget_set_opacity (self->drawer_child, 1.0);
       gtk_widget_set_can_target (self->drawer_child, TRUE);
     }
   } else if (finished_phase == DrawerPhase::ClosingFade) {
     self->drawer_opacity = 0.0;
-    if (self->drawer_child != NULL) {
+    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child)) {
       gtk_widget_set_opacity (self->drawer_child, 0.0);
       gtk_widget_set_can_target (self->drawer_child, FALSE);
     }
@@ -2292,7 +2292,7 @@ winome_quick_settings_close_menu (GtkWidget *quick_settings, gboolean animate)
     grid_start_anim (grid, DrawerPhase::ClosingHeight, grid->drawer_slot_h,
                      0.0, ms);
   } else {
-    if (grid->drawer_child != NULL)
+    if (grid->drawer_child != NULL && GTK_IS_WIDGET (grid->drawer_child))
       gtk_widget_set_can_target (grid->drawer_child, FALSE);
     int ms = MAX (60, (int)(base_ms * grid->drawer_opacity + 0.5));
     grid_start_anim (grid, DrawerPhase::ClosingFade, grid->drawer_opacity,

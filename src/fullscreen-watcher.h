@@ -62,6 +62,8 @@ struct WorkareaAssertGuard {
   static constexpr int64_t kMinApplyIntervalMs = 120;
   static constexpr int64_t kBurstWindowMs = 3000;
   static constexpr int kMaxBurstApplies = 8;
+  static constexpr int64_t kSustainedWindowMs = 20000;
+  static constexpr int kMaxSustainedApplies = kMaxBurstApplies;
   static constexpr int64_t kBackoffDurationMs = 1000;
   static constexpr int64_t kMaxBackoffDurationMs = 8000;
   static constexpr int64_t kWorkareaSettleGraceMs = 600;
@@ -69,9 +71,11 @@ struct WorkareaAssertGuard {
 
   int64_t last_apply_ms = -1;
   int64_t burst_window_start_ms = -1;
+  int64_t sustained_window_start_ms = -1;
   int64_t backoff_until_ms = 0;
   int64_t workarea_settle_until_ms = 0;
   int burst_count = 0;
+  int sustained_count = 0;
   int consecutive_backoff_count = 0;
   bool pending_after_defer = false;
 
@@ -107,6 +111,8 @@ struct WorkareaAssertGuard {
       if (stable && now_ms >= backoff_until_ms) {
         backoff_until_ms = 0;
         consecutive_backoff_count = 0;
+        sustained_window_start_ms = -1;
+        sustained_count = 0;
       }
       pending_after_defer = false;
       return WorkareaAssertAction::SkipUnchanged;
@@ -142,6 +148,7 @@ struct WorkareaAssertGuard {
     const bool woke_from_backoff = (backoff_until_ms > 0);
     backoff_until_ms = 0;
 
+    bool should_backoff = false;
     if (woke_from_backoff || burst_window_start_ms < 0 ||
         (now_ms - burst_window_start_ms) > kBurstWindowMs) {
       burst_window_start_ms = now_ms;
@@ -150,15 +157,28 @@ struct WorkareaAssertGuard {
       burst_count = (consecutive_backoff_count > 0) ? kMaxBurstApplies : 1;
     } else {
       ++burst_count;
-      if (burst_count > kMaxBurstApplies) {
-        const int shift = std::min(consecutive_backoff_count, 3);
-        const int64_t dur = std::min<int64_t>(kBackoffDurationMs << shift,
-                                              kMaxBackoffDurationMs);
-        ++consecutive_backoff_count;
-        backoff_until_ms = now_ms + dur;
-        pending_after_defer = true;
-        return WorkareaAssertAction::DeferBackoff;
-      }
+      if (burst_count > kMaxBurstApplies)
+        should_backoff = true;
+    }
+
+    if (woke_from_backoff || sustained_window_start_ms < 0 ||
+        (now_ms - sustained_window_start_ms) > kSustainedWindowMs) {
+      sustained_window_start_ms = now_ms;
+      sustained_count = (consecutive_backoff_count > 0) ? kMaxSustainedApplies : 1;
+    } else {
+      ++sustained_count;
+      if (sustained_count > kMaxSustainedApplies)
+        should_backoff = true;
+    }
+
+    if (should_backoff) {
+      const int shift = std::min(consecutive_backoff_count, 3);
+      const int64_t dur = std::min<int64_t>(kBackoffDurationMs << shift,
+                                            kMaxBackoffDurationMs);
+      ++consecutive_backoff_count;
+      backoff_until_ms = now_ms + dur;
+      pending_after_defer = true;
+      return WorkareaAssertAction::DeferBackoff;
     }
 
     last_apply_ms = now_ms;
@@ -730,5 +750,84 @@ inline RECT compute_maximized_refit_raw_rect(const RECT& raw_rect,
       work_rect.bottom + pad_b,
   };
 }
+
+// Per-HWND rate limiter for maximized-window workarea refits on SkipUnchanged
+// passes: ensures out-of-bounds maximized windows (e.g. uncloaked after a
+// virtual desktop switch or Chromium/Electron windows that snapped back to y=0
+// after an async refit) are promptly recovered without ever entering a
+// SetWindowPos loop against an app that ignores workarea bounds.
+struct MaximizedRefitGuard {
+  static constexpr int64_t kWindowMs = 2000;
+  static constexpr int kMaxAttemptsPerWindow = 3;
+  static constexpr int64_t kCooldownMs = 10000;
+  static constexpr int64_t kMinGapMs = 100;
+  static constexpr size_t kMaxEntries = 64;
+
+  struct Entry {
+    HWND hwnd = nullptr;
+    int64_t window_start_ms = -1;
+    int64_t last_attempt_ms = -1;
+    int64_t cooldown_until_ms = 0;
+    int attempts = 0;
+  };
+
+  Entry entries[kMaxEntries]{};
+  size_t count = 0;
+
+  void reset() { count = 0; }
+
+  void note_workarea_changed() {
+    // A real SPI_SETWORKAREA transition clears prior per-HWND cooldowns so
+    // every visible maximized window gets an immediate refit pass.
+    count = 0;
+  }
+
+  bool allow_refit(HWND hwnd, int64_t now_ms, bool bypass_rate_limit = false) {
+    if (hwnd == nullptr)
+      return false;
+    Entry* slot = nullptr;
+    for (size_t i = 0; i < count; ++i) {
+      if (entries[i].hwnd == hwnd) {
+        slot = &entries[i];
+        break;
+      }
+    }
+    if (slot == nullptr) {
+      if (count >= kMaxEntries) {
+        for (size_t i = 1; i < kMaxEntries; ++i)
+          entries[i - 1] = entries[i];
+        count = kMaxEntries - 1;
+      }
+      slot = &entries[count++];
+      *slot = Entry{hwnd, -1, -1, 0, 0};
+    }
+    if (bypass_rate_limit) {
+      slot->window_start_ms = now_ms;
+      slot->last_attempt_ms = now_ms;
+      slot->cooldown_until_ms = 0;
+      slot->attempts = 1;
+      return true;
+    }
+    if (now_ms < slot->cooldown_until_ms)
+      return false;
+    if (slot->last_attempt_ms >= 0 && now_ms >= slot->last_attempt_ms &&
+        (now_ms - slot->last_attempt_ms) < kMinGapMs) {
+      return false;
+    }
+    if (slot->window_start_ms < 0 || now_ms < slot->window_start_ms ||
+        (now_ms - slot->window_start_ms) > kWindowMs) {
+      slot->window_start_ms = now_ms;
+      slot->attempts = 1;
+    } else {
+      ++slot->attempts;
+      if (slot->attempts > kMaxAttemptsPerWindow) {
+        slot->cooldown_until_ms = now_ms + kCooldownMs;
+        return false;
+      }
+    }
+    slot->last_attempt_ms = now_ms;
+    return true;
+  }
+};
 
 }  // namespace winome

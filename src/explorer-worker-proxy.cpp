@@ -6,6 +6,7 @@
 
 #include "explorer-worker-proxy.h"
 
+#include "fullscreen-watcher.h"
 #include "native-taskbar.h"
 #include "perf-metrics.h"
 #include "systray.h"
@@ -280,14 +281,28 @@ void apply_systray_event(const std::string& data) {
   queue_tray_listeners();
 }
 
+gboolean idle_reassert_workarea_after_tray_op(gpointer) {
+  reassert_panel_workarea_now();
+  return G_SOURCE_REMOVE;
+}
+
 void apply_explorer_taskbar_op(const std::string& data) {
   std::string op;
   if (!worker_json_get_string(data, "op", &op))
     return;
   if (op == "suspend") {
     uint64_t ms = 0;
-    if (worker_json_get_uint64(data, "ms", &ms))
-      NativeTaskbar::suspend_keeper_ms(ms);
+    if (worker_json_get_uint64(data, "ms", &ms)) {
+      NativeTaskbar::suspend_keeper_ms(static_cast<DWORD>(ms));
+      if (ms == 0) {
+        // Tray probe/action finished: ensure Shell_TrayWnd is re-hidden
+        // without tripping rapid-rehide CloakOnly fallback, and promptly
+        // restore workarea if Explorer transiently reset it to (0,0,W,H).
+        if (!NativeTaskbar::is_tray_overflow_open())
+          NativeTaskbar::request_rehide_async(nullptr, false, false);
+        g_idle_add(idle_reassert_workarea_after_tray_op, nullptr);
+      }
+    }
   } else if (op == "cloak") {
     bool cloaked = false;
     if (worker_json_get_bool(data, "cloaked", &cloaked))
@@ -838,6 +853,8 @@ void systray_shutdown() {
 }
 
 void systray_refresh_async(bool force) {
+  if (force)
+    NativeTaskbar::suspend_keeper_ms(2000);
   (void)ecache().client.send_async(
       "systray.refresh", force ? "{\"force\":true}" : "{\"force\":false}");
 }
@@ -852,6 +869,27 @@ void systray_activate_item(uint64_t id,
                            bool right_click,
                            int screen_x,
                            int screen_y) {
+  // Synchronously pre-suspend NativeTaskbar in-process before the explorer
+  // worker touches Shell_TrayWnd (overflow or right-click paths), preventing
+  // win-event-hook from racing the async pipe suspend and tripping CloakOnly.
+  bool may_show_shell_tray = right_click;
+  if (!may_show_shell_tray) {
+    auto& c = ecache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    TraySurface surf = TraySurface::Unknown;
+    for (const auto& item : c.tray_items) {
+      if (item.id == id) {
+        surf = item.surface;
+        break;
+      }
+    }
+    may_show_shell_tray = (surf == TraySurface::XamlOverflow ||
+                           surf == TraySurface::ClassicOverflow ||
+                           surf == TraySurface::Unknown);
+  }
+  if (may_show_shell_tray)
+    NativeTaskbar::suspend_keeper_ms(2500);
+
   char buf[160];
   std::snprintf(buf, sizeof(buf),
                 "{\"id\":%llu,\"right\":%s,\"x\":%d,\"y\":%d}",
@@ -861,6 +899,8 @@ void systray_activate_item(uint64_t id,
 }
 
 void systray_toggle_native_overflow() {
+  if (!NativeTaskbar::is_tray_overflow_open())
+    NativeTaskbar::suspend_keeper_ms(2500);
   (void)ecache().client.send_async("systray.toggle_overflow", "{}");
 }
 
