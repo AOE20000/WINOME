@@ -96,14 +96,11 @@ jobs:
           echo "display=$display" >> "$GITHUB_OUTPUT"
           echo "Site version: $display (tag=${tag:-<none>})"
 
-  deploy:
+  build:
     needs: prepare
     if: needs.prepare.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -124,6 +121,17 @@ jobs:
         with:
           path: _site
 
+  # Deploying from a separate job (instead of the same job that uploads the
+  # artifact) avoids a race where deploy-pages queried artifact metadata
+  # right after finalization and found "0 artifacts".
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
