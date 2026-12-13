@@ -992,6 +992,14 @@ bool apply_config_kv_default(const std::string& key, const std::string& val) {
     ok = parse_bool_str(&cfg.show_battery_percentage);
   else if (key == "auto_time_sync")
     ok = parse_bool_str(&cfg.auto_time_sync);
+  else if (key == "custom_win_x_menu")
+    ok = parse_bool_str(&cfg.custom_win_x_menu);
+  else if (key == "show_app_unread_badges")
+    ok = parse_bool_str(&cfg.show_app_unread_badges);
+  else if (key == "parse_title_unread_badges")
+    ok = parse_bool_str(&cfg.parse_title_unread_badges);
+  else if (key == "show_ime_indicator")
+    ok = parse_bool_str(&cfg.show_ime_indicator);
   else if (key == "hot_corner_cooldown_ms") {
     cfg.hot_corner_cooldown_ms = std::atoi(val.c_str());
     ok = true;

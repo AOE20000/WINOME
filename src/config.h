@@ -35,6 +35,10 @@ struct WinomeConfig {
   std::string shell_theme_mode = "dark";  // "dark", "light", "auto"
   std::string font_profile = "system";    // "system" (Windows native), "adwaita" (GNOME 48+ Adwaita Sans)
   bool auto_time_sync = false;            // opt-in NTP resync on startup & resume (default OFF)
+  bool custom_win_x_menu = false;         // opt-in GNOME Win+X power user menu (default OFF)
+  bool show_app_unread_badges = true;     // zero-injection unread count badges on Dash & App Grid
+  bool parse_title_unread_badges = false; // opt-in "(N)" window title unread parsing
+  bool show_ime_indicator = true;         // top-bar input method indicator & switcher
   bool developer_mode = false;
   std::vector<std::string> pinned_apps;
   std::vector<std::string> disabled_plugins;

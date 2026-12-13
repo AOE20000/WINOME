@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cwctype>
 #include <memory>
@@ -558,24 +559,69 @@ void on_run_map(GtkWidget* w G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
 void on_entry_changed(GtkEditable* ed G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
   if (!g_run.navigating_history)
     g_run.history_cursor = -1;
+  if (g_run.entry != nullptr) {
+    const std::string cur = gtk_editable_get_text(GTK_EDITABLE(g_run.entry));
+    std::string calc_res;
+    if (evaluate_run_calculator(cur, &calc_res)) {
+      set_description_status(
+          std::string("= ") + calc_res +
+              tr("   (Enter to copy)", "   (按回车复制结果)"),
+          false);
+      return;
+    }
+  }
   set_description_status(default_hint_text(), false);
+}
+
+void copy_text_to_clipboard_run(const std::string& utf8) {
+  const std::wstring w = utf8_to_wide(utf8);
+  if (w.empty() || !OpenClipboard(nullptr))
+    return;
+  EmptyClipboard();
+  const size_t bytes = (w.size() + 1) * sizeof(wchar_t);
+  HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+  if (hmem != nullptr) {
+    void* dst = GlobalLock(hmem);
+    if (dst != nullptr) {
+      memcpy(dst, w.c_str(), bytes);
+      GlobalUnlock(hmem);
+      if (SetClipboardData(CF_UNICODETEXT, hmem) == nullptr)
+        GlobalFree(hmem);
+    } else {
+      GlobalFree(hmem);
+    }
+  }
+  CloseClipboard();
 }
 
 }  // namespace
 
 bool execute_run_command_with_monitor(const std::string& raw_cmd,
                                       bool in_terminal,
+                                      bool run_as_admin,
                                       const RunDialogCallbacks& cbs,
                                       HMONITOR target_mon,
                                       std::string* out_err);
 
 namespace {
 
-void submit_run_command(const std::string& raw, bool in_terminal) {
+void submit_run_command(const std::string& raw,
+                        bool in_terminal,
+                        bool run_as_admin = false) {
   const std::string trimmed = trim_copy(raw);
   if (trimmed.empty()) {
     run_dialog_close();
     return;
+  }
+
+  // Live calculator result: Enter copies straight to clipboard.
+  if (!in_terminal && !run_as_admin) {
+    std::string calc_res;
+    if (evaluate_run_calculator(trimmed, &calc_res)) {
+      copy_text_to_clipboard_run(calc_res);
+      run_dialog_close();
+      return;
+    }
   }
 
   load_history_once();
@@ -587,7 +633,7 @@ void submit_run_command(const std::string& raw, bool in_terminal) {
   if (classify_run_internal_command(trimmed, get_config().developer_mode) !=
       RunInternalAction::None) {
     std::string err;
-    if (execute_run_command_with_monitor(trimmed, false, g_run.cbs, nullptr, &err))
+    if (execute_run_command_with_monitor(trimmed, false, false, g_run.cbs, nullptr, &err))
       run_dialog_close();
     else
       set_description_status(err.empty() ? "Command failed" : err, true);
@@ -602,15 +648,19 @@ void submit_run_command(const std::string& raw, bool in_terminal) {
   const uint64_t gen = ++g_run.launch_gen;
   if (g_run.entry != nullptr)
     gtk_widget_set_sensitive(g_run.entry, FALSE);
-  set_description_status(tr("Launching command...", "正在执行命令..."), false);
+  set_description_status(
+      run_as_admin
+          ? tr("Launching as Administrator...", "正在以管理员身份运行...")
+          : tr("Launching command...", "正在执行命令..."),
+      false);
 
   const RunDialogCallbacks cbs_copy = g_run.cbs;
-  std::thread([trimmed, in_terminal, cbs_copy, target_mon, gen]() {
+  std::thread([trimmed, in_terminal, run_as_admin, cbs_copy, target_mon, gen]() {
     HRESULT hr = CoInitializeEx(
         nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     std::string err;
     const bool ok = execute_run_command_with_monitor(
-        trimmed, in_terminal, cbs_copy, target_mon, &err);
+        trimmed, in_terminal, run_as_admin, cbs_copy, target_mon, &err);
     if (SUCCEEDED(hr))
       CoUninitialize();
     struct Result {
@@ -659,8 +709,17 @@ gboolean on_run_key_pressed(GtkEventControllerKey* ctrl G_GNUC_UNUSED,
 
   if (keyval == GDK_KEY_Return || keyval == GDK_KEY_KP_Enter ||
       keyval == GDK_KEY_ISO_Enter) {
-    if ((state & GDK_CONTROL_MASK) != 0) {
-      submit_run_command(gtk_editable_get_text(GTK_EDITABLE(g_run.entry)), true);
+    const bool ctrl = (state & GDK_CONTROL_MASK) != 0;
+    const bool shift = (state & GDK_SHIFT_MASK) != 0;
+    if (ctrl && shift) {
+      // Ctrl+Shift+Enter: Run as Administrator (lpVerb = "runas").
+      submit_run_command(gtk_editable_get_text(GTK_EDITABLE(g_run.entry)),
+                         false, true);
+      return TRUE;
+    }
+    if (ctrl) {
+      submit_run_command(gtk_editable_get_text(GTK_EDITABLE(g_run.entry)),
+                         true, false);
       return TRUE;
     }
     return FALSE;
@@ -668,14 +727,27 @@ gboolean on_run_key_pressed(GtkEventControllerKey* ctrl G_GNUC_UNUSED,
 
   if (keyval == GDK_KEY_Tab) {
     const std::string cur = gtk_editable_get_text(GTK_EDITABLE(g_run.entry));
-    if (!cur.empty() && cur.find(' ') == std::string::npos) {
-      load_history_once();
-      const auto cands = collect_completion_candidates(cur);
-      const std::string suffix = run_complete_prefix(cur, cands);
-      if (!suffix.empty()) {
-        const std::string next = cur + suffix;
-        gtk_editable_set_text(GTK_EDITABLE(g_run.entry), next.c_str());
-        gtk_editable_set_position(GTK_EDITABLE(g_run.entry), -1);
+    if (!cur.empty()) {
+      // Filesystem path completion when input contains path separators or ~ / %ENV%.
+      if (cur.find('\\') != std::string::npos ||
+          cur.find('/') != std::string::npos ||
+          cur[0] == '~' || cur[0] == '%') {
+        const std::string completed = run_complete_filesystem_path(cur);
+        if (!completed.empty() && completed != cur) {
+          gtk_editable_set_text(GTK_EDITABLE(g_run.entry), completed.c_str());
+          gtk_editable_set_position(GTK_EDITABLE(g_run.entry), -1);
+          return TRUE;
+        }
+      }
+      if (cur.find(' ') == std::string::npos) {
+        load_history_once();
+        const auto cands = collect_completion_candidates(cur);
+        const std::string suffix = run_complete_prefix(cur, cands);
+        if (!suffix.empty()) {
+          const std::string next = cur + suffix;
+          gtk_editable_set_text(GTK_EDITABLE(g_run.entry), next.c_str());
+          gtk_editable_set_position(GTK_EDITABLE(g_run.entry), -1);
+        }
       }
     }
     return TRUE;
@@ -865,8 +937,229 @@ std::string run_complete_prefix(const std::string& prefix,
   return common.substr(prefix.size());
 }
 
+bool evaluate_run_calculator(const std::string& raw, std::string* out_result) {
+  if (out_result != nullptr)
+    out_result->clear();
+  std::string s = trim_copy(raw);
+  if (s.empty())
+    return false;
+  bool explicit_eq = false;
+  if (s[0] == '=') {
+    explicit_eq = true;
+    s = trim_copy(s.substr(1));
+  }
+  if (s.empty())
+    return false;
+
+  bool has_digit = false;
+  bool has_op = false;
+  for (unsigned char c : s) {
+    if (std::isdigit(c)) {
+      has_digit = true;
+    } else if (c == '+' || c == '-' || c == '*' || c == '/' || c == '%' ||
+               c == '^') {
+      has_op = true;
+    } else if (c == '.' || c == '(' || c == ')' || std::isspace(c)) {
+      continue;
+    } else {
+      return false;  // reject letters/paths/commands immediately
+    }
+  }
+  if (!has_digit || (!explicit_eq && !has_op))
+    return false;
+
+  struct Parser {
+    const std::string& src;
+    size_t pos = 0;
+    bool err = false;
+
+    void skip_ws() {
+      while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos])))
+        ++pos;
+    }
+    double parse_expr() {
+      double lhs = parse_term();
+      while (!err) {
+        skip_ws();
+        if (pos < src.size() && (src[pos] == '+' || src[pos] == '-')) {
+          char op = src[pos++];
+          double rhs = parse_term();
+          lhs = (op == '+') ? (lhs + rhs) : (lhs - rhs);
+        } else {
+          break;
+        }
+      }
+      return lhs;
+    }
+    double parse_term() {
+      double lhs = parse_power();
+      while (!err) {
+        skip_ws();
+        if (pos < src.size() &&
+            (src[pos] == '*' || src[pos] == '/' || src[pos] == '%')) {
+          char op = src[pos++];
+          double rhs = parse_power();
+          if (op == '*') {
+            lhs *= rhs;
+          } else if (op == '/') {
+            if (std::fabs(rhs) < 1e-15) { err = true; return 0.0; }
+            lhs /= rhs;
+          } else {
+            if (std::fabs(rhs) < 1e-15) { err = true; return 0.0; }
+            lhs = std::fmod(lhs, rhs);
+          }
+        } else {
+          break;
+        }
+      }
+      return lhs;
+    }
+    double parse_power() {
+      double base = parse_unary();
+      skip_ws();
+      if (!err && pos < src.size() && src[pos] == '^') {
+        ++pos;
+        double exp = parse_power();
+        base = std::pow(base, exp);
+      }
+      return base;
+    }
+    double parse_unary() {
+      skip_ws();
+      if (pos < src.size() && src[pos] == '+') {
+        ++pos;
+        return parse_unary();
+      }
+      if (pos < src.size() && src[pos] == '-') {
+        ++pos;
+        return -parse_unary();
+      }
+      return parse_primary();
+    }
+    double parse_primary() {
+      skip_ws();
+      if (pos < src.size() && src[pos] == '(') {
+        ++pos;
+        double v = parse_expr();
+        skip_ws();
+        if (pos >= src.size() || src[pos] != ')') {
+          err = true;
+          return 0.0;
+        }
+        ++pos;
+        return v;
+      }
+      size_t start = pos;
+      bool saw_dot = false;
+      while (pos < src.size() &&
+             (std::isdigit(static_cast<unsigned char>(src[pos])) ||
+              (!saw_dot && src[pos] == '.'))) {
+        if (src[pos] == '.')
+          saw_dot = true;
+        ++pos;
+      }
+      if (pos == start) {
+        err = true;
+        return 0.0;
+      }
+      return std::strtod(src.substr(start, pos - start).c_str(), nullptr);
+    }
+  };
+
+  Parser p{s, 0, false};
+  const double val = p.parse_expr();
+  p.skip_ws();
+  if (p.err || p.pos != s.size() || !std::isfinite(val))
+    return false;
+
+  char buf[64];
+  const double nearest = std::round(val);
+  if (std::fabs(val - nearest) < 1e-9 && std::fabs(nearest) < 1e15) {
+    std::snprintf(buf, sizeof(buf), "%.0f", nearest);
+  } else {
+    std::snprintf(buf, sizeof(buf), "%.10g", val);
+  }
+  if (out_result != nullptr)
+    *out_result = buf;
+  return true;
+}
+
+std::string run_complete_filesystem_path(const std::string& prefix) {
+  if (prefix.empty())
+    return {};
+  std::wstring wpref = utf8_to_wide(prefix);
+  if (wpref.empty())
+    return {};
+  // Expand leading ~ or %ENV% variables.
+  if (wpref[0] == L'~' && (wpref.size() == 1 || wpref[1] == L'\\' || wpref[1] == L'/')) {
+    wchar_t home[MAX_PATH] = {};
+    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+    if (n > 0 && n < MAX_PATH)
+      wpref = std::wstring(home, n) + wpref.substr(1);
+  } else if (wpref.find(L'%') != std::wstring::npos) {
+    wchar_t expanded[1024] = {};
+    DWORD n = ExpandEnvironmentStringsW(wpref.c_str(), expanded, 1024);
+    if (n > 0 && n < 1024)
+      wpref = expanded;
+  }
+  std::replace(wpref.begin(), wpref.end(), L'/', L'\\');
+
+  const size_t slash = wpref.find_last_of(L'\\');
+  if (slash == std::wstring::npos)
+    return {};
+  const std::wstring dir = wpref.substr(0, slash + 1);
+  const std::wstring leaf = wpref.substr(slash + 1);
+  const std::wstring pattern = dir + leaf + L"*";
+
+  WIN32_FIND_DATAW fd{};
+  HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE)
+    return {};
+
+  std::vector<std::string> matches;
+  do {
+    if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0)
+      continue;
+    std::wstring full = dir + fd.cFileName;
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+      full.push_back(L'\\');
+    const int need = WideCharToMultiByte(CP_UTF8, 0, full.c_str(),
+                                         static_cast<int>(full.size()), nullptr,
+                                         0, nullptr, nullptr);
+    if (need > 0) {
+      std::string u(static_cast<size_t>(need), '\0');
+      WideCharToMultiByte(CP_UTF8, 0, full.c_str(),
+                          static_cast<int>(full.size()), &u[0], need, nullptr,
+                          nullptr);
+      matches.push_back(std::move(u));
+    }
+    if (matches.size() >= 100)
+      break;
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+
+  if (matches.empty())
+    return {};
+  if (matches.size() == 1)
+    return matches[0];
+
+  const int base_need = WideCharToMultiByte(CP_UTF8, 0, wpref.c_str(),
+                                            static_cast<int>(wpref.size()),
+                                            nullptr, 0, nullptr, nullptr);
+  std::string base_utf8;
+  if (base_need > 0) {
+    base_utf8.resize(static_cast<size_t>(base_need));
+    WideCharToMultiByte(CP_UTF8, 0, wpref.c_str(),
+                        static_cast<int>(wpref.size()), &base_utf8[0],
+                        base_need, nullptr, nullptr);
+  }
+  const std::string suffix = run_complete_prefix(base_utf8, matches);
+  return suffix.empty() ? base_utf8 : (base_utf8 + suffix);
+}
+
 bool execute_run_command_with_monitor(const std::string& raw_cmd,
                                       bool in_terminal,
+                                      bool run_as_admin,
                                       const RunDialogCallbacks& cbs,
                                       HMONITOR target_mon,
                                       std::string* out_err) {
@@ -931,7 +1224,7 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
       sei.fMask |= SEE_MASK_HMONITOR;
       sei.hMonitor = target_mon;
     }
-    sei.lpVerb = L"open";
+    sei.lpVerb = run_as_admin ? L"runas" : L"open";
     sei.lpFile = L"cmd.exe";
     sei.lpParameters = wargs.c_str();
     sei.nShow = SW_SHOWNORMAL;
@@ -956,7 +1249,7 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
     sei.fMask |= SEE_MASK_HMONITOR;
     sei.hMonitor = target_mon;
   }
-  sei.lpVerb = L"open";
+  sei.lpVerb = run_as_admin ? L"runas" : L"open";
   sei.lpFile = wfile.c_str();
   sei.lpParameters = wargs.empty() ? nullptr : wargs.c_str();
   sei.nShow = SW_SHOWNORMAL;
@@ -975,7 +1268,7 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
         sei2.fMask |= SEE_MASK_HMONITOR;
         sei2.hMonitor = target_mon;
       }
-      sei2.lpVerb = L"open";
+      sei2.lpVerb = run_as_admin ? L"runas" : L"open";
       sei2.lpFile = wfull.c_str();
       sei2.nShow = SW_SHOWNORMAL;
       if (ShellExecuteExW(&sei2))
@@ -988,14 +1281,23 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
   return false;
 }
 
+bool execute_run_command_string_ex(const std::string& raw_cmd,
+                                   bool in_terminal,
+                                   bool run_as_admin,
+                                   const RunDialogCallbacks& cbs,
+                                   std::string* out_err) {
+  HMONITOR target_mon = monitor_manager_monitor_for_widget(g_run.window);
+  watch_launched_window_for_monitor(target_mon);
+  return execute_run_command_with_monitor(raw_cmd, in_terminal, run_as_admin,
+                                          cbs, target_mon, out_err);
+}
+
 bool execute_run_command_string(const std::string& raw_cmd,
                                 bool in_terminal,
                                 const RunDialogCallbacks& cbs,
                                 std::string* out_err) {
-  HMONITOR target_mon = monitor_manager_monitor_for_widget(g_run.window);
-  watch_launched_window_for_monitor(target_mon);
-  return execute_run_command_with_monitor(raw_cmd, in_terminal, cbs, target_mon,
-                                          out_err);
+  return execute_run_command_string_ex(raw_cmd, in_terminal, false, cbs,
+                                       out_err);
 }
 
 void run_dialog_init(const RunDialogCallbacks& cbs) {

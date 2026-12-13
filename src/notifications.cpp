@@ -1116,4 +1116,78 @@ std::string format_notification_age(int64_t timestamp_unix,
   return buf;
 }
 
+int extract_title_unread_count(const std::string& title) {
+  size_t i = 0;
+  while (i < title.size() && std::isspace(static_cast<unsigned char>(title[i])))
+    ++i;
+  if (i >= title.size())
+    return 0;
+  const char open = title[i];
+  char close = 0;
+  if (open == '(')
+    close = ')';
+  else if (open == '[')
+    close = ']';
+  else
+    return 0;
+
+  ++i;
+  size_t start = i;
+  while (i < title.size() && std::isdigit(static_cast<unsigned char>(title[i])))
+    ++i;
+  if (i == start || i - start > 3)
+    return 0;  // reject empty or 4-digit years like "(2026)"
+  const int val = std::atoi(title.substr(start, i - start).c_str());
+  if (val <= 0)
+    return 0;
+  if (i < title.size() && title[i] == '+')
+    ++i;
+  if (i >= title.size() || title[i] != close)
+    return 0;
+  // Require end-of-string or separator after closing bracket so "(1)foo" isn't
+  // misread unless separated.
+  if (i + 1 < title.size() &&
+      !std::isspace(static_cast<unsigned char>(title[i + 1])) &&
+      title[i + 1] != '-' && title[i + 1] != ':') {
+    return 0;
+  }
+  return std::min(val, 999);
+}
+
+int notifications_unread_count_for_app(const std::string& app_id,
+                                       const std::string& app_name) {
+  auto to_low = [](const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char ch : s)
+      out.push_back(static_cast<char>(std::tolower(ch)));
+    return out;
+  };
+  const std::string id_low = to_low(app_id);
+  const std::string name_low = to_low(app_name);
+  if (id_low.empty() && name_low.empty())
+    return 0;
+
+  std::lock_guard<std::mutex> lock(g_state.mu);
+  int count = 0;
+  for (const auto& item : g_state.items) {
+    const std::string n_id = to_low(item.app_id);
+    const std::string n_name = to_low(item.app_name);
+    bool match = false;
+    if (!id_low.empty() && !n_id.empty()) {
+      if (id_low == n_id || id_low.find(n_id) != std::string::npos ||
+          n_id.find(id_low) != std::string::npos) {
+        match = true;
+      }
+    }
+    if (!match && !name_low.empty() && !n_name.empty()) {
+      if (name_low == n_name)
+        match = true;
+    }
+    if (match)
+      ++count;
+  }
+  return count;
+}
+
 }  // namespace winome

@@ -166,6 +166,10 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
       *out_data_json = "{\"ok\":true}";
       return true;
     }
+    if (op == "system.get_snapshot") {
+      *out_data_json = sample_status_json(false, false, false);
+      return true;
+    }
     if (op == "system.set_volume") {
       double v = 0.0;
       if (!worker_json_get_double(params_json, "value", &v)) {

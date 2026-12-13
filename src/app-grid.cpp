@@ -17,6 +17,7 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
+#include "notifications.h"
 #include "overview-secondary.h"
 #include "st-engine.h"
 
@@ -1651,6 +1652,26 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
   gtk_widget_set_visible (dot, is_running);
   gtk_overlay_add_overlay (GTK_OVERLAY (overlay), dot);
 
+  if (get_config ().show_app_unread_badges) {
+    const int unread = notifications_unread_count_for_app (entry.id, entry.name);
+    if (unread > 0) {
+      char btxt[12];
+      if (unread > 99)
+        std::snprintf (btxt, sizeof (btxt), "99+");
+      else
+        std::snprintf (btxt, sizeof (btxt), "%d", unread);
+      GtkWidget *badge = gtk_label_new (btxt);
+      gtk_widget_set_name (badge, "winome-unread-badge");
+      gtk_widget_add_css_class (badge, "winome-unread-badge");
+      gtk_widget_set_halign (badge, GTK_ALIGN_END);
+      gtk_widget_set_valign (badge, GTK_ALIGN_START);
+      gtk_widget_set_margin_top (badge, std::max (top_pad - 2, 2));
+      gtk_widget_set_margin_end (badge, std::max ((tile_w - icon_size) / 2 - 6, 4));
+      gtk_widget_set_can_target (badge, FALSE);
+      gtk_overlay_add_overlay (GTK_OVERLAY (overlay), badge);
+    }
+  }
+
   gtk_button_set_child (GTK_BUTTON (btn), overlay);
   attach_tile_hover_label_expand (self, btn, lbl);
 
@@ -2954,6 +2975,28 @@ build_folder_tile (WinomeAppGrid *self, const AppGridItem &folder,
   gtk_widget_set_valign (dot, GTK_ALIGN_END);
   gtk_widget_set_visible (dot, any_running);
   gtk_overlay_add_overlay (GTK_OVERLAY (overlay), dot);
+
+  if (get_config ().show_app_unread_badges) {
+    int unread = 0;
+    for (const AppEntry &child : folder.children)
+      unread += notifications_unread_count_for_app (child.id, child.name);
+    if (unread > 0) {
+      char btxt[12];
+      if (unread > 99)
+        std::snprintf (btxt, sizeof (btxt), "99+");
+      else
+        std::snprintf (btxt, sizeof (btxt), "%d", unread);
+      GtkWidget *badge = gtk_label_new (btxt);
+      gtk_widget_set_name (badge, "winome-unread-badge");
+      gtk_widget_add_css_class (badge, "winome-unread-badge");
+      gtk_widget_set_halign (badge, GTK_ALIGN_END);
+      gtk_widget_set_valign (badge, GTK_ALIGN_START);
+      gtk_widget_set_margin_top (badge, std::max (top_pad - 2, 2));
+      gtk_widget_set_margin_end (badge, std::max ((tile_w - icon_size) / 2 - 6, 4));
+      gtk_widget_set_can_target (badge, FALSE);
+      gtk_overlay_add_overlay (GTK_OVERLAY (overlay), badge);
+    }
+  }
 
   gtk_button_set_child (GTK_BUTTON (btn), overlay);
   attach_tile_hover_label_expand (self, btn, lbl);

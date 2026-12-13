@@ -508,6 +508,30 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += ",";
   out += nl;
   out += ind;
+  out += "\"custom_win_x_menu\":";
+  out += sp;
+  out += cfg.custom_win_x_menu ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"show_app_unread_badges\":";
+  out += sp;
+  out += cfg.show_app_unread_badges ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"parse_title_unread_badges\":";
+  out += sp;
+  out += cfg.parse_title_unread_badges ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"show_ime_indicator\":";
+  out += sp;
+  out += cfg.show_ime_indicator ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
   out += "\"developer_mode\":";
   out += sp;
   out += cfg.developer_mode ? "true" : "false";
@@ -619,6 +643,14 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_string(json, &pos, &cfg.font_profile);
     else if (key == "auto_time_sync")
       ok = parse_json_bool(json, &pos, &cfg.auto_time_sync);
+    else if (key == "custom_win_x_menu")
+      ok = parse_json_bool(json, &pos, &cfg.custom_win_x_menu);
+    else if (key == "show_app_unread_badges")
+      ok = parse_json_bool(json, &pos, &cfg.show_app_unread_badges);
+    else if (key == "parse_title_unread_badges")
+      ok = parse_json_bool(json, &pos, &cfg.parse_title_unread_badges);
+    else if (key == "show_ime_indicator")
+      ok = parse_json_bool(json, &pos, &cfg.show_ime_indicator);
     else if (key == "developer_mode")
       ok = parse_json_bool(json, &pos, &cfg.developer_mode);
     else if (key == "pinned_apps")

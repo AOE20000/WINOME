@@ -17,6 +17,7 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
+#include "notifications.h"
 #include "overview-secondary.h"
 #include "overview-trigger.h"
 #include "st-engine.h"
@@ -77,6 +78,7 @@ struct DashApp {
   std::vector<HWND> windows; // z-order, topmost first
   std::vector<int> window_desktops; // parallel to windows (-1 if unknown)
   bool pinned = false;
+  int unread_count = 0;
 };
 
 struct DashTileRect {
@@ -1704,6 +1706,46 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       gtk_snapshot_pop (snapshot);
     }
 
+    // Zero-injection unread numeric badge pill (#17) at top-right of icon.
+    if (i < (int)self->apps.size () && self->apps[i].unread_count > 0) {
+      const int cnt = self->apps[i].unread_count;
+      char btxt[12];
+      if (cnt > 99)
+        std::snprintf (btxt, sizeof (btxt), "99+");
+      else
+        std::snprintf (btxt, sizeof (btxt), "%d", cnt);
+
+      PangoLayout *pl = gtk_widget_create_pango_layout (widget, btxt);
+      PangoFontDescription *fd = pango_font_description_from_string ("Sans Bold 8");
+      pango_layout_set_font_description (pl, fd);
+      pango_font_description_free (fd);
+      int tw = 0, th = 0;
+      pango_layout_get_pixel_size (pl, &tw, &th);
+
+      const float bh = std::max (16.0f, static_cast<float> (th) + 4.0f);
+      const float bw = std::max (bh, static_cast<float> (tw) + 9.0f);
+      const float bx = static_cast<float> (r.x + r.w) - bw - 1.0f;
+      const float by = static_cast<float> (r.y) + 1.0f;
+
+      graphene_rect_t br;
+      graphene_rect_init (&br, bx, by, bw, bh);
+      GskRoundedRect brr;
+      gsk_rounded_rect_init_from_rect (&brr, &br, bh * 0.5f);
+      const GdkRGBA badge_bg = {0.878f, 0.106f, 0.141f, 0.96f};
+      const GdkRGBA badge_fg = {1.0f, 1.0f, 1.0f, 1.0f};
+      gtk_snapshot_push_rounded_clip (snapshot, &brr);
+      gtk_snapshot_append_color (snapshot, &badge_bg, &br);
+      gtk_snapshot_pop (snapshot);
+
+      gtk_snapshot_save (snapshot);
+      graphene_point_t pt = {bx + (bw - static_cast<float> (tw)) * 0.5f,
+                             by + (bh - static_cast<float> (th)) * 0.5f};
+      gtk_snapshot_translate (snapshot, &pt);
+      gtk_snapshot_append_layout (snapshot, pl, &badge_fg);
+      gtk_snapshot_restore (snapshot);
+      g_object_unref (pl);
+    }
+
     if (is_drag_src)
       gtk_snapshot_pop (snapshot);
   }
@@ -2469,6 +2511,24 @@ overview_dash_repopulate (
     } else if (cand.fallback_path) {
       cand.app.icon = app_icon_for_path (cand.app.exe_path, icon_px,
                                          cand.app.id);
+    }
+    if (cfg.show_app_unread_badges) {
+      int cnt = notifications_unread_count_for_app (cand.app.id, cand.app.name);
+      if (cfg.parse_title_unread_badges && !cand.app.windows.empty ()) {
+        int title_max = 0;
+        for (HWND hw : cand.app.windows) {
+          if (!IsWindow (hw))
+            continue;
+          wchar_t wt[128] = {};
+          if (GetWindowTextW (hw, wt, 128) > 0) {
+            const int n = extract_title_unread_count (utf8 (wt));
+            if (n > title_max)
+              title_max = n;
+          }
+        }
+        cnt = std::max (cnt, title_max);
+      }
+      cand.app.unread_count = cnt;
     }
     self->apps.push_back (std::move (cand.app));
   };

@@ -1172,6 +1172,14 @@ apply_config_set_kv (const std::string &key, const std::string &val)
     ok = parse_bool (&cfg.show_battery_percentage);
   else if (key == "auto_time_sync")
     ok = parse_bool (&cfg.auto_time_sync);
+  else if (key == "custom_win_x_menu")
+    ok = parse_bool (&cfg.custom_win_x_menu);
+  else if (key == "show_app_unread_badges")
+    ok = parse_bool (&cfg.show_app_unread_badges);
+  else if (key == "parse_title_unread_badges")
+    ok = parse_bool (&cfg.parse_title_unread_badges);
+  else if (key == "show_ime_indicator")
+    ok = parse_bool (&cfg.show_ime_indicator);
   else if (key == "hot_corner_cooldown_ms") {
     cfg.hot_corner_cooldown_ms = std::atoi (val.c_str ());
     ok = true;
@@ -1326,6 +1334,8 @@ on_activate (GtkApplication      *app,
         "end_session_confirm", "unify_dark_titlebars", "unify_rounded_corners",
         "follow_windows_accent", "shell_theme_mode", "tray_location",
         "clock_show_seconds", "show_battery_percentage", "auto_time_sync",
+        "custom_win_x_menu", "show_app_unread_badges",
+        "parse_title_unread_badges", "show_ime_indicator",
         "hot_corner_cooldown_ms", "language", "clock_format",
         "live_wallpaper_mode", "multi_monitor_workspace_mode",
         "font_profile"};

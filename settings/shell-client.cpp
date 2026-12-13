@@ -187,6 +187,10 @@ bool apply_local_kv(WinomeConfig* cfg,
   if (key == "unify_rounded_corners")         { cfg->unify_rounded_corners = b; return true; }
   if (key == "follow_windows_accent")         { cfg->follow_windows_accent = b; return true; }
   if (key == "auto_time_sync")                { cfg->auto_time_sync = b; return true; }
+  if (key == "custom_win_x_menu")             { cfg->custom_win_x_menu = b; return true; }
+  if (key == "show_app_unread_badges")        { cfg->show_app_unread_badges = b; return true; }
+  if (key == "parse_title_unread_badges")     { cfg->parse_title_unread_badges = b; return true; }
+  if (key == "show_ime_indicator")            { cfg->show_ime_indicator = b; return true; }
   if (key == "developer_mode")                { cfg->developer_mode = b; return true; }
   return false;
 }

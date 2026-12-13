@@ -298,3 +298,30 @@ bool winome_shell_panel_has_pending_unhide_paint (void *hmonitor);
 
 // Inspect registered panel HWNDs, Win32/DWM visibility state, and open popovers.
 std::string winome_shell_panel_inspect_json (void);
+
+// Format a compact GNOME-style top-bar input method indicator label (#10)
+// from a Win32 LANGID and IME open status (unit-tested in winome-tests).
+namespace winome {
+inline std::string
+format_ime_short_label (uint16_t lang_id, bool ime_open)
+{
+  const uint16_t primary = lang_id & 0x03FFu;
+  if (primary == 0x04u)  // Chinese (Simplified / Traditional)
+    return ime_open ? "\xE4\xB8\xAD" : "\xE8\x8B\xB1";  // "中" / "英"
+  if (primary == 0x11u)  // Japanese
+    return ime_open ? "\xE3\x81\x82" : "A";             // "あ" / "A"
+  if (primary == 0x12u)  // Korean
+    return ime_open ? "\xED\x95\x9C" : "A";             // "한" / "A"
+  if (primary == 0x09u) return "EN";
+  if (primary == 0x07u) return "DE";
+  if (primary == 0x0Cu) return "FR";
+  if (primary == 0x0Au) return "ES";
+  if (primary == 0x19u) return "RU";
+  if (primary == 0x10u) return "IT";
+  if (primary == 0x16u) return "PT";
+  return "KB";
+}
+}  // namespace winome
+
+// Toggle the opt-in GNOME-styled Win+X power user menu (when custom_win_x_menu=true).
+void winome_shell_panel_toggle_win_x_menu (void);

@@ -109,6 +109,7 @@ enum class TriggerActionKind {
   NotifyVdHint,
   ShowDesktopHint,
   ToggleRunDialog,
+  ToggleWinXMenu,
   UnfocusedEsc,
 };
 
@@ -698,6 +699,15 @@ void dispatch_worker_main() {
             debug_append_log("trig", "[trig] Alt+F2 -> toggle RunDialog");
           run_dialog_toggle_async();
           break;
+        case TriggerActionKind::ToggleWinXMenu:
+          g_idle_add_full(
+              G_PRIORITY_HIGH_IDLE,
+              +[](gpointer) -> gboolean {
+                winome_shell_panel_toggle_win_x_menu();
+                return G_SOURCE_REMOVE;
+              },
+              nullptr, nullptr);
+          break;
         case TriggerActionKind::UnfocusedEsc:
           g_idle_add_full(G_PRIORITY_HIGH_IDLE, handle_unfocused_esc_idle,
                           nullptr, nullptr);
@@ -1175,6 +1185,17 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             TriggerAction act{};
             act.kind = TriggerActionKind::ShowDesktopHint;
             enqueue_trigger_action(act);
+          } else if (!ctrl_held && !alt_held && !shift_held &&
+                     state->vkCode == 'X' &&
+                     get_config().custom_win_x_menu) {
+            // Opt-in GNOME-styled Win+X menu (default OFF -> passes through).
+            g_win_needs_mask = TRUE;
+            g_swallowed_combo_vk = state->vkCode;
+            g_combo_swallow_tick = GetTickCount64();
+            TriggerAction act{};
+            act.kind = TriggerActionKind::ToggleWinXMenu;
+            enqueue_trigger_action(act);
+            return 1;
           } else if (!ctrl_held && !alt_held && !shift_held &&
                      (state->vkCode == 'K' || state->vkCode == 'P' ||
                       state->vkCode == 'A')) {

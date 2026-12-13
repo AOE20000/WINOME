@@ -29,6 +29,8 @@
 #include "quick-settings.h"
 #include "notifications.h"
 #include "osd-window.h"
+#include "run-dialog.h"
+#include "settings-window.h"
 #include "systray.h"
 #include "overview-secondary.h"
 #include "overview-trigger.h"
@@ -40,6 +42,7 @@
 
 #include <gdk/win32/gdkwin32.h>
 #include <dwmapi.h>
+#include <shellapi.h>
 
 #include <time.h>
 #include <string.h>
@@ -2805,6 +2808,13 @@ typedef struct PanelStatus {
   GtkWidget *tray_grid;
   GtkWidget *tray_empty_box;
   GtkWidget *tray_hint_label;
+  GtkWidget *ime_button;
+  GtkWidget *ime_label;
+  GtkWidget *ime_menu;
+  GtkWidget *ime_list_box;
+  guint ime_timer_id;
+  HWND last_external_fg;
+  GtkWidget *win_x_popover;
 } PanelStatus;
 
 // Sync Activities workspace dots with active Windows virtual desktops
@@ -3957,6 +3967,33 @@ load_css (GtkWidget *panel G_GNUC_UNUSED)
       GTK_STYLE_PROVIDER (g_dynamic_theme_provider),
       GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 1);
   }
+  {
+    static GtkCssProvider *s_badge_css = nullptr;
+    if (s_badge_css == nullptr) {
+      s_badge_css = gtk_css_provider_new ();
+      gtk_css_provider_load_from_string (
+          s_badge_css,
+          ".winome-unread-badge {"
+          "  background-color: #e01b24;"
+          "  color: #ffffff;"
+          "  font-size: 10px;"
+          "  font-weight: 700;"
+          "  min-width: 16px;"
+          "  min-height: 16px;"
+          "  padding: 0 5px;"
+          "  border-radius: 999px;"
+          "}\n"
+          ".winome-ime-label {"
+          "  font-size: 11px;"
+          "  font-weight: 700;"
+          "  padding: 0 4px;"
+          "}\n");
+      gtk_style_context_add_provider_for_display (
+          display,
+          GTK_STYLE_PROVIDER (s_badge_css),
+          GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+    }
+  }
 
   if (g_dev_css_provider == nullptr) {
     g_dev_css_provider = gtk_css_provider_new ();
@@ -4060,6 +4097,10 @@ on_panel_config_changed (void *data)
       winome_shell_panel_close_popovers_immediate ();
     }
     gtk_widget_set_visible (st->tray_button, show_top_tray ? TRUE : FALSE);
+  }
+  if (st->ime_button != nullptr) {
+    gtk_widget_set_visible (st->ime_button,
+                            winome::get_config ().show_ime_indicator ? TRUE : FALSE);
   }
   reschedule_clock_timer (st);
   winome_shell_sync_dynamic_theme ();
@@ -4253,6 +4294,7 @@ on_panel_destroy (GtkWidget *panel, gpointer user_data G_GNUC_UNUSED)
     }
     clear_glib_source (&st->status_timer_id);
     clear_glib_source (&st->clock_timer_id);
+    clear_glib_source (&st->ime_timer_id);
     winome::ws::remove_change_listener (on_panel_desktop_changed, st);
     winome::remove_config_listener (on_panel_config_changed, st);
     winome::notifications_remove_listener (on_panel_notifications_event, st);
@@ -4264,8 +4306,361 @@ on_panel_destroy (GtkWidget *panel, gpointer user_data G_GNUC_UNUSED)
     track_panel_widget (&st->messages_indicator, nullptr);
     track_panel_widget (&st->messages_indicator_pad, nullptr);
     track_panel_widget (&st->plugin_box, nullptr);
+    if (st->win_x_popover != nullptr) {
+      gtk_widget_unparent (st->win_x_popover);
+      st->win_x_popover = nullptr;
+    }
     g_free (st);
   }
+}
+
+// --- Top-Bar IME Indicator & Switcher (#10) ---------------------------------
+
+static HWND
+query_default_ime_wnd_safe (HWND target)
+{
+  using ImmGetDefaultIMEWndFn = HWND (WINAPI *) (HWND);
+  static ImmGetDefaultIMEWndFn s_fn = [] () -> ImmGetDefaultIMEWndFn {
+    HMODULE mod = LoadLibraryW (L"imm32.dll");
+    if (mod == nullptr)
+      return nullptr;
+    return reinterpret_cast<ImmGetDefaultIMEWndFn> (
+        reinterpret_cast<void *> (GetProcAddress (mod, "ImmGetDefaultIMEWnd")));
+  } ();
+  return (s_fn != nullptr && target != nullptr) ? s_fn (target) : nullptr;
+}
+
+static bool
+query_window_ime_state (HWND hwnd, uint16_t *out_lang_id, bool *out_ime_open)
+{
+  if (out_lang_id != nullptr)
+    *out_lang_id = 0x0409u;
+  if (out_ime_open != nullptr)
+    *out_ime_open = false;
+  DWORD tid = 0;
+  if (hwnd != nullptr && IsWindow (hwnd))
+    tid = GetWindowThreadProcessId (hwnd, nullptr);
+  HKL hkl = GetKeyboardLayout (tid);
+  const uint16_t lid = static_cast<uint16_t> (
+      LOWORD (reinterpret_cast<uintptr_t> (hkl)));
+  if (out_lang_id != nullptr)
+    *out_lang_id = lid;
+  const uint16_t primary = lid & 0x03FFu;
+  if ((primary == 0x04u || primary == 0x11u || primary == 0x12u) &&
+      hwnd != nullptr && IsWindow (hwnd)) {
+    HWND ime_wnd = query_default_ime_wnd_safe (hwnd);
+    if (ime_wnd != nullptr) {
+      DWORD_PTR open_status = 0;
+      // WM_IME_CONTROL (0x0283), IMC_GETOPENSTATUS (0x0005), 50ms timeout.
+      if (SendMessageTimeoutW (ime_wnd, 0x0283u, 0x0005u, 0,
+                               SMTO_ABORTIFHUNG | SMTO_BLOCK, 50,
+                               &open_status) != 0) {
+        if (out_ime_open != nullptr)
+          *out_ime_open = (open_status != 0);
+      }
+    }
+  }
+  return true;
+}
+
+static std::string
+ime_wide_to_utf8 (const wchar_t *w)
+{
+  if (w == nullptr || w[0] == L'\0')
+    return {};
+  const int len = static_cast<int> (wcslen (w));
+  const int n = WideCharToMultiByte (CP_UTF8, 0, w, len, nullptr, 0, nullptr,
+                                     nullptr);
+  if (n <= 0)
+    return {};
+  std::string out (static_cast<size_t> (n), '\0');
+  WideCharToMultiByte (CP_UTF8, 0, w, len, &out[0], n, nullptr, nullptr);
+  return out;
+}
+
+static void
+rebuild_ime_popover_list (PanelStatus *st)
+{
+  if (st == nullptr || st->ime_list_box == nullptr)
+    return;
+  clear_box_children (st->ime_list_box);
+
+  GtkWidget *hdr = gtk_label_new (winome::tr ("Input Sources", "输入法与键盘布局"));
+  gtk_widget_add_css_class (hdr, "popup-menu-item");
+  gtk_widget_add_css_class (hdr, "popup-inactive-menu-item");
+  gtk_label_set_xalign (GTK_LABEL (hdr), 0.0f);
+  gtk_box_append (GTK_BOX (st->ime_list_box), hdr);
+
+  HWND target = (st->last_external_fg != nullptr && IsWindow (st->last_external_fg))
+                    ? st->last_external_fg
+                    : GetForegroundWindow ();
+  uint16_t active_lid = 0;
+  bool active_open = false;
+  query_window_ime_state (target, &active_lid, &active_open);
+
+  HKL layouts[16] = {};
+  const int count = GetKeyboardLayoutList (16, layouts);
+  for (int i = 0; i < count; ++i) {
+    HKL hkl = layouts[i];
+    const uint16_t lid = static_cast<uint16_t> (
+        LOWORD (reinterpret_cast<uintptr_t> (hkl)));
+    wchar_t wname[128] = {};
+    std::string label;
+    if (GetLocaleInfoW (MAKELCID (lid, SORT_DEFAULT),
+                        LOCALE_SLOCALIZEDDISPLAYNAME, wname, 128) > 0) {
+      label = ime_wide_to_utf8 (wname);
+    }
+    if (label.empty ()) {
+      char buf[32];
+      std::snprintf (buf, sizeof (buf), "0x%04X", static_cast<unsigned> (lid));
+      label = buf;
+    }
+    if (lid == active_lid)
+      label = std::string ("● ") + label;
+    else
+      label = std::string ("   ") + label;
+
+    GtkWidget *btn = gtk_button_new_with_label (label.c_str ());
+    gtk_widget_add_css_class (btn, "flat");
+    gtk_widget_add_css_class (btn, "popup-menu-item");
+    gtk_widget_set_focus_on_click (btn, FALSE);
+    GtkWidget *child = gtk_button_get_child (GTK_BUTTON (btn));
+    if (GTK_IS_LABEL (child))
+      gtk_label_set_xalign (GTK_LABEL (child), 0.0f);
+
+    struct ImePickCtx {
+      PanelStatus *st;
+      HKL hkl;
+    };
+    auto *pctx = new ImePickCtx {st, hkl};
+    g_signal_connect_data (
+        btn, "clicked",
+        G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+          auto *p = static_cast<ImePickCtx *> (ud);
+          if (p == nullptr || p->st == nullptr)
+            return;
+          winome_shell_panel_close_popovers_immediate ();
+          HWND fg = (p->st->last_external_fg != nullptr &&
+                     IsWindow (p->st->last_external_fg))
+                        ? p->st->last_external_fg
+                        : GetForegroundWindow ();
+          if (fg != nullptr && IsWindow (fg)) {
+            PostMessageW (fg, WM_INPUTLANGCHANGEREQUEST, 0,
+                          reinterpret_cast<LPARAM> (p->hkl));
+          }
+        }),
+        pctx,
+        [] (gpointer p, GClosure *) { delete static_cast<ImePickCtx *> (p); },
+        static_cast<GConnectFlags> (0));
+    gtk_box_append (GTK_BOX (st->ime_list_box), btn);
+  }
+
+  GtkWidget *sep = gtk_separator_new (GTK_ORIENTATION_HORIZONTAL);
+  gtk_widget_set_margin_top (sep, 4);
+  gtk_widget_set_margin_bottom (sep, 4);
+  gtk_box_append (GTK_BOX (st->ime_list_box), sep);
+
+  GtkWidget *cfg_btn = gtk_button_new_with_label (
+      winome::tr ("Keyboard Settings", "键盘与输入法设置"));
+  gtk_widget_add_css_class (cfg_btn, "flat");
+  gtk_widget_add_css_class (cfg_btn, "popup-menu-item");
+  gtk_widget_set_focus_on_click (cfg_btn, FALSE);
+  g_signal_connect (
+      cfg_btn, "clicked",
+      G_CALLBACK (+[] (GtkButton *, gpointer) {
+        winome_shell_panel_close_popovers_immediate ();
+        winome::open_settings_panel ("keyboard");
+      }),
+      nullptr);
+  gtk_box_append (GTK_BOX (st->ime_list_box), cfg_btn);
+}
+
+static gboolean
+update_ime_indicator (gpointer data)
+{
+  auto *st = static_cast<PanelStatus *> (data);
+  if (st == nullptr || st->destroyed || st->ime_button == nullptr ||
+      st->ime_label == nullptr) {
+    return G_SOURCE_REMOVE;
+  }
+  const bool enabled = winome::get_config ().show_ime_indicator;
+  if (!enabled) {
+    if (gtk_widget_get_visible (st->ime_button))
+      gtk_widget_set_visible (st->ime_button, FALSE);
+    return G_SOURCE_CONTINUE;
+  }
+  HWND fg = GetForegroundWindow ();
+  if (fg != nullptr) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId (fg, &pid);
+    if (pid != 0 && pid != GetCurrentProcessId ())
+      st->last_external_fg = fg;
+  }
+  HWND probe = (st->last_external_fg != nullptr && IsWindow (st->last_external_fg))
+                   ? st->last_external_fg
+                   : fg;
+  uint16_t lid = 0x0409u;
+  bool ime_open = false;
+  query_window_ime_state (probe, &lid, &ime_open);
+  const std::string txt = winome::format_ime_short_label (lid, ime_open);
+  if (!gtk_widget_get_visible (st->ime_button))
+    gtk_widget_set_visible (st->ime_button, TRUE);
+  if (g_strcmp0 (gtk_label_get_text (GTK_LABEL (st->ime_label)), txt.c_str ()) != 0)
+    gtk_label_set_text (GTK_LABEL (st->ime_label), txt.c_str ());
+  if (st->ime_menu != nullptr && is_panel_child_popover_open (st->ime_menu))
+    rebuild_ime_popover_list (st);
+  return G_SOURCE_CONTINUE;
+}
+
+static GtkWidget *
+create_ime_button (PanelStatus *st)
+{
+  GtkWidget *btn = gtk_button_new ();
+  gtk_widget_add_css_class (btn, "panel-button");
+  gtk_widget_set_focus_on_click (btn, FALSE);
+  gtk_widget_set_tooltip_text (
+      btn, winome::tr ("Input Method / Keyboard Layout", "输入法与键盘布局"));
+
+  GtkWidget *lbl = gtk_label_new ("EN");
+  gtk_widget_add_css_class (lbl, "winome-ime-label");
+  gtk_button_set_child (GTK_BUTTON (btn), lbl);
+
+  GtkWidget *menu_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+  gtk_widget_set_margin_start (menu_box, 8);
+  gtk_widget_set_margin_end (menu_box, 8);
+  gtk_widget_set_margin_top (menu_box, 8);
+  gtk_widget_set_margin_bottom (menu_box, 8);
+  gtk_widget_set_size_request (menu_box, 220, -1);
+
+  st->ime_button = btn;
+  st->ime_label = lbl;
+  st->ime_menu = menu_box;
+  st->ime_list_box = menu_box;
+  make_panel_popover (btn, menu_box, FALSE);
+
+  g_signal_connect (
+      btn, "clicked",
+      G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+        auto *s = static_cast<PanelStatus *> (ud);
+        if (s != nullptr && !s->destroyed)
+          rebuild_ime_popover_list (s);
+      }),
+      st);
+
+  gtk_widget_set_visible (btn, winome::get_config ().show_ime_indicator ? TRUE : FALSE);
+  update_ime_indicator (st);
+  st->ime_timer_id = g_timeout_add (1500, update_ime_indicator, st);
+  return btn;
+}
+
+// --- Optional GNOME-styled Win+X Quick Power User Menu ----------------------
+
+static GtkWidget *
+build_win_x_menu_box (void)
+{
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+  gtk_widget_set_margin_start (box, 8);
+  gtk_widget_set_margin_end (box, 8);
+  gtk_widget_set_margin_top (box, 8);
+  gtk_widget_set_margin_bottom (box, 8);
+  gtk_widget_set_size_request (box, 230, -1);
+
+  GtkWidget *hdr = gtk_label_new (winome::tr ("Power User Menu (Win+X)",
+                                              "系统快捷菜单 (Win+X)"));
+  gtk_widget_add_css_class (hdr, "popup-menu-item");
+  gtk_widget_add_css_class (hdr, "popup-inactive-menu-item");
+  gtk_label_set_xalign (GTK_LABEL (hdr), 0.0f);
+  gtk_box_append (GTK_BOX (box), hdr);
+
+  struct WinXItem {
+    const char *en;
+    const char *zh;
+    const char *action;
+  };
+  static const WinXItem kItems[] = {
+      {"Terminal", "终端", "wt.exe"},
+      {"Task Manager", "任务管理器", "taskmgr.exe"},
+      {"Device Manager", "设备管理器", "devmgmt.msc"},
+      {"Disk Management", "磁盘管理", "diskmgmt.msc"},
+      {"File Explorer", "文件资源管理器", "explorer.exe"},
+      {"WINOME Settings", "WINOME 设置", "winome:settings"},
+      {"Run Command (Alt+F2)", "运行命令 (Alt+F2)", "winome:run"},
+      {"Windows Settings", "Windows 设置", "ms-settings:"},
+      {"Control Panel", "控制面板", "control.exe"},
+  };
+  for (const auto &it : kItems) {
+    GtkWidget *btn = gtk_button_new_with_label (winome::tr (it.en, it.zh));
+    gtk_widget_add_css_class (btn, "flat");
+    gtk_widget_add_css_class (btn, "popup-menu-item");
+    gtk_widget_set_focus_on_click (btn, FALSE);
+    GtkWidget *lbl = gtk_button_get_child (GTK_BUTTON (btn));
+    if (GTK_IS_LABEL (lbl))
+      gtk_label_set_xalign (GTK_LABEL (lbl), 0.0f);
+    g_signal_connect (
+        btn, "clicked",
+        G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+          const char *act = static_cast<const char *> (ud);
+          winome_shell_panel_close_popovers_immediate ();
+          if (act == nullptr)
+            return;
+          if (strcmp (act, "winome:settings") == 0) {
+            winome::open_settings_panel ("appearance");
+            return;
+          }
+          if (strcmp (act, "winome:run") == 0) {
+            winome::run_dialog_open ();
+            return;
+          }
+          std::wstring wact;
+          const int n = MultiByteToWideChar (CP_UTF8, 0, act, -1, nullptr, 0);
+          if (n > 0) {
+            wact.resize (static_cast<size_t> (n));
+            MultiByteToWideChar (CP_UTF8, 0, act, -1, &wact[0], n);
+            ShellExecuteW (nullptr, L"open", wact.c_str (), nullptr, nullptr,
+                           SW_SHOWNORMAL);
+          }
+        }),
+        const_cast<char *> (it.action));
+    gtk_box_append (GTK_BOX (box), btn);
+  }
+  return box;
+}
+
+void
+winome_shell_panel_toggle_win_x_menu (void)
+{
+  if (g_registered_panels.empty ())
+    return;
+  GtkWidget *panel = g_registered_panels.front ();
+  if (panel == nullptr)
+    return;
+  GtkWidget *act_btn = static_cast<GtkWidget *> (
+      g_object_get_data (G_OBJECT (panel), "activities-button"));
+  auto *st = static_cast<PanelStatus *> (
+      g_object_get_data (G_OBJECT (panel), "panel-status"));
+  if (act_btn == nullptr || st == nullptr || st->destroyed)
+    return;
+
+  if (st->win_x_popover != nullptr) {
+    const bool was_vis = gtk_widget_get_visible (st->win_x_popover) != FALSE;
+    if (was_vis) {
+      gtk_popover_popdown (GTK_POPOVER (st->win_x_popover));
+      return;
+    }
+    gtk_popover_popup (GTK_POPOVER (st->win_x_popover));
+    return;
+  }
+
+  GtkWidget *pop = gtk_popover_new ();
+  winome::install_bundled_fonts (pop);
+  gtk_widget_add_css_class (pop, "winome-context-popover");
+  gtk_widget_set_parent (pop, act_btn);
+  gtk_popover_set_has_arrow (GTK_POPOVER (pop), TRUE);
+  gtk_popover_set_position (GTK_POPOVER (pop), GTK_POS_BOTTOM);
+  gtk_popover_set_autohide (GTK_POPOVER (pop), TRUE);
+  gtk_popover_set_child (GTK_POPOVER (pop), build_win_x_menu_box ());
+  st->win_x_popover = pop;
+  gtk_popover_popup (GTK_POPOVER (pop));
 }
 
 static void
@@ -4374,6 +4769,7 @@ build_shell_panel (bool primary)
     g_panel_plugin_boxes.push_back (plugin_box);
     rebuild_panel_plugin_slots_for_box (plugin_box);
 
+    gtk_box_append (GTK_BOX (right_box), create_ime_button (status));
     gtk_box_append (GTK_BOX (right_box), create_tray_button (status));
     gtk_box_append (GTK_BOX (right_box), create_quick_settings (status));
   }

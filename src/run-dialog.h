@@ -61,12 +61,24 @@ std::vector<std::string> run_history_add_item(std::vector<std::string> history,
 std::string run_complete_prefix(const std::string& prefix,
                                 const std::vector<std::string>& candidates);
 
+// Pure quick calculator evaluator for Alt+F2 live preview (e.g. "= 128*32" or
+// "(1920-64)/2"). Returns false on non-math input or division by zero.
+bool evaluate_run_calculator(const std::string& expr, std::string* out_result);
+
+// Filesystem path Tab completion (expands %ENV% / ~ and completes via FindFirstFileW).
+std::string run_complete_filesystem_path(const std::string& prefix);
+
 // Execute a command string (handles Developer Mode internal commands when
-// unlocked, otherwise launches via ShellExecuteExW / terminal wrapper).
+// unlocked, otherwise launches via ShellExecuteExW / terminal / runas).
 bool execute_run_command_string(const std::string& raw_cmd,
                                 bool in_terminal,
                                 const RunDialogCallbacks& cbs,
                                 std::string* out_err);
+bool execute_run_command_string_ex(const std::string& raw_cmd,
+                                   bool in_terminal,
+                                   bool run_as_admin,
+                                   const RunDialogCallbacks& cbs,
+                                   std::string* out_err);
 
 void run_dialog_init(const RunDialogCallbacks& cbs);
 void run_dialog_open();

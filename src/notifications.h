@@ -74,4 +74,13 @@ std::string format_notification_age(int64_t timestamp_unix,
                                     int64_t now_unix,
                                     bool zh);
 
+// Zero-injection unread badge helpers (#17):
+// 1. Parse leading "(3) ..." / "[12] ..." / "(99+) ..." counters from a window
+//    title (rejects 4-digit years and non-leading parentheses; caps at 999).
+int extract_title_unread_count(const std::string& title);
+
+// 2. Count active notifications matching an app's canonical ID or display name.
+int notifications_unread_count_for_app(const std::string& app_id,
+                                       const std::string& app_name);
+
 }  // namespace winome

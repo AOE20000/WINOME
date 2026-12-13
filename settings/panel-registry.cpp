@@ -7,6 +7,7 @@
 #include "panel-registry.h"
 
 #include "host-utils.h"
+#include "panels-hardware.h"
 #include "shell-client.h"
 #include "winome-fonts.h"
 #include "winome-version.h"
@@ -632,6 +633,14 @@ GtkWidget* create_multitasking_panel(SettingsContext* ctx) {
           "执行关机、重启或注销前弹出 GNOME 风格倒计时确认对话框",
           "end_session_confirm", ctx->config.end_session_confirm));
 
+  adw_preferences_group_add(
+      ADW_PREFERENCES_GROUP(bar_group),
+      make_switch_row(
+          ctx, "Custom Win+X Power User Menu", "自定义 GNOME 风格 Win+X 快捷菜单",
+          "Opt-in: show a WINOME quick system tools menu on Win+X instead of Windows default",
+          "可选（默认关闭）：按 Win+X 时弹出 WINOME 系统工具菜单替代原生菜单",
+          "custom_win_x_menu", ctx->config.custom_win_x_menu));
+
   adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                            ADW_PREFERENCES_GROUP(bar_group));
   return page;
@@ -927,10 +936,12 @@ const std::vector<PanelDescriptor>& registered_panels() {
       // Connectivity
       {"wifi", "Wi-Fi & Network", "Wi-Fi 与网络",
        "network-wireless-symbolic", "wifi network wlan internet vpn proxy 网络 无线",
-       "ms-settings:network-wifi", PanelSection::Connectivity, false, nullptr},
+       "ms-settings:network-wifi", PanelSection::Connectivity, true,
+       &create_wifi_panel},
       {"bluetooth", "Bluetooth", "蓝牙",
        "bluetooth-active-symbolic", "bluetooth bt audio devices 蓝牙 设备",
-       "ms-settings:bluetooth", PanelSection::Connectivity, false, nullptr},
+       "ms-settings:bluetooth", PanelSection::Connectivity, true,
+       &create_bluetooth_panel},
 
       // Personalization & Shell
       {"appearance", "Appearance", "外观",
@@ -945,25 +956,30 @@ const std::vector<PanelDescriptor>& registered_panels() {
       {"notifications", "Notifications", "通知",
        "preferences-system-notifications-symbolic",
        "notifications dnd banner toast badges 通知 免打扰 角标",
-       "ms-settings:notifications", PanelSection::Personalization, false, nullptr},
+       "ms-settings:notifications", PanelSection::Personalization, true,
+       &create_notifications_panel},
 
       // Hardware
       {"display", "Displays", "显示器",
        "preferences-desktop-display-symbolic",
        "display monitor resolution scale refresh night light cast 显示器 分辨率 缩放 刷新率 夜灯 投放",
-       "ms-settings:display", PanelSection::Hardware, false, nullptr},
+       "ms-settings:display", PanelSection::Hardware, true,
+       &create_display_panel},
       {"sound", "Sound", "声音",
        "audio-volume-high-symbolic",
        "sound audio volume speaker microphone output input 声音 音量 扬声器 麦克风",
-       "ms-settings:sound", PanelSection::Hardware, false, nullptr},
+       "ms-settings:sound", PanelSection::Hardware, true,
+       &create_sound_panel},
       {"power", "Power", "电源",
        "battery-good-symbolic",
        "power battery sleep hibernate shutdown performance 电源 电池 睡眠 休眠 性能",
-       "ms-settings:powersleep", PanelSection::Hardware, false, nullptr},
+       "ms-settings:powersleep", PanelSection::Hardware, true,
+       &create_power_panel},
       {"keyboard", "Keyboard", "键盘与输入法",
        "input-keyboard-symbolic",
        "keyboard ime input method shortcuts layout 键盘 输入法 快捷键 布局",
-       "ms-settings:typing", PanelSection::Hardware, false, nullptr},
+       "ms-settings:typing", PanelSection::Hardware, true,
+       &create_keyboard_panel},
       {"mouse", "Mouse & Touchpad", "鼠标与触控",
        "input-mouse-symbolic",
        "mouse touchpad touchscreen gestures scroll pointer 鼠标 触控板 触摸屏 手势",

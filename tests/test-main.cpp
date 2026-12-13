@@ -7560,6 +7560,50 @@ int main() {
     CHECK(!r_stg.use_winome_settings && r_stg.ms_settings_uri == "ms-settings:storagesense");
   }
 
+  // Phase 2B: new config defaults/roundtrip, #17 title unread parser,
+  // #10 IME indicator label formatting, #6 Run Dialog calculator evaluator.
+  {
+    winome::WinomeConfig cfg2b{};
+    CHECK(!cfg2b.custom_win_x_menu);         // opt-in default OFF
+    CHECK(cfg2b.show_app_unread_badges);     // default ON
+    CHECK(!cfg2b.parse_title_unread_badges); // opt-in default OFF
+    CHECK(cfg2b.show_ime_indicator);         // default ON
+    cfg2b.custom_win_x_menu = true;
+    cfg2b.show_app_unread_badges = false;
+    cfg2b.parse_title_unread_badges = true;
+    cfg2b.show_ime_indicator = false;
+    const std::string j2b = winome::serialize_config(cfg2b, false);
+    winome::WinomeConfig p2b{};
+    CHECK(winome::parse_config(j2b, &p2b));
+    CHECK(p2b.custom_win_x_menu);
+    CHECK(!p2b.show_app_unread_badges);
+    CHECK(p2b.parse_title_unread_badges);
+    CHECK(!p2b.show_ime_indicator);
+
+    // #17 Title unread counter extraction.
+    CHECK(winome::extract_title_unread_count("(3) Discord") == 3);
+    CHECK(winome::extract_title_unread_count("[12] Slack") == 12);
+    CHECK(winome::extract_title_unread_count("(99+) WeChat") == 99);
+    CHECK(winome::extract_title_unread_count("(2026) Notes") == 0);
+    CHECK(winome::extract_title_unread_count("Google Chrome") == 0);
+    CHECK(winome::extract_title_unread_count("(0) Empty") == 0);
+
+    // #10 Top-bar IME short label formatting.
+    CHECK(winome::format_ime_short_label(0x0409u, false) == "EN");
+    CHECK(winome::format_ime_short_label(0x0804u, true) == "\xE4\xB8\xAD");
+    CHECK(winome::format_ime_short_label(0x0804u, false) == "\xE8\x8B\xB1");
+    CHECK(winome::format_ime_short_label(0x0411u, true) == "\xE3\x81\x82");
+    CHECK(winome::format_ime_short_label(0x0412u, true) == "\xED\x95\x9C");
+
+    // #6 Alt+F2 Run Dialog quick calculator.
+    std::string cres;
+    CHECK(winome::evaluate_run_calculator("= 128 * 32", &cres) && cres == "4096");
+    CHECK(winome::evaluate_run_calculator("(1920 - 64) / 2", &cres) && cres == "928");
+    CHECK(winome::evaluate_run_calculator("2^10", &cres) && cres == "1024");
+    CHECK(!winome::evaluate_run_calculator("notepad.exe", &cres));
+    CHECK(!winome::evaluate_run_calculator("10 / 0", &cres));
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;
