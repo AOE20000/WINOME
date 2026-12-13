@@ -32,8 +32,10 @@
 #include "run-dialog.h"
 #include "shell-panel.h"
 #include "monitor-manager.h"
+#include "native-taskbar.h"
 #include "system-worker-proxy.h"
 #include "virtual-desktop.h"
+#include "win-event-hook.h"
 #include "workspace-manager.h"
 
 #include <gtk/gtk.h>
@@ -804,6 +806,37 @@ void maybe_refresh_keyboard_hook(ULONGLONG now_tick,
   g_kbd_swapping_hook = false;
 }
 
+constexpr int kPanicExitHotkeyId = 0x574B;  // 'WK'
+std::atomic<PanicExitCallback> g_panic_exit_cb{nullptr};
+std::atomic<bool> g_panic_exit_triggered{false};
+
+void trigger_panic_exit_async(const char* source) {
+  if (g_panic_exit_triggered.exchange(true, std::memory_order_acq_rel))
+    return;
+  g_print("[trig] EMERGENCY PANIC EXIT triggered (%s)\n",
+          source != nullptr ? source : "hotkey");
+  std::thread([]() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    if (PanicExitCallback cb =
+            g_panic_exit_cb.load(std::memory_order_acquire)) {
+      cb();
+    }
+    // Wait up to 1.5s for normal GTK main-loop shutdown; if the main thread is
+    // wedged, perform direct Win32 recovery and terminate immediately.
+    Sleep(1500);
+    NativeTaskbar::restore();
+    restore_suppressed_shell_windows();
+    HMONITOR prim = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (prim != nullptr && GetMonitorInfoW(prim, &mi)) {
+      RECT rc = mi.rcMonitor;
+      SystemParametersInfoW(SPI_SETWORKAREA, 0, &rc, SPIF_SENDCHANGE);
+    }
+    ExitProcess(0);
+  }).detach();
+}
+
 void trigger_thread_main() {
   SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
   MSG dummy;
@@ -827,6 +860,11 @@ void trigger_thread_main() {
   g_print("[trig] keyboard hook ready (installed=%d elevated=%d)\n",
           g_keyboard_hook != nullptr ? 1 : 0,
           is_current_process_elevated() ? 1 : 0);
+  const BOOL panic_hk_ok = RegisterHotKey(
+      nullptr, kPanicExitHotkeyId,
+      MOD_CONTROL | MOD_WIN | MOD_ALT | MOD_NOREPEAT, 'K');
+  g_print("[trig] panic exit hotkey Ctrl+Win+Alt+K registered=%d\n",
+          panic_hk_ok ? 1 : 0);
   g_desktop_switch_hook = SetWinEventHook(
       EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH, nullptr,
       on_desktop_switch_event, 0, 0, WINEVENT_OUTOFCONTEXT);
@@ -848,6 +886,11 @@ void trigger_thread_main() {
         maybe_refresh_keyboard_hook(GetTickCount64(), &last_reinstall_tick, 400);
         continue;
       }
+      if (msg.message == WM_HOTKEY &&
+          static_cast<int>(msg.wParam) == kPanicExitHotkeyId) {
+        trigger_panic_exit_async("WM_HOTKEY");
+        continue;
+      }
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
     }
@@ -862,6 +905,8 @@ void trigger_thread_main() {
     }
   }
 
+  if (panic_hk_ok)
+    UnregisterHotKey(nullptr, kPanicExitHotkeyId);
   if (g_desktop_switch_hook != nullptr) {
     UnhookWinEvent(g_desktop_switch_hook);
     g_desktop_switch_hook = nullptr;
@@ -938,6 +983,32 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
       g_swallowed_combo_vk = 0;
       g_combo_swallow_tick = 0;
       return 1;
+    }
+
+    // Emergency panic exit (Ctrl+Win+Alt+K): works regardless of
+    // win_key_overview setting or modifier press order, and includes an
+    // out-of-band taskbar/workarea rescue fallback if the main loop is hung.
+    if (down && state->vkCode == 'K') {
+      const bool ctrl_held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+      const bool alt_held =
+          (wParam == WM_SYSKEYDOWN) ||
+          ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+      const bool win_held =
+          g_win_down ||
+          (((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) !=
+           0);
+      const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+      if (is_panic_exit_hotkey(state->vkCode, ctrl_held, alt_held, win_held,
+                               shift_held)) {
+        if (g_win_down) {
+          g_win_alone = FALSE;
+          g_win_needs_mask = TRUE;
+        }
+        g_swallowed_combo_vk = 'K';
+        g_combo_swallow_tick = GetTickCount64();
+        trigger_panic_exit_async("WH_KEYBOARD_LL");
+        return 1;
+      }
     }
 
     if (state->vkCode == VK_LWIN || state->vkCode == VK_RWIN) {
@@ -1104,6 +1175,13 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
             TriggerAction act{};
             act.kind = TriggerActionKind::ShowDesktopHint;
             enqueue_trigger_action(act);
+          } else if (!ctrl_held && !alt_held && !shift_held &&
+                     (state->vkCode == 'K' || state->vkCode == 'P' ||
+                      state->vkCode == 'A')) {
+            // Allow native Cast (Win+K), Project (Win+P), and Quick Settings
+            // fallback (Win+A) flyouts to open without WinEvent suppression.
+            win_event_hook_allow_native_flyout(10000);
+            NativeTaskbar::suspend_keeper_ms(3000);
           }
           // Native passthrough: Windows already received physical Win keydown,
           // so simply let this key pass through untouched with zero SendInput
@@ -1298,6 +1376,10 @@ bool overview_active() {
 
 void sync_overview_active_state(bool active) {
   g_running.store(active, std::memory_order_release);
+}
+
+void set_panic_exit_callback(PanicExitCallback cb) {
+  g_panic_exit_cb.store(cb, std::memory_order_release);
 }
 
 void set_overview_change_callback(OverviewStateCallback callback,

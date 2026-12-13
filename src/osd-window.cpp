@@ -865,6 +865,12 @@ osd_init ()
 
   g_signal_connect (g_window, "realize", G_CALLBACK (on_osd_realize), nullptr);
   g_signal_connect (g_window, "map", G_CALLBACK (on_osd_map), nullptr);
+  g_signal_connect (
+      g_window, "close-request",
+      G_CALLBACK (+[] (GtkWindow *w G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) -> gboolean {
+        return TRUE;
+      }),
+      nullptr);
 
   GtkWidget* overlay = gtk_overlay_new ();
 

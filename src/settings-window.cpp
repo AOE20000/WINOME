@@ -1634,9 +1634,74 @@ GtkWidget* build_diagnostics_page() {
   return page;
 }
 
+bool try_launch_external_settings(const char* page_name) {
+  wchar_t legacy_env[16] = {};
+  const DWORD env_len = GetEnvironmentVariableW(L"WINOME_LEGACY_SETTINGS", legacy_env, 16);
+  if (env_len > 0 && wcscmp(legacy_env, L"1") == 0)
+    return false;
+
+  wchar_t self_path[MAX_PATH] = {};
+  if (GetModuleFileNameW(nullptr, self_path, MAX_PATH) == 0)
+    return false;
+  std::wstring dir(self_path);
+  const size_t slash = dir.find_last_of(L"\\/");
+  if (slash == std::wstring::npos)
+    return false;
+  dir.resize(slash);
+
+  std::wstring exe_path = dir + L"\\winome-settings.exe";
+  if (GetFileAttributesW(exe_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    // Meson build-tree layout: build/src/winome.exe -> build/settings/winome-settings.exe
+    const size_t parent_slash = dir.find_last_of(L"\\/");
+    if (parent_slash != std::wstring::npos) {
+      std::wstring alt = dir.substr(0, parent_slash) + L"\\settings\\winome-settings.exe";
+      if (GetFileAttributesW(alt.c_str()) != INVALID_FILE_ATTRIBUTES)
+        exe_path = std::move(alt);
+      else
+        return false;
+    } else {
+      return false;
+    }
+  }
+
+  std::wstring panel_arg;
+  if (page_name != nullptr && page_name[0] != '\0') {
+    std::string p(page_name);
+    if (p == "behavior" || p == "developer")
+      p = "multitasking";
+    else if (p == "about" || p == "diagnostics")
+      p = "system";
+    std::wstring wp;
+    const int wn = MultiByteToWideChar(CP_UTF8, 0, p.c_str(),
+                                       static_cast<int>(p.size()), nullptr, 0);
+    if (wn > 0) {
+      wp.resize(static_cast<size_t>(wn));
+      MultiByteToWideChar(CP_UTF8, 0, p.c_str(), static_cast<int>(p.size()),
+                          &wp[0], wn);
+      panel_arg = L" --panel=" + wp;
+    }
+  }
+
+  std::wstring cmdline = L"\"" + exe_path + L"\"" + panel_arg;
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  std::wstring mutable_cmd = cmdline;
+  if (!CreateProcessW(exe_path.c_str(), &mutable_cmd[0], nullptr, nullptr,
+                      FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
+    return false;
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+}
+
 }  // namespace
 
 void open_settings_window() {
+  if (try_launch_external_settings(nullptr))
+    return;
+
   if (g_ui.window != nullptr) {
     gtk_window_present(GTK_WINDOW(g_ui.window));
     sync_ui_from_config();
@@ -1700,6 +1765,9 @@ void open_settings_window() {
 }
 
 void open_settings_window_page(const char* page_name) {
+  if (try_launch_external_settings(page_name))
+    return;
+
   open_settings_window();
   if (g_ui.stack != nullptr && page_name != nullptr && page_name[0] != '\0') {
     const std::string target =

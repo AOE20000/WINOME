@@ -211,12 +211,50 @@ bool has_keyboard_backlight();
 // Lock the workstation (matches gnome-shell SystemActions lock screen).
 void lock_screen();
 
-// Sign out / suspend / shutdown / restart (Windows equivalents of the GNOME
-// system actions exposed by the power menu).
+// Sign out / suspend / hibernate / shutdown / restart (Windows equivalents of
+// the GNOME system actions exposed by the power menu).
+inline constexpr uint32_t kShutdownForceOthers = 0x00000001u;
+inline constexpr uint32_t kShutdownForceSelf = 0x00000002u;
+inline constexpr uint32_t kShutdownRestart = 0x00000004u;
+inline constexpr uint32_t kShutdownPowerOff = 0x00000008u;
+inline constexpr uint32_t kShutdownInstallUpdates = 0x00000040u;
+inline constexpr uint32_t kShutdownRestartApps = 0x00000080u;
+inline constexpr uint32_t kShutdownHybrid = 0x00000200u;
+
+// Pure testable builder for InitiateShutdownW dwShutdownFlags:
+//   - Always attaches SHUTDOWN_RESTARTAPPS when ARSO is enabled so Windows
+//     pre-loads the user session at lock screen after restart/shutdown.
+//   - Attaches SHUTDOWN_HYBRID on shutdown when Fast Startup (Hiberboot) is on.
+//   - Attaches SHUTDOWN_INSTALL_UPDATES when user selects Update & Shut Down /
+//     Update & Restart.
+//   - Never sets FORCE flags by default so apps get a graceful close prompt.
+inline uint32_t build_initiate_shutdown_flags(bool is_restart,
+                                              bool hybrid_enabled,
+                                              bool arso_enabled,
+                                              bool install_updates,
+                                              bool force) {
+  uint32_t flags = is_restart ? kShutdownRestart : kShutdownPowerOff;
+  if (arso_enabled)
+    flags |= kShutdownRestartApps;
+  if (!is_restart && hybrid_enabled)
+    flags |= kShutdownHybrid;
+  if (install_updates)
+    flags |= kShutdownInstallUpdates;
+  if (force)
+    flags |= (kShutdownForceSelf | kShutdownForceOthers);
+  return flags;
+}
+
+bool has_pending_windows_updates();
+bool is_hibernate_allowed();
+
 void log_out();
 void suspend_system();
+void hibernate_system();
 void shutdown_system();
+void shutdown_system_ex(bool install_updates, bool force = false);
 void restart_system();
+void restart_system_ex(bool install_updates, bool force = false);
 
 // System UI language: 'zh' or 'en' (from GetUserDefaultUILanguage).
 const char* get_system_language();

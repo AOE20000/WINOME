@@ -1734,7 +1734,7 @@ popover_raise_idle (gpointer data)
     LONG_PTR want = (ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
     if (want != ex)
       SetWindowLongPtrW (hwnd, GWL_EXSTYLE, want);
-    winome::harden_shell_overlay_hwnd (hwnd);
+    winome::harden_shell_overlay_hwnd (hwnd, false);
 
     RECT before = {0, 0, 0, 0};
     GetWindowRect (hwnd, &before);
@@ -1881,7 +1881,7 @@ panel_popover_open (PanelPopover *pp)
     BOOL disable_trans = TRUE;
     DwmSetWindowAttribute (hwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
                            &disable_trans, sizeof (disable_trans));
-    winome::harden_shell_overlay_hwnd (hwnd);
+    winome::harden_shell_overlay_hwnd (hwnd, false);
 
     // Shell chrome: keep the popover out of Alt-Tab and the taskbar.
     LONG_PTR ex = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
@@ -2705,6 +2705,16 @@ make_panel_popover (GtkWidget *button, GtkWidget *child, gboolean centered)
       pp->window, "unrealize",
       G_CALLBACK (+[] (GtkWidget *w G_GNUC_UNUSED, gpointer ud) {
         panel_popover_disconnect_after_paint (static_cast<PanelPopover *> (ud));
+      }),
+      pp);
+
+  // Intercept Alt+F4 / WM_CLOSE so popovers dismiss cleanly instead of
+  // destroying pp->window and leaving dangling pointers.
+  g_signal_connect (
+      pp->window, "close-request",
+      G_CALLBACK (+[] (GtkWindow *w G_GNUC_UNUSED, gpointer ud) -> gboolean {
+        panel_popover_close (static_cast<PanelPopover *> (ud), "close-request");
+        return TRUE;
       }),
       pp);
 
@@ -4222,7 +4232,7 @@ on_panel_realize (GtkWidget *panel, gpointer G_GNUC_UNUSED user_data)
   HWND hwnd = static_cast<HWND> (gdk_win32_surface_get_handle (surface));
   if (hwnd == nullptr)
     return;
-  winome::harden_shell_overlay_hwnd (hwnd);
+  winome::harden_shell_overlay_hwnd (hwnd, true);
   if (PanelStatus *st = static_cast<PanelStatus *> (
           g_object_get_data (G_OBJECT (panel), "panel-status"))) {
     sync_activities_dots (st);
@@ -4248,6 +4258,13 @@ build_shell_panel (bool primary)
   gtk_window_set_decorated (GTK_WINDOW (panel), FALSE);
   gtk_window_set_default_size (GTK_WINDOW (panel), -1, panel_height ());
   g_signal_connect (panel, "realize", G_CALLBACK (on_panel_realize), nullptr);
+  // Permanent top bar: never let Alt+F4 close the panel or exit the shell.
+  g_signal_connect (
+      panel, "close-request",
+      G_CALLBACK (+[] (GtkWindow *w G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) -> gboolean {
+        return TRUE;
+      }),
+      nullptr);
 
   gtk_widget_set_name (panel, "panel");
 

@@ -117,6 +117,8 @@ shell_open_utf8 (const std::string &target, HMONITOR target_monitor = nullptr)
   if (target.empty ())
     return;
   std::wstring wide = app_utf8_to_wide (target);
+  if (is_default_file_explorer_launch (wide, L"", L"", L""))
+    wide = resolve_default_file_explorer_target ();
   AllowSetForegroundWindow (ASFW_ANY);
   HMONITOR mon = (target_monitor != nullptr)
                      ? target_monitor
@@ -142,10 +144,16 @@ on_end_session_confirmed (EndSessionAction action, void *user_data G_GNUC_UNUSED
 {
   switch (action) {
     case EndSessionAction::PowerOff:
-      shutdown_system ();
+      shutdown_system_ex (false, false);
+      break;
+    case EndSessionAction::UpdateAndPowerOff:
+      shutdown_system_ex (true, false);
       break;
     case EndSessionAction::Restart:
-      restart_system ();
+      restart_system_ex (false, false);
+      break;
+    case EndSessionAction::UpdateAndRestart:
+      restart_system_ex (true, false);
       break;
     case EndSessionAction::LogOut:
       log_out ();

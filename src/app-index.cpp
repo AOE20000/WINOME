@@ -2762,6 +2762,71 @@ move_pinned_app_to (const std::string &id_or_aumid, int target_pos)
   return pin_app_id_at (id_or_aumid, target_pos);
 }
 
+bool
+is_default_file_explorer_launch (const std::wstring &file,
+                                 const std::wstring &target_exe,
+                                 const std::wstring &aumid,
+                                 const std::wstring &params)
+{
+  if (!params.empty ())
+    return false;
+
+  auto basename_ci = [] (const std::wstring &path) -> std::wstring {
+    size_t pos = path.find_last_of (L"\\/");
+    return (pos == std::wstring::npos) ? path : path.substr (pos + 1);
+  };
+
+  if (!aumid.empty () &&
+      _wcsicmp (aumid.c_str (), L"Microsoft.Windows.Explorer") == 0)
+    return true;
+
+  if (!target_exe.empty () &&
+      _wcsicmp (basename_ci (target_exe).c_str (), L"explorer.exe") == 0)
+    return true;
+
+  if (!file.empty ()) {
+    const std::wstring base = basename_ci (file);
+    if (_wcsicmp (base.c_str (), L"explorer.exe") == 0 ||
+        _wcsicmp (base.c_str (), L"File Explorer.lnk") == 0 ||
+        _wcsicmp (file.c_str (), L"shell:AppsFolder\\Microsoft.Windows.Explorer") == 0)
+      return true;
+  }
+  return false;
+}
+
+std::wstring
+explorer_launch_target_for_launch_to (DWORD launch_to)
+{
+  switch (launch_to) {
+    case 1:
+      // This PC / 此电脑
+      return L"shell:MyComputerFolder";
+    case 2:
+      // Home / Quick Access / 主页
+      return L"shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}";
+    case 3:
+      // Downloads / 下载
+      return L"shell:Downloads";
+    default:
+      return L"shell:AppsFolder\\Microsoft.Windows.Explorer";
+  }
+}
+
+std::wstring
+resolve_default_file_explorer_target ()
+{
+  DWORD launch_to = 0;
+  DWORD sz = sizeof (launch_to);
+  if (RegGetValueW (
+          HKEY_CURRENT_USER,
+          L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced",
+          L"LaunchTo", RRF_RT_REG_DWORD, nullptr, &launch_to,
+          &sz) == ERROR_SUCCESS) {
+    return explorer_launch_target_for_launch_to (launch_to);
+  }
+  return L"shell:AppsFolder\\Microsoft.Windows.Explorer";
+}
+
 namespace {
 
 void
@@ -2804,6 +2869,13 @@ app_index_launch (const AppEntry &entry, bool as_admin, HMONITOR target_monitor)
       !entry.launch_path.empty () ? entry.launch_path : entry.target_exe;
   if (target.empty ())
     return false;
+  if (!as_admin &&
+      is_default_file_explorer_launch (target, entry.target_exe, entry.aumid,
+                                       L"")) {
+    shell_execute_async (L"open", resolve_default_file_explorer_target (), L"",
+                         target_monitor);
+    return true;
+  }
   shell_execute_async (as_admin ? L"runas" : L"open", target, L"",
                        target_monitor);
   return true;
@@ -2821,6 +2893,11 @@ app_index_launch_id (const std::string &id_or_aumid,
   std::wstring wide = app_utf8_to_wide (id_or_aumid);
   if (wide.empty ())
     return false;
+  if (!as_admin && is_default_file_explorer_launch (wide, L"", wide, L"")) {
+    shell_execute_async (L"open", resolve_default_file_explorer_target (), L"",
+                         target_monitor);
+    return true;
+  }
   if (GetFileAttributesW (wide.c_str ()) != INVALID_FILE_ATTRIBUTES) {
     shell_execute_async (as_admin ? L"runas" : L"open", wide, L"",
                          target_monitor);

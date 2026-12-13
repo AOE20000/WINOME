@@ -271,12 +271,17 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
     }
     if (op == "system.power_action") {
       std::string act;
+      bool force = false;
       (void)worker_json_get_string(params_json, "action", &act);
-      if (act == "lock")          lock_screen();
-      else if (act == "logout")   log_out();
-      else if (act == "suspend")  suspend_system();
-      else if (act == "shutdown") shutdown_system();
-      else if (act == "restart")  restart_system();
+      (void)worker_json_get_bool(params_json, "force", &force);
+      if (act == "lock")                 lock_screen();
+      else if (act == "logout")          log_out();
+      else if (act == "suspend")         suspend_system();
+      else if (act == "hibernate")       hibernate_system();
+      else if (act == "shutdown")        shutdown_system_ex(false, force);
+      else if (act == "shutdown_update") shutdown_system_ex(true, force);
+      else if (act == "restart")         restart_system_ex(false, force);
+      else if (act == "restart_update")  restart_system_ex(true, force);
       else {
         *out_err = "unknown_power_action:" + act;
         return false;
@@ -533,8 +538,10 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
     const bool air_ok = get_airplane_mode(&air_on);
 
     const bool kbd_bl = has_keyboard_backlight();
+    const bool pending_updates = has_pending_windows_updates();
+    const bool hibernate_ok = is_hibernate_allowed();
 
-    char buf[768];
+    char buf[896];
     std::snprintf(
         buf, sizeof(buf),
         "{\"bat_ok\":%s,\"bat_present\":%s,\"bat_charging\":%s,\"bat_pct\":%d,"
@@ -546,6 +553,7 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
         "\"theme_ok\":%s,\"apps_dark\":%s,\"sys_dark\":%s,"
         "\"night_ok\":%s,\"night\":%s,\"dnd_ok\":%s,\"dnd\":%s,"
         "\"air_ok\":%s,\"air\":%s,\"kbd_bl\":%s,"
+        "\"pending_updates\":%s,\"hibernate_allowed\":%s,"
         "\"ev_vol\":%s,\"ev_wifi\":%s,\"ev_bright\":%s",
         bat_ok ? "true" : "false", bat.present ? "true" : "false",
         bat.charging ? "true" : "false", bat.percentage,
@@ -561,6 +569,7 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
         night_on ? "true" : "false", dnd_ok ? "true" : "false",
         dnd_on ? "true" : "false", air_ok ? "true" : "false",
         air_on ? "true" : "false", kbd_bl ? "true" : "false",
+        pending_updates ? "true" : "false", hibernate_ok ? "true" : "false",
         volume_evt ? "true" : "false", wifi_evt ? "true" : "false",
         bright_evt ? "true" : "false");
 

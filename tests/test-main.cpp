@@ -7350,6 +7350,93 @@ int main() {
     }
   }
 
+  // Phase 0 (P0-1 ~ P0-5): Safety, Cast/Snap Assist, InitiateShutdownW,
+  // File Explorer LaunchTo, Panic Exit & Alt+F2 core commands.
+  {
+    // P0-1: SC_CLOSE blocking policy on hardened shell overlays.
+    CHECK(winome::should_block_overlay_syscommand(SC_MINIMIZE, true));
+    CHECK(winome::should_block_overlay_syscommand(SC_MAXIMIZE, false));
+    CHECK(winome::should_block_overlay_syscommand(SC_CLOSE, true));
+    CHECK(!winome::should_block_overlay_syscommand(SC_CLOSE, false));
+    CHECK(!winome::should_block_overlay_syscommand(SC_MOVE, true));
+
+    // P0-2: Selective ShellExperienceHost suppression & Snap Assist geometry.
+    CHECK(winome::is_suppressed_shell_experience_title(L"New notification"));
+    CHECK(winome::is_suppressed_shell_experience_title(L"新通知"));
+    CHECK(winome::is_suppressed_shell_experience_title(L"Notification Center"));
+    CHECK(winome::is_suppressed_shell_experience_title(L"通知中心"));
+    CHECK(!winome::is_suppressed_shell_experience_title(L"Cast"));
+    CHECK(!winome::is_suppressed_shell_experience_title(L"Connect"));
+    CHECK(!winome::is_suppressed_shell_experience_title(L"Project"));
+    CHECK(!winome::is_suppressed_shell_experience_title(L"投放"));
+    CHECK(!winome::is_suppressed_shell_experience_title(L"无线显示器"));
+    CHECK(!winome::is_suppressed_shell_experience_title(L""));
+    const RECT mon{0, 0, 1920, 1080};
+    // Quarter-screen and 3-column Snap Assist preserved.
+    CHECK(winome::should_preserve_xaml_island_rect(RECT{960, 540, 1920, 1080}, mon));
+    CHECK(winome::should_preserve_xaml_island_rect(RECT{1280, 32, 1920, 1080}, mon));
+    // Compact OSD pill and narrow bottom-right flyout remain suppressed.
+    CHECK(!winome::should_preserve_xaml_island_rect(RECT{860, 960, 1060, 1020}, mon));
+    CHECK(!winome::should_preserve_xaml_island_rect(RECT{1520, 340, 1900, 1040}, mon));
+
+    // P0-3: InitiateShutdownW flags (ARSO + Fast Startup Hybrid + Updates, no default FORCE).
+    const DWORD sd_normal =
+        winome::build_initiate_shutdown_flags(false, true, true, false, false);
+    CHECK((sd_normal & winome::kShutdownPowerOff) != 0);
+    CHECK((sd_normal & winome::kShutdownRestartApps) != 0);
+    CHECK((sd_normal & winome::kShutdownHybrid) != 0);
+    CHECK((sd_normal & winome::kShutdownInstallUpdates) == 0);
+    CHECK((sd_normal & (winome::kShutdownForceSelf | winome::kShutdownForceOthers)) == 0);
+
+    const DWORD rb_update =
+        winome::build_initiate_shutdown_flags(true, true, true, true, false);
+    CHECK((rb_update & winome::kShutdownRestart) != 0);
+    CHECK((rb_update & winome::kShutdownRestartApps) != 0);
+    CHECK((rb_update & winome::kShutdownHybrid) == 0);
+    CHECK((rb_update & winome::kShutdownInstallUpdates) != 0);
+    CHECK((rb_update & winome::kShutdownForceSelf) == 0);
+
+    const DWORD sd_force =
+        winome::build_initiate_shutdown_flags(false, false, false, false, true);
+    CHECK((sd_force & winome::kShutdownForceSelf) != 0);
+    CHECK((sd_force & winome::kShutdownForceOthers) != 0);
+    CHECK(!winome::end_session_format_title(
+               winome::EndSessionAction::UpdateAndRestart, true).empty());
+    CHECK(!winome::end_session_format_description(
+               winome::EndSessionAction::UpdateAndPowerOff, 30, false).empty());
+
+    // P0-4: File Explorer default LaunchTo resolution.
+    CHECK(winome::is_default_file_explorer_launch(L"explorer.exe", L"", L"", L""));
+    CHECK(winome::is_default_file_explorer_launch(
+        L"C:\\Users\\u\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu\\Programs\\System Tools\\File Explorer.lnk",
+        L"C:\\Windows\\explorer.exe", L"", L""));
+    CHECK(winome::is_default_file_explorer_launch(
+        L"something", L"", L"Microsoft.Windows.Explorer", L""));
+    CHECK(!winome::is_default_file_explorer_launch(
+        L"explorer.exe", L"", L"", L"/select,\"C:\\foo.txt\""));
+    CHECK(!winome::is_default_file_explorer_launch(L"notepad.exe", L"", L"", L""));
+    CHECK(winome::explorer_launch_target_for_launch_to(1) == L"shell:MyComputerFolder");
+    CHECK(winome::explorer_launch_target_for_launch_to(2) ==
+          L"shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}");
+    CHECK(winome::explorer_launch_target_for_launch_to(3) == L"shell:Downloads");
+    CHECK(winome::explorer_launch_target_for_launch_to(99) ==
+          L"shell:AppsFolder\\Microsoft.Windows.Explorer");
+
+    // P0-5: Ctrl+Win+Alt+K panic exit chord & Alt+F2 always-on core commands.
+    CHECK(winome::is_panic_exit_hotkey('K', true, true, true, false));
+    CHECK(!winome::is_panic_exit_hotkey('K', true, true, true, true));
+    CHECK(!winome::is_panic_exit_hotkey('K', true, false, true, false));
+    CHECK(!winome::is_panic_exit_hotkey('Q', true, true, true, false));
+    CHECK(winome::classify_run_internal_command("quit", false) ==
+          winome::RunInternalAction::DebugExit);
+    CHECK(winome::classify_run_internal_command("restart", false) ==
+          winome::RunInternalAction::RestartShell);
+    CHECK(winome::classify_run_internal_command("reload", false) ==
+          winome::RunInternalAction::ReloadTheme);
+    CHECK(winome::classify_run_internal_command("settings", false) ==
+          winome::RunInternalAction::OpenSettings);
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

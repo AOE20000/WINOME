@@ -320,6 +320,12 @@ void ensure_banner_window() {
   gtk_window_set_decorated(GTK_WINDOW(g_banner_window), FALSE);
   gtk_window_set_resizable(GTK_WINDOW(g_banner_window), FALSE);
   gtk_widget_set_focusable(g_banner_window, FALSE);
+  g_signal_connect(
+      g_banner_window, "close-request",
+      G_CALLBACK(+[](GtkWindow* w G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) -> gboolean {
+        return TRUE;
+      }),
+      nullptr);
   install_bundled_fonts(g_banner_window);
 
   g_banner_wrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);

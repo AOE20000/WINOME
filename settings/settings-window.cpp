@@ -1,0 +1,658 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 WINOME contributors
+//
+// Clean-room GNOME Settings window built on AdwApplicationWindow +
+// AdwNavigationSplitView (libadwaita LGPL-2.1-or-later).
+
+#include "settings-window.h"
+
+#include "panel-registry.h"
+#include "shell-client.h"
+#include "winome-fonts.h"
+
+#include <adwaita.h>
+#include <dwmapi.h>
+#include <gdk/win32/gdkwin32.h>
+#include <windows.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <string>
+
+namespace winome::settings {
+namespace {
+
+constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
+
+std::string to_lower_ascii(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char ch : s)
+    out.push_back(static_cast<char>(std::tolower(ch)));
+  return out;
+}
+
+bool windows_prefers_dark_apps() {
+  DWORD val = 1;
+  DWORD sz = sizeof(val);
+  if (RegGetValueW(
+          HKEY_CURRENT_USER,
+          L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+          L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &val,
+          &sz) == ERROR_SUCCESS) {
+    return val == 0;
+  }
+  return true;
+}
+
+GtkWidget* make_sidebar_row(const PanelDescriptor& desc, SettingsContext* ctx) {
+  GtkWidget* row = gtk_list_box_row_new();
+  g_object_set_data_full(G_OBJECT(row), "panel-id", g_strdup(desc.id.c_str()),
+                         g_free);
+
+  GtkWidget* box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 12);
+  gtk_widget_set_margin_start(box, 8);
+  gtk_widget_set_margin_end(box, 8);
+  gtk_widget_set_margin_top(box, 8);
+  gtk_widget_set_margin_bottom(box, 8);
+
+  GtkWidget* icon = gtk_image_new_from_icon_name(desc.icon_name.c_str());
+  gtk_image_set_pixel_size(GTK_IMAGE(icon), 16);
+  gtk_box_append(GTK_BOX(box), icon);
+
+  GtkWidget* label =
+      gtk_label_new(ctx->tr(desc.title_en.c_str(), desc.title_zh.c_str()));
+  gtk_label_set_xalign(GTK_LABEL(label), 0.0f);
+  gtk_label_set_ellipsize(GTK_LABEL(label), PANGO_ELLIPSIZE_END);
+  gtk_widget_set_hexpand(label, TRUE);
+  gtk_box_append(GTK_BOX(box), label);
+
+  if (!desc.native_implemented) {
+    GtkWidget* ext = gtk_image_new_from_icon_name("adw-external-link-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(ext), 12);
+    gtk_widget_add_css_class(ext, "dim-label");
+    gtk_box_append(GTK_BOX(box), ext);
+  }
+
+  gtk_list_box_row_set_child(GTK_LIST_BOX_ROW(row), box);
+  return row;
+}
+
+void sidebar_header_func(GtkListBoxRow* row,
+                         GtkListBoxRow* before,
+                         gpointer /*ud*/) {
+  if (before == nullptr) {
+    gtk_list_box_row_set_header(row, nullptr);
+    return;
+  }
+  const char* cur_id =
+      static_cast<const char*>(g_object_get_data(G_OBJECT(row), "panel-id"));
+  const char* prev_id =
+      static_cast<const char*>(g_object_get_data(G_OBJECT(before), "panel-id"));
+  const PanelDescriptor* cur = cur_id != nullptr ? find_panel(cur_id) : nullptr;
+  const PanelDescriptor* prev =
+      prev_id != nullptr ? find_panel(prev_id) : nullptr;
+
+  if (cur != nullptr && prev != nullptr && cur->section != prev->section) {
+    GtkWidget* sep = gtk_separator_new(GTK_ORIENTATION_HORIZONTAL);
+    gtk_widget_set_margin_top(sep, 4);
+    gtk_widget_set_margin_bottom(sep, 4);
+    gtk_list_box_row_set_header(row, sep);
+  } else {
+    gtk_list_box_row_set_header(row, nullptr);
+  }
+}
+
+}  // namespace
+
+SettingsWindow::SettingsWindow(AdwApplication* app, SettingsContext* ctx)
+    : ctx_(ctx) {
+  ctx_->show_toast = [this](const std::string& msg) { show_toast(msg); };
+  ctx_->sync_theme = [this]() { sync_theme(); };
+  ctx_->select_panel = [this](const std::string& id) { select_panel(id); };
+  build_ui(app);
+  sync_theme();
+}
+
+SettingsWindow::~SettingsWindow() {
+  if (pending_native_move_id_ != 0) {
+    g_source_remove(pending_native_move_id_);
+    pending_native_move_id_ = 0;
+  }
+}
+
+namespace {
+
+HWND hwnd_for_gtk_window(GtkWidget* window) {
+  if (window == nullptr || !gtk_widget_get_realized(window))
+    return nullptr;
+  GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(window));
+  if (surf == nullptr || !GDK_IS_WIN32_SURFACE(surf))
+    return nullptr;
+  return gdk_win32_surface_get_handle(surf);
+}
+
+bool is_interactive_header_child(GtkWidget* header, double x, double y) {
+  GtkWidget* picked = gtk_widget_pick(header, x, y, GTK_PICK_DEFAULT);
+  for (GtkWidget* w = picked; w != nullptr && w != header;
+       w = gtk_widget_get_parent(w)) {
+    if (GTK_IS_BUTTON(w) || GTK_IS_EDITABLE(w) || GTK_IS_WINDOW_CONTROLS(w) ||
+        GTK_IS_MENU_BUTTON(w) || GTK_IS_POPOVER(w) || GTK_IS_SWITCH(w)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+void SettingsWindow::build_ui(AdwApplication* app) {
+  window_ = adw_application_window_new(GTK_APPLICATION(app));
+  gtk_window_set_title(GTK_WINDOW(window_),
+                       ctx_->tr("Settings", "设置"));
+  gtk_window_set_default_size(GTK_WINDOW(window_), 960, 680);
+  gtk_widget_set_size_request(window_, 360, 420);
+  winome::fonts::apply_to_widget(window_);
+
+  g_signal_connect(window_, "realize", G_CALLBACK(on_window_realize), this);
+  g_signal_connect(window_, "map", G_CALLBACK(on_window_map), this);
+
+  // Capture clicks while unmaximized so cached normal bounds stay fresh right
+  // before the user maximizes the window.
+  GtkGesture* click_cap = gtk_gesture_click_new();
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(click_cap),
+                                             GTK_PHASE_CAPTURE);
+  g_signal_connect(click_cap, "pressed", G_CALLBACK(on_window_pressed_capture),
+                   this);
+  gtk_widget_add_controller(window_, GTK_EVENT_CONTROLLER(click_cap));
+
+  // Outer toast overlay -> AdwNavigationSplitView (authentic GNOME Settings 45-51)
+  toast_overlay_ = adw_toast_overlay_new();
+  split_view_ = adw_navigation_split_view_new();
+  adw_navigation_split_view_set_min_sidebar_width(
+      ADW_NAVIGATION_SPLIT_VIEW(split_view_), 220.0);
+  adw_navigation_split_view_set_max_sidebar_width(
+      ADW_NAVIGATION_SPLIT_VIEW(split_view_), 280.0);
+  adw_toast_overlay_set_child(ADW_TOAST_OVERLAY(toast_overlay_), split_view_);
+  adw_application_window_set_content(ADW_APPLICATION_WINDOW(window_),
+                                     toast_overlay_);
+
+  // Responsive collapse under 640sp (matches GNOME Control Center breakpoint)
+  AdwBreakpointCondition* cond =
+      adw_breakpoint_condition_parse("max-width: 640sp");
+  AdwBreakpoint* bp = adw_breakpoint_new(cond);
+  GValue val_true = G_VALUE_INIT;
+  g_value_init(&val_true, G_TYPE_BOOLEAN);
+  g_value_set_boolean(&val_true, TRUE);
+  adw_breakpoint_add_setter(bp, G_OBJECT(split_view_), "collapsed", &val_true);
+  g_value_unset(&val_true);
+  adw_application_window_add_breakpoint(ADW_APPLICATION_WINDOW(window_), bp);
+
+  // ---- Sidebar AdwNavigationPage ----
+  GtkWidget* sidebar_toolbar = adw_toolbar_view_new();
+  GtkWidget* sidebar_header = adw_header_bar_new();
+  search_button_ = gtk_toggle_button_new();
+  gtk_button_set_icon_name(GTK_BUTTON(search_button_), "system-search-symbolic");
+  gtk_widget_set_tooltip_text(search_button_,
+                              ctx_->tr("Search Settings", "搜索设置"));
+  g_signal_connect(search_button_, "toggled", G_CALLBACK(on_search_toggled),
+                   this);
+  adw_header_bar_pack_start(ADW_HEADER_BAR(sidebar_header), search_button_);
+  attach_header_drag_fix(sidebar_header);
+  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(sidebar_toolbar),
+                               sidebar_header);
+
+  search_bar_ = gtk_search_bar_new();
+  search_entry_ = gtk_search_entry_new();
+  gtk_search_entry_set_placeholder_text(
+      GTK_SEARCH_ENTRY(search_entry_),
+      ctx_->tr("Search panels…", "搜索设置面板…"));
+  gtk_search_bar_set_child(GTK_SEARCH_BAR(search_bar_), search_entry_);
+  gtk_search_bar_connect_entry(GTK_SEARCH_BAR(search_bar_),
+                               GTK_EDITABLE(search_entry_));
+  gtk_search_bar_set_key_capture_widget(GTK_SEARCH_BAR(search_bar_), window_);
+  g_signal_connect(search_entry_, "search-changed",
+                   G_CALLBACK(on_search_changed), this);
+  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(sidebar_toolbar), search_bar_);
+
+  sidebar_list_ = gtk_list_box_new();
+  gtk_widget_add_css_class(sidebar_list_, "navigation-sidebar");
+  gtk_list_box_set_selection_mode(GTK_LIST_BOX(sidebar_list_),
+                                  GTK_SELECTION_SINGLE);
+  gtk_list_box_set_header_func(GTK_LIST_BOX(sidebar_list_), sidebar_header_func,
+                               nullptr, nullptr);
+  for (const auto& panel : registered_panels()) {
+    gtk_list_box_append(GTK_LIST_BOX(sidebar_list_),
+                        make_sidebar_row(panel, ctx_));
+  }
+  g_signal_connect(sidebar_list_, "row-selected", G_CALLBACK(on_row_selected),
+                   this);
+
+  GtkWidget* sidebar_scroll = gtk_scrolled_window_new();
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sidebar_scroll),
+                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sidebar_scroll),
+                                sidebar_list_);
+  adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(sidebar_toolbar),
+                               sidebar_scroll);
+
+  AdwNavigationPage* sidebar_nav = adw_navigation_page_new(
+      sidebar_toolbar, ctx_->tr("Settings", "设置"));
+  adw_navigation_split_view_set_sidebar(ADW_NAVIGATION_SPLIT_VIEW(split_view_),
+                                        sidebar_nav);
+
+  // ---- Content AdwNavigationPage ----
+  GtkWidget* content_toolbar = adw_toolbar_view_new();
+  GtkWidget* content_header = adw_header_bar_new();
+  attach_header_drag_fix(content_header);
+  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(content_toolbar),
+                               content_header);
+
+  content_stack_ = gtk_stack_new();
+  gtk_stack_set_transition_type(GTK_STACK(content_stack_),
+                                GTK_STACK_TRANSITION_TYPE_CROSSFADE);
+  adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(content_toolbar),
+                               content_stack_);
+
+  AdwNavigationPage* content_nav =
+      adw_navigation_page_new(content_toolbar, ctx_->tr("Appearance", "外观"));
+  content_page_ = GTK_WIDGET(content_nav);
+  adw_navigation_split_view_set_content(ADW_NAVIGATION_SPLIT_VIEW(split_view_),
+                                        content_nav);
+}
+
+void SettingsWindow::ensure_panel_loaded(const std::string& id) {
+  if (gtk_stack_get_child_by_name(GTK_STACK(content_stack_), id.c_str()) !=
+      nullptr) {
+    return;
+  }
+  const PanelDescriptor* desc = find_panel(id);
+  if (desc == nullptr)
+    return;
+  GtkWidget* widget = create_panel_widget(*desc, ctx_);
+  gtk_stack_add_named(GTK_STACK(content_stack_), widget, desc->id.c_str());
+}
+
+bool SettingsWindow::select_panel(const std::string& panel_id) {
+  const std::string norm = normalize_panel_id(panel_id);
+  const PanelDescriptor* desc = find_panel(norm);
+  if (desc == nullptr)
+    desc = find_panel("appearance");
+  if (desc == nullptr)
+    return false;
+
+  ensure_panel_loaded(desc->id);
+  gtk_stack_set_visible_child_name(GTK_STACK(content_stack_), desc->id.c_str());
+  adw_navigation_page_set_title(
+      ADW_NAVIGATION_PAGE(content_page_),
+      ctx_->tr(desc->title_en.c_str(), desc->title_zh.c_str()));
+  active_panel_id_ = desc->id;
+
+  // Sync sidebar highlight without recursion loop.
+  for (GtkWidget* child = gtk_widget_get_first_child(sidebar_list_);
+       child != nullptr; child = gtk_widget_get_next_sibling(child)) {
+    if (!GTK_IS_LIST_BOX_ROW(child))
+      continue;
+    const char* rid =
+        static_cast<const char*>(g_object_get_data(G_OBJECT(child), "panel-id"));
+    if (rid != nullptr && desc->id == rid) {
+      if (gtk_list_box_get_selected_row(GTK_LIST_BOX(sidebar_list_)) !=
+          GTK_LIST_BOX_ROW(child)) {
+        gtk_list_box_select_row(GTK_LIST_BOX(sidebar_list_),
+                                GTK_LIST_BOX_ROW(child));
+      }
+      break;
+    }
+  }
+  adw_navigation_split_view_set_show_content(
+      ADW_NAVIGATION_SPLIT_VIEW(split_view_), TRUE);
+  return true;
+}
+
+void SettingsWindow::sync_theme() {
+  AdwStyleManager* sm = adw_style_manager_get_default();
+  if (ctx_->config.shell_theme_mode == "light") {
+    adw_style_manager_set_color_scheme(sm, ADW_COLOR_SCHEME_FORCE_LIGHT);
+  } else if (ctx_->config.shell_theme_mode == "dark") {
+    adw_style_manager_set_color_scheme(sm, ADW_COLOR_SCHEME_FORCE_DARK);
+  } else {
+    adw_style_manager_set_color_scheme(
+        sm, windows_prefers_dark_apps() ? ADW_COLOR_SCHEME_FORCE_DARK
+                                        : ADW_COLOR_SCHEME_FORCE_LIGHT);
+  }
+  apply_dwm_dark_frame();
+}
+
+void SettingsWindow::apply_dwm_dark_frame() {
+  if (window_ == nullptr || !gtk_widget_get_realized(window_))
+    return;
+  GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(window_));
+  if (surf == nullptr || !GDK_IS_WIN32_SURFACE(surf))
+    return;
+  HWND hwnd = gdk_win32_surface_get_handle(surf);
+  if (hwnd == nullptr)
+    return;
+  AdwStyleManager* sm = adw_style_manager_get_default();
+  const BOOL dark = adw_style_manager_get_dark(sm) ? TRUE : FALSE;
+  DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
+}
+
+void SettingsWindow::show_toast(const std::string& message) {
+  if (toast_overlay_ == nullptr || message.empty())
+    return;
+  AdwToast* toast = adw_toast_new(message.c_str());
+  adw_toast_set_timeout(toast, 2);
+  adw_toast_overlay_add_toast(ADW_TOAST_OVERLAY(toast_overlay_), toast);
+}
+
+size_t SettingsWindow::instantiate_all_panels_for_test() {
+  size_t count = 0;
+  for (const auto& panel : registered_panels()) {
+    ensure_panel_loaded(panel.id);
+    select_panel(panel.id);
+    ++count;
+  }
+  return count;
+}
+
+void SettingsWindow::on_row_selected(GtkListBox* /*box*/,
+                                     GtkListBoxRow* row,
+                                     gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self == nullptr || row == nullptr)
+    return;
+  const char* pid =
+      static_cast<const char*>(g_object_get_data(G_OBJECT(row), "panel-id"));
+  if (pid != nullptr && self->active_panel_id_ != pid)
+    self->select_panel(pid);
+}
+
+void SettingsWindow::on_search_changed(GtkSearchEntry* entry, gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self == nullptr)
+    return;
+  const char* raw = gtk_editable_get_text(GTK_EDITABLE(entry));
+  const std::string needle = to_lower_ascii(raw != nullptr ? raw : "");
+
+  for (GtkWidget* child = gtk_widget_get_first_child(self->sidebar_list_);
+       child != nullptr; child = gtk_widget_get_next_sibling(child)) {
+    if (!GTK_IS_LIST_BOX_ROW(child))
+      continue;
+    if (needle.empty()) {
+      gtk_widget_set_visible(child, TRUE);
+      continue;
+    }
+    const char* rid =
+        static_cast<const char*>(g_object_get_data(G_OBJECT(child), "panel-id"));
+    const PanelDescriptor* desc = rid != nullptr ? find_panel(rid) : nullptr;
+    if (desc == nullptr) {
+      gtk_widget_set_visible(child, FALSE);
+      continue;
+    }
+    const bool match =
+        to_lower_ascii(desc->id).find(needle) != std::string::npos ||
+        to_lower_ascii(desc->title_en).find(needle) != std::string::npos ||
+        desc->title_zh.find(needle) != std::string::npos ||
+        to_lower_ascii(desc->keywords).find(needle) != std::string::npos;
+    gtk_widget_set_visible(child, match ? TRUE : FALSE);
+  }
+}
+
+void SettingsWindow::on_search_toggled(GtkToggleButton* btn, gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self == nullptr)
+    return;
+  const gboolean active = gtk_toggle_button_get_active(btn);
+  gtk_search_bar_set_search_mode(GTK_SEARCH_BAR(self->search_bar_), active);
+  if (active)
+    gtk_widget_grab_focus(self->search_entry_);
+}
+
+void SettingsWindow::on_window_realize(GtkWidget* /*widget*/, gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self != nullptr)
+    self->apply_dwm_dark_frame();
+}
+
+void SettingsWindow::on_window_map(GtkWidget* /*widget*/, gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self != nullptr)
+    self->cache_normal_geometry();
+}
+
+void SettingsWindow::on_window_pressed_capture(GtkGestureClick* /*gesture*/,
+                                               int /*n_press*/,
+                                               double /*x*/,
+                                               double /*y*/,
+                                               gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self != nullptr)
+    self->cache_normal_geometry();
+}
+
+void SettingsWindow::attach_header_drag_fix(GtkWidget* header) {
+  GtkGesture* drag = gtk_gesture_drag_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(drag), GDK_BUTTON_PRIMARY);
+  gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(drag),
+                                             GTK_PHASE_CAPTURE);
+  g_signal_connect(drag, "drag-begin", G_CALLBACK(on_header_drag_begin), this);
+  g_signal_connect(drag, "drag-update", G_CALLBACK(on_header_drag_update),
+                   this);
+  g_signal_connect(drag, "drag-end", G_CALLBACK(on_header_drag_end), this);
+  gtk_widget_add_controller(header, GTK_EVENT_CONTROLLER(drag));
+}
+
+void SettingsWindow::cache_normal_geometry() {
+  HWND hwnd = hwnd_for_gtk_window(window_);
+  if (hwnd == nullptr || IsZoomed(hwnd) || IsIconic(hwnd) ||
+      !IsWindowVisible(hwnd)) {
+    return;
+  }
+  RECT wr{};
+  if (!GetWindowRect(hwnd, &wr))
+    return;
+  const long hwnd_w = wr.right - wr.left;
+  const long hwnd_h = wr.bottom - wr.top;
+  if (hwnd_w < 200 || hwnd_h < 200)
+    return;
+
+  const UINT dpi = GetDpiForWindow(hwnd);
+  const double scale =
+      dpi > 0 ? (static_cast<double>(dpi) / 96.0)
+              : static_cast<double>(std::max(1, gtk_widget_get_scale_factor(window_)));
+  const long vis_w =
+      static_cast<long>(std::llround(gtk_widget_get_width(window_) * scale));
+  const long vis_h =
+      static_cast<long>(std::llround(gtk_widget_get_height(window_) * scale));
+
+  cached_normal_w_ = hwnd_w;
+  cached_normal_h_ = hwnd_h;
+  if (vis_w > 0 && hwnd_w >= vis_w) {
+    cached_shadow_left_ = (hwnd_w - vis_w) / 2;
+    cached_shadow_right_ = (hwnd_w - vis_w) - cached_shadow_left_;
+  } else {
+    cached_shadow_left_ = 0;
+    cached_shadow_right_ = 0;
+  }
+  if (vis_h > 0 && hwnd_h >= vis_h) {
+    const long shadow_y = hwnd_h - vis_h;
+    // Adwaita CSD shadow is slightly taller on the bottom edge than the top.
+    cached_shadow_top_ = (shadow_y * 2) / 5;
+  } else {
+    cached_shadow_top_ = 0;
+  }
+  has_cached_normal_ = true;
+}
+
+void SettingsWindow::on_header_drag_begin(GtkGestureDrag* gesture,
+                                          double start_x,
+                                          double start_y,
+                                          gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self == nullptr)
+    return;
+  self->max_drag_armed_ = false;
+  self->max_drag_triggered_ = false;
+
+  HWND hwnd = hwnd_for_gtk_window(self->window_);
+  if (hwnd == nullptr || !IsZoomed(hwnd)) {
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_DENIED);
+    return;
+  }
+
+  GtkWidget* header =
+      gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+  if (header == nullptr || is_interactive_header_child(header, start_x, start_y)) {
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_DENIED);
+    return;
+  }
+
+  POINT pt{};
+  RECT max_rc{};
+  if (!GetCursorPos(&pt) || !GetWindowRect(hwnd, &max_rc))
+    return;
+
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  RECT work_rc = max_rc;
+  if (mon != nullptr && GetMonitorInfoW(mon, &mi))
+    work_rc = mi.rcWork;
+
+  const long max_w = std::max<long>(1, work_rc.right - work_rc.left);
+  self->max_drag_ratio_x_ = std::clamp(
+      static_cast<double>(pt.x - work_rc.left) / static_cast<double>(max_w),
+      0.12, 0.88);
+  self->max_drag_header_off_y_ =
+      std::clamp<long>(pt.y - work_rc.top, 10, 44);
+  self->max_drag_armed_ = true;
+}
+
+void SettingsWindow::on_header_drag_update(GtkGestureDrag* gesture,
+                                           double offset_x,
+                                           double offset_y,
+                                           gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self == nullptr || !self->max_drag_armed_ || self->max_drag_triggered_)
+    return;
+
+  if (std::hypot(offset_x, offset_y) < 8.0)
+    return;
+
+  HWND hwnd = hwnd_for_gtk_window(self->window_);
+  if (hwnd == nullptr || !IsZoomed(hwnd)) {
+    self->max_drag_armed_ = false;
+    return;
+  }
+
+  // Claim the drag sequence so GtkWindowHandle never invokes GTK4's Win32
+  // unmaximize-drag offset bug.
+  self->max_drag_triggered_ = true;
+  self->max_drag_armed_ = false;
+  gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+
+  POINT cur_pt{};
+  if (!GetCursorPos(&cur_pt))
+    return;
+
+  WINDOWPLACEMENT wp{};
+  wp.length = sizeof(wp);
+  GetWindowPlacement(hwnd, &wp);
+
+  long norm_w = self->has_cached_normal_
+                    ? self->cached_normal_w_
+                    : (wp.rcNormalPosition.right - wp.rcNormalPosition.left);
+  long norm_h = self->has_cached_normal_
+                    ? self->cached_normal_h_
+                    : (wp.rcNormalPosition.bottom - wp.rcNormalPosition.top);
+  if (norm_w < 360) norm_w = 960;
+  if (norm_h < 360) norm_h = 680;
+
+  const long sh_l = self->has_cached_normal_ ? self->cached_shadow_left_ : 0;
+  const long sh_r = self->has_cached_normal_ ? self->cached_shadow_right_ : 0;
+  const long sh_t = self->has_cached_normal_ ? self->cached_shadow_top_ : 0;
+  const long vis_w = std::max<long>(360, norm_w - sh_l - sh_r);
+
+  const long target_x =
+      cur_pt.x - static_cast<long>(std::llround(self->max_drag_ratio_x_ * vis_w)) -
+      sh_l;
+  const long target_y = cur_pt.y - self->max_drag_header_off_y_ - sh_t;
+
+  // Pre-update rcNormalPosition (workspace coordinates!) so restoring jumps
+  // straight under the cursor in a single frame with zero flash.
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  HMONITOR mon = MonitorFromPoint(cur_pt, MONITOR_DEFAULTTONEAREST);
+  RECT work_rc{};
+  if (mon != nullptr && GetMonitorInfoW(mon, &mi))
+    work_rc = mi.rcWork;
+  wp.rcNormalPosition.left = target_x - work_rc.left;
+  wp.rcNormalPosition.top = target_y - work_rc.top;
+  wp.rcNormalPosition.right = wp.rcNormalPosition.left + norm_w;
+  wp.rcNormalPosition.bottom = wp.rcNormalPosition.top + norm_h;
+  SetWindowPlacement(hwnd, &wp);
+
+  gtk_window_unmaximize(GTK_WINDOW(self->window_));
+  if (IsZoomed(hwnd))
+    ShowWindow(hwnd, SW_RESTORE);
+  SetWindowPos(hwnd, nullptr, target_x, target_y, norm_w, norm_h,
+               SWP_NOZORDER | SWP_NOACTIVATE);
+  ReleaseCapture();
+
+  if (self->pending_native_move_id_ != 0)
+    g_source_remove(self->pending_native_move_id_);
+  self->pending_native_move_id_ = g_idle_add_full(
+      G_PRIORITY_HIGH_IDLE, on_begin_native_move_idle, self, nullptr);
+}
+
+void SettingsWindow::on_header_drag_end(GtkGestureDrag* /*gesture*/,
+                                        double /*offset_x*/,
+                                        double /*offset_y*/,
+                                        gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self != nullptr) {
+    self->max_drag_armed_ = false;
+    self->max_drag_triggered_ = false;
+  }
+}
+
+gboolean SettingsWindow::on_begin_native_move_idle(gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self == nullptr)
+    return G_SOURCE_REMOVE;
+  self->pending_native_move_id_ = 0;
+
+  // Only enter the native OS drag loop if the primary button is still held.
+  if ((GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+    return G_SOURCE_REMOVE;
+
+  HWND hwnd = hwnd_for_gtk_window(self->window_);
+  if (hwnd == nullptr || IsZoomed(hwnd))
+    return G_SOURCE_REMOVE;
+
+  POINT cur_pt{};
+  RECT wr{};
+  if (GetCursorPos(&cur_pt) && GetWindowRect(hwnd, &wr)) {
+    const long norm_w = wr.right - wr.left;
+    const long sh_l = self->has_cached_normal_ ? self->cached_shadow_left_ : 0;
+    const long sh_r = self->has_cached_normal_ ? self->cached_shadow_right_ : 0;
+    const long sh_t = self->has_cached_normal_ ? self->cached_shadow_top_ : 0;
+    const long vis_w = std::max<long>(360, norm_w - sh_l - sh_r);
+    const long target_x =
+        cur_pt.x -
+        static_cast<long>(std::llround(self->max_drag_ratio_x_ * vis_w)) - sh_l;
+    const long target_y = cur_pt.y - self->max_drag_header_off_y_ - sh_t;
+    SetWindowPos(hwnd, nullptr, target_x, target_y, 0, 0,
+                 SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+  }
+
+  ReleaseCapture();
+  // Hand off to Windows' native move modal loop so dragging + Aero Snap feel
+  // 100% native and stay pinned directly beneath the cursor.
+  DefWindowProcW(hwnd, WM_SYSCOMMAND, SC_MOVE | HTCAPTION,
+                 MAKELPARAM(cur_pt.x, cur_pt.y));
+  return G_SOURCE_REMOVE;
+}
+
+}  // namespace winome::settings

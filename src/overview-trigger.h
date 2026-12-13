@@ -395,6 +395,22 @@ bool overview_active();
 // Synchronize the trigger's active flag with actual open state (main thread).
 void sync_overview_active_state(bool active);
 
+// Pure helper: identifies the global emergency panic-exit chord
+// (Ctrl+Win+Alt+K, without Shift) that gracefully quits WINOME and falls back
+// to out-of-band taskbar/workarea restoration if the GTK main loop is frozen.
+inline bool is_panic_exit_hotkey(unsigned vk,
+                                 bool ctrl_held,
+                                 bool alt_held,
+                                 bool win_held,
+                                 bool shift_held) {
+  return vk == 'K' && ctrl_held && alt_held && win_held && !shift_held;
+}
+
+// Register a callback invoked on Ctrl+Win+Alt+K to request graceful main-loop
+// shutdown before the 1.5s hung-thread emergency rescue fires.
+using PanicExitCallback = void (*)();
+void set_panic_exit_callback(PanicExitCallback cb);
+
 // Register a callback for overview open/close state changes. Only one
 // callback is kept; pass NULL to unregister.
 void set_overview_change_callback(OverviewStateCallback callback,

@@ -1602,6 +1602,99 @@ bool set_dark_mode(bool dark) {
   return false;
 }
 
+namespace {
+
+bool reg_key_exists_hklm(const wchar_t* subkey) {
+  HKEY key = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey, 0,
+                    KEY_READ | KEY_WOW64_64KEY, &key) == ERROR_SUCCESS) {
+    RegCloseKey(key);
+    return true;
+  }
+  return false;
+}
+
+bool is_fast_startup_enabled() {
+  DWORD val = 1;
+  DWORD sz = sizeof(val);
+  if (RegGetValueW(
+          HKEY_LOCAL_MACHINE,
+          L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power",
+          L"HiberbootEnabled", RRF_RT_REG_DWORD, nullptr, &val,
+          &sz) == ERROR_SUCCESS) {
+    return val != 0;
+  }
+  return false;
+}
+
+bool is_arso_enabled() {
+  DWORD disabled = 0;
+  DWORD sz = sizeof(disabled);
+  if (RegGetValueW(
+          HKEY_LOCAL_MACHINE,
+          L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
+          L"DisableAutomaticRestartSignOn", RRF_RT_REG_DWORD, nullptr,
+          &disabled, &sz) == ERROR_SUCCESS &&
+      disabled != 0) {
+    return false;
+  }
+  return true;
+}
+
+void execute_shutdown_or_restart(bool is_restart,
+                                 bool install_updates,
+                                 bool force) {
+  enable_privilege(L"SeShutdownPrivilege");
+
+  const bool hybrid = !is_restart && is_fast_startup_enabled();
+  const bool arso = is_arso_enabled();
+  const DWORD flags = build_initiate_shutdown_flags(
+      is_restart, hybrid, arso, install_updates, force);
+  const DWORD reason = SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER |
+                       SHTDN_REASON_FLAG_PLANNED;
+
+  using InitiateShutdownWFn = DWORD(WINAPI*)(LPWSTR, LPWSTR, DWORD, DWORD, DWORD);
+  HMODULE advapi = GetModuleHandleW(L"advapi32.dll");
+  if (advapi == nullptr)
+    advapi = LoadLibraryW(L"advapi32.dll");
+  if (advapi != nullptr) {
+    auto fn = reinterpret_cast<InitiateShutdownWFn>(
+        reinterpret_cast<void*>(GetProcAddress(advapi, "InitiateShutdownW")));
+    if (fn != nullptr) {
+      const DWORD rc = fn(nullptr, nullptr, 0, flags, reason);
+      if (rc == ERROR_SUCCESS)
+        return;
+    }
+  }
+
+  // Fallback when InitiateShutdownW is unavailable or fails.
+  constexpr UINT kEwxRestartApps = 0x00000040u;
+  constexpr UINT kEwxHybridShutdown = 0x00400000u;
+  UINT ewx = is_restart ? EWX_REBOOT : EWX_POWEROFF;
+  if (arso)
+    ewx |= kEwxRestartApps;
+  if (hybrid)
+    ewx |= kEwxHybridShutdown;
+  if (force)
+    ewx |= EWX_FORCE;
+  ExitWindowsEx(ewx, reason);
+}
+
+}  // namespace
+
+bool has_pending_windows_updates() {
+  return reg_key_exists_hklm(
+             L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\"
+             L"Auto Update\\RebootRequired") ||
+         reg_key_exists_hklm(
+             L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\"
+             L"Component Based Servicing\\RebootPending");
+}
+
+bool is_hibernate_allowed() {
+  return IsPwrHibernateAllowed() != FALSE;
+}
+
 void lock_screen() {
   LockWorkStation();
 }
@@ -1616,16 +1709,25 @@ void suspend_system() {
   SetSuspendState(FALSE, FALSE, FALSE);
 }
 
-void shutdown_system() {
+void hibernate_system() {
   enable_privilege(L"SeShutdownPrivilege");
-  ExitWindowsEx(EWX_POWEROFF | EWX_FORCE,
-                SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER);
+  SetSuspendState(TRUE, FALSE, FALSE);
+}
+
+void shutdown_system_ex(bool install_updates, bool force) {
+  execute_shutdown_or_restart(false, install_updates, force);
+}
+
+void shutdown_system() {
+  shutdown_system_ex(false, false);
+}
+
+void restart_system_ex(bool install_updates, bool force) {
+  execute_shutdown_or_restart(true, install_updates, force);
 }
 
 void restart_system() {
-  enable_privilege(L"SeShutdownPrivilege");
-  ExitWindowsEx(EWX_REBOOT | EWX_FORCE,
-                SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER);
+  restart_system_ex(false, false);
 }
 
 const char* get_system_language() {

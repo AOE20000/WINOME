@@ -13,6 +13,7 @@
 #
 # 附加选项:
 #   --no-package                      跳过 release 方案的便携版目录同步（CI 会单独打包）
+#   --no-restart                      跳过「运行中时间戳版本 WINOME 自动关闭/替换/重启」
 #
 # 构建方案 (各自独立构建目录，切换方案互不影响):
 #   生产  release + LTO + NDEBUG  -> build-release/  最小体积、最快指令
@@ -32,13 +33,18 @@ set -euo pipefail
 #   lto1.exe: fatal error: could not open symbol resolution file
 # 该故障只在 b_lto=true 的 release 方案出现，debugoptimized 不走 LTO 故不受影响。
 export PATH=/ucrt64/bin:$PATH
-WINOME_TMP="${WINOME_TMP:-E:\\tmp_winome}"
-mkdir -p "$WINOME_TMP" 2>/dev/null || true
-export TMP="$WINOME_TMP" TEMP="$WINOME_TMP" TMPDIR="$WINOME_TMP"
-
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJ="$ROOT"
+WINOME_TMP="${WINOME_TMP:-E:\\tmp_winome}"
+mkdir -p "$WINOME_TMP" 2>/dev/null || true
+if [ ! -w "$WINOME_TMP" ]; then
+  mkdir -p "$ROOT/build/tmp" 2>/dev/null || true
+  WINOME_TMP="$(cygpath -w "$ROOT/build/tmp")"
+fi
+export TMP="$WINOME_TMP" TEMP="$WINOME_TMP" TMPDIR="$WINOME_TMP"
+
 CLI_VERSION=""
+NO_RESTART=0
 
 resolve_effective_version() {
   local raw="${CLI_VERSION:-${WINOME_VERSION:-}}"
@@ -158,6 +164,36 @@ do_build() {
     exit 1
   fi
 
+  # 检测当前是否有运行中的时间戳版本 winome.exe（非 CI 且未传 --no-restart）
+  local hs_helper="$PROJ/tools/dev-hotswap.py"
+  local hs_running=0 hs_pid=0 hs_wd_pid=0 hs_ver="" hs_is_ts=0 hs_exe="" hs_in_build=0
+  local hs_active=0 hs_stopped=0
+  if [ "$NO_RESTART" = "0" ] && [ -z "${CI:-}" ] && [ -z "${GITHUB_ACTIONS:-}" ] && [ -f "$hs_helper" ]; then
+    local hs_kv k v
+    hs_kv="$(python3 "$hs_helper" inspect --build-dir "$(cygpath -w "$dir")" 2>/dev/null || true)"
+    while IFS='=' read -r k v; do
+      v="${v%$'\r'}"
+      case "$k" in
+        RUNNING)      hs_running="$v" ;;
+        PID)          hs_pid="$v" ;;
+        WATCHDOG_PID) hs_wd_pid="$v" ;;
+        VERSION)      hs_ver="$v" ;;
+        IS_TIMESTAMP) hs_is_ts="$v" ;;
+        EXE_PATH)     hs_exe="$v" ;;
+        IN_BUILD_DIR) hs_in_build="$v" ;;
+      esac
+    done <<< "$hs_kv"
+
+    if [ "$hs_running" = "1" ]; then
+      if [ "$hs_is_ts" = "1" ] && [ -n "$hs_exe" ]; then
+        hs_active=1
+        info "检测到运行中的时间戳版本 WINOME ($hs_ver, PID $hs_pid): $hs_exe"
+      else
+        info "检测到运行中的非时间戳版本 WINOME (${hs_ver:-unknown}, PID $hs_pid)，跳过自动关闭与热替换"
+      fi
+    fi
+  fi
+
   local ver_opts=(-Dwinome_version="$build_ver")
   if [ ! -f "$dir/build.ninja" ]; then
     info "首次配置..."
@@ -174,7 +210,25 @@ do_build() {
 
   clean_stale_static_lib "$dir"
 
-  ninja -C "$dir"
+  # 若当前 winome.exe 正直接运行在本次构建目录中，需在 ninja 链接前优雅关闭以释放文件锁；
+  # 若运行在外部目录（如 dist/WINOME-portable 或其他便携目录），可保持桌面运行直到编译完成再无缝切换。
+  if [ "$hs_active" = "1" ] && [ "$hs_in_build" = "1" ]; then
+    info "运行实例位于当前构建目录，先优雅关闭 WINOME (PID $hs_pid) 以解除文件锁定..."
+    if python3 "$hs_helper" stop --pid "$hs_pid" --watchdog-pid "$hs_wd_pid" --exe "$hs_exe" --timeout 10; then
+      hs_stopped=1
+      ok "已优雅关闭旧实例"
+    else
+      warn "等待旧实例退出超时，继续尝试构建..."
+    fi
+  fi
+
+  if ! ninja -C "$dir"; then
+    if [ "$hs_stopped" = "1" ] && [ -n "$hs_exe" ]; then
+      warn "构建失败，自动恢复启动原有 WINOME 实例..."
+      python3 "$hs_helper" launch --exe "$hs_exe" || true
+    fi
+    return 1
+  fi
 
   local exe="$dir/src/winome.exe"
   if [ -f "$exe" ]; then
@@ -182,16 +236,45 @@ do_build() {
     if [ -f "$dir/worker/winome-worker.exe" ]; then
       cp -f "$dir/worker/winome-worker.exe" "$dir/src/winome-worker.exe"
     fi
+
+    # 若运行实例位于构建目录之外（如便携版目录），现在编译已成功，优雅关闭再同步/替换
+    if [ "$hs_active" = "1" ] && [ "$hs_stopped" = "0" ]; then
+      info "编译已完成，优雅关闭运行中的时间戳版本 WINOME (PID $hs_pid)..."
+      if python3 "$hs_helper" stop --pid "$hs_pid" --watchdog-pid "$hs_wd_pid" --exe "$hs_exe" --timeout 10; then
+        hs_stopped=1
+        ok "已优雅关闭旧实例"
+      else
+        warn "等待旧实例退出超时，仍尝试替换..."
+      fi
+    fi
+
     if [ "$key" = "release" ] && [ -f "$PROJ/package.sh" ] && [ "$SKIP_PACKAGE" = "0" ]; then
       info "同步更新便携版目录 dist/WINOME-portable 与运行时 DLL..."
       WINOME_VERSION="$build_ver" "$PROJ/package.sh" --no-build --skip-zip
     elif [ -d "$PROJ/dist/WINOME-portable" ]; then
-      cp -lf "$PROJ/dist/WINOME-portable/"*.dll "$dir/src/" 2>/dev/null || cp -f "$PROJ/dist/WINOME-portable/"*.dll "$dir/src/" 2>/dev/null || true
-      for sub_asset in lib share etc; do
-        if [ -d "$PROJ/dist/WINOME-portable/$sub_asset" ] && [ ! -d "$dir/src/$sub_asset" ]; then
-          cp -rf "$PROJ/dist/WINOME-portable/$sub_asset" "$dir/src/"
+      for target_sub in "$dir/src" "$dir/settings"; do
+        if [ -d "$target_sub" ]; then
+          cp -lf "$PROJ/dist/WINOME-portable/"*.dll "$target_sub/" 2>/dev/null || cp -f "$PROJ/dist/WINOME-portable/"*.dll "$target_sub/" 2>/dev/null || true
+          for sub_asset in lib share etc; do
+            if [ -d "$PROJ/dist/WINOME-portable/$sub_asset" ] && [ ! -d "$target_sub/$sub_asset" ]; then
+              cp -rf "$PROJ/dist/WINOME-portable/$sub_asset" "$target_sub/"
+            fi
+          done
         fi
       done
+    fi
+
+    if [ "$hs_active" = "1" ] && [ -n "$hs_exe" ]; then
+      info "替换目标目录可执行文件并重新启动 WINOME: $hs_exe"
+      if python3 "$hs_helper" replace --build-dir "$(cygpath -w "$dir")" --target-exe "$hs_exe" --bundle-dir "$(cygpath -w "$PROJ/dist/WINOME-portable")"; then
+        if python3 "$hs_helper" launch --exe "$hs_exe"; then
+          ok "已自动替换并重新启动 WINOME ($build_ver)"
+        else
+          warn "二进制已替换，但自动重新启动失败，请手动启动: $hs_exe"
+        fi
+      else
+        warn "替换目标目录二进制失败，跳过自动重启"
+      fi
     fi
   else
     fail "构建完成但未找到产物"
@@ -296,6 +379,10 @@ while [ $# -gt 0 ]; do
       # Skip the portable-bundle sync step. CI builds the bundle explicitly in a
       # later step, so doing it here too doubles the DLL copy for no benefit.
       SKIP_PACKAGE=1
+      shift
+      ;;
+    --no-restart)
+      NO_RESTART=1
       shift
       ;;
     -h|--help|help)

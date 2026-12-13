@@ -334,16 +334,20 @@ bool is_overview_default_blacklisted_hwnd(HWND hwnd, bool enabled) {
 namespace {
 
 constexpr const wchar_t* kOverlayNoMinOrigProp = L"WINOME_OverlayNoMinOrig";
+constexpr const wchar_t* kOverlayBlockCloseProp = L"WINOME_OverlayBlockClose";
 
 LRESULT CALLBACK overlay_nomin_subclass_proc(HWND hwnd,
                                              UINT msg,
                                              WPARAM wParam,
                                              LPARAM lParam) {
   WNDPROC orig = reinterpret_cast<WNDPROC>(GetPropW(hwnd, kOverlayNoMinOrigProp));
+  const bool block_close = GetPropW(hwnd, kOverlayBlockCloseProp) != nullptr;
   if (msg == WM_SYSCOMMAND) {
-    const WPARAM cmd = wParam & 0xFFF0u;
-    if (cmd == SC_MINIMIZE || cmd == SC_MAXIMIZE)
+    if (should_block_overlay_syscommand(wParam, block_close))
       return 0;
+  }
+  if (msg == WM_CLOSE && block_close) {
+    return 0;
   }
   if (msg == WM_STYLECHANGING && wParam == static_cast<WPARAM>(GWL_STYLE) &&
       lParam != 0) {
@@ -356,6 +360,7 @@ LRESULT CALLBACK overlay_nomin_subclass_proc(HWND hwnd,
   }
   if (msg == WM_NCDESTROY) {
     RemovePropW(hwnd, kOverlayNoMinOrigProp);
+    RemovePropW(hwnd, kOverlayBlockCloseProp);
     if (orig != nullptr) {
       if (GetWindowLongPtrW(hwnd, GWLP_WNDPROC) ==
           reinterpret_cast<LONG_PTR>(overlay_nomin_subclass_proc)) {
@@ -370,7 +375,7 @@ LRESULT CALLBACK overlay_nomin_subclass_proc(HWND hwnd,
 
 }  // namespace
 
-void harden_shell_overlay_hwnd(HWND hwnd) {
+void harden_shell_overlay_hwnd(HWND hwnd, bool block_close) {
   if (hwnd == nullptr || !IsWindow(hwnd))
     return;
   const LONG_PTR cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
@@ -380,6 +385,14 @@ void harden_shell_overlay_hwnd(HWND hwnd) {
     SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
                      SWP_FRAMECHANGED);
+  }
+  if (block_close) {
+    SetPropW(hwnd, kOverlayBlockCloseProp, reinterpret_cast<HANDLE>(1));
+    if (HMENU sys_menu = GetSystemMenu(hwnd, FALSE)) {
+      EnableMenuItem(sys_menu, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+    }
+  } else {
+    RemovePropW(hwnd, kOverlayBlockCloseProp);
   }
   if (GetPropW(hwnd, kOverlayNoMinOrigProp) == nullptr) {
     WNDPROC cur_proc = reinterpret_cast<WNDPROC>(

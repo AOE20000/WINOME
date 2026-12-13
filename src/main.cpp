@@ -1366,6 +1366,9 @@ on_activate (GtkApplication      *app,
     rcbs.quit_shell = +[] () {
       g_idle_add (idle_quit_app, nullptr);
     };
+    rcbs.open_settings = +[] () {
+      g_idle_add (idle_open_settings, nullptr);
+    };
     // Marshal internal commands safely via g_idle_add when invoked from IPC.
     const auto act = winome::classify_run_internal_command (
         cmdline, winome::get_config ().developer_mode);
@@ -1375,6 +1378,10 @@ on_activate (GtkApplication      *app,
     }
     if (act == winome::RunInternalAction::ReloadTheme) {
       g_idle_add (idle_ipc_theme_reload, nullptr);
+      return true;
+    }
+    if (act == winome::RunInternalAction::OpenSettings) {
+      g_idle_add (idle_open_settings, nullptr);
       return true;
     }
     return winome::execute_run_command_string (cmdline, false, rcbs, out_err);
@@ -1794,6 +1801,7 @@ on_activate (GtkApplication      *app,
   run_cbs.close_popovers = +[] () {
     winome_shell_panel_close_popovers ();
   };
+  run_cbs.open_settings = winome::open_settings_window;
   winome::run_dialog_init (run_cbs);
 
   winome::LookingGlassCallbacks lg_cbs {};
@@ -2305,6 +2313,9 @@ main (int argc, char **argv)
   if (have_initial_work)
     save_recovery_workarea (initial_work);
   winome::start_win_event_hook ();
+  winome::set_panic_exit_callback (+[] () {
+    g_idle_add (idle_quit_app, nullptr);
+  });
   winome::start_overview_trigger ();
 
   // Spawn all 3 out-of-process worker domains EARLY (before fontconfig + GTK4

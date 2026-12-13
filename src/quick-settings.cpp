@@ -16,12 +16,14 @@
 #include "fonts.h"
 #include "i18n.h"
 #include "monitor-manager.h"
+#include "native-taskbar.h"
 #include "notifications.h"
 #include "settings-window.h"
 #include "st-engine.h"
 #include "system-status.h"
 #include "power-modes.h"
 #include "wifi-networks.h"
+#include "win-event-hook.h"
 #include "workspace-manager.h"
 #include "shell-panel.h"
 #include "background-apps.h"
@@ -1036,6 +1038,24 @@ on_screenshot_clicked (GtkButton *button G_GNUC_UNUSED,
     CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
     ShellExecuteW (nullptr, L"open", L"ms-screenclip:", nullptr, nullptr,
                    SW_SHOWNORMAL);
+    CoUninitialize ();
+  }).detach ();
+}
+
+static void
+on_cast_toggled (GtkToggleButton *button, gpointer G_GNUC_UNUSED user_data)
+{
+  if (!gtk_toggle_button_get_active (button))
+    return;
+  gtk_toggle_button_set_active (button, FALSE);
+  winome_shell_panel_close_popovers ();
+  winome::win_event_hook_allow_native_flyout (10000);
+  winome::NativeTaskbar::suspend_keeper_ms (3000);
+  std::thread ([] {
+    CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
+    ShellExecuteW (nullptr, L"open",
+                   L"ms-settings-connectabledevices:devicediscovery",
+                   nullptr, nullptr, SW_SHOWNORMAL);
     CoUninitialize ();
   }).detach ();
 }
@@ -2366,9 +2386,12 @@ on_grid_capture_pressed (GtkGestureClick *gesture, int n_press G_GNUC_UNUSED,
 // mode, so no confirmation dialog sits between the click and the action.
 typedef enum {
   POWER_ACTION_SUSPEND,
+  POWER_ACTION_HIBERNATE,
   POWER_ACTION_LOGOUT,
   POWER_ACTION_RESTART,
+  POWER_ACTION_UPDATE_RESTART,
   POWER_ACTION_SHUTDOWN,
+  POWER_ACTION_UPDATE_SHUTDOWN,
   POWER_ACTION_QUIT_SHELL
 } PowerAction;
 
@@ -2390,10 +2413,16 @@ on_end_session_confirmed (winome::EndSessionAction action,
     winome::log_out ();
     break;
   case winome::EndSessionAction::Restart:
-    winome::restart_system ();
+    winome::restart_system_ex (false, false);
+    break;
+  case winome::EndSessionAction::UpdateAndRestart:
+    winome::restart_system_ex (true, false);
     break;
   case winome::EndSessionAction::PowerOff:
-    winome::shutdown_system ();
+    winome::shutdown_system_ex (false, false);
+    break;
+  case winome::EndSessionAction::UpdateAndPowerOff:
+    winome::shutdown_system_ex (true, false);
     break;
   }
 }
@@ -2405,6 +2434,9 @@ on_power_action (gpointer user_data)
   switch (GPOINTER_TO_INT (user_data)) {
   case POWER_ACTION_SUSPEND:
     winome::suspend_system ();
+    break;
+  case POWER_ACTION_HIBERNATE:
+    winome::hibernate_system ();
     break;
   case POWER_ACTION_LOGOUT:
     if (confirm)
@@ -2418,14 +2450,30 @@ on_power_action (gpointer user_data)
       winome::show_end_session_dialog (winome::EndSessionAction::Restart,
                                        on_end_session_confirmed, nullptr);
     else
-      winome::restart_system ();
+      winome::restart_system_ex (false, false);
+    break;
+  case POWER_ACTION_UPDATE_RESTART:
+    if (confirm)
+      winome::show_end_session_dialog (
+          winome::EndSessionAction::UpdateAndRestart,
+          on_end_session_confirmed, nullptr);
+    else
+      winome::restart_system_ex (true, false);
     break;
   case POWER_ACTION_SHUTDOWN:
     if (confirm)
       winome::show_end_session_dialog (winome::EndSessionAction::PowerOff,
                                        on_end_session_confirmed, nullptr);
     else
-      winome::shutdown_system ();
+      winome::shutdown_system_ex (false, false);
+    break;
+  case POWER_ACTION_UPDATE_SHUTDOWN:
+    if (confirm)
+      winome::show_end_session_dialog (
+          winome::EndSessionAction::UpdateAndPowerOff,
+          on_end_session_confirmed, nullptr);
+    else
+      winome::shutdown_system_ex (true, false);
     break;
   case POWER_ACTION_QUIT_SHELL:
     g_idle_add (idle_quit_winome_shell, NULL);
@@ -2436,49 +2484,89 @@ on_power_action (gpointer user_data)
 static GtkWidget *
 build_power_menu (gpointer user_data)
 {
-  WinomeMenuEntry items[6] = {};
+  WinomeMenuEntry items[10] = {};
+  size_t n = 0;
 
   (void)user_data;
 
-  items[0].label = tr ("Suspend", "挂起");
-  items[0].icon_name = "media-playback-pause-symbolic";
-  items[0].checked = FALSE;
-  items[0].callback = on_power_action;
-  items[0].user_data = GINT_TO_POINTER (POWER_ACTION_SUSPEND);
+  const bool has_updates = winome::has_pending_windows_updates ();
+  const bool can_hibernate = winome::is_hibernate_allowed ();
 
-  items[1].label = tr ("Restart", "重启");
-  items[1].icon_name = "system-reboot-symbolic";
-  items[1].checked = FALSE;
-  items[1].callback = on_power_action;
-  items[1].user_data = GINT_TO_POINTER (POWER_ACTION_RESTART);
+  items[n].label = tr ("Suspend", "挂起");
+  items[n].icon_name = "media-playback-pause-symbolic";
+  items[n].checked = FALSE;
+  items[n].callback = on_power_action;
+  items[n].user_data = GINT_TO_POINTER (POWER_ACTION_SUSPEND);
+  ++n;
 
-  items[2].label = tr ("Power Off", "关机");
-  items[2].icon_name = "system-shutdown-symbolic";
-  items[2].checked = FALSE;
-  items[2].callback = on_power_action;
-  items[2].user_data = GINT_TO_POINTER (POWER_ACTION_SHUTDOWN);
+  if (can_hibernate) {
+    items[n].label = tr ("Hibernate", "休眠");
+    items[n].icon_name = "document-save-symbolic";
+    items[n].checked = FALSE;
+    items[n].callback = on_power_action;
+    items[n].user_data = GINT_TO_POINTER (POWER_ACTION_HIBERNATE);
+    ++n;
+  }
+
+  if (has_updates) {
+    items[n].label = tr ("Update and Restart", "更新并重启");
+    items[n].icon_name = "software-update-available-symbolic";
+    items[n].checked = FALSE;
+    items[n].callback = on_power_action;
+    items[n].user_data = GINT_TO_POINTER (POWER_ACTION_UPDATE_RESTART);
+    ++n;
+
+    items[n].label = tr ("Update and Power Off", "更新并关机");
+    items[n].icon_name = "software-update-available-symbolic";
+    items[n].checked = FALSE;
+    items[n].callback = on_power_action;
+    items[n].user_data = GINT_TO_POINTER (POWER_ACTION_UPDATE_SHUTDOWN);
+    ++n;
+  }
+
+  items[n].label = tr ("Restart", "重启");
+  items[n].icon_name = "system-reboot-symbolic";
+  items[n].checked = FALSE;
+  items[n].callback = on_power_action;
+  items[n].user_data = GINT_TO_POINTER (POWER_ACTION_RESTART);
+  ++n;
+
+  items[n].label = tr ("Power Off", "关机");
+  items[n].icon_name = "system-shutdown-symbolic";
+  items[n].checked = FALSE;
+  items[n].callback = on_power_action;
+  items[n].user_data = GINT_TO_POINTER (POWER_ACTION_SHUTDOWN);
+  ++n;
 
   // Separate system power actions from session / shell exit actions, matching
   // GNOME's ShutdownItem separator before Log Out.
-  items[3].label = NULL;
+  items[n].label = NULL;
+  ++n;
 
-  items[4].label = tr ("Log Out", "注销");
-  items[4].icon_name = "system-log-out-symbolic";
-  items[4].checked = FALSE;
-  items[4].callback = on_power_action;
-  items[4].user_data = GINT_TO_POINTER (POWER_ACTION_LOGOUT);
+  items[n].label = tr ("Log Out", "注销");
+  items[n].icon_name = "system-log-out-symbolic";
+  items[n].checked = FALSE;
+  items[n].callback = on_power_action;
+  items[n].user_data = GINT_TO_POINTER (POWER_ACTION_LOGOUT);
+  ++n;
 
-  items[5].label = tr ("Quit WINOME", "退出 WINOME");
-  items[5].icon_name = "application-exit-symbolic";
-  items[5].checked = FALSE;
-  items[5].callback = on_power_action;
-  items[5].user_data = GINT_TO_POINTER (POWER_ACTION_QUIT_SHELL);
+  items[n].label = tr ("Quit WINOME", "退出 WINOME");
+  items[n].icon_name = "application-exit-symbolic";
+  items[n].checked = FALSE;
+  items[n].callback = on_power_action;
+  items[n].user_data = GINT_TO_POINTER (POWER_ACTION_QUIT_SHELL);
+  ++n;
 
   // Header mirrors upstream's setHeader() calls: GNOME labels this menu
-  // "Power Off Menu" with the shutdown glyph in the badge.
-  return build_quick_menu_full (items, G_N_ELEMENTS (items),
-                               "system-shutdown-symbolic",
-                               tr ("Power Off Menu", "关机菜单"), NULL, FALSE);
+  // "Power Off Menu" with the shutdown glyph in the badge (or update subtitle
+  // when Windows Update reboot is pending).
+  return build_quick_menu_full (
+      items, n,
+      has_updates ? "software-update-available-symbolic"
+                  : "system-shutdown-symbolic",
+      tr ("Power Off Menu", "关机菜单"),
+      has_updates ? tr ("Windows updates ready", "有待安装的 Windows 更新") : NULL,
+      FALSE);
 }
 
 // Open handler for the system power capsule and shutdown button: toggles
@@ -4593,6 +4681,13 @@ winome_quick_settings_new (void)
     g_signal_connect (airplane, "toggled",
                       G_CALLBACK (on_airplane_toggled), root);
     winome_quick_settings_grid_attach (grid, airplane, 1);
+
+    GtkWidget *cast_btn = make_quick_toggle ("video-display-symbolic",
+                                             tr ("Cast", "无线显示器"),
+                                             NULL, NULL, NULL);
+    g_signal_connect (cast_btn, "toggled",
+                      G_CALLBACK (on_cast_toggled), root);
+    winome_quick_settings_grid_attach (grid, cast_btn, 1);
   }
 
   // Volume and brightness sliders write to the system.

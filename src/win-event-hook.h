@@ -21,6 +21,44 @@ void stop_win_event_hook();
 // Pause WinEvent suppression work while the Windows session is locked.
 void win_event_hook_set_session_locked(bool locked);
 
+// Temporarily allow native Windows Control Center / Cast (Win+K) / Project
+// (Win+P) / Quick Settings (Win+A) flyouts to display without suppression.
+void win_event_hook_allow_native_flyout(DWORD duration_ms = 10000);
+bool win_event_hook_is_native_flyout_allowed();
+
+// Pure helper: identifies ShellExperienceHost CoreWindow titles that belong
+// specifically to native notifications / Action Center (which WINOME replaces),
+// while returning false for Cast / Connect / Project / Wireless Display so
+// Win+K and Win+P are never suppressed.
+inline bool is_suppressed_shell_experience_title(const wchar_t* title) {
+  if (title == nullptr || title[0] == L'\0')
+    return false;
+  auto contains_ci = [](const wchar_t* hay, const wchar_t* needle) {
+    const size_t nlen = wcslen(needle);
+    if (nlen == 0)
+      return true;
+    for (const wchar_t* p = hay; *p != L'\0'; ++p) {
+      if (_wcsnicmp(p, needle, nlen) == 0)
+        return true;
+    }
+    return false;
+  };
+  // Never suppress Cast / Connect / Project / Wireless Display flyouts.
+  if (contains_ci(title, L"Cast") || contains_ci(title, L"Connect") ||
+      contains_ci(title, L"Project") || contains_ci(title, L"投放") ||
+      contains_ci(title, L"连接") || contains_ci(title, L"投影") ||
+      contains_ci(title, L"无线显示器")) {
+    return false;
+  }
+  return contains_ci(title, L"New notification") ||
+         contains_ci(title, L"新通知") ||
+         contains_ci(title, L"Notification Center") ||
+         contains_ci(title, L"通知中心") ||
+         contains_ci(title, L"Action Center") ||
+         contains_ci(title, L"操作中心") ||
+         contains_ci(title, L"ToastNotification");
+}
+
 // Restore native Windows 11 shell flyout windows (uncloak top-level XAML
 // islands / ShellExperienceHost windows and ensure their child Composition /
 // InputSite hosts are visible again without flashing the top-level flyout).
@@ -78,15 +116,21 @@ inline bool should_preserve_xaml_island_rect(const RECT& win_rc,
   if (covers_monitor)
     return true;
 
-  // Snap Assist fills roughly half the monitor width & most of the workarea
-  // height (or vice versa on portrait / top-bottom split). Small OSD pills and
-  // narrow notification/quick-settings flyouts are much smaller in at least one
-  // dimension.
-  const bool half_side_snap =
-      ww >= static_cast<int>(mw * 0.42) && wh >= static_cast<int>(mh * 0.60);
-  const bool half_vertical_snap =
-      ww >= static_cast<int>(mw * 0.60) && wh >= static_cast<int>(mh * 0.42);
-  return half_side_snap || half_vertical_snap;
+  // Never preserve compact bottom-center hardware OSD pills (volume/brightness).
+  if (is_hardware_osd_flyout_rect(win_rc, mon_rc))
+    return false;
+
+  // Snap Assist overlays:
+  //   - Half-screen or 3-column vertical split (>= 28% width & >= 42% height)
+  //   - Quarter-screen or horizontal split (>= 42% width & >= 38% height)
+  // Narrow bottom-right Quick Settings / Notification flyouts (~360-380px on
+  // 1920px = ~20% width) remain below 28% and stay suppressed unless explicitly
+  // allowed via win_event_hook_allow_native_flyout().
+  const bool side_or_three_col_snap =
+      ww >= static_cast<int>(mw * 0.28) && wh >= static_cast<int>(mh * 0.42);
+  const bool quarter_or_horiz_snap =
+      ww >= static_cast<int>(mw * 0.42) && wh >= static_cast<int>(mh * 0.38);
+  return side_or_three_col_snap || quarter_or_horiz_snap;
 }
 
 }  // namespace winome

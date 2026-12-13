@@ -151,9 +151,22 @@ inline bool is_winome_shell_window_class(const wchar_t* cls) {
          wcsncmp(cls, L"WINOME_", 7) == 0;
 }
 
+// Pure predicate deciding whether WM_SYSCOMMAND should be suppressed on a
+// hardened shell overlay HWND (always blocks minimize/maximize; optionally
+// blocks SC_CLOSE so Alt+F4 can never terminate permanent shell chrome).
+inline bool should_block_overlay_syscommand(WPARAM wParam, bool block_close) {
+  const WPARAM cmd = wParam & 0xFFF0u;
+  if (cmd == SC_MINIMIZE || cmd == SC_MAXIMIZE)
+    return true;
+  if (block_close && cmd == SC_CLOSE)
+    return true;
+  return false;
+}
+
 // Harden a shell overlay HWND (panel, popover, toast banner, OSD, overview
-// chrome) against accidental minimization on Win+D / display changes.
-void harden_shell_overlay_hwnd(HWND hwnd);
+// chrome) against accidental minimization on Win+D / display changes, and
+// (when @block_close is true) against Alt+F4 / SC_CLOSE termination.
+void harden_shell_overlay_hwnd(HWND hwnd, bool block_close = true);
 
 // Detach, cloak, and make click-through GTK4's internal GdkWin32GL backing
 // swapchain HWNDs (created when GDK_WIN32_FORCE_DCOMP=1) so owner DWM uncloak

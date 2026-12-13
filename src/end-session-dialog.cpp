@@ -330,6 +330,13 @@ GtkWidget* create_secondary_lightbox_window(const MonitorDescriptor& mon) {
   g_signal_connect(key_ctrl, "key-pressed",
                    G_CALLBACK(on_dialog_key_pressed), nullptr);
   gtk_widget_add_controller(win, key_ctrl);
+  g_signal_connect(
+      win, "close-request",
+      G_CALLBACK(+[](GtkWindow* w G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) -> gboolean {
+        fade_cancel_and_close();
+        return TRUE;
+      }),
+      nullptr);
 
   gtk_widget_realize(win);
   place_fullscreen_lightbox(win, mon.monitor_rect, false);
@@ -358,8 +365,12 @@ std::string end_session_format_title(EndSessionAction action, bool zh) {
   switch (action) {
     case EndSessionAction::Restart:
       return zh ? "重启" : "Restart";
+    case EndSessionAction::UpdateAndRestart:
+      return zh ? "更新并重启" : "Update and Restart";
     case EndSessionAction::PowerOff:
       return zh ? "关机" : "Power Off";
+    case EndSessionAction::UpdateAndPowerOff:
+      return zh ? "更新并关机" : "Update and Power Off";
     case EndSessionAction::LogOut:
       return zh ? "注销" : "Log Out";
   }
@@ -386,9 +397,17 @@ std::string end_session_format_description(EndSessionAction action,
         std::snprintf(buf, sizeof(buf),
                       "系统将在 %d 秒后自动重启。", sec);
         break;
+      case EndSessionAction::UpdateAndRestart:
+        std::snprintf(buf, sizeof(buf),
+                      "系统将在 %d 秒后安装更新并重启。", sec);
+        break;
       case EndSessionAction::PowerOff:
         std::snprintf(buf, sizeof(buf),
                       "系统将在 %d 秒后自动关机。", sec);
+        break;
+      case EndSessionAction::UpdateAndPowerOff:
+        std::snprintf(buf, sizeof(buf),
+                      "系统将在 %d 秒后安装更新并关机。", sec);
         break;
       case EndSessionAction::LogOut:
         std::snprintf(buf, sizeof(buf),
@@ -405,9 +424,19 @@ std::string end_session_format_description(EndSessionAction action,
                     "The system will restart automatically in %d %s.",
                     sec, unit);
       break;
+    case EndSessionAction::UpdateAndRestart:
+      std::snprintf(buf, sizeof(buf),
+                    "The system will install updates and restart in %d %s.",
+                    sec, unit);
+      break;
     case EndSessionAction::PowerOff:
       std::snprintf(buf, sizeof(buf),
                     "The system will power off automatically in %d %s.",
+                    sec, unit);
+      break;
+    case EndSessionAction::UpdateAndPowerOff:
+      std::snprintf(buf, sizeof(buf),
+                    "The system will install updates and power off in %d %s.",
                     sec, unit);
       break;
     case EndSessionAction::LogOut:
@@ -598,6 +627,13 @@ void show_end_session_dialog(EndSessionAction action,
   g_signal_connect(key_ctrl, "key-released",
                    G_CALLBACK(on_dialog_key_released), nullptr);
   gtk_widget_add_controller(dlg, key_ctrl);
+  g_signal_connect(
+      dlg, "close-request",
+      G_CALLBACK(+[](GtkWindow* w G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) -> gboolean {
+        fade_cancel_and_close();
+        return TRUE;
+      }),
+      nullptr);
   g_signal_connect(dlg, "destroy", G_CALLBACK(on_dialog_destroy), nullptr);
 
   auto* rc_copy = new RECT(primary_desc.monitor_rect);

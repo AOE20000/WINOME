@@ -10,6 +10,8 @@ WINOME 整体以 GNU General Public License v2.0 only（`GPL-2.0-only`）发布�
 | GNOME Shell | 51.beta (`a23b436f`) | GPL-2.0-or-later | https://github.com/GNOME/gnome-shell.git | UI 结构与布局算法参考、主题 CSS |
 | WinOverview | `b36d7f4` (2020-04-28) | GPL-2.0 | https://github.com/valinet/WinOverview.git | GNOME Activities（Overview）复刻 |
 | GNOME Adwaita Fonts (`Adwaita Sans`) | 51.0 | SIL OFL-1.1 | https://gitlab.gnome.org/GNOME/adwaita-fonts | 可选 GNOME 48+ 界面字体（嵌入于 `fonts/data/`，全文许可见 `fonts/data/LICENSE-OFL-1.1.txt`） |
+| libadwaita | 1.10.x (动态链接 DLL) | LGPL-2.1-or-later | https://gitlab.gnome.org/GNOME/libadwaita | 独立进程 `winome-settings.exe` 的 GTK4/Adwaita 界面组件库（动态链接，与 `GPL-2.0-only` 完全兼容） |
+| GNOME Settings (`gnome-control-center`) | 51.beta（仅作交互布局参考） | 混合（`GPL-2.0-or-later` + 114 个 `GPL-3.0-or-later` 文件） | https://gitlab.gnome.org/GNOME/gnome-control-center | **未直接复制任何 `GPL-3.0-or-later` / `LGPL-3.0-or-later` 源码**；`settings/` 全部为洁净室 `GPL-2.0-only` 实现，并由 `tools/check-settings-licenses.py` 自动化门禁校验 |
 
 `extracted/GMONE-Shell/` 与 `extracted/WinOverview/` 分别派生自上述项目，按其原始许可
 纳入 WINOME 整体：

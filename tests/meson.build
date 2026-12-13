@@ -106,3 +106,18 @@ test('version-resolver', python3,
   args: [meson.project_source_root() / 'tools' / 'resolve-version.py',
          '--self-test'],
 )
+test('dev-hotswap', python3,
+  args: [meson.project_source_root() / 'tools' / 'dev-hotswap.py',
+         '--self-test'],
+)
+
+if get_option('build_settings') and libadwaita_dep.found()
+  test('settings-license-guard', python3,
+    args: [meson.project_source_root() / 'tools' / 'check-settings-licenses.py',
+           meson.project_source_root() / 'settings'],
+  )
+  test('settings-smoke', winome_settings,
+    args: ['--self-test'],
+    timeout: 30,
+  )
+endif

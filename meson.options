@@ -7,3 +7,9 @@ option('winome_version',
   value: '',
   description: 'Explicit WINOME build/release version (empty = WINOME_VERSION env or current timestamp)',
 )
+
+option('build_settings',
+  type: 'boolean',
+  value: true,
+  description: 'Build standalone GNOME Settings executable (winome-settings.exe, requires libadwaita-1)',
+)

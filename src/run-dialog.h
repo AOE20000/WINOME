@@ -34,6 +34,7 @@ enum class RunInternalAction {
   ReloadTheme,
   RestartShell,
   DebugExit,
+  OpenSettings,
 };
 
 struct RunCommandParts {
@@ -47,6 +48,7 @@ struct RunDialogCallbacks {
   void (*restart_shell)() = nullptr;
   void (*quit_shell)() = nullptr;
   void (*close_popovers)() = nullptr;
+  void (*open_settings)() = nullptr;
 };
 
 // Pure helpers covered independently by unit tests.

@@ -109,11 +109,21 @@ BOOL CALLBACK restore_xaml_top_proc(HWND hwnd, LPARAM /*lparam*/) {
   return TRUE;
 }
 
+std::atomic<bool> g_session_locked{false};
+std::atomic<uint64_t> g_allow_native_flyout_until_tick{0};
+
+bool is_native_flyout_window_active() {
+  return GetTickCount64() <
+         g_allow_native_flyout_until_tick.load(std::memory_order_acquire);
+}
+
 void on_window_event(DWORD event, HWND hwnd) {
   wchar_t cls[kClassBuffer] = {0};
   const int cls_len = GetClassNameW(hwnd, cls, kClassBuffer);
   if (cls_len <= 0)
     return;
+
+  const bool allow_flyout = is_native_flyout_window_active();
 
   switch (event) {
     case EVENT_OBJECT_UNCLOAKED: {
@@ -122,10 +132,16 @@ void on_window_event(DWORD event, HWND hwnd) {
         NativeTaskbar::on_uncloaked(hwnd);
         break;
       }
-      // Notification center / notification previews reappear uncloaked.
+      // Only suppress native notification / Action Center CoreWindows from
+      // ShellExperienceHost.exe — never kill Win+K Cast / Win+P Project or
+      // user-invoked native flyouts.
       if (wcscmp(cls, kNotificationCenterClass) == 0 &&
           belongs_to_process(hwnd, kShellExperienceHost)) {
-        ShowWindowAsync(hwnd, SW_HIDE);
+        if (!allow_flyout) {
+          const std::wstring title = window_title(hwnd);
+          if (is_suppressed_shell_experience_title(title.c_str()))
+            ShowWindowAsync(hwnd, SW_HIDE);
+        }
         break;
       }
       // Win11 singleton hardware volume/brightness OSD reappears via uncloak
@@ -134,7 +150,16 @@ void on_window_event(DWORD event, HWND hwnd) {
           window_title(hwnd).empty() &&
           !should_preserve_xaml_island(hwnd) &&
           belongs_to_process(hwnd, L"explorer.exe")) {
-        suppress_window(hwnd);
+        RECT r{};
+        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        const bool is_hw_osd =
+            GetWindowRect(hwnd, &r) && mon != nullptr &&
+            GetMonitorInfoW(mon, &mi) &&
+            is_hardware_osd_flyout_rect(r, mi.rcMonitor);
+        if (!allow_flyout || is_hw_osd)
+          suppress_window(hwnd);
       }
       break;
     }
@@ -172,18 +197,18 @@ void on_window_event(DWORD event, HWND hwnd) {
       }
 
       // Suppress XAML islands (flyouts, notification center) EXCEPT fullscreen
-      // Alt-Tab/Task View and half-screen Snap Assist, which must keep working.
+      // Alt-Tab/Task View, Snap Assist, and user-triggered Win+K/P/A flyouts.
       if (wcscmp(cls, kXamlIslandClass) == 0 &&
-          !should_preserve_xaml_island(hwnd))
-        suppress_window(hwnd);
+          !should_preserve_xaml_island(hwnd)) {
+        if (!allow_flyout)
+          suppress_window(hwnd);
+      }
       break;
     }
     default:
       break;
   }
 }
-
-std::atomic<bool> g_session_locked{false};
 
 void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
                              LONG id_object, LONG id_child, DWORD thread,
@@ -243,6 +268,19 @@ void hook_thread_main() {
 
 void win_event_hook_set_session_locked(bool locked) {
   g_session_locked.store(locked, std::memory_order_release);
+}
+
+void win_event_hook_allow_native_flyout(DWORD duration_ms) {
+  const uint64_t until = GetTickCount64() + static_cast<uint64_t>(duration_ms);
+  uint64_t prev = g_allow_native_flyout_until_tick.load(std::memory_order_relaxed);
+  while (until > prev &&
+         !g_allow_native_flyout_until_tick.compare_exchange_weak(
+             prev, until, std::memory_order_release, std::memory_order_relaxed)) {
+  }
+}
+
+bool win_event_hook_is_native_flyout_allowed() {
+  return is_native_flyout_window_active();
 }
 
 void start_win_event_hook() {

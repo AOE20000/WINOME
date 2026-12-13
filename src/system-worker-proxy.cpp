@@ -92,6 +92,8 @@ struct SystemCache {
   bool air = false;
 
   bool kbd_bl = false;
+  bool pending_updates = false;
+  bool hibernate_allowed = false;
 
   // Cached Wi-Fi scan results & known profile SSIDs (0ms main-thread lookup).
   std::vector<WinomeWifiNetwork> wifi_nets;
@@ -318,6 +320,8 @@ void apply_status_event(const std::string& data) {
     if (winome::worker_json_get_bool(data, "air_ok", &b)) c.air_ok = b;
     if (winome::worker_json_get_bool(data, "air", &b)) c.air = b;
     if (winome::worker_json_get_bool(data, "kbd_bl", &b)) c.kbd_bl = b;
+    if (winome::worker_json_get_bool(data, "pending_updates", &b)) c.pending_updates = b;
+    if (winome::worker_json_get_bool(data, "hibernate_allowed", &b)) c.hibernate_allowed = b;
 
     std::string wifi_raw;
     if (winome::worker_json_get_raw(data, "wifi", &wifi_raw))
@@ -974,19 +978,48 @@ void log_out() {
                                   "{\"action\":\"logout\"}");
 }
 
+bool has_pending_windows_updates() {
+  auto& c = cache();
+  std::lock_guard<std::mutex> lk(c.mu);
+  return c.pending_updates;
+}
+
+bool is_hibernate_allowed() {
+  auto& c = cache();
+  std::lock_guard<std::mutex> lk(c.mu);
+  return c.hibernate_allowed;
+}
+
 void suspend_system() {
   (void)cache().client.send_async("system.power_action",
                                   "{\"action\":\"suspend\"}");
 }
 
-void shutdown_system() {
+void hibernate_system() {
   (void)cache().client.send_async("system.power_action",
-                                  "{\"action\":\"shutdown\"}");
+                                  "{\"action\":\"hibernate\"}");
+}
+
+void shutdown_system_ex(bool install_updates, bool force) {
+  std::string params = std::string("{\"action\":\"") +
+                       (install_updates ? "shutdown_update" : "shutdown") +
+                       "\",\"force\":" + (force ? "true" : "false") + "}";
+  (void)cache().client.send_async("system.power_action", params);
+}
+
+void shutdown_system() {
+  shutdown_system_ex(false, false);
+}
+
+void restart_system_ex(bool install_updates, bool force) {
+  std::string params = std::string("{\"action\":\"") +
+                       (install_updates ? "restart_update" : "restart") +
+                       "\",\"force\":" + (force ? "true" : "false") + "}";
+  (void)cache().client.send_async("system.power_action", params);
 }
 
 void restart_system() {
-  (void)cache().client.send_async("system.power_action",
-                                  "{\"action\":\"restart\"}");
+  restart_system_ex(false, false);
 }
 
 const char* get_system_language() {

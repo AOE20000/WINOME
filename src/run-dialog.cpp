@@ -450,9 +450,15 @@ void refresh_path_exec_cache_async() {
 
 std::vector<std::string> collect_completion_candidates(const std::string& prefix) {
   std::vector<std::string> cands;
+  static const char* const kCoreInternals[] = {"quit", "restart", "reload",
+                                               "settings"};
+  for (const char* cmd : kCoreInternals) {
+    if (std::string(cmd).compare(0, prefix.size(), prefix) == 0)
+      cands.emplace_back(cmd);
+  }
   if (get_config().developer_mode) {
-    static const char* const kInternals[] = {"lg", "rt", "r", "restart", "debugexit"};
-    for (const char* cmd : kInternals) {
+    static const char* const kDevInternals[] = {"lg", "rt", "r", "debugexit"};
+    for (const char* cmd : kDevInternals) {
       if (std::string(cmd).compare(0, prefix.size(), prefix) == 0)
         cands.emplace_back(cmd);
     }
@@ -499,7 +505,7 @@ void position_run_dialog(GtkWidget* dlg, int dlg_w, int dlg_h) {
   g_run.last_dlg_h = dlg_h;
   g_run.hwnd = hwnd;
   ensure_run_dialog_subclass(hwnd);
-  harden_shell_overlay_hwnd(hwnd);
+  harden_shell_overlay_hwnd(hwnd, false);
 
   DwmSetWindowAttribute(hwnd, kDwmNcRenderingPolicy, &kDwmNcrpDisabled,
                         sizeof(kDwmNcrpDisabled));
@@ -779,13 +785,25 @@ bool split_run_command(const std::string& raw, RunCommandParts* out) {
 
 RunInternalAction classify_run_internal_command(const std::string& trimmed,
                                                  bool developer_mode) {
+  // Core shell control commands are always available in Alt+F2 so users can
+  // safely quit, restart, reload theme, or open settings without enabling
+  // developer_mode.
+  if (trimmed == "quit")
+    return RunInternalAction::DebugExit;
+  if (trimmed == "restart")
+    return RunInternalAction::RestartShell;
+  if (trimmed == "reload")
+    return RunInternalAction::ReloadTheme;
+  if (trimmed == "settings")
+    return RunInternalAction::OpenSettings;
+
   if (!developer_mode)
     return RunInternalAction::None;
   if (trimmed == "lg")
     return RunInternalAction::OpenLookingGlass;
   if (trimmed == "rt")
     return RunInternalAction::ReloadTheme;
-  if (trimmed == "r" || trimmed == "restart")
+  if (trimmed == "r")
     return RunInternalAction::RestartShell;
   if (trimmed == "debugexit")
     return RunInternalAction::DebugExit;
@@ -889,6 +907,14 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
       }
       if (out_err != nullptr)
         *out_err = "Debug exit unavailable";
+      return false;
+    case RunInternalAction::OpenSettings:
+      if (cbs.open_settings) {
+        cbs.open_settings();
+        return true;
+      }
+      if (out_err != nullptr)
+        *out_err = "Settings unavailable";
       return false;
     case RunInternalAction::None:
       break;

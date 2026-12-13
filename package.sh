@@ -72,6 +72,7 @@ fail() { printf ' [FAIL] %s\n' "$*" >&2; exit 1; }
 EXE_SRC="$PROJ/build-release/src/winome.exe"
 CTL_SRC="$PROJ/build-release/ctl/winome-ctl.exe"
 WORKER_SRC="$PROJ/build-release/worker/winome-worker.exe"
+SETTINGS_SRC="$PROJ/build-release/settings/winome-settings.exe"
 if [ "$NO_BUILD" -eq 0 ]; then
   info "Building release binary via build.sh..."
   RAW_PKG_VER="${CLI_VERSION:-${WINOME_VERSION:-}}"
@@ -85,6 +86,7 @@ fi
 [ -f "$EXE_SRC" ] || fail "Release binary not found: $EXE_SRC (run ./build.sh release first)"
 [ -f "$CTL_SRC" ] || fail "Release CLI binary not found: $CTL_SRC (run ./build.sh release first)"
 [ -f "$WORKER_SRC" ] || fail "Release worker binary not found: $WORKER_SRC (run ./build.sh release first)"
+[ -f "$SETTINGS_SRC" ] || fail "Release settings binary not found: $SETTINGS_SRC (run ./build.sh release first)"
 
 BUNDLE_VERSION="$(python3 - "$(cygpath -m "$PROJ/build-release/winome-version.h")" "$(cygpath -m "$PROJ/tools/resolve-version.py")" "${CLI_VERSION:-${WINOME_VERSION:-}}" << 'PYEOF'
 import pathlib, re, subprocess, sys
@@ -122,10 +124,11 @@ info "Staging bundle via temporary directory $STAGE_DIR (preserving $BUNDLE_DIR 
 rm -rf "$STAGE_DIR"
 mkdir -p "$STAGE_DIR" "$BUNDLE_DIR"
 
-# 1. Main executable, winome-ctl.exe, winome-worker.exe, and GLib/GTK Windows helper binaries
+# 1. Main executable, winome-ctl.exe, winome-worker.exe, winome-settings.exe, and GLib/GTK Windows helper binaries
 cp -f "$EXE_SRC" "$STAGE_DIR/winome.exe"
 cp -f "$CTL_SRC" "$STAGE_DIR/winome-ctl.exe"
 cp -f "$WORKER_SRC" "$STAGE_DIR/winome-worker.exe"
+cp -f "$SETTINGS_SRC" "$STAGE_DIR/winome-settings.exe"
 for helper in gdbus.exe gspawn-win64-helper.exe gspawn-win64-helper-console.exe; do
   if [ -f "$UCRT_PREFIX/bin/$helper" ]; then
     cp -f "$UCRT_PREFIX/bin/$helper" "$STAGE_DIR/$helper"
@@ -295,7 +298,9 @@ for req in \
   "$STAGE_DIR/winome.exe" \
   "$STAGE_DIR/winome-ctl.exe" \
   "$STAGE_DIR/winome-worker.exe" \
+  "$STAGE_DIR/winome-settings.exe" \
   "$STAGE_DIR/libgtk-4-1.dll" \
+  "$STAGE_DIR/libadwaita-1-0.dll" \
   "$STAGE_DIR/libglib-2.0-0.dll" \
   "$STAGE_DIR/libcairo-2.dll" \
   "$STAGE_DIR/libstdc++-6.dll" \
@@ -316,15 +321,21 @@ done
 # (avoids EBUSY when Windows Explorer or a terminal has BUNDLE_DIR open).
 cp -rf "$STAGE_DIR"/. "$BUNDLE_DIR"/
 
-# Also populate runtime DLLs + assets next to build-release/src/winome.exe and
-# build/src/winome.exe so running Release/Debug binaries directly from Explorer
-# never fails with missing libcairo-2.dll / libstdc++-6.dll / libgcc_s_seh-1.dll.
-for build_src_dir in "$PROJ/build-release/src" "$PROJ/build/src" "$PROJ/build-debug/src"; do
-  if [ -d "$build_src_dir" ]; then
-    cp -lf "$STAGE_DIR/"*.dll "$build_src_dir/" 2>/dev/null || cp -uf "$STAGE_DIR/"*.dll "$build_src_dir/"
+# Also populate runtime DLLs + assets next to build-release/{src,settings} and
+# build/{src,settings} so running Release/Debug binaries directly from Explorer
+# never fails with missing libcairo-2.dll / libadwaita-1-0.dll / libstdc++-6.dll.
+for build_bin_dir in \
+  "$PROJ/build-release/src" \
+  "$PROJ/build-release/settings" \
+  "$PROJ/build/src" \
+  "$PROJ/build/settings" \
+  "$PROJ/build-debug/src" \
+  "$PROJ/build-debug/settings"; do
+  if [ -d "$build_bin_dir" ]; then
+    cp -lf "$STAGE_DIR/"*.dll "$build_bin_dir/" 2>/dev/null || cp -uf "$STAGE_DIR/"*.dll "$build_bin_dir/"
     for sub_asset in lib share etc; do
-      if [ -d "$STAGE_DIR/$sub_asset" ] && [ ! -d "$build_src_dir/$sub_asset" ]; then
-        cp -rf "$STAGE_DIR/$sub_asset" "$build_src_dir/"
+      if [ -d "$STAGE_DIR/$sub_asset" ] && [ ! -d "$build_bin_dir/$sub_asset" ]; then
+        cp -rf "$STAGE_DIR/$sub_asset" "$build_bin_dir/"
       fi
     done
   fi
@@ -336,7 +347,9 @@ for req in \
   "$BUNDLE_DIR/winome.exe" \
   "$BUNDLE_DIR/winome-ctl.exe" \
   "$BUNDLE_DIR/winome-worker.exe" \
+  "$BUNDLE_DIR/winome-settings.exe" \
   "$BUNDLE_DIR/libgtk-4-1.dll" \
+  "$BUNDLE_DIR/libadwaita-1-0.dll" \
   "$BUNDLE_DIR/libglib-2.0-0.dll" \
   "$BUNDLE_DIR/libcairo-2.dll" \
   "$BUNDLE_DIR/libstdc++-6.dll" \

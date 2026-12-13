@@ -112,6 +112,16 @@ bool pin_app_id_at (const std::string &id_or_aumid, int target_pos);
 bool move_pinned_app_to (const std::string &id_or_aumid, int target_pos);
 
 // Launching & shell actions.
+// Pure helpers for File Explorer default-folder resolution (honors Windows'
+// HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\LaunchTo
+// even when WINOME is elevated or invoked from a non-standard working dir).
+bool is_default_file_explorer_launch (const std::wstring &file,
+                                      const std::wstring &target_exe,
+                                      const std::wstring &aumid,
+                                      const std::wstring &params);
+std::wstring explorer_launch_target_for_launch_to (DWORD launch_to);
+std::wstring resolve_default_file_explorer_target ();
+
 bool app_index_launch (const AppEntry &entry,
                        bool as_admin = false,
                        HMONITOR target_monitor = nullptr);

@@ -14,6 +14,8 @@ enum class EndSessionAction {
   Restart,
   PowerOff,
   LogOut,
+  UpdateAndRestart,
+  UpdateAndPowerOff,
 };
 
 using EndSessionConfirmCallback = void (*)(EndSessionAction action,
