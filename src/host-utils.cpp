@@ -197,6 +197,66 @@ bool shell_execute_deelevated(const std::wstring& file,
   return launched;
 }
 
+bool create_process_deelevated(const std::wstring& exe_path,
+                               const std::wstring& args,
+                               const std::wstring& working_dir,
+                               int show_cmd) {
+  if (exe_path.empty())
+    return false;
+
+  // Enable SeIncreaseQuotaPrivilege on our elevated token so
+  // CreateProcessWithTokenW succeeds cleanly.
+  (void)enable_privilege(L"SeIncreaseQuotaPrivilege");
+
+  HWND shell_wnd = GetShellWindow();
+  if (shell_wnd == nullptr)
+    return false;
+  DWORD shell_pid = 0;
+  GetWindowThreadProcessId(shell_wnd, &shell_pid);
+  if (shell_pid == 0)
+    return false;
+
+  HANDLE h_shell =
+      OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, shell_pid);
+  if (h_shell == nullptr)
+    return false;
+
+  HANDLE h_shell_tok = nullptr;
+  bool ok = false;
+  if (OpenProcessToken(h_shell, TOKEN_DUPLICATE, &h_shell_tok) &&
+      h_shell_tok != nullptr) {
+    HANDLE h_primary = nullptr;
+    constexpr DWORD kAccess = TOKEN_QUERY | TOKEN_DUPLICATE |
+                              TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT |
+                              TOKEN_ADJUST_SESSIONID;
+    if (DuplicateTokenEx(h_shell_tok, kAccess, nullptr, SecurityImpersonation,
+                         TokenPrimary, &h_primary) &&
+        h_primary != nullptr) {
+      std::wstring cmdline = L"\"" + exe_path + L"\"";
+      if (!args.empty()) {
+        cmdline.push_back(L' ');
+        cmdline += args;
+      }
+      STARTUPINFOW si{};
+      si.cb = sizeof(si);
+      si.dwFlags = STARTF_USESHOWWINDOW;
+      si.wShowWindow = static_cast<WORD>(show_cmd);
+      PROCESS_INFORMATION pi{};
+      if (CreateProcessWithTokenW(
+              h_primary, 0, exe_path.c_str(), &cmdline[0], 0, nullptr,
+              working_dir.empty() ? nullptr : working_dir.c_str(), &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        ok = true;
+      }
+      CloseHandle(h_primary);
+    }
+    CloseHandle(h_shell_tok);
+  }
+  CloseHandle(h_shell);
+  return ok;
+}
+
 bool set_process_dpi_aware() {
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
   auto set_context = reinterpret_cast<SetDpiAwarenessContextFn>(

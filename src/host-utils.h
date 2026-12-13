@@ -39,6 +39,15 @@ bool shell_execute_deelevated(const std::wstring& file,
                               const std::wstring& working_dir = L"",
                               int show_cmd = SW_SHOWNORMAL);
 
+// Launch a direct executable @exe_path at Medium IL using Explorer's duplicated
+// primary token via CreateProcessWithTokenW. Unlike IShellDispatch2::ShellExecute,
+// this bypasses Explorer's SmartScreen / ShellExecute security prompt when
+// launching trusted sibling binaries such as winome-settings.exe.
+bool create_process_deelevated(const std::wstring& exe_path,
+                               const std::wstring& args = L"",
+                               const std::wstring& working_dir = L"",
+                               int show_cmd = SW_SHOWNORMAL);
+
 // Pure helpers controlling startup self-elevation and safe relaunch arguments.
 inline bool should_attempt_auto_elevate(bool config_enabled,
                                         bool already_elevated,

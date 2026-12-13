@@ -1109,7 +1109,7 @@ bool ipc_expand_dev_test_steps(const std::string& steps_csv,
 std::wstring ipc_build_user_pipe_sddl(const wchar_t* user_sid_str) {
   if (user_sid_str == nullptr || user_sid_str[0] == L'\0')
     return {};
-  std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;";
+  std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)(A;;GA;;;";
   sddl += user_sid_str;
   sddl += L")S:(ML;;NW;;;ME)";
   return sddl;

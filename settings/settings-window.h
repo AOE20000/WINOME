@@ -30,6 +30,10 @@ class SettingsWindow {
   // Displays a brief AdwToast notification inside the window.
   void show_toast(const std::string& message);
 
+  // Re-checks Shell IPC and System Worker connectivity, updating UI panels if
+  // WINOME came online or config changed externally.
+  void refresh_live_connection();
+
   // Instantiates every registered panel once (used by --self-test verification).
   size_t instantiate_all_panels_for_test();
 
@@ -66,9 +70,11 @@ class SettingsWindow {
                                           GParamSpec* pspec,
                                           gpointer ud);
   static gboolean on_config_sync_debounce(gpointer ud);
+  static gboolean on_reconnect_poll_tick(gpointer ud);
 
   void build_ui(AdwApplication* app);
   void start_config_sync_monitor();
+  void ensure_reconnect_timer_if_offline();
   void schedule_external_config_refresh();
   void refresh_from_external_config();
   void attach_header_drag_fix(GtkWidget* header);
@@ -105,6 +111,7 @@ class SettingsWindow {
   guint pending_native_move_id_ = 0;
   GFileMonitor* config_monitor_ = nullptr;
   guint config_sync_timer_id_ = 0;
+  guint reconnect_timer_id_ = 0;
 };
 
 }  // namespace winome::settings

@@ -7,6 +7,7 @@
 // Named Pipe IPC.
 
 #include "panel-registry.h"
+#include "host-utils.h"
 #include "settings-context.h"
 #include "settings-window.h"
 #include "shell-client.h"
@@ -62,21 +63,29 @@ std::string parse_panel_arg(int argc, char** argv) {
   return "";
 }
 
-void connect_system_worker_best_effort(winome::settings::SettingsContext* ctx) {
+void connect_system_worker_best_effort(winome::settings::SettingsContext* ctx,
+                                       std::string* out_err = nullptr) {
   if (ctx == nullptr || ctx->self_test_mode)
     return;
+  if (ctx->system_worker_connected && ctx->system_worker.is_connected())
+    return;
+  ctx->system_worker_connected = false;
   winome::WorkerServiceConnectOptions opts;
   opts.domain = "system";
   opts.auto_spawn_standalone = false;
-  opts.connect_timeout_ms = 250;
+  opts.connect_timeout_ms = 1000;
   std::string err;
   if (ctx->system_worker.connect(opts, &err)) {
     winome::WorkerServiceInfo info;
-    if (ctx->system_worker.query_info(&info, &err, 500)) {
+    if (ctx->system_worker.query_info(&info, &err, 1000)) {
       ctx->system_worker_connected = true;
       ctx->system_worker_info = info;
+      return;
     }
+    ctx->system_worker.disconnect();
   }
+  if (out_err != nullptr)
+    *out_err = err;
 }
 
 void on_app_activate(GApplication* app, gpointer ud) {
@@ -87,6 +96,10 @@ void on_app_activate(GApplication* app, gpointer ud) {
   if (!state->window) {
     state->window = std::make_unique<winome::settings::SettingsWindow>(
         ADW_APPLICATION(app), &state->ctx);
+  } else if (!state->self_test) {
+    // Re-sync live connection & config when a running single-instance Settings
+    // window is re-activated via CLI/Quick Settings after WINOME started.
+    state->window->refresh_live_connection();
   }
   state->window->select_panel(state->initial_panel);
 
@@ -148,6 +161,27 @@ int main(int argc, char** argv) {
       }
       std::fflush(stdout);
       return 0;
+    }
+    if (std::strcmp(argv[i], "--probe-ipc") == 0) {
+      ensure_console_for_cli_output();
+      winome::settings::SettingsContext probe_ctx;
+      winome::settings::load_effective_config(&probe_ctx.config,
+                                              &probe_ctx.shell_online);
+      std::string werr;
+      connect_system_worker_best_effort(&probe_ctx, &werr);
+      std::printf(
+          "shell_online=%d shell_err=%s worker_connected=%d worker_pid=%llu "
+          "worker_err=%s elevated=%d version=%s\n",
+          probe_ctx.shell_online ? 1 : 0,
+          winome::settings::shell_ipc_last_error().c_str(),
+          probe_ctx.system_worker_connected ? 1 : 0,
+          static_cast<unsigned long long>(probe_ctx.system_worker_info.pid),
+          werr.c_str(),
+          winome::is_process_elevated() ? 1 : 0,
+          WINOME_VERSION);
+      std::fflush(stdout);
+      probe_ctx.system_worker.disconnect();
+      return (probe_ctx.shell_online && probe_ctx.system_worker_connected) ? 0 : 1;
     }
     if (std::strcmp(argv[i], "--self-test") == 0) {
       self_test = true;

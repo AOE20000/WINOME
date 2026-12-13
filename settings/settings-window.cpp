@@ -116,6 +116,7 @@ SettingsWindow::SettingsWindow(AdwApplication* app, SettingsContext* ctx)
   build_ui(app);
   sync_theme();
   start_config_sync_monitor();
+  ensure_reconnect_timer_if_offline();
 }
 
 SettingsWindow::~SettingsWindow() {
@@ -126,6 +127,10 @@ SettingsWindow::~SettingsWindow() {
   if (config_sync_timer_id_ != 0) {
     g_source_remove(config_sync_timer_id_);
     config_sync_timer_id_ = 0;
+  }
+  if (reconnect_timer_id_ != 0) {
+    g_source_remove(reconnect_timer_id_);
+    reconnect_timer_id_ = 0;
   }
   if (config_monitor_ != nullptr) {
     g_file_monitor_cancel(config_monitor_);
@@ -739,17 +744,82 @@ gboolean SettingsWindow::on_config_sync_debounce(gpointer ud) {
   return G_SOURCE_REMOVE;
 }
 
+void SettingsWindow::refresh_live_connection() {
+  refresh_from_external_config();
+}
+
+void SettingsWindow::ensure_reconnect_timer_if_offline() {
+  if (ctx_ == nullptr || ctx_->self_test_mode)
+    return;
+  const bool fully_online =
+      ctx_->shell_online && ctx_->system_worker_connected &&
+      ctx_->system_worker.is_connected();
+  if (fully_online) {
+    if (reconnect_timer_id_ != 0) {
+      g_source_remove(reconnect_timer_id_);
+      reconnect_timer_id_ = 0;
+    }
+    return;
+  }
+  if (reconnect_timer_id_ == 0) {
+    reconnect_timer_id_ = g_timeout_add(2000, on_reconnect_poll_tick, this);
+  }
+}
+
+gboolean SettingsWindow::on_reconnect_poll_tick(gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self == nullptr || self->ctx_ == nullptr)
+    return G_SOURCE_REMOVE;
+  self->refresh_from_external_config();
+  if (self->ctx_->shell_online && self->ctx_->system_worker_connected &&
+      self->ctx_->system_worker.is_connected()) {
+    self->reconnect_timer_id_ = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
 void SettingsWindow::refresh_from_external_config() {
   if (ctx_ == nullptr || content_stack_ == nullptr)
     return;
   const std::string before = winome::serialize_config(ctx_->config, false);
+  const bool prev_shell_online = ctx_->shell_online;
+  const bool prev_worker_ok =
+      ctx_->system_worker_connected && ctx_->system_worker.is_connected();
+
   WinomeConfig fresh{};
   bool online = false;
   if (!load_effective_config(&fresh, &online))
     return;
   ctx_->shell_online = online;
+
+  if (!ctx_->self_test_mode &&
+      (!ctx_->system_worker_connected || !ctx_->system_worker.is_connected())) {
+    ctx_->system_worker_connected = false;
+    winome::WorkerServiceConnectOptions opts;
+    opts.domain = "system";
+    opts.auto_spawn_standalone = false;
+    opts.connect_timeout_ms = 600;
+    std::string err;
+    if (ctx_->system_worker.connect(opts, &err)) {
+      winome::WorkerServiceInfo info;
+      if (ctx_->system_worker.query_info(&info, &err, 800)) {
+        ctx_->system_worker_connected = true;
+        ctx_->system_worker_info = info;
+      } else {
+        ctx_->system_worker.disconnect();
+      }
+    }
+  }
+  const bool now_worker_ok =
+      ctx_->system_worker_connected && ctx_->system_worker.is_connected();
+  ensure_reconnect_timer_if_offline();
+
   const std::string after = winome::serialize_config(fresh, false);
-  if (before == after) {
+  const bool conn_changed =
+      (prev_shell_online != ctx_->shell_online) ||
+      (prev_worker_ok != now_worker_ok);
+  if (before == after && !conn_changed) {
     // Windows system dark/light theme may still have toggled when mode=="auto".
     sync_theme();
     return;
@@ -757,8 +827,8 @@ void SettingsWindow::refresh_from_external_config() {
   ctx_->config = std::move(fresh);
   sync_theme();
 
-  // Rebuild cached panels so switches/combos/spins stay 100% in sync with
-  // external edits (Quick Settings, winome-ctl, etc.).
+  // Rebuild cached panels so switches/combos/spins and IPC/Worker status stay
+  // 100% in sync with WINOME Shell.
   std::vector<GtkWidget*> to_remove;
   for (GtkWidget* child = gtk_widget_get_first_child(content_stack_);
        child != nullptr; child = gtk_widget_get_next_sibling(child)) {

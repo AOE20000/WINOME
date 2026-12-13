@@ -8,7 +8,7 @@ winome_ctl_rc = configure_file(
 )
 winome_ctl_res = windows.compile_resources(winome_ctl_rc)
 
-executable('winome-ctl',
+winome_ctl = executable('winome-ctl',
   [files('winome-ctl.cpp'), winome_ctl_res],
   dependencies: [winome_service_client_dep],
   include_directories: [winome_root_inc],

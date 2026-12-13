@@ -331,7 +331,7 @@ std::wstring worker_build_user_dacl_sddl() {
     }
     CloseHandle(token);
   }
-  std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)";
+  std::wstring sddl = L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)";
   if (!user_sid.empty())
     sddl += L"(A;;GA;;;" + user_sid + L")";
   else

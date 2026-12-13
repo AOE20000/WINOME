@@ -1650,20 +1650,41 @@ bool try_launch_external_settings(const char* page_name) {
     return false;
   dir.resize(slash);
 
-  std::wstring exe_path = dir + L"\\winome-settings.exe";
-  if (GetFileAttributesW(exe_path.c_str()) == INVALID_FILE_ATTRIBUTES) {
-    // Meson build-tree layout: build/src/winome.exe -> build/settings/winome-settings.exe
-    const size_t parent_slash = dir.find_last_of(L"\\/");
-    if (parent_slash != std::wstring::npos) {
-      std::wstring alt = dir.substr(0, parent_slash) + L"\\settings\\winome-settings.exe";
-      if (GetFileAttributesW(alt.c_str()) != INVALID_FILE_ATTRIBUTES)
-        exe_path = std::move(alt);
-      else
-        return false;
-    } else {
-      return false;
-    }
+  std::wstring sibling = dir + L"\\winome-settings.exe";
+  const bool has_sibling =
+      GetFileAttributesW(sibling.c_str()) != INVALID_FILE_ATTRIBUTES;
+
+  std::wstring meson_alt;
+  bool has_meson = false;
+  const size_t parent_slash = dir.find_last_of(L"\\/");
+  if (parent_slash != std::wstring::npos) {
+    meson_alt = dir.substr(0, parent_slash) + L"\\settings\\winome-settings.exe";
+    has_meson = GetFileAttributesW(meson_alt.c_str()) != INVALID_FILE_ATTRIBUTES;
   }
+
+  std::wstring exe_path;
+  if (has_sibling && has_meson) {
+    WIN32_FILE_ATTRIBUTE_DATA sib_attr{};
+    WIN32_FILE_ATTRIBUTE_DATA mes_attr{};
+    if (GetFileAttributesExW(sibling.c_str(), GetFileExInfoStandard, &sib_attr) &&
+        GetFileAttributesExW(meson_alt.c_str(), GetFileExInfoStandard, &mes_attr) &&
+        CompareFileTime(&mes_attr.ftLastWriteTime, &sib_attr.ftLastWriteTime) > 0) {
+      exe_path = std::move(meson_alt);
+    } else {
+      exe_path = std::move(sibling);
+    }
+  } else if (has_sibling) {
+    exe_path = std::move(sibling);
+  } else if (has_meson) {
+    exe_path = std::move(meson_alt);
+  } else {
+    return false;
+  }
+
+  std::wstring exe_dir = dir;
+  const size_t exe_slash = exe_path.find_last_of(L"\\/");
+  if (exe_slash != std::wstring::npos)
+    exe_dir = exe_path.substr(0, exe_slash);
 
   std::wstring panel_arg;
   if (page_name != nullptr && page_name[0] != '\0') {
@@ -1681,12 +1702,16 @@ bool try_launch_external_settings(const char* page_name) {
     }
   }
 
+  // Launch our own sibling winome-settings.exe directly via
+  // CreateProcessWithTokenW (Medium IL, using Explorer's token) instead of
+  // Explorer IShellDispatch2::ShellExecute so Windows Security / SmartScreen
+  // never intercepts opening Settings from Quick Settings.
   if (should_deelevate_launch(is_process_elevated(), false,
                               get_config().deelevate_launched_apps)) {
     std::wstring trimmed_arg = panel_arg;
     while (!trimmed_arg.empty() && trimmed_arg.front() == L' ')
       trimmed_arg.erase(trimmed_arg.begin());
-    if (shell_execute_deelevated(exe_path, trimmed_arg, dir, SW_SHOWNORMAL))
+    if (create_process_deelevated(exe_path, trimmed_arg, exe_dir, SW_SHOWNORMAL))
       return true;
   }
 
@@ -1696,7 +1721,7 @@ bool try_launch_external_settings(const char* page_name) {
   PROCESS_INFORMATION pi{};
   std::wstring mutable_cmd = cmdline;
   if (!CreateProcessW(exe_path.c_str(), &mutable_cmd[0], nullptr, nullptr,
-                      FALSE, 0, nullptr, dir.c_str(), &si, &pi)) {
+                      FALSE, 0, nullptr, exe_dir.c_str(), &si, &pi)) {
     return false;
   }
   CloseHandle(pi.hThread);

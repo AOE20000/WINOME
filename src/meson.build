@@ -102,3 +102,19 @@ custom_target('winome-worker-sync',
   command: [py, '-c', 'import shutil, sys; shutil.copy2(sys.argv[1], sys.argv[2])', '@INPUT@', '@OUTPUT@'],
   build_by_default: true,
 )
+
+custom_target('winome-ctl-sync',
+  input: winome_ctl,
+  output: 'winome-ctl.exe',
+  command: [py, '-c', 'import shutil, sys; shutil.copy2(sys.argv[1], sys.argv[2])', '@INPUT@', '@OUTPUT@'],
+  build_by_default: true,
+)
+
+if get_option('build_settings') and libadwaita_dep.found()
+  custom_target('winome-settings-sync',
+    input: winome_settings,
+    output: 'winome-settings.exe',
+    command: [py, '-c', 'import shutil, sys; shutil.copy2(sys.argv[1], sys.argv[2])', '@INPUT@', '@OUTPUT@'],
+    build_by_default: true,
+  )
+endif

@@ -24,6 +24,10 @@ bool shell_ipc_query(const std::string& req_json,
 // If winome.exe is offline, loads config.json locally and sets *out_online=false.
 bool load_effective_config(WinomeConfig* out_cfg, bool* out_shell_online);
 
+// Returns a diagnostic string describing the most recent shell_ipc_query error
+// (empty on success).
+std::string shell_ipc_last_error();
+
 // Sends `config.set` to running winome.exe (single-writer model). If winome.exe
 // is offline, persists the updated config locally via update_config().
 bool apply_config_key(WinomeConfig* cfg,

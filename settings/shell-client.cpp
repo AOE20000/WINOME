@@ -16,6 +16,7 @@ namespace {
 
 constexpr wchar_t kDefaultShellPipeName[] = L"\\\\.\\pipe\\WINOME_Shell_IPC";
 constexpr size_t kMaxRespBytes = 2 * 1024 * 1024;
+std::string g_last_ipc_error;
 
 std::wstring resolve_shell_pipe_name() {
   wchar_t buf[256] = {};
@@ -200,80 +201,124 @@ bool apply_local_kv(WinomeConfig* cfg,
 
 }  // namespace
 
+std::string shell_ipc_last_error() {
+  return g_last_ipc_error;
+}
+
 bool shell_ipc_query(const std::string& req_json,
                      std::string* out_resp,
                      int timeout_ms) {
   if (out_resp == nullptr)
     return false;
   out_resp->clear();
+  g_last_ipc_error.clear();
 
   const std::wstring pipe_name = resolve_shell_pipe_name();
-  const ULONGLONG deadline =
-      GetTickCount64() + static_cast<ULONGLONG>(std::max(100, timeout_ms));
-  HANDLE pipe = INVALID_HANDLE_VALUE;
-  for (;;) {
-    pipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE,
-                       0, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (pipe != INVALID_HANDLE_VALUE)
-      break;
-    const DWORD err = GetLastError();
-    if (err != ERROR_PIPE_BUSY)
-      return false;
-    const ULONGLONG now = GetTickCount64();
-    if (now >= deadline)
-      return false;
-    WaitNamedPipeW(pipe_name.c_str(),
-                   std::min<DWORD>(static_cast<DWORD>(deadline - now), 100));
-  }
-
-  std::string framed = req_json;
-  if (framed.empty() || framed.back() != '\n')
-    framed.push_back('\n');
-
-  size_t written_total = 0;
-  while (written_total < framed.size()) {
-    DWORD chunk = static_cast<DWORD>(
-        std::min<size_t>(framed.size() - written_total, 65536));
-    DWORD written = 0;
-    if (!WriteFile(pipe, framed.data() + written_total, chunk, &written, nullptr) ||
-        written == 0) {
-      CloseHandle(pipe);
-      return false;
-    }
-    written_total += written;
-  }
-
-  const ULONGLONG reply_deadline =
-      GetTickCount64() + static_cast<ULONGLONG>(std::max(1500, timeout_ms * 2));
-  char buf[4096];
-  bool hit_nl = false;
-  while (out_resp->size() < kMaxRespBytes && !hit_nl) {
-    DWORD avail = 0;
-    if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr)) {
-      break;
-    }
-    if (avail == 0) {
-      if (GetTickCount64() >= reply_deadline)
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    out_resp->clear();
+    const ULONGLONG deadline =
+        GetTickCount64() + static_cast<ULONGLONG>(std::max(150, timeout_ms));
+    HANDLE pipe = INVALID_HANDLE_VALUE;
+    DWORD last_err = 0;
+    for (;;) {
+      SetLastError(0);
+      pipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE,
+                         0, nullptr, OPEN_EXISTING, 0, nullptr);
+      if (pipe != INVALID_HANDLE_VALUE)
         break;
-      Sleep(5);
-      continue;
+      last_err = GetLastError();
+      if (last_err != ERROR_PIPE_BUSY) {
+        g_last_ipc_error = "CreateFileW_failed_gle=" + std::to_string(last_err);
+        return false;
+      }
+      const ULONGLONG now = GetTickCount64();
+      if (now >= deadline) {
+        g_last_ipc_error = "pipe_busy_timeout";
+        return false;
+      }
+      WaitNamedPipeW(pipe_name.c_str(),
+                     std::min<DWORD>(static_cast<DWORD>(deadline - now), 100));
     }
-    const DWORD want = std::min<DWORD>(sizeof(buf), avail);
-    DWORD got = 0;
-    if (!ReadFile(pipe, buf, want, &got, nullptr) || got == 0)
-      break;
-    for (DWORD i = 0; i < got; ++i) {
-      if (buf[i] == '\n') {
-        hit_nl = true;
+
+    std::string framed = req_json;
+    if (framed.empty() || framed.back() != '\n')
+      framed.push_back('\n');
+
+    bool write_ok = true;
+    size_t written_total = 0;
+    while (written_total < framed.size()) {
+      DWORD chunk = static_cast<DWORD>(
+          std::min<size_t>(framed.size() - written_total, 65536));
+      DWORD written = 0;
+      if (!WriteFile(pipe, framed.data() + written_total, chunk, &written, nullptr) ||
+          written == 0) {
+        last_err = GetLastError();
+        g_last_ipc_error = "WriteFile_failed_gle=" + std::to_string(last_err);
+        write_ok = false;
         break;
       }
-      if (buf[i] != '\r')
-        out_resp->push_back(buf[i]);
+      written_total += written;
     }
-  }
+    if (!write_ok) {
+      CloseHandle(pipe);
+      if (attempt == 0 && (last_err == ERROR_BROKEN_PIPE || last_err == ERROR_NO_DATA)) {
+        Sleep(30);
+        continue;
+      }
+      return false;
+    }
 
-  CloseHandle(pipe);
-  return !out_resp->empty();
+    const ULONGLONG reply_deadline =
+        GetTickCount64() + static_cast<ULONGLONG>(std::max(2000, timeout_ms * 2));
+    char buf[4096];
+    bool hit_nl = false;
+    while (out_resp->size() < kMaxRespBytes && !hit_nl) {
+      DWORD avail = 0;
+      if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, &avail, nullptr)) {
+        const DWORD perr = GetLastError();
+        // Drain any trailing bytes still in the pipe buffer before broken pipe.
+        DWORD got = 0;
+        if (ReadFile(pipe, buf, sizeof(buf), &got, nullptr) && got > 0) {
+          for (DWORD i = 0; i < got; ++i) {
+            if (buf[i] == '\n') { hit_nl = true; break; }
+            if (buf[i] != '\r') out_resp->push_back(buf[i]);
+          }
+        }
+        if (out_resp->empty())
+          g_last_ipc_error = "PeekNamedPipe_failed_gle=" + std::to_string(perr);
+        break;
+      }
+      if (avail == 0) {
+        if (GetTickCount64() >= reply_deadline) {
+          g_last_ipc_error = "reply_timeout";
+          break;
+        }
+        Sleep(5);
+        continue;
+      }
+      const DWORD want = std::min<DWORD>(sizeof(buf), avail);
+      DWORD got = 0;
+      if (!ReadFile(pipe, buf, want, &got, nullptr) || got == 0)
+        break;
+      for (DWORD i = 0; i < got; ++i) {
+        if (buf[i] == '\n') {
+          hit_nl = true;
+          break;
+        }
+        if (buf[i] != '\r')
+          out_resp->push_back(buf[i]);
+      }
+    }
+
+    CloseHandle(pipe);
+    if (!out_resp->empty()) {
+      g_last_ipc_error.clear();
+      return true;
+    }
+    if (attempt == 0)
+      Sleep(30);
+  }
+  return false;
 }
 
 bool load_effective_config(WinomeConfig* out_cfg, bool* out_shell_online) {
@@ -283,7 +328,7 @@ bool load_effective_config(WinomeConfig* out_cfg, bool* out_shell_online) {
     *out_shell_online = false;
 
   std::string resp;
-  if (shell_ipc_query("{\"cmd\":\"config.get\"}", &resp, 800)) {
+  if (shell_ipc_query("{\"cmd\":\"config.get\"}", &resp, 1500)) {
     std::string cfg_json;
     if (extract_result_object(resp, &cfg_json)) {
       WinomeConfig parsed;
@@ -293,6 +338,9 @@ bool load_effective_config(WinomeConfig* out_cfg, bool* out_shell_online) {
           *out_shell_online = true;
         return true;
       }
+      g_last_ipc_error = "parse_config_failed";
+    } else {
+      g_last_ipc_error = "extract_result_failed";
     }
   }
 
