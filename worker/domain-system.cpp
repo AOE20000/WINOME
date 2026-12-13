@@ -319,6 +319,11 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
       *out_data_json = "{\"ok\":true}";
       return true;
     }
+    if (op == "system.time_resync") {
+      const bool ok = trigger_windows_time_resync_async();
+      *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
+      return true;
+    }
     if (op == "wifi.query_snapshot") {
       bool trigger_scan = false;
       (void)worker_json_get_bool(params_json, "trigger_scan", &trigger_scan);

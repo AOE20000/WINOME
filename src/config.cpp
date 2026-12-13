@@ -27,6 +27,7 @@ WinomeConfig g_config;
 bool g_loaded = false;
 std::vector<ListenerEntry> g_listeners;
 std::atomic<bool> g_safe_mode{false};
+std::atomic<uint64_t> g_config_generation{1};
 
 std::wstring config_file_path() {
   wchar_t override_dir[MAX_PATH] = {};
@@ -501,6 +502,12 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += ",";
   out += nl;
   out += ind;
+  out += "\"auto_time_sync\":";
+  out += sp;
+  out += cfg.auto_time_sync ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
   out += "\"developer_mode\":";
   out += sp;
   out += cfg.developer_mode ? "true" : "false";
@@ -610,6 +617,8 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_string(json, &pos, &cfg.shell_theme_mode);
     else if (key == "font_profile")
       ok = parse_json_string(json, &pos, &cfg.font_profile);
+    else if (key == "auto_time_sync")
+      ok = parse_json_bool(json, &pos, &cfg.auto_time_sync);
     else if (key == "developer_mode")
       ok = parse_json_bool(json, &pos, &cfg.developer_mode);
     else if (key == "pinned_apps")
@@ -644,10 +653,15 @@ const WinomeConfig& get_config() {
   return g_config;
 }
 
+uint64_t config_generation() {
+  return g_config_generation.load(std::memory_order_acquire);
+}
+
 bool update_config(const WinomeConfig& cfg) {
   ensure_loaded();
   g_config = cfg;
   sanitize_config(&g_config);
+  g_config_generation.fetch_add(1, std::memory_order_acq_rel);
   std::wstring path = config_file_path();
   bool ok = !path.empty() && write_file_atomic(path, serialize_config(g_config));
   notify_listeners();
@@ -664,6 +678,7 @@ bool reload_config() {
   if (!parse_config(content, &parsed))
     return false;
   g_config = std::move(parsed);
+  g_config_generation.fetch_add(1, std::memory_order_acq_rel);
   notify_listeners();
   return true;
 }

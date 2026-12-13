@@ -36,6 +36,7 @@
 #include "plugin-host.h"
 #include "power-modes.h"
 #include "run-dialog.h"
+#include "settings-window.h"
 #include "shell-ipc.h"
 #include "shell-panel.h"
 #include "st-engine.h"
@@ -7522,6 +7523,41 @@ int main() {
     CHECK(winome::is_system_builtin_tray_item("Any Localized Label", "ControlCenter"));
     CHECK(winome::is_system_builtin_tray_item("Any Localized Label", "InputIndicator"));
     CHECK(!winome::is_system_builtin_tray_item("Clash Verge", "NotifyIcon_123"));
+  }
+
+  // Phase 2A: auto_time_sync config default/roundtrip, config_generation,
+  // and unified GNOME Settings panel router.
+  {
+    winome::WinomeConfig def_cfg{};
+    CHECK(!def_cfg.auto_time_sync);  // #11 strictly default OFF
+    def_cfg.auto_time_sync = true;
+    const std::string json = winome::serialize_config(def_cfg, false);
+    CHECK(json.find("\"auto_time_sync\":true") != std::string::npos);
+    winome::WinomeConfig parsed{};
+    CHECK(winome::parse_config(json, &parsed));
+    CHECK(parsed.auto_time_sync);
+
+    const uint64_t g0 = winome::config_generation();
+    CHECK(g0 >= 1);
+
+    // Unified Settings panel router: GNOME panels -> winome-settings,
+    // Windows-only system pages -> direct ms-settings:.
+    auto r_app = winome::resolve_settings_panel_route("ms-settings:colors");
+    CHECK(r_app.use_winome_settings && r_app.winome_panel == "appearance");
+    auto r_wifi = winome::resolve_settings_panel_route("ms-settings:network-wifi");
+    CHECK(r_wifi.use_winome_settings && r_wifi.winome_panel == "wifi");
+    auto r_bt = winome::resolve_settings_panel_route("bluetooth");
+    CHECK(r_bt.use_winome_settings && r_bt.winome_panel == "bluetooth");
+    auto r_snd = winome::resolve_settings_panel_route("sound");
+    CHECK(r_snd.use_winome_settings && r_snd.winome_panel == "sound");
+    auto r_pwr = winome::resolve_settings_panel_route("powersleep");
+    CHECK(r_pwr.use_winome_settings && r_pwr.winome_panel == "power");
+    auto r_sys = winome::resolve_settings_panel_route("winome:settings:diagnostics");
+    CHECK(r_sys.use_winome_settings && r_sys.winome_panel == "system");
+    auto r_upd = winome::resolve_settings_panel_route("ms-settings:windowsupdate");
+    CHECK(!r_upd.use_winome_settings && r_upd.ms_settings_uri == "ms-settings:windowsupdate");
+    auto r_stg = winome::resolve_settings_panel_route("storagesense");
+    CHECK(!r_stg.use_winome_settings && r_stg.ms_settings_uri == "ms-settings:storagesense");
   }
 
   if (g_failures == 0)

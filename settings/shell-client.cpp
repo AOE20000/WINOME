@@ -164,6 +164,11 @@ bool apply_local_kv(WinomeConfig* cfg,
     }
     return false;
   }
+  if (key == "hot_corner_cooldown_ms") {
+    cfg->hot_corner_cooldown_ms =
+        std::clamp(std::atoi(val.c_str()), 100, 5000);
+    return true;
+  }
   if (!parse_bool_val(val, &b))
     return false;
   if (key == "clock_show_seconds")            { cfg->clock_show_seconds = b; return true; }
@@ -181,6 +186,7 @@ bool apply_local_kv(WinomeConfig* cfg,
   if (key == "unify_dark_titlebars")          { cfg->unify_dark_titlebars = b; return true; }
   if (key == "unify_rounded_corners")         { cfg->unify_rounded_corners = b; return true; }
   if (key == "follow_windows_accent")         { cfg->follow_windows_accent = b; return true; }
+  if (key == "auto_time_sync")                { cfg->auto_time_sync = b; return true; }
   if (key == "developer_mode")                { cfg->developer_mode = b; return true; }
   return false;
 }
@@ -338,6 +344,12 @@ bool request_shell_theme_reload() {
          resp.find("\"ok\":true") != std::string::npos;
 }
 
+bool request_shell_looking_glass_open() {
+  std::string resp;
+  return shell_ipc_query("{\"cmd\":\"looking_glass.open\"}", &resp, 1500) &&
+         resp.find("\"ok\":true") != std::string::npos;
+}
+
 bool query_shell_status(std::string* out_status_json) {
   std::string resp;
   if (!shell_ipc_query("{\"cmd\":\"status\"}", &resp, 800))
@@ -360,18 +372,27 @@ std::string normalize_panel_id(const std::string& raw) {
     return "appearance";
   if (s == "behavior" || s == "developer" || s == "shell" || s == "workspaces")
     return "multitasking";
-  if (s == "about" || s == "diagnostics" || s == "datetime" || s == "region")
+  if (s == "about" || s == "diagnostics" || s == "datetime" ||
+      s == "dateandtime" || s == "region" || s == "regionlanguage" ||
+      s == "language")
     return "system";
-  if (s == "background" || s == "personalization" || s == "colors")
+  if (s == "background" || s == "personalization" || s == "colors" ||
+      s == "theme")
     return "appearance";
   if (s == "network" || s == "network-wifi")
     return "wifi";
-  if (s == "displays")
+  if (s == "bt")
+    return "bluetooth";
+  if (s == "displays" || s == "nightlight")
     return "display";
   if (s == "audio")
     return "sound";
-  if (s == "powersleep")
+  if (s == "powersleep" || s == "battery")
     return "power";
+  if (s == "typing" || s == "ime")
+    return "keyboard";
+  if (s == "mousetouchpad" || s == "touchpad")
+    return "mouse";
   if (s == "apps" || s == "appsfeatures")
     return "applications";
   if (s == "easeofaccess" || s == "accessibility")

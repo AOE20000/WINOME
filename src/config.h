@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,7 @@ struct WinomeConfig {
   bool follow_windows_accent = false;
   std::string shell_theme_mode = "dark";  // "dark", "light", "auto"
   std::string font_profile = "system";    // "system" (Windows native), "adwaita" (GNOME 48+ Adwaita Sans)
+  bool auto_time_sync = false;            // opt-in NTP resync on startup & resume (default OFF)
   bool developer_mode = false;
   std::vector<std::string> pinned_apps;
   std::vector<std::string> disabled_plugins;
@@ -48,6 +50,9 @@ using ConfigListener = void (*)(void* user_data);
 
 // Return the active runtime configuration (loads from disk on first access).
 const WinomeConfig& get_config();
+
+// Monotonically increasing generation counter bumped on every config change.
+uint64_t config_generation();
 
 // Replace runtime configuration in memory, persist to disk, and notify
 // listeners. Returns false if writing to disk failed (memory state still updates).

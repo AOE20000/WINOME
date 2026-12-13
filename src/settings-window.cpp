@@ -1666,11 +1666,9 @@ bool try_launch_external_settings(const char* page_name) {
 
   std::wstring panel_arg;
   if (page_name != nullptr && page_name[0] != '\0') {
-    std::string p(page_name);
-    if (p == "behavior" || p == "developer")
-      p = "multitasking";
-    else if (p == "about" || p == "diagnostics")
-      p = "system";
+    const SettingsPanelRoute route = resolve_settings_panel_route(page_name);
+    const std::string& p =
+        !route.winome_panel.empty() ? route.winome_panel : std::string(page_name);
     std::wstring wp;
     const int wn = MultiByteToWideChar(CP_UTF8, 0, p.c_str(),
                                        static_cast<int>(p.size()), nullptr, 0);
@@ -1697,6 +1695,47 @@ bool try_launch_external_settings(const char* page_name) {
 }
 
 }  // namespace
+
+void open_settings_panel(const char* panel_id) {
+  const SettingsPanelRoute route = resolve_settings_panel_route(panel_id);
+  if (route.use_winome_settings) {
+    if (try_launch_external_settings(route.winome_panel.c_str()))
+      return;
+    // Fallback when winome-settings.exe is unavailable or legacy mode forced.
+    if (!route.ms_settings_uri.empty() &&
+        route.winome_panel != "appearance" &&
+        route.winome_panel != "multitasking" &&
+        route.winome_panel != "system") {
+      std::wstring wuri;
+      const int wn = MultiByteToWideChar(
+          CP_UTF8, 0, route.ms_settings_uri.c_str(),
+          static_cast<int>(route.ms_settings_uri.size()), nullptr, 0);
+      if (wn > 0) {
+        wuri.resize(static_cast<size_t>(wn));
+        MultiByteToWideChar(CP_UTF8, 0, route.ms_settings_uri.c_str(),
+                            static_cast<int>(route.ms_settings_uri.size()),
+                            &wuri[0], wn);
+        shell_open_async(wuri.c_str());
+        return;
+      }
+    }
+    open_settings_window_page(panel_id);
+    return;
+  }
+  if (!route.ms_settings_uri.empty()) {
+    std::wstring wuri;
+    const int wn = MultiByteToWideChar(
+        CP_UTF8, 0, route.ms_settings_uri.c_str(),
+        static_cast<int>(route.ms_settings_uri.size()), nullptr, 0);
+    if (wn > 0) {
+      wuri.resize(static_cast<size_t>(wn));
+      MultiByteToWideChar(CP_UTF8, 0, route.ms_settings_uri.c_str(),
+                          static_cast<int>(route.ms_settings_uri.size()),
+                          &wuri[0], wn);
+      shell_open_async(wuri.c_str());
+    }
+  }
+}
 
 void open_settings_window() {
   if (try_launch_external_settings(nullptr))

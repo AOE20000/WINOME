@@ -7,6 +7,7 @@
 #include "settings-window.h"
 
 #include "panel-registry.h"
+#include "host-utils.h"
 #include "shell-client.h"
 #include "winome-fonts.h"
 
@@ -19,6 +20,7 @@
 #include <cctype>
 #include <cmath>
 #include <string>
+#include <vector>
 
 namespace winome::settings {
 namespace {
@@ -113,12 +115,22 @@ SettingsWindow::SettingsWindow(AdwApplication* app, SettingsContext* ctx)
   ctx_->select_panel = [this](const std::string& id) { select_panel(id); };
   build_ui(app);
   sync_theme();
+  start_config_sync_monitor();
 }
 
 SettingsWindow::~SettingsWindow() {
   if (pending_native_move_id_ != 0) {
     g_source_remove(pending_native_move_id_);
     pending_native_move_id_ = 0;
+  }
+  if (config_sync_timer_id_ != 0) {
+    g_source_remove(config_sync_timer_id_);
+    config_sync_timer_id_ = 0;
+  }
+  if (config_monitor_ != nullptr) {
+    g_file_monitor_cancel(config_monitor_);
+    g_object_unref(config_monitor_);
+    config_monitor_ = nullptr;
   }
 }
 
@@ -157,6 +169,8 @@ void SettingsWindow::build_ui(AdwApplication* app) {
 
   g_signal_connect(window_, "realize", G_CALLBACK(on_window_realize), this);
   g_signal_connect(window_, "map", G_CALLBACK(on_window_map), this);
+  g_signal_connect(window_, "notify::is-active",
+                   G_CALLBACK(on_window_is_active_changed), this);
 
   // Capture clicks while unmaximized so cached normal bounds stay fresh right
   // before the user maximizes the window.
@@ -653,6 +667,107 @@ gboolean SettingsWindow::on_begin_native_move_idle(gpointer ud) {
   DefWindowProcW(hwnd, WM_SYSCOMMAND, SC_MOVE | HTCAPTION,
                  MAKELPARAM(cur_pt.x, cur_pt.y));
   return G_SOURCE_REMOVE;
+}
+
+void SettingsWindow::start_config_sync_monitor() {
+  if (ctx_ == nullptr || ctx_->self_test_mode)
+    return;
+  std::wstring dir = winome::app_data_dir();
+  if (dir.empty())
+    return;
+  std::wstring cfg_path = dir + L"\\config.json";
+  const int need = WideCharToMultiByte(CP_UTF8, 0, cfg_path.c_str(),
+                                       static_cast<int>(cfg_path.size()),
+                                       nullptr, 0, nullptr, nullptr);
+  if (need <= 0)
+    return;
+  std::string utf8(static_cast<size_t>(need), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, cfg_path.c_str(),
+                      static_cast<int>(cfg_path.size()), &utf8[0], need,
+                      nullptr, nullptr);
+  GFile* f = g_file_new_for_path(utf8.c_str());
+  if (f == nullptr)
+    return;
+  config_monitor_ = g_file_monitor_file(f, G_FILE_MONITOR_NONE, nullptr, nullptr);
+  g_object_unref(f);
+  if (config_monitor_ != nullptr) {
+    g_signal_connect(config_monitor_, "changed",
+                     G_CALLBACK(on_config_file_changed), this);
+  }
+}
+
+void SettingsWindow::on_config_file_changed(GFileMonitor* /*monitor*/,
+                                            GFile* /*file*/,
+                                            GFile* /*other_file*/,
+                                            GFileMonitorEvent event_type,
+                                            gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self == nullptr)
+    return;
+  if (event_type == G_FILE_MONITOR_EVENT_CHANGED ||
+      event_type == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT ||
+      event_type == G_FILE_MONITOR_EVENT_CREATED ||
+      event_type == G_FILE_MONITOR_EVENT_MOVED_IN) {
+    self->schedule_external_config_refresh();
+  }
+}
+
+void SettingsWindow::on_window_is_active_changed(GObject* obj,
+                                                 GParamSpec* /*pspec*/,
+                                                 gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self == nullptr || !gtk_window_is_active(GTK_WINDOW(obj)))
+    return;
+  self->schedule_external_config_refresh();
+}
+
+void SettingsWindow::schedule_external_config_refresh() {
+  if (ctx_ == nullptr || ctx_->self_test_mode)
+    return;
+  if (config_sync_timer_id_ != 0)
+    g_source_remove(config_sync_timer_id_);
+  config_sync_timer_id_ =
+      g_timeout_add(150, on_config_sync_debounce, this);
+}
+
+gboolean SettingsWindow::on_config_sync_debounce(gpointer ud) {
+  auto* self = static_cast<SettingsWindow*>(ud);
+  if (self == nullptr)
+    return G_SOURCE_REMOVE;
+  self->config_sync_timer_id_ = 0;
+  self->refresh_from_external_config();
+  return G_SOURCE_REMOVE;
+}
+
+void SettingsWindow::refresh_from_external_config() {
+  if (ctx_ == nullptr || content_stack_ == nullptr)
+    return;
+  const std::string before = winome::serialize_config(ctx_->config, false);
+  WinomeConfig fresh{};
+  bool online = false;
+  if (!load_effective_config(&fresh, &online))
+    return;
+  ctx_->shell_online = online;
+  const std::string after = winome::serialize_config(fresh, false);
+  if (before == after) {
+    // Windows system dark/light theme may still have toggled when mode=="auto".
+    sync_theme();
+    return;
+  }
+  ctx_->config = std::move(fresh);
+  sync_theme();
+
+  // Rebuild cached panels so switches/combos/spins stay 100% in sync with
+  // external edits (Quick Settings, winome-ctl, etc.).
+  std::vector<GtkWidget*> to_remove;
+  for (GtkWidget* child = gtk_widget_get_first_child(content_stack_);
+       child != nullptr; child = gtk_widget_get_next_sibling(child)) {
+    to_remove.push_back(child);
+  }
+  for (GtkWidget* w : to_remove)
+    gtk_stack_remove(GTK_STACK(content_stack_), w);
+  if (!active_panel_id_.empty())
+    select_panel(active_panel_id_);
 }
 
 }  // namespace winome::settings

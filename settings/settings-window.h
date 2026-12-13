@@ -57,8 +57,20 @@ class SettingsWindow {
                                  double offset_y,
                                  gpointer ud);
   static gboolean on_begin_native_move_idle(gpointer ud);
+  static void on_config_file_changed(GFileMonitor* monitor,
+                                     GFile* file,
+                                     GFile* other_file,
+                                     GFileMonitorEvent event_type,
+                                     gpointer ud);
+  static void on_window_is_active_changed(GObject* obj,
+                                          GParamSpec* pspec,
+                                          gpointer ud);
+  static gboolean on_config_sync_debounce(gpointer ud);
 
   void build_ui(AdwApplication* app);
+  void start_config_sync_monitor();
+  void schedule_external_config_refresh();
+  void refresh_from_external_config();
   void attach_header_drag_fix(GtkWidget* header);
   void cache_normal_geometry();
   void apply_dwm_dark_frame();
@@ -91,6 +103,8 @@ class SettingsWindow {
   double max_drag_ratio_x_ = 0.5;
   long max_drag_header_off_y_ = 20;
   guint pending_native_move_id_ = 0;
+  GFileMonitor* config_monitor_ = nullptr;
+  guint config_sync_timer_id_ = 0;
 };
 
 }  // namespace winome::settings

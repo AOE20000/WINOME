@@ -1121,8 +1121,8 @@ on_dark_mode_menu_activate (gpointer user_data)
     winome::set_system_dark_mode (true);
     break;
   case DARK_ACTION_OPEN_SETTINGS:
-    ShellExecuteW (nullptr, L"open", L"ms-settings:colors", nullptr, nullptr,
-                   SW_SHOWNORMAL);
+    winome_shell_panel_close_popovers ();
+    winome::open_settings_panel ("appearance");
     return;
   }
   if (t->panel != nullptr)
@@ -2702,8 +2702,8 @@ on_power_mode_activate (gpointer user_data)
 static void
 on_power_settings_activate (gpointer G_GNUC_UNUSED user_data)
 {
-  ShellExecuteW (nullptr, L"open", L"ms-settings:powersleep", nullptr, nullptr,
-                 SW_SHOWNORMAL);
+  winome_shell_panel_close_popovers ();
+  winome::open_settings_panel ("power");
 }
 
 static WinomePowerMode
@@ -3094,8 +3094,8 @@ on_wifi_network_activate (gpointer user_data)
 static void
 on_wifi_settings_activate (gpointer G_GNUC_UNUSED user_data)
 {
-  ShellExecuteW (nullptr, L"open", L"ms-settings:network-wifi", nullptr,
-                 nullptr, SW_SHOWNORMAL);
+  winome_shell_panel_close_popovers ();
+  winome::open_settings_panel ("wifi");
 }
 
 static void
@@ -3516,12 +3516,8 @@ audio_output_icon_name (const char *name)
 static void
 on_sound_settings_activate (gpointer G_GNUC_UNUSED user_data)
 {
-  std::thread ([] {
-    CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
-    ShellExecuteW (nullptr, L"open", L"ms-settings:sound", nullptr, nullptr,
-                   SW_SHOWNORMAL);
-    CoUninitialize ();
-  }).detach ();
+  winome_shell_panel_close_popovers ();
+  winome::open_settings_panel ("sound");
 }
 
 static void
@@ -3762,12 +3758,8 @@ bluetooth_menu_free (gpointer data)
 static void
 on_bluetooth_settings_activate (gpointer G_GNUC_UNUSED user_data)
 {
-  std::thread ([] {
-    CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
-    ShellExecuteW (nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr,
-                   SW_SHOWNORMAL);
-    CoUninitialize ();
-  }).detach ();
+  winome_shell_panel_close_popovers ();
+  winome::open_settings_panel ("bluetooth");
 }
 
 static void
@@ -3776,7 +3768,13 @@ on_bluetooth_device_activate (gpointer user_data)
   const auto *t = static_cast<const BluetoothRowTarget *> (user_data);
   if (t == nullptr || !t->paired || t->address == 0) {
     // Unpaired nearby devices require Windows Settings pairing flow (PIN/SSP).
-    on_bluetooth_settings_activate (nullptr);
+    winome_shell_panel_close_popovers ();
+    std::thread ([] {
+      CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
+      ShellExecuteW (nullptr, L"open", L"ms-settings:bluetooth", nullptr, nullptr,
+                     SW_SHOWNORMAL);
+      CoUninitialize ();
+    }).detach ();
     return;
   }
 

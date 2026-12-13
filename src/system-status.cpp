@@ -2591,4 +2591,34 @@ void remove_volume_listener(VolumeChangedCallback cb, void* user_data) {
       g_vol_mon.listeners.end());
 }
 
+bool trigger_windows_time_resync_async() {
+  static std::atomic<ULONGLONG> s_last_ms{0};
+  const ULONGLONG now = GetTickCount64();
+  ULONGLONG prev = s_last_ms.load(std::memory_order_acquire);
+  if (prev != 0 && now >= prev && (now - prev) < 60000ULL)
+    return false;
+  if (!s_last_ms.compare_exchange_strong(prev, now, std::memory_order_acq_rel))
+    return false;
+
+  wchar_t sys_dir[MAX_PATH] = {};
+  const UINT n = GetSystemDirectoryW(sys_dir, MAX_PATH);
+  std::wstring exe = (n > 0 && n < MAX_PATH)
+                         ? (std::wstring(sys_dir, n) + L"\\w32tm.exe")
+                         : L"w32tm.exe";
+  std::wstring cmd = L"\"" + exe + L"\" /resync /nowait";
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = SW_HIDE;
+  PROCESS_INFORMATION pi{};
+  if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE,
+                      CREATE_NO_WINDOW | DETACHED_PROCESS, nullptr, nullptr,
+                      &si, &pi)) {
+    return false;
+  }
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+}
+
 }  // namespace winome

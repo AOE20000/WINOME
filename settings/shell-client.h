@@ -35,6 +35,9 @@ bool apply_config_key(WinomeConfig* cfg,
 // Triggers `theme.reload` on running winome.exe (no-op if offline).
 bool request_shell_theme_reload();
 
+// Triggers `looking_glass.open` on running winome.exe (requires developer_mode).
+bool request_shell_looking_glass_open();
+
 // Queries `status` JSON from running winome.exe.
 bool query_shell_status(std::string* out_status_json);
 

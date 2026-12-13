@@ -1038,6 +1038,10 @@ const char* get_system_language() {
   return (PRIMARYLANGID(lang) == LANG_CHINESE) ? "zh" : "en";
 }
 
+bool trigger_windows_time_resync_async() {
+  return cache().client.send_async("system.time_resync", "{}");
+}
+
 void start_volume_monitor() {
   system_worker_init();
 }

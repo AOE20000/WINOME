@@ -219,6 +219,62 @@ GtkWidget* make_combo_row(SettingsContext* ctx,
   return row;
 }
 
+struct SpinBinding {
+  SettingsContext* ctx = nullptr;
+  std::string key;
+};
+
+void on_spin_row_value_changed(GObject* obj, GParamSpec* /*pspec*/, gpointer ud) {
+  auto* bind = static_cast<SpinBinding*>(ud);
+  if (bind == nullptr || bind->ctx == nullptr)
+    return;
+  if (g_object_get_data(obj, "winome-syncing") != nullptr)
+    return;
+  const int val = static_cast<int>(adw_spin_row_get_value(ADW_SPIN_ROW(obj)));
+  bool via_ipc = false;
+  std::string err;
+  if (!apply_config_key(&bind->ctx->config, bind->key, std::to_string(val),
+                        &via_ipc, &err)) {
+    if (bind->ctx->show_toast)
+      bind->ctx->show_toast(bind->ctx->tr("Failed to save setting", "保存设置失败"));
+    return;
+  }
+  if (bind->ctx->show_toast) {
+    bind->ctx->show_toast(
+        via_ipc ? bind->ctx->tr("Applied to running WINOME Shell", "已实时应用到 WINOME 桌面")
+                : bind->ctx->tr("Saved to config.json", "已保存到 config.json"));
+  }
+}
+
+GtkWidget* make_spin_row(SettingsContext* ctx,
+                         const char* title_en,
+                         const char* title_zh,
+                         const char* sub_en,
+                         const char* sub_zh,
+                         const std::string& key,
+                         int initial,
+                         int min_v,
+                         int max_v,
+                         int step) {
+  GtkWidget* row = adw_spin_row_new_with_range(
+      static_cast<double>(min_v), static_cast<double>(max_v),
+      static_cast<double>(step));
+  adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+  adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
+                                ctx->tr(title_en, title_zh));
+  if (sub_en != nullptr && sub_en[0] != '\0')
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(row), ctx->tr(sub_en, sub_zh));
+  g_object_set_data(G_OBJECT(row), "winome-syncing", GINT_TO_POINTER(1));
+  adw_spin_row_set_value(ADW_SPIN_ROW(row), static_cast<double>(initial));
+  g_object_set_data(G_OBJECT(row), "winome-syncing", nullptr);
+  auto* bind = new SpinBinding{ctx, key};
+  g_signal_connect_data(
+      row, "notify::value", G_CALLBACK(on_spin_row_value_changed), bind,
+      [](gpointer p, GClosure*) { delete static_cast<SpinBinding*>(p); },
+      static_cast<GConnectFlags>(0));
+  return row;
+}
+
 void on_uri_button_clicked(GtkButton* /*btn*/, gpointer ud) {
   auto* uri = static_cast<std::string*>(ud);
   if (uri != nullptr)
@@ -430,6 +486,23 @@ GtkWidget* create_multitasking_panel(SettingsContext* ctx) {
 
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(ov_group),
+      make_spin_row(
+          ctx, "Hot Corner Cooldown (ms)", "热角冷却时间 (ms)",
+          "Minimum delay between repeated top-left corner triggers",
+          "两次触发左上角热角之间的最短间隔毫秒数",
+          "hot_corner_cooldown_ms", ctx->config.hot_corner_cooldown_ms,
+          100, 3000, 50));
+
+  adw_preferences_group_add(
+      ADW_PREFERENCES_GROUP(ov_group),
+      make_switch_row(
+          ctx, "Filter System Utility Windows in Overview", "在概览中过滤系统辅助窗口",
+          "Exclude transient toolbars and background helper overlays from window picker",
+          "在活动概览窗口选择器中自动过滤瞬态悬浮工具窗与后台辅助窗",
+          "overview_window_blacklist", ctx->config.overview_window_blacklist));
+
+  adw_preferences_group_add(
+      ADW_PREFERENCES_GROUP(ov_group),
       make_switch_row(
           ctx, "Super (Win) Key Opens Overview", "单按 Win 键打开活动概览",
           "Tap the Windows key to toggle Activities Overview",
@@ -490,6 +563,15 @@ GtkWidget* create_multitasking_panel(SettingsContext* ctx) {
           "在所有显示器上同步展开与收起活动概览",
           "multi_monitor_overview_linked",
           ctx->config.multi_monitor_overview_linked));
+
+  adw_preferences_group_add(
+      ADW_PREFERENCES_GROUP(mm_group),
+      make_switch_row(
+          ctx, "Sync Shell Primary Display with Windows", "将 Shell 主屏同步为 Windows 主屏",
+          "Opt-in: promote the WINOME primary display to the Windows OS primary display",
+          "可选：切换 WINOME 主屏时同步更改 Windows 系统主显示器",
+          "sync_windows_primary_display",
+          ctx->config.sync_windows_primary_display));
 
   adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                            ADW_PREFERENCES_GROUP(mm_group));
@@ -603,6 +685,14 @@ GtkWidget* create_system_panel(SettingsContext* ctx) {
 
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(lang_group),
+      make_switch_row(
+          ctx, "Auto-Sync System Time", "自动校准系统时间",
+          "Automatically run Windows NTP sync (w32tm /resync /nowait) on startup and wake from sleep",
+          "在启动或休眠唤醒后自动调用 Windows 网络校时服务（默认关闭）",
+          "auto_time_sync", ctx->config.auto_time_sync));
+
+  adw_preferences_group_add(
+      ADW_PREFERENCES_GROUP(lang_group),
       make_uri_action_row(
           ctx, "Windows Date & Time", "Windows 日期与时间",
           "Time zone, NTP server and regional formats",
@@ -653,10 +743,101 @@ GtkWidget* create_system_panel(SettingsContext* ctx) {
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(svc_group),
       make_switch_row(
+          ctx, "Auto-Elevate Shell on Startup", "启动时自动请求管理员权限",
+          "Needed for managing elevated application windows (takes effect next restart)",
+          "用于管理以管理员身份运行的第三方应用窗口（下次重启后生效）",
+          "auto_elevate", ctx->config.auto_elevate));
+
+  adw_preferences_group_add(
+      ADW_PREFERENCES_GROUP(svc_group),
+      make_switch_row(
           ctx, "Developer Mode", "开发者模式",
           "Enable Looking Glass, Alt+F2 developer commands and diagnostics tools",
           "启用 Looking Glass、Alt+F2 开发者指令与扩展诊断工具",
           "developer_mode", ctx->config.developer_mode));
+
+  // Diagnostics quick actions row (parity with legacy Settings diagnostics tab)
+  {
+    GtkWidget* logs_row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(logs_row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(logs_row),
+                                  ctx->tr("Logs & Crash Dumps Folder", "日志与崩溃转储目录"));
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(logs_row), "%LOCALAPPDATA%\\WINOME");
+    adw_action_row_add_prefix(ADW_ACTION_ROW(logs_row),
+                              gtk_image_new_from_icon_name("folder-open-symbolic"));
+    GtkWidget* open_logs_btn = gtk_button_new_with_label(ctx->tr("Open", "打开"));
+    gtk_widget_set_valign(open_logs_btn, GTK_ALIGN_CENTER);
+    g_signal_connect(
+        open_logs_btn, "clicked",
+        G_CALLBACK(+[](GtkButton*, gpointer) {
+          wchar_t local_app[MAX_PATH] = {};
+          const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
+          if (len > 0 && len < MAX_PATH) {
+            std::wstring dir = std::wstring(local_app, len) + L"\\WINOME";
+            ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+          }
+        }),
+        nullptr);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(logs_row), open_logs_btn);
+    adw_action_row_set_activatable_widget(ADW_ACTION_ROW(logs_row), open_logs_btn);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(svc_group), logs_row);
+
+    GtkWidget* reload_row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(reload_row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(reload_row),
+                                  ctx->tr("Reload Shell Theme & Styles", "重载桌面主题与样式"));
+    adw_action_row_set_subtitle(
+        ADW_ACTION_ROW(reload_row),
+        ctx->tr("Re-apply GNOME Shell CSS and Windows accent colors live",
+                "即时重新加载 GNOME Shell 样式表与 Windows 强调色"));
+    adw_action_row_add_prefix(ADW_ACTION_ROW(reload_row),
+                              gtk_image_new_from_icon_name("view-refresh-symbolic"));
+    GtkWidget* reload_btn = gtk_button_new_with_label(ctx->tr("Reload", "重载"));
+    gtk_widget_set_valign(reload_btn, GTK_ALIGN_CENTER);
+    g_signal_connect(
+        reload_btn, "clicked",
+        G_CALLBACK(+[](GtkButton*, gpointer ud) {
+          auto* c = static_cast<SettingsContext*>(ud);
+          const bool ok = request_shell_theme_reload();
+          if (c != nullptr && c->sync_theme)
+            c->sync_theme();
+          if (c != nullptr && c->show_toast) {
+            c->show_toast(ok ? c->tr("Shell theme reloaded", "桌面主题已重载")
+                             : c->tr("WINOME Shell is offline", "WINOME 桌面未运行"));
+          }
+        }),
+        ctx);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(reload_row), reload_btn);
+    adw_action_row_set_activatable_widget(ADW_ACTION_ROW(reload_row), reload_btn);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(svc_group), reload_row);
+
+    GtkWidget* lg_row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(lg_row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(lg_row),
+                                  ctx->tr("Looking Glass Inspector", "Looking Glass 诊断控制台"));
+    adw_action_row_set_subtitle(
+        ADW_ACTION_ROW(lg_row),
+        ctx->tr("Inspect live logs, workers, plugins and shell internals (requires Developer Mode)",
+                "查看实时日志、Worker 状态、插件与桌面内部状态（需开启开发者模式）"));
+    adw_action_row_add_prefix(ADW_ACTION_ROW(lg_row),
+                              gtk_image_new_from_icon_name("utilities-terminal-symbolic"));
+    GtkWidget* lg_btn = gtk_button_new_with_label(ctx->tr("Open", "打开"));
+    gtk_widget_set_valign(lg_btn, GTK_ALIGN_CENTER);
+    g_signal_connect(
+        lg_btn, "clicked",
+        G_CALLBACK(+[](GtkButton*, gpointer ud) {
+          auto* c = static_cast<SettingsContext*>(ud);
+          const bool ok = request_shell_looking_glass_open();
+          if (c != nullptr && c->show_toast && !ok) {
+            c->show_toast(c->tr("Enable Developer Mode first (or start WINOME Shell)",
+                                "请先启用开发者模式并确保 WINOME 桌面正在运行"));
+          }
+        }),
+        ctx);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(lg_row), lg_btn);
+    adw_action_row_set_activatable_widget(ADW_ACTION_ROW(lg_row), lg_btn);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(svc_group), lg_row);
+  }
 
   adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                            ADW_PREFERENCES_GROUP(svc_group));

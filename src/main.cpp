@@ -969,6 +969,12 @@ control_wnd_proc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
   case WINOME_CMD_OPEN_SETTINGS:
     g_idle_add (idle_open_settings, nullptr);
     return 0;
+  case WM_POWERBROADCAST:
+    if ((wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) &&
+        winome::get_config ().auto_time_sync) {
+      winome::trigger_windows_time_resync_async ();
+    }
+    return TRUE;
   case WM_QUERYENDSESSION:
     return TRUE;
   case WM_ENDSESSION:
@@ -1121,6 +1127,7 @@ apply_config_set_kv (const std::string &key, const std::string &val)
   };
   winome::WinomeConfig cfg = winome::get_config ();
   bool ok = false;
+  const bool prev_auto_time_sync = cfg.auto_time_sync;
   if (key == "developer_mode")
     ok = parse_bool (&cfg.developer_mode);
   else if (key == "hot_corner_enabled")
@@ -1129,8 +1136,12 @@ apply_config_set_kv (const std::string &key, const std::string &val)
     ok = parse_bool (&cfg.win_key_overview);
   else if (key == "start_in_overview")
     ok = parse_bool (&cfg.start_in_overview);
+  else if (key == "auto_elevate")
+    ok = parse_bool (&cfg.auto_elevate);
   else if (key == "overview_window_blacklist")
     ok = parse_bool (&cfg.overview_window_blacklist);
+  else if (key == "dash_isolate_workspaces")
+    ok = parse_bool (&cfg.dash_isolate_workspaces);
   else if (key == "multi_monitor_panels")
     ok = parse_bool (&cfg.multi_monitor_panels);
   else if (key == "multi_monitor_overview_linked")
@@ -1143,10 +1154,24 @@ apply_config_set_kv (const std::string &key, const std::string &val)
     ok = parse_bool (&cfg.unify_dark_titlebars);
   else if (key == "unify_rounded_corners")
     ok = parse_bool (&cfg.unify_rounded_corners);
-  else if (key == "clock_show_seconds")
+  else if (key == "follow_windows_accent")
+    ok = parse_bool (&cfg.follow_windows_accent);
+  else if (key == "shell_theme_mode") {
+    if (val == "dark" || val == "light" || val == "auto") {
+      cfg.shell_theme_mode = val;
+      ok = true;
+    }
+  } else if (key == "tray_location") {
+    if (val == "panel" || val == "quick_settings") {
+      cfg.tray_location = val;
+      ok = true;
+    }
+  } else if (key == "clock_show_seconds")
     ok = parse_bool (&cfg.clock_show_seconds);
   else if (key == "show_battery_percentage")
     ok = parse_bool (&cfg.show_battery_percentage);
+  else if (key == "auto_time_sync")
+    ok = parse_bool (&cfg.auto_time_sync);
   else if (key == "hot_corner_cooldown_ms") {
     cfg.hot_corner_cooldown_ms = std::atoi (val.c_str ());
     ok = true;
@@ -1171,6 +1196,13 @@ apply_config_set_kv (const std::string &key, const std::string &val)
   winome::update_config (cfg);
   if (key == "developer_mode" && !cfg.developer_mode)
     winome::close_looking_glass ();
+  if (key == "auto_time_sync" && !prev_auto_time_sync && cfg.auto_time_sync)
+    winome::trigger_windows_time_resync_async ();
+  if (key == "shell_theme_mode" || key == "follow_windows_accent" ||
+      key == "font_profile" || key == "unify_dark_titlebars" ||
+      key == "unify_rounded_corners") {
+    schedule_theme_sync_when_idle ();
+  }
   return true;
 }
 
@@ -1288,11 +1320,12 @@ on_activate (GtkApplication      *app,
     // Validate on caller thread; execute listener updates on GTK main thread.
     static const char *const kAllowed[] = {
         "developer_mode", "hot_corner_enabled", "win_key_overview",
-        "start_in_overview", "overview_window_blacklist",
-        "multi_monitor_panels", "multi_monitor_overview_linked",
-        "sync_windows_primary_display", "end_session_confirm",
-        "unify_dark_titlebars", "unify_rounded_corners",
-        "clock_show_seconds", "show_battery_percentage",
+        "start_in_overview", "auto_elevate", "overview_window_blacklist",
+        "dash_isolate_workspaces", "multi_monitor_panels",
+        "multi_monitor_overview_linked", "sync_windows_primary_display",
+        "end_session_confirm", "unify_dark_titlebars", "unify_rounded_corners",
+        "follow_windows_accent", "shell_theme_mode", "tray_location",
+        "clock_show_seconds", "show_battery_percentage", "auto_time_sync",
         "hot_corner_cooldown_ms", "language", "clock_format",
         "live_wallpaper_mode", "multi_monitor_workspace_mode",
         "font_profile"};
@@ -1864,6 +1897,16 @@ on_activate (GtkApplication      *app,
   // Delayed: the first COM call can block up to the vd module's 8s timeout
   // when the explorer RPC deadlocks — off the startup path.
   g_timeout_add (3000, pin_shell_windows, nullptr);
+  if (winome::get_config ().auto_time_sync) {
+    g_timeout_add (
+        5000,
+        +[] (gpointer) -> gboolean {
+          if (winome::get_config ().auto_time_sync)
+            winome::trigger_windows_time_resync_async ();
+          return G_SOURCE_REMOVE;
+        },
+        nullptr);
+  }
   g_pin_show_hook = SetWinEventHook (EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW,
                                      nullptr, pin_show_event_proc,
                                      GetCurrentProcessId (), 0,

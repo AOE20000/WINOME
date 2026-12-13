@@ -501,6 +501,9 @@ std::string build_status_json(const IpcCallbacks& cbs) {
       frames.target_refresh_hz, frames.frame_budget_ms,
       frames.drop_threshold_ms);
   out += num;
+  std::snprintf(num, sizeof(num), "\"config_generation\":%llu,",
+                static_cast<unsigned long long>(config_generation()));
+  out += num;
   out += "\"workers\":" + worker_supervisor_list_json() + ",";
 
   out += "\"capabilities\":[";
@@ -951,10 +954,20 @@ bool apply_config_kv_default(const std::string& key, const std::string& val) {
     ok = parse_bool_str(&cfg.hot_corner_enabled);
   else if (key == "win_key_overview")
     ok = parse_bool_str(&cfg.win_key_overview);
+  else if (key == "start_in_overview")
+    ok = parse_bool_str(&cfg.start_in_overview);
+  else if (key == "auto_elevate")
+    ok = parse_bool_str(&cfg.auto_elevate);
   else if (key == "overview_window_blacklist")
     ok = parse_bool_str(&cfg.overview_window_blacklist);
+  else if (key == "dash_isolate_workspaces")
+    ok = parse_bool_str(&cfg.dash_isolate_workspaces);
   else if (key == "multi_monitor_panels")
     ok = parse_bool_str(&cfg.multi_monitor_panels);
+  else if (key == "multi_monitor_overview_linked")
+    ok = parse_bool_str(&cfg.multi_monitor_overview_linked);
+  else if (key == "sync_windows_primary_display")
+    ok = parse_bool_str(&cfg.sync_windows_primary_display);
   else if (key == "end_session_confirm")
     ok = parse_bool_str(&cfg.end_session_confirm);
   else if (key == "unify_dark_titlebars")
@@ -968,10 +981,17 @@ bool apply_config_kv_default(const std::string& key, const std::string& val) {
       cfg.shell_theme_mode = val;
       ok = true;
     }
+  } else if (key == "tray_location") {
+    if (val == "panel" || val == "quick_settings") {
+      cfg.tray_location = val;
+      ok = true;
+    }
   } else if (key == "clock_show_seconds")
     ok = parse_bool_str(&cfg.clock_show_seconds);
   else if (key == "show_battery_percentage")
     ok = parse_bool_str(&cfg.show_battery_percentage);
+  else if (key == "auto_time_sync")
+    ok = parse_bool_str(&cfg.auto_time_sync);
   else if (key == "hot_corner_cooldown_ms") {
     cfg.hot_corner_cooldown_ms = std::atoi(val.c_str());
     ok = true;
@@ -980,6 +1000,15 @@ bool apply_config_kv_default(const std::string& key, const std::string& val) {
     ok = true;
   } else if (key == "clock_format") {
     cfg.clock_format = val;
+    ok = true;
+  } else if (key == "live_wallpaper_mode") {
+    cfg.live_wallpaper_mode = val;
+    ok = true;
+  } else if (key == "multi_monitor_workspace_mode") {
+    cfg.multi_monitor_workspace_mode = val;
+    ok = true;
+  } else if (key == "font_profile") {
+    cfg.font_profile = val;
     ok = true;
   }
   if (!ok)

@@ -259,6 +259,10 @@ void restart_system_ex(bool install_updates, bool force = false);
 // System UI language: 'zh' or 'en' (from GetUserDefaultUILanguage).
 const char* get_system_language();
 
+// Trigger a non-blocking Windows Time Service resync (`w32tm /resync /nowait`),
+// rate-limited to avoid redundant invocations. Returns true if dispatched.
+bool trigger_windows_time_resync_async();
+
 // Event-driven WASAPI master volume / mute / default-endpoint change monitor.
 using VolumeChangedCallback = void (*)(void* user_data);
 void start_volume_monitor();
