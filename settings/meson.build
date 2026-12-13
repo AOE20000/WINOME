@@ -36,23 +36,15 @@ winome_settings_deps = [
   cc.find_library('user32', required: true),
 ]
 
-winome_settings = executable('winome-settings',
-  [
-    files(
-      'main.cpp',
-      'shell-client.cpp',
-      'panel-registry.cpp',
-      'panels-hardware.cpp',
-      'panels-extended.cpp',
-      'settings-window.cpp',
-      '../src/config.cpp',
-      '../src/host-utils.cpp',
-    ),
-    winome_settings_res,
-  ],
-  dependencies: winome_settings_deps,
-  include_directories: [winome_root_inc, include_directories('../src')],
-  cpp_args: ['-DUNICODE', '-D_UNICODE', '-DWINOME_NO_GLIB'],
-  win_subsystem: 'windows',
-  install: true,
+winome_settings_sources = files(
+  'main.cpp',
+  'shell-client.cpp',
+  'panel-registry.cpp',
+  'panels-hardware.cpp',
+  'panels-extended.cpp',
+  'settings-window.cpp',
+  '../src/config.cpp',
+  '../src/host-utils.cpp',
 )
+winome_settings_inc = include_directories('.')
+winome_settings_src_inc = include_directories('../src')

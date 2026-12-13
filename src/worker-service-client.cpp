@@ -95,30 +95,16 @@ std::wstring resolve_service_worker_executable_path() {
 
   const std::wstring exe_dir = dir_of_sc(std::wstring(exe_buf, len));
   const std::wstring sibling = exe_dir + L"\\winome-worker.exe";
-  const bool has_sibling = file_exists_sc(sibling);
+  if (file_exists_sc(sibling))
+    return sibling;
 
+  // Test runner layout: build/tests/winome-tests.exe -> build/bin/winome-worker.exe.
   const std::wstring parent = dir_of_sc(exe_dir);
-  std::wstring meson_worker;
-  bool has_meson = false;
   if (!parent.empty()) {
-    meson_worker = parent + L"\\worker\\winome-worker.exe";
-    has_meson = file_exists_sc(meson_worker);
+    const std::wstring bin_worker = parent + L"\\bin\\winome-worker.exe";
+    if (file_exists_sc(bin_worker))
+      return bin_worker;
   }
-
-  if (has_sibling && has_meson) {
-    WIN32_FILE_ATTRIBUTE_DATA sib_attr{};
-    WIN32_FILE_ATTRIBUTE_DATA mes_attr{};
-    if (GetFileAttributesExW(sibling.c_str(), GetFileExInfoStandard, &sib_attr) &&
-        GetFileAttributesExW(meson_worker.c_str(), GetFileExInfoStandard, &mes_attr)) {
-      if (CompareFileTime(&mes_attr.ftLastWriteTime, &sib_attr.ftLastWriteTime) > 0)
-        return meson_worker;
-    }
-    return sibling;
-  }
-  if (has_sibling)
-    return sibling;
-  if (has_meson)
-    return meson_worker;
   return sibling;
 }
 

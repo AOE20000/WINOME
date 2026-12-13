@@ -1650,41 +1650,12 @@ bool try_launch_external_settings(const char* page_name) {
     return false;
   dir.resize(slash);
 
-  std::wstring sibling = dir + L"\\winome-settings.exe";
-  const bool has_sibling =
-      GetFileAttributesW(sibling.c_str()) != INVALID_FILE_ATTRIBUTES;
-
-  std::wstring meson_alt;
-  bool has_meson = false;
-  const size_t parent_slash = dir.find_last_of(L"\\/");
-  if (parent_slash != std::wstring::npos) {
-    meson_alt = dir.substr(0, parent_slash) + L"\\settings\\winome-settings.exe";
-    has_meson = GetFileAttributesW(meson_alt.c_str()) != INVALID_FILE_ATTRIBUTES;
-  }
-
-  std::wstring exe_path;
-  if (has_sibling && has_meson) {
-    WIN32_FILE_ATTRIBUTE_DATA sib_attr{};
-    WIN32_FILE_ATTRIBUTE_DATA mes_attr{};
-    if (GetFileAttributesExW(sibling.c_str(), GetFileExInfoStandard, &sib_attr) &&
-        GetFileAttributesExW(meson_alt.c_str(), GetFileExInfoStandard, &mes_attr) &&
-        CompareFileTime(&mes_attr.ftLastWriteTime, &sib_attr.ftLastWriteTime) > 0) {
-      exe_path = std::move(meson_alt);
-    } else {
-      exe_path = std::move(sibling);
-    }
-  } else if (has_sibling) {
-    exe_path = std::move(sibling);
-  } else if (has_meson) {
-    exe_path = std::move(meson_alt);
-  } else {
+  // Unified layout (build/bin/ and installed/portable bundles): winome-settings.exe
+  // always lives directly beside winome.exe.
+  const std::wstring exe_path = dir + L"\\winome-settings.exe";
+  if (GetFileAttributesW(exe_path.c_str()) == INVALID_FILE_ATTRIBUTES)
     return false;
-  }
-
-  std::wstring exe_dir = dir;
-  const size_t exe_slash = exe_path.find_last_of(L"\\/");
-  if (exe_slash != std::wstring::npos)
-    exe_dir = exe_path.substr(0, exe_slash);
+  const std::wstring& exe_dir = dir;
 
   std::wstring panel_arg;
   if (page_name != nullptr && page_name[0] != '\0') {

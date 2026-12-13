@@ -85,36 +85,21 @@ winome_rc = configure_file(
 )
 winome_ver_res = windows.compile_resources(winome_rc)
 
-executable('winome',
-  [winome_sources, resources, winome_ver_res],
-  dependencies: [gtk4_dep, winome_fonts_dep, winome_i18n_dep, zlib_dep, shell32_dep, user32_dep, gdi32_dep, psapi_dep, shlwapi_dep, advapi32_dep, ole32_dep, oleaut32_dep, dwmapi_dep, version_dep, stcompat_dep, epoxy_dep],
-  include_directories: [winome_src_inc, winome_root_inc, include_directories('.')],
-  cpp_args: ['-DUNICODE', '-D_UNICODE', '-DWINOME_SHELL_MEDIA_PROXY'],
-  win_subsystem: 'windows',
-  install: true,
-)
-
-# Keep build/src/winome-worker.exe synchronized with build/worker/winome-worker.exe
-# on every incremental ninja build so winome.exe never launches a stale worker.
-custom_target('winome-worker-sync',
-  input: winome_worker,
-  output: 'winome-worker.exe',
-  command: [py, '-c', 'import shutil, sys; shutil.copy2(sys.argv[1], sys.argv[2])', '@INPUT@', '@OUTPUT@'],
-  build_by_default: true,
-)
-
-custom_target('winome-ctl-sync',
-  input: winome_ctl,
-  output: 'winome-ctl.exe',
-  command: [py, '-c', 'import shutil, sys; shutil.copy2(sys.argv[1], sys.argv[2])', '@INPUT@', '@OUTPUT@'],
-  build_by_default: true,
-)
-
-if get_option('build_settings') and libadwaita_dep.found()
-  custom_target('winome-settings-sync',
-    input: winome_settings,
-    output: 'winome-settings.exe',
-    command: [py, '-c', 'import shutil, sys; shutil.copy2(sys.argv[1], sys.argv[2])', '@INPUT@', '@OUTPUT@'],
-    build_by_default: true,
-  )
-endif
+winome_deps = [
+  gtk4_dep,
+  winome_fonts_dep,
+  winome_i18n_dep,
+  zlib_dep,
+  shell32_dep,
+  user32_dep,
+  gdi32_dep,
+  psapi_dep,
+  shlwapi_dep,
+  advapi32_dep,
+  ole32_dep,
+  oleaut32_dep,
+  dwmapi_dep,
+  version_dep,
+  stcompat_dep,
+  epoxy_dep,
+]

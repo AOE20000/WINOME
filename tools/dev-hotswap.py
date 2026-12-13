@@ -369,11 +369,12 @@ def stop_running_winome(pid: int, watchdog_pid: int, exe_path: str, timeout_sec:
 def plan_replace_copies(build_dir: str, target_dir: str, bundle_dir: str = "") -> list[tuple[str, str]]:
     """Compute (src, dst) pairs to copy freshly built WINOME binaries into target_dir."""
     pairs: list[tuple[str, str]] = []
+    bin_dir = os.path.join(build_dir, "bin")
     candidates = [
-        (os.path.join(build_dir, "src", "winome.exe"), "winome.exe"),
-        (os.path.join(build_dir, "worker", "winome-worker.exe"), "winome-worker.exe"),
-        (os.path.join(build_dir, "ctl", "winome-ctl.exe"), "winome-ctl.exe"),
-        (os.path.join(build_dir, "settings", "winome-settings.exe"), "winome-settings.exe"),
+        (os.path.join(bin_dir, "winome.exe"), "winome.exe"),
+        (os.path.join(bin_dir, "winome-worker.exe"), "winome-worker.exe"),
+        (os.path.join(bin_dir, "winome-ctl.exe"), "winome-ctl.exe"),
+        (os.path.join(bin_dir, "winome-settings.exe"), "winome-settings.exe"),
     ]
     for src, fname in candidates:
         if not os.path.isfile(src):
@@ -394,9 +395,8 @@ def plan_replace_copies(build_dir: str, target_dir: str, bundle_dir: str = "") -
         dll_sources = []
         if bundle_dir and os.path.isdir(bundle_dir):
             dll_sources.append(bundle_dir)
-        settings_build = os.path.join(build_dir, "settings")
-        if os.path.isdir(settings_build):
-            dll_sources.append(settings_build)
+        if os.path.isdir(bin_dir):
+            dll_sources.append(bin_dir)
         seen_dst = {normalize_win_path(d) for _, d in pairs}
         for ddir in dll_sources:
             for entry in os.listdir(ddir):
@@ -508,9 +508,9 @@ def run_self_test() -> int:
     assert should_auto_hotswap(True, "20261213-221254", True, False) is False
     assert should_auto_hotswap(True, "20261213-221254", False, True) is False
 
-    assert same_directory(r"E:\GTK of Windows GNOME\build\src",
-                          r"e:\gtk of windows gnome\build\src\\") is True
-    assert is_path_under(r"E:\GTK of Windows GNOME\build\src\winome.exe",
+    assert same_directory(r"E:\GTK of Windows GNOME\build\bin",
+                          r"e:\gtk of windows gnome\build\bin\\") is True
+    assert is_path_under(r"E:\GTK of Windows GNOME\build\bin\winome.exe",
                          r"E:\GTK of Windows GNOME\build") is True
     assert is_path_under(r"E:\GJ\WINOME-portable\winome.exe",
                          r"E:\GTK of Windows GNOME\build") is False

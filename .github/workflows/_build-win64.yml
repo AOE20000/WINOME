@@ -48,6 +48,7 @@ jobs:
             mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-pkgconf
             mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-libadwaita
             mingw-w64-ucrt-x86_64-libepoxy
             mingw-w64-ucrt-x86_64-librsvg
             mingw-w64-ucrt-x86_64-sqlite3
@@ -62,6 +63,7 @@ jobs:
           # ships, so the version list is diagnostic rather than a gate.
           for pkg in \
             mingw-w64-ucrt-x86_64-gtk4 \
+            mingw-w64-ucrt-x86_64-libadwaita \
             mingw-w64-ucrt-x86_64-glib2 \
             mingw-w64-ucrt-x86_64-pango \
             mingw-w64-ucrt-x86_64-cairo \
@@ -99,7 +101,7 @@ jobs:
       - name: Package portable bundle, verify DLL closure and version sync
         run: |
           ./package.sh --no-build
-          for bin in winome.exe winome-worker.exe winome-ctl.exe; do
+          for bin in winome.exe winome-worker.exe winome-ctl.exe winome-settings.exe; do
             if PATH=/usr/bin ldd "dist/WINOME-portable/$bin" | grep -qi "not found"; then
               PATH=/usr/bin ldd "dist/WINOME-portable/$bin" | grep -i "not found"
               exit 1
@@ -111,10 +113,12 @@ jobs:
               exit 1
             fi
           done
-          if objdump -p dist/WINOME-portable/winome.exe | grep "DLL Name:" | grep -qiE "sqlite3|powrprof|wininet|bcrypt|wbem|hid\.dll"; then
-            echo "winome.exe MUST NOT directly import worker-domain DLLs!" >&2
-            exit 1
-          fi
+          for bin in winome.exe winome-settings.exe; do
+            if objdump -p "dist/WINOME-portable/$bin" | grep "DLL Name:" | grep -qiE "sqlite3|powrprof|wininet|bcrypt|wbem|hid\.dll"; then
+              echo "$bin MUST NOT directly import worker-domain DLLs!" >&2
+              exit 1
+            fi
+          done
           [ -n "$WINOME_VERSION" ] || { echo "WINOME_VERSION is empty" >&2; exit 1; }
           bash tools/check-version-sync.sh "$WINOME_VERSION"
           (cd dist && sha256sum WINOME-win64-portable.zip | tee SHA256SUMS.txt > WINOME-win64-portable.zip.sha256)

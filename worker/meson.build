@@ -29,34 +29,25 @@ worker_deps = [
   worker_cc.find_library('bcrypt', required: true),
 ]
 
-winome_worker = executable('winome-worker',
-  [
-    files(
-      'worker-main.cpp',
-      'worker-shims.cpp',
-      'domain-system.cpp',
-      'domain-explorer.cpp',
-      'domain-media.cpp',
-      '../src/worker-protocol.cpp',
-      '../src/worker-shm.cpp',
-      '../src/host-utils.cpp',
-      '../src/winrt-bridge.cpp',
-      '../src/wifi-networks.cpp',
-      '../src/system-status.cpp',
-      '../src/power-modes.cpp',
-      '../src/virtual-desktop.cpp',
-      '../src/systray.cpp',
-      '../src/live-wallpaper.cpp',
-      '../src/app-index.cpp',
-    ),
-    winome_worker_res,
-  ],
-  dependencies: worker_deps,
-  include_directories: [winome_root_inc, include_directories('../src')],
-  cpp_args: ['-DUNICODE', '-D_UNICODE', '-DWINOME_NO_GLIB'],
-  win_subsystem: 'windows',
-  install: true,
+winome_worker_sources = files(
+  'worker-main.cpp',
+  'worker-shims.cpp',
+  'domain-system.cpp',
+  'domain-explorer.cpp',
+  'domain-media.cpp',
+  '../src/worker-protocol.cpp',
+  '../src/worker-shm.cpp',
+  '../src/host-utils.cpp',
+  '../src/winrt-bridge.cpp',
+  '../src/wifi-networks.cpp',
+  '../src/system-status.cpp',
+  '../src/power-modes.cpp',
+  '../src/virtual-desktop.cpp',
+  '../src/systray.cpp',
+  '../src/live-wallpaper.cpp',
+  '../src/app-index.cpp',
 )
+winome_worker_src_inc = include_directories('../src')
 
 # Zero-GTK reusable cross-process client library for independent Stage 3/4
 # executables (winome-ctl, winome-files, winome-settings) to connect to shared

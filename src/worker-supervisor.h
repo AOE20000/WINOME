@@ -35,8 +35,8 @@ enum class WorkerState {
 
 const char* worker_state_name(WorkerState s);
 
-// Resolves winome-worker.exe adjacent to the current executable (or ../worker/
-// when running from Meson build/src or build/tests).
+// Resolves winome-worker.exe adjacent to the current executable (or ../bin/
+// when running unit tests from build/tests).
 std::wstring resolve_worker_executable_path();
 
 struct WorkerDomainConfig {

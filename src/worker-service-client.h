@@ -27,8 +27,8 @@
 
 namespace winome {
 
-// Resolves winome-worker.exe adjacent to the current executable (or ../worker/
-// in Meson build layouts). Pure Win32, zero GTK/GLib dependencies.
+// Resolves winome-worker.exe adjacent to the current executable (or ../bin/
+// when running unit tests from build/tests). Pure Win32, zero GTK/GLib dependencies.
 std::wstring resolve_service_worker_executable_path();
 
 struct WorkerServiceConnectOptions {

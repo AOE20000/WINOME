@@ -257,12 +257,11 @@ function Try-QueryWinomeCtlStatus {
         if (-not [string]::IsNullOrEmpty($t.Path)) {
             $dir = Split-Path -Parent $t.Path
             $candidates += (Join-Path $dir 'winome-ctl.exe')
-            $candidates += (Join-Path (Split-Path -Parent $dir) 'ctl\winome-ctl.exe')
         }
     }
     $winomeRoot = Split-Path -Parent $PSScriptRoot
-    $candidates += (Join-Path $winomeRoot 'build-release\ctl\winome-ctl.exe')
-    $candidates += (Join-Path $winomeRoot 'build\ctl\winome-ctl.exe')
+    $candidates += (Join-Path $winomeRoot 'build-release\bin\winome-ctl.exe')
+    $candidates += (Join-Path $winomeRoot 'build\bin\winome-ctl.exe')
 
     foreach ($ctl in ($candidates | Select-Object -Unique)) {
         if (Test-Path -LiteralPath $ctl) {

@@ -106,7 +106,7 @@ scheme_info() {
 scheme_status() {
   local key=$1 exe
   scheme_info "$key"
-  exe="$PROJ/$DIR/src/winome.exe"
+  exe="$PROJ/$DIR/bin/winome.exe"
   if [ -f "$exe" ]; then
     printf '%s  %s' "$(date -r "$exe" '+%m-%d %H:%M')" "$(du -h "$exe" | cut -f1)"
   else
@@ -230,12 +230,9 @@ do_build() {
     return 1
   fi
 
-  local exe="$dir/src/winome.exe"
+  local exe="$dir/bin/winome.exe"
   if [ -f "$exe" ]; then
-    ok "构建成功: $DIR/src/winome.exe ($build_ver, $(du -h "$exe" | cut -f1))，用时 $((SECONDS - t0))s"
-    if [ -f "$dir/worker/winome-worker.exe" ]; then
-      cp -f "$dir/worker/winome-worker.exe" "$dir/src/winome-worker.exe"
-    fi
+    ok "构建成功: $DIR/bin/winome.exe ($build_ver, $(du -h "$exe" | cut -f1))，用时 $((SECONDS - t0))s"
 
     # 若运行实例位于构建目录之外（如便携版目录），现在编译已成功，优雅关闭再同步/替换
     if [ "$hs_active" = "1" ] && [ "$hs_stopped" = "0" ]; then
@@ -251,29 +248,88 @@ do_build() {
     if [ "$key" = "release" ] && [ -f "$PROJ/package.sh" ] && [ "$SKIP_PACKAGE" = "0" ]; then
       info "同步更新便携版目录 dist/WINOME-portable 与运行时 DLL..."
       WINOME_VERSION="$build_ver" "$PROJ/package.sh" --no-build --skip-zip
-    elif [ -d "$PROJ/dist/WINOME-portable" ]; then
-      for target_sub in "$dir/src" "$dir/settings"; do
-        if [ -d "$target_sub" ]; then
-          cp -lf "$PROJ/dist/WINOME-portable/"*.dll "$target_sub/" 2>/dev/null || cp -f "$PROJ/dist/WINOME-portable/"*.dll "$target_sub/" 2>/dev/null || true
+    else
+      local target_bin="$dir/bin"
+      if [ -d "$target_bin" ]; then
+        if [ -d "$PROJ/dist/WINOME-portable" ]; then
+          cp -lf "$PROJ/dist/WINOME-portable/"*.dll "$target_bin/" 2>/dev/null || cp -f "$PROJ/dist/WINOME-portable/"*.dll "$target_bin/" 2>/dev/null || true
           for sub_asset in lib share etc; do
-            if [ -d "$PROJ/dist/WINOME-portable/$sub_asset" ] && [ ! -d "$target_sub/$sub_asset" ]; then
-              cp -rf "$PROJ/dist/WINOME-portable/$sub_asset" "$target_sub/"
+            if [ -d "$PROJ/dist/WINOME-portable/$sub_asset" ] && [ ! -d "$target_bin/$sub_asset" ]; then
+              cp -rf "$PROJ/dist/WINOME-portable/$sub_asset" "$target_bin/"
             fi
           done
         fi
-      done
+        # Ensure all transitive /ucrt64/bin/*.dll dependencies (including
+        # libadwaita-1-0.dll and its closure) exist in $dir/bin so every
+        # executable can launch standalone without MSYS2 on PATH.
+        if [ -d "/ucrt64/bin" ]; then
+          python3 - "$(cygpath -m "$target_bin")" "$(cygpath -m "/ucrt64/bin")" << 'PYEOF' || true
+import os, re, shutil, subprocess, sys
+from collections import deque
+
+bin_dir = sys.argv[1]
+ucrt_bin = sys.argv[2].rstrip("/\\")
+seeds = [os.path.join(bin_dir, f) for f in os.listdir(bin_dir) if f.lower().endswith(".exe")]
+visited = set()
+queue = deque(seeds)
+pat = re.compile(r"=>\s+/ucrt64/bin/([^\s]+\.dll)\b", re.IGNORECASE)
+while queue:
+    batch = []
+    while queue and len(batch) < 32:
+        batch.append(queue.popleft())
+    try:
+        out = subprocess.check_output(["ldd"] + batch, text=True, stderr=subprocess.DEVNULL)
+    except subprocess.CalledProcessError:
+        continue
+    for line in out.splitlines():
+        m = pat.search(line)
+        if not m:
+            continue
+        dll = m.group(1)
+        key = dll.lower()
+        if key in visited:
+            continue
+        visited.add(key)
+        host = os.path.join(ucrt_bin, dll)
+        if not os.path.isfile(host):
+            continue
+        dst = os.path.join(bin_dir, dll)
+        if not os.path.isfile(dst):
+            try:
+                os.link(host, dst)
+            except OSError:
+                shutil.copy2(host, dst)
+        queue.append(host)
+PYEOF
+        fi
+      fi
+    fi
+    if [ -d "$PROJ/i18n/locales" ] && [ -d "$dir/bin" ]; then
+      mkdir -p "$dir/bin/locales"
+      cp -f "$PROJ/i18n/locales/"*.json "$dir/bin/locales/" 2>/dev/null || true
     fi
 
     if [ "$hs_active" = "1" ] && [ -n "$hs_exe" ]; then
-      info "替换目标目录可执行文件并重新启动 WINOME: $hs_exe"
-      if python3 "$hs_helper" replace --build-dir "$(cygpath -w "$dir")" --target-exe "$hs_exe" --bundle-dir "$(cygpath -w "$PROJ/dist/WINOME-portable")"; then
-        if python3 "$hs_helper" launch --exe "$hs_exe"; then
-          ok "已自动替换并重新启动 WINOME ($build_ver)"
+      if [ "$hs_in_build" = "1" ]; then
+        local new_build_exe
+        new_build_exe="$(cygpath -w "$exe")"
+        info "重新启动最新构建目录中的 WINOME: $new_build_exe"
+        if python3 "$hs_helper" launch --exe "$new_build_exe"; then
+          ok "已自动重新启动 WINOME ($build_ver)"
         else
-          warn "二进制已替换，但自动重新启动失败，请手动启动: $hs_exe"
+          warn "自动重新启动失败，请手动启动: $new_build_exe"
         fi
       else
-        warn "替换目标目录二进制失败，跳过自动重启"
+        info "替换目标目录可执行文件并重新启动 WINOME: $hs_exe"
+        if python3 "$hs_helper" replace --build-dir "$(cygpath -w "$dir")" --target-exe "$hs_exe" --bundle-dir "$(cygpath -w "$PROJ/dist/WINOME-portable")"; then
+          if python3 "$hs_helper" launch --exe "$hs_exe"; then
+            ok "已自动替换并重新启动 WINOME ($build_ver)"
+          else
+            warn "二进制已替换，但自动重新启动失败，请手动启动: $hs_exe"
+          fi
+        else
+          warn "替换目标目录二进制失败，跳过自动重启"
+        fi
       fi
     fi
   else
@@ -285,7 +341,7 @@ do_build() {
 do_run() {
   local best="" best_mtime=0 d exe m
   for d in build build-release build-debug; do
-    exe="$PROJ/$d/src/winome.exe"
+    exe="$PROJ/$d/bin/winome.exe"
     if [ -f "$exe" ]; then
       m=$(stat -c %Y "$exe" 2>/dev/null || stat -f %m "$exe")
       if [ "$m" -gt "$best_mtime" ]; then best_mtime=$m; best="$exe"; fi

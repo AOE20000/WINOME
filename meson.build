@@ -56,4 +56,5 @@ if get_option('build_settings') and libadwaita_dep.found()
   subdir('settings')
 endif
 subdir('src')
+subdir('bin')
 subdir('tests')

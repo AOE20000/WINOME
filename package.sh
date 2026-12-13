@@ -2,7 +2,7 @@
 # =============================================================================
 # WINOME Portable Packager (MSYS2 UCRT64)
 #
-# Packages build-release/src/winome.exe along with all transitive
+# Packages build-release/bin/winome.exe along with all transitive
 # /ucrt64/bin runtime DLLs, gdk-pixbuf loaders (including SVG), GLib schemas,
 # Adwaita symbolic icons, fontconfig config, licenses, and recovery scripts
 # into a self-contained portable bundle and .zip archive.
@@ -69,10 +69,10 @@ info() { printf '==> %s\n' "$*"; }
 ok()   { printf ' [OK] %s\n' "$*"; }
 fail() { printf ' [FAIL] %s\n' "$*" >&2; exit 1; }
 
-EXE_SRC="$PROJ/build-release/src/winome.exe"
-CTL_SRC="$PROJ/build-release/ctl/winome-ctl.exe"
-WORKER_SRC="$PROJ/build-release/worker/winome-worker.exe"
-SETTINGS_SRC="$PROJ/build-release/settings/winome-settings.exe"
+EXE_SRC="$PROJ/build-release/bin/winome.exe"
+CTL_SRC="$PROJ/build-release/bin/winome-ctl.exe"
+WORKER_SRC="$PROJ/build-release/bin/winome-worker.exe"
+SETTINGS_SRC="$PROJ/build-release/bin/winome-settings.exe"
 if [ "$NO_BUILD" -eq 0 ]; then
   info "Building release binary via build.sh..."
   RAW_PKG_VER="${CLI_VERSION:-${WINOME_VERSION:-}}"
@@ -325,19 +325,16 @@ done
 # (avoids EBUSY when Windows Explorer or a terminal has BUNDLE_DIR open).
 cp -rf "$STAGE_DIR"/. "$BUNDLE_DIR"/
 
-# Also populate runtime DLLs + assets next to build-release/{src,settings} and
-# build/{src,settings} so running Release/Debug binaries directly from Explorer
-# never fails with missing libcairo-2.dll / libadwaita-1-0.dll / libstdc++-6.dll.
+# Also populate runtime DLLs + assets into build-release/bin, build/bin, and
+# build-debug/bin so running any built executable directly from Explorer never
+# fails with missing libcairo-2.dll / libadwaita-1-0.dll / libstdc++-6.dll.
 for build_bin_dir in \
-  "$PROJ/build-release/src" \
-  "$PROJ/build-release/settings" \
-  "$PROJ/build/src" \
-  "$PROJ/build/settings" \
-  "$PROJ/build-debug/src" \
-  "$PROJ/build-debug/settings"; do
+  "$PROJ/build-release/bin" \
+  "$PROJ/build/bin" \
+  "$PROJ/build-debug/bin"; do
   if [ -d "$build_bin_dir" ]; then
     cp -lf "$STAGE_DIR/"*.dll "$build_bin_dir/" 2>/dev/null || cp -uf "$STAGE_DIR/"*.dll "$build_bin_dir/"
-    for sub_asset in lib share etc; do
+    for sub_asset in lib share etc locales; do
       if [ -d "$STAGE_DIR/$sub_asset" ] && [ ! -d "$build_bin_dir/$sub_asset" ]; then
         cp -rf "$STAGE_DIR/$sub_asset" "$build_bin_dir/"
       fi
