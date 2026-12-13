@@ -36,6 +36,8 @@ struct MonitorRuntimeCallbacks {
   void (*on_wallpaper_changed)() = nullptr;
   void (*on_theme_changed)() = nullptr;
   void (*on_workarea_changed)() = nullptr;
+  void (*on_power_resume_or_unlock)() = nullptr;
+  int (*workarea_coalesce_delay_ms)() = nullptr;
   void (*on_shell_primary_changed)(HMONITOR new_primary) = nullptr;
   void (*on_os_primary_display_changed)() = nullptr;
 };

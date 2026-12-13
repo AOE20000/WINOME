@@ -677,11 +677,11 @@ bool has_background_fullscreen_window_on_monitor(HMONITOR target_mon) {
   return false;
 }
 
-void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
+bool apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
                                                bool panel_hidden,
                                                bool bg_fs_present) {
   if (primary_hwnd == nullptr || !IsWindow(primary_hwnd))
-    return;
+    return false;
 
   // Never move/resize a hidden panel or issue SPI_SETWORKAREA while a
   // fullscreen application (possibly at custom resolution), pending fullscreen
@@ -693,7 +693,7 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
       is_overview_blocking_workarea()) {
     g_workarea_guard.pending_after_defer = true;
     cancel_workarea_retry();
-    return;
+    return false;
   }
 
   strip_panel_resize_styles(primary_hwnd);
@@ -707,7 +707,7 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
       (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
   if (!primary_ok) {
     g_print("[workarea] skip: invalid primary monitor info\n");
-    return;
+    return false;
   }
 
   const int raw_expected =
@@ -715,8 +715,9 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
   const int canonical_h =
       clamp_panel_height_for_monitor(mi.rcMonitor, raw_expected, 32);
   if (canonical_h <= 0)
-    return;
+    return false;
 
+  bool touched_panel_or_workarea = false;
   const RECT expected_panel =
       compute_primary_panel_rect(mi.rcMonitor, canonical_h);
   RECT panel_rect{};
@@ -734,17 +735,18 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
                  expected_panel.right - expected_panel.left,
                  expected_panel.bottom - expected_panel.top,
                  SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
+    touched_panel_or_workarea = true;
   }
 
   RECT current{};
   if (!SystemParametersInfoW(SPI_GETWORKAREA, 0, &current, 0))
-    return;
+    return touched_panel_or_workarea;
 
   if (NativeTaskbar::is_rehide_contending()) {
     g_workarea_guard.pending_after_defer = true;
     schedule_workarea_retry(
         static_cast<int>(TaskbarRehideTracker::kWorkareaSettleCooldownMs));
-    return;
+    return touched_panel_or_workarea;
   }
 
   const bool preserve_external_edges =
@@ -765,21 +767,18 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
       // synchronously prompts hidden Shell_TrayWnd to immediately re-assert
       // (0,0,W,H) in a local ping-pong loop.
       if (SystemParametersInfoW(SPI_SETWORKAREA, 0, &want_work, 0)) {
-        g_print("[workarea] applied (%ld,%ld,%ld,%ld) prev=(%ld,%ld,%ld,%ld) h=%d\n",
+        touched_panel_or_workarea = true;
+        g_print("[workarea] applied (%ld,%ld,%ld,%ld) prev=(%ld,%ld,%ld,%ld) h=%d%s\n",
                 want_work.left, want_work.top, want_work.right, want_work.bottom,
                 current.left, current.top, current.right, current.bottom,
-                canonical_h);
+                canonical_h,
+                g_workarea_guard.in_resume_quiet_window(now_ms) ? " [post-wake]" : "");
         if (!bg_fs_present &&
             (current.top != want_work.top || current.bottom != want_work.bottom ||
              current.left != want_work.left || current.right != want_work.right)) {
           g_refit_guard.note_workarea_changed();
           refit_maximized_windows_for_monitor(primary_mon, true);
         }
-        // Perform one trailing verify on clean transitions; during escalated
-        // backoff or when a background fullscreen DX window is present, avoid
-        // firing follow-up probes that poke DWM MPO surfaces.
-        if (!bg_fs_present && g_workarea_guard.consecutive_backoff_count == 0)
-          schedule_workarea_retry(220);
         if (g_workarea_guard.in_settle_grace(now_ms)) {
           schedule_workarea_settle_eval(
               static_cast<int>(WorkareaAssertGuard::kWorkareaSettleGraceMs) + 40);
@@ -804,9 +803,14 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
     case WorkareaAssertAction::DeferCooldown:
     case WorkareaAssertAction::DeferBackoff:
       if (action == WorkareaAssertAction::DeferBackoff) {
-        g_print("[workarea] backoff active current=(%ld,%ld,%ld,%ld) want=(%ld,%ld,%ld,%ld)\n",
+        g_print("[workarea] defer: backoff %dms current=(%ld,%ld,%ld,%ld) want=(%ld,%ld,%ld,%ld)\n",
+                g_workarea_guard.remaining_defer_ms(now_ms),
                 current.left, current.top, current.right, current.bottom,
                 want_work.left, want_work.top, want_work.right, want_work.bottom);
+      } else if (action == WorkareaAssertAction::DeferCooldown) {
+        g_print("[workarea] defer: cooldown %dms current=(%ld,%ld,%ld,%ld)\n",
+                g_workarea_guard.remaining_defer_ms(now_ms),
+                current.left, current.top, current.right, current.bottom);
       }
       schedule_workarea_retry(g_workarea_guard.remaining_defer_ms(now_ms));
       break;
@@ -821,6 +825,7 @@ void apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
     case WorkareaAssertAction::SkipInvalidMonitor:
       break;
   }
+  return touched_panel_or_workarea;
 }
 
 bool is_desktop_window(HWND hwnd) {
@@ -1081,6 +1086,7 @@ void reassert_primary_workarea_and_styles() {
       primary_visible && !ov_blocking && !primary_panel_hidden_or_hiding() &&
       has_background_fullscreen_window_on_monitor(primary_mon);
 
+  bool did_workarea_or_repair = false;
   for (const auto& entry : g_panels) {
     if (!IsWindow(entry.hwnd))
       continue;
@@ -1091,31 +1097,31 @@ void reassert_primary_workarea_and_styles() {
       SetWindowLongPtrW(entry.hwnd, GWL_EXSTYLE, want);
 
     if (entry.is_primary) {
-      apply_primary_panel_geometry_and_workarea(entry.hwnd, entry.hidden,
-                                                bg_fs_present);
+      if (apply_primary_panel_geometry_and_workarea(entry.hwnd, entry.hidden,
+                                                    bg_fs_present)) {
+        did_workarea_or_repair = true;
+      }
     } else {
       strip_panel_resize_styles(entry.hwnd);
     }
   }
   if (primary_visible && !ov_blocking) {
-    if (!bg_fs_present) {
-      winome::overview_restack();
-    } else {
-      // With an unminimized background fullscreen DX/Vulkan window present,
-      // avoid poking DWM's DComp topmost stack on idle ticks/toasts unless a
-      // visible panel actually lost WS_EX_TOPMOST.
-      bool lost_topmost = false;
-      for (const auto& entry : g_panels) {
-        if (!entry.hidden && IsWindow(entry.hwnd) &&
-            IsWindowVisible(entry.hwnd) &&
-            (GetWindowLongPtrW(entry.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
-          lost_topmost = true;
-          break;
-        }
+    // Avoid poking DWM's DComp topmost stack on idle maintenance ticks or
+    // Explorer workarea jitter regardless of whether a fullscreen game is in
+    // the background: only restack when a visible panel actually lost
+    // WS_EX_TOPMOST or its geometry/workarea was just repaired (and no
+    // background fullscreen DX window is present).
+    bool lost_topmost = false;
+    for (const auto& entry : g_panels) {
+      if (!entry.hidden && IsWindow(entry.hwnd) &&
+          IsWindowVisible(entry.hwnd) &&
+          (GetWindowLongPtrW(entry.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+        lost_topmost = true;
+        break;
       }
-      if (lost_topmost)
-        winome::overview_restack();
     }
+    if (lost_topmost || (did_workarea_or_repair && !bg_fs_present))
+      winome::overview_restack();
   }
 }
 
@@ -1567,6 +1573,8 @@ void set_session_locked(bool locked) {
   g_session_locked = locked;
   if (locked)
     hot_corner_set_suppressed(true);
+  else
+    g_workarea_guard.note_resume_or_unlock(monotonic_ms());
   evaluate_fullscreen_state();
   if (!locked) {
     winome_shell_panel_queue_redraw_all();
@@ -1576,6 +1584,14 @@ void set_session_locked(bool locked) {
 
 void reassert_panel_workarea_now(void) {
   reassert_primary_workarea_and_styles();
+}
+
+void note_workarea_resume_or_unlock(void) {
+  g_workarea_guard.note_resume_or_unlock(monotonic_ms());
+}
+
+int workarea_coalesce_delay_ms(void) {
+  return g_workarea_guard.coalesce_delay_ms(monotonic_ms());
 }
 
 bool panel_hidden(void) {

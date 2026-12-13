@@ -809,6 +809,8 @@ position_panel (GtkWidget *panel)
     winome::overview_reposition ();
   };
   mm_cbs.on_workarea_changed = winome::reassert_panel_workarea_now;
+  mm_cbs.on_power_resume_or_unlock = winome::note_workarea_resume_or_unlock;
+  mm_cbs.workarea_coalesce_delay_ms = winome::workarea_coalesce_delay_ms;
   mm_cbs.on_wallpaper_changed = [] () {
     winome::overview_validate_wallpaper_async ();
     winome::ws::on_wallpaper_mode_changed ();

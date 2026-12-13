@@ -51,6 +51,11 @@ std::wstring worker_service_mutex_name(const std::string& domain,
 // Builds a per-user SID + Medium-IL SDDL matching WINOME's shell IPC policy.
 std::wstring worker_build_user_sddl();
 
+// Builds the matching per-user DACL-only SDDL (without the SACL mandatory
+// label) as a fallback when creating a kernel object with an explicit SACL
+// fails with ERROR_PRIVILEGE_NOT_HELD (e.g. non-relabelable token).
+std::wstring worker_build_user_dacl_sddl();
+
 // --- Minimal zero-dependency JSON helpers ------------------------------------
 
 std::string worker_json_escape(const std::string& s);

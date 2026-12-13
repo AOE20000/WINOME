@@ -1955,7 +1955,11 @@ void test_ipc_dispatch_and_named_pipe_roundtrip() {
   CHECK(winome::ipc_dispatch_request_json("{\"cmd\":\"nonexistent\"}", cbs)
             .find("\"unknown command\"") != std::string::npos);
 
-  // Exercise live Named Pipe server + rapid back-to-back client roundtrips.
+  // Exercise live Named Pipe server + rapid back-to-back client roundtrips
+  // on a per-PID pipe name so unit tests do not collide with a live desktop shell.
+  const std::wstring test_ipc_pipe =
+      L"\\\\.\\pipe\\WINOME_Shell_IPC_test_" + std::to_wstring(GetCurrentProcessId());
+  SetEnvironmentVariableW(L"WINOME_IPC_PIPE_NAME", test_ipc_pipe.c_str());
   CHECK(winome::ipc_server_start(cbs));
   std::string pipe_reply;
   CHECK(winome::ipc_query_running_shell("{\"cmd\":\"ping\"}", &pipe_reply, 1000));
@@ -1967,6 +1971,7 @@ void test_ipc_dispatch_and_named_pipe_roundtrip() {
     CHECK(pipe_status.find("\"capabilities\":[") != std::string::npos);
   }
   winome::ipc_server_stop();
+  SetEnvironmentVariableW(L"WINOME_IPC_PIPE_NAME", nullptr);
 }
 
 void test_vd_vtable_profiles_and_cache_trim() {
@@ -3354,22 +3359,23 @@ void test_workarea_clamp_guard_and_fullscreen_hysteresis() {
             winome::WorkareaAssertAction::Apply);
       t += 150;
     }
-    // 9th attempt triggers 1s backoff (consecutive_backoff_count = 1).
+    // Exceeding kMaxBurstApplies triggers kBackoffDurationMs backoff (consecutive_backoff_count = 1).
+    const int64_t base_backoff = winome::WorkareaAssertGuard::kBackoffDurationMs;
     CHECK(esc.evaluate(t, want, reset, true, false, false) ==
           winome::WorkareaAssertAction::DeferBackoff);
-    CHECK(esc.backoff_until_ms == t + 1000);
-    // Waking right after 1s backoff allows 1 probe apply.
-    t += 1020;
+    CHECK(esc.backoff_until_ms == t + base_backoff);
+    // Waking right after backoff allows 1 probe apply.
+    t += base_backoff + 20;
     CHECK(esc.evaluate(t, want, reset, true, false, false) ==
           winome::WorkareaAssertAction::Apply);
-    // Immediate overwrite 220ms later escalates backoff to 2s.
+    // Immediate overwrite 220ms later escalates backoff to 2 * kBackoffDurationMs.
     t += 220;
     CHECK(esc.evaluate(t, want, reset, true, false, false) ==
           winome::WorkareaAssertAction::DeferBackoff);
-    CHECK(esc.backoff_until_ms == t + 2000);
-    CHECK(esc.remaining_defer_ms(t) >= 2000);
-    // Once workarea sticks, escalation resets cleanly.
-    t += 2050;
+    CHECK(esc.backoff_until_ms == t + base_backoff * 2);
+    CHECK(esc.remaining_defer_ms(t) >= base_backoff * 2);
+    // Once workarea sticks past backoff + stable reset, escalation resets cleanly.
+    t += base_backoff * 2 + winome::WorkareaAssertGuard::kStableResetMs;
     CHECK(esc.evaluate(t, want, want, true, false, false) ==
           winome::WorkareaAssertAction::SkipUnchanged);
     CHECK(esc.consecutive_backoff_count == 0);
@@ -5819,14 +5825,18 @@ int main() {
             winome::WorkareaAssertAction::Apply);
       t += 150;
     }
-    // 9th attempt enters 1s backoff (consecutive_backoff_count = 1).
+    // Exceeding kMaxBurstApplies enters kBackoffDurationMs backoff (consecutive_backoff_count = 1).
+    const int64_t b0 = winome::WorkareaAssertGuard::kBackoffDurationMs;
+    const int64_t b1 = std::min(b0 * 2, winome::WorkareaAssertGuard::kMaxBackoffDurationMs);
+    const int64_t b2 = std::min(b0 * 4, winome::WorkareaAssertGuard::kMaxBackoffDurationMs);
+    const int64_t b3 = std::min(b0 * 8, winome::WorkareaAssertGuard::kMaxBackoffDurationMs);
     CHECK(storm.evaluate(t, want, reset, true, false, false) ==
           winome::WorkareaAssertAction::DeferBackoff);
     CHECK(storm.consecutive_backoff_count == 1);
-    CHECK(storm.backoff_until_ms == t + 1000);
+    CHECK(storm.backoff_until_ms == t + b0);
 
-    // Wake after 1s backoff -> probe Apply.
-    t += 1025;
+    // Wake after first backoff -> probe Apply.
+    t += b0 + 25;
     CHECK(storm.evaluate(t, want, reset, true, false, false) ==
           winome::WorkareaAssertAction::Apply);
 
@@ -5836,34 +5846,34 @@ int main() {
           winome::WorkareaAssertAction::SkipUnchanged);
     CHECK(storm.consecutive_backoff_count == 1);
 
-    // Explorer overwrites at 486ms -> escalates to 2s, then 4s, then 8s.
+    // Explorer overwrites at 486ms -> escalates to 2x, 4x, 8x (capped at kMaxBackoffDurationMs).
     t += 486;
     CHECK(storm.evaluate(t, want, reset, true, false, false) ==
           winome::WorkareaAssertAction::DeferBackoff);
     CHECK(storm.consecutive_backoff_count == 2);
-    CHECK(storm.backoff_until_ms == t + 2000);
+    CHECK(storm.backoff_until_ms == t + b1);
 
-    t += 2025;
+    t += b1 + 25;
     CHECK(storm.evaluate(t, want, reset, true, false, false) ==
           winome::WorkareaAssertAction::Apply);
     t += 486;
     CHECK(storm.evaluate(t, want, reset, true, false, false) ==
           winome::WorkareaAssertAction::DeferBackoff);
     CHECK(storm.consecutive_backoff_count == 3);
-    CHECK(storm.backoff_until_ms == t + 4000);
+    CHECK(storm.backoff_until_ms == t + b2);
 
-    t += 4025;
+    t += b2 + 25;
     CHECK(storm.evaluate(t, want, reset, true, false, false) ==
           winome::WorkareaAssertAction::Apply);
     t += 486;
     CHECK(storm.evaluate(t, want, reset, true, false, false) ==
           winome::WorkareaAssertAction::DeferBackoff);
     CHECK(storm.consecutive_backoff_count == 4);
-    CHECK(storm.backoff_until_ms == t + 8000);
+    CHECK(storm.backoff_until_ms == t + b3);
 
-    // Only once backoff expires AND workarea stays matching >= kStableResetMs (1500ms)
+    // Only once backoff expires AND workarea stays matching >= kStableResetMs
     // does escalation reset cleanly.
-    t += 8500;
+    t += b3 + winome::WorkareaAssertGuard::kStableResetMs;
     CHECK(storm.evaluate(t, want, want, true, false, false) ==
           winome::WorkareaAssertAction::SkipUnchanged);
     CHECK(storm.consecutive_backoff_count == 0);
@@ -6243,6 +6253,9 @@ int main() {
     std::condition_variable ev_cv;
     std::string last_ev_name, last_ev_data;
 
+    std::mutex state_mu;
+    std::vector<std::pair<winome::WorkerState, std::string>> state_log;
+
     winome::WorkerDomainConfig wcfg;
     wcfg.domain = "echo";
     wcfg.worker_exe_override = worker_path;
@@ -6254,6 +6267,10 @@ int main() {
     wcfg.crash_trip_window_ms = 60000;
     wcfg.restart_backoff_base_ms = 50;
     wcfg.restart_backoff_max_ms = 200;
+    wcfg.on_state_changed = [&](winome::WorkerState st, const std::string& detail) {
+      std::lock_guard<std::mutex> lk(state_mu);
+      state_log.emplace_back(st, detail);
+    };
     wcfg.on_event = [&](const std::string& name, const std::string& data) {
       std::lock_guard<std::mutex> lk(ev_mu);
       last_ev_name = name;
@@ -6272,6 +6289,16 @@ int main() {
     CHECK(winome::worker_json_get_string(resp_data, "echo", &echoed) && echoed == "hello-worker");
     const std::string list_json = winome::worker_supervisor_list_json();
     CHECK(list_json.find("\"domain\":\"echo\"") != std::string::npos);
+
+    // Slow primary-pipe RPC (>5x heartbeat interval) must NOT starve heartbeats
+    // or trigger a false heartbeat_hang_timeout kill.
+    const auto h_before_slow = client.health();
+    CHECK(client.request_sync("echo", "{\"msg\":\"slow-ok\",\"sleep_ms\":750}",
+                              &resp_data, &resp_err, 4000));
+    CHECK(winome::worker_json_get_string(resp_data, "echo", &echoed) && echoed == "slow-ok");
+    const auto h_after_slow = client.health();
+    CHECK(h_after_slow.hang_kills == h_before_slow.hang_kills);
+    CHECK(h_after_slow.generation == h_before_slow.generation);
 
     // Verify async event push from worker -> shell.
     CHECK(client.send_async("emit_event", "{\"event\":\"demo.tick\",\"value\":\"ok42\"}"));
@@ -6317,7 +6344,12 @@ int main() {
     CHECK(client.request_sync("echo", "{\"msg\":\"after-crash\"}", &resp_data, &resp_err, 2000));
     CHECK(winome::worker_json_get_string(resp_data, "echo", &echoed) && echoed == "after-crash");
 
-    // Verify heartbeat hang detection kills frozen worker & respawns cleanly.
+    // Verify heartbeat hang detection kills frozen worker & respawns cleanly,
+    // without emitting a duplicate empty-detail Restarting transition.
+    {
+      std::lock_guard<std::mutex> lk(state_mu);
+      state_log.clear();
+    }
     const auto h_before_hang = client.health();
     (void)client.send_async("fault.hang", "{}");
     bool recovered_from_hang = false;
@@ -6331,6 +6363,20 @@ int main() {
       }
     }
     CHECK(recovered_from_hang);
+    {
+      std::lock_guard<std::mutex> lk(state_mu);
+      int restarting_count = 0;
+      bool had_empty_restarting = false;
+      for (const auto& entry : state_log) {
+        if (entry.first == winome::WorkerState::Restarting) {
+          ++restarting_count;
+          if (entry.second.empty())
+            had_empty_restarting = true;
+        }
+      }
+      CHECK(restarting_count == 1);
+      CHECK(!had_empty_restarting);
+    }
     CHECK(client.request_sync("echo", "{\"msg\":\"after-hang\"}", &resp_data, &resp_err, 2000));
     CHECK(winome::worker_json_get_string(resp_data, "echo", &echoed) && echoed == "after-hang");
 
@@ -7205,6 +7251,102 @@ int main() {
       wp_fade.flags = 0;
       CHECK(!winome::clamp_popover_windowpos(true, true, true, 1494, 34, 414, 484,
                                              false, &wp_fade));
+    }
+
+    // Post-wake / unlock quiet window on WorkareaAssertGuard:
+    // uses elevated coalescing delay and higher initial backoff inside the
+    // 3-minute quiet window, then returns to normal coalescing afterward.
+    {
+      winome::WorkareaAssertGuard wake_guard;
+      const RECT new_work{0, 32, 1920, 1080};
+      const RECT mon_rect{0, 0, 1920, 1080};
+      CHECK(!wake_guard.in_resume_quiet_window(10000));
+      CHECK(wake_guard.coalesce_delay_ms(10000) ==
+            winome::WorkareaAssertGuard::kNormalCoalesceDelayMs);
+      wake_guard.note_resume_or_unlock(10000);
+      CHECK(wake_guard.in_resume_quiet_window(10000));
+      CHECK(wake_guard.coalesce_delay_ms(50000) ==
+            winome::WorkareaAssertGuard::kResumeCoalesceDelayMs);
+      // 3 applies inside 60s sustained window trigger post-wake 4s backoff.
+      CHECK(wake_guard.evaluate(11000, new_work, mon_rect, true, false, false,
+                                false) == winome::WorkareaAssertAction::Apply);
+      CHECK(wake_guard.evaluate(25000, new_work, mon_rect, true, false, false,
+                                false) == winome::WorkareaAssertAction::Apply);
+      CHECK(wake_guard.evaluate(40000, new_work, mon_rect, true, false, false,
+                                false) == winome::WorkareaAssertAction::Apply);
+      CHECK(wake_guard.evaluate(55000, new_work, mon_rect, true, false, false,
+                                false) ==
+            winome::WorkareaAssertAction::DeferBackoff);
+      CHECK(wake_guard.backoff_until_ms >=
+            55000 + winome::WorkareaAssertGuard::kResumeBackoffDurationMs);
+      CHECK(!wake_guard.in_resume_quiet_window(
+          10000 + winome::WorkareaAssertGuard::kResumeQuietWindowMs + 1));
+      CHECK(wake_guard.coalesce_delay_ms(
+                10000 + winome::WorkareaAssertGuard::kResumeQuietWindowMs + 1) ==
+            winome::WorkareaAssertGuard::kNormalCoalesceDelayMs);
+    }
+
+    // Overview trigger backlog coalescing: drops stale queued triggers after a
+    // main-loop stall, cancels 2-toggle pairs, collapses 3+ mashed toggles to 1,
+    // and always preserves CloseAll.
+    {
+      using winome::OverviewQueueOp;
+      using winome::OverviewQueuedEvent;
+      constexpr int64_t kNow = 10LL * 1000LL * 1000LL;
+      // Stale toggle/open (>1.5s old) is dropped; stale CloseAll is preserved.
+      std::vector<OverviewQueuedEvent> stale_batch = {
+          {OverviewQueueOp::Toggle, 1, "win-key", nullptr, kNow - 3000000LL},
+          {OverviewQueueOp::Open, 2, "hot-corner", nullptr, kNow - 2000000LL},
+      };
+      CHECK(winome::coalesce_overview_event_batch(stale_batch, kNow).empty());
+
+      std::vector<OverviewQueuedEvent> stale_close = {
+          {OverviewQueueOp::CloseAll, 3, "escape", nullptr, kNow - 5000000LL},
+      };
+      auto out_close = winome::coalesce_overview_event_batch(stale_close, kNow);
+      CHECK(out_close.size() == 1 && out_close[0].op == OverviewQueueOp::CloseAll);
+
+      // Fresh 2-toggle pair on the same monitor cancels out completely.
+      std::vector<OverviewQueuedEvent> pair_batch = {
+          {OverviewQueueOp::Toggle, 4, "win-key", nullptr, kNow - 200000LL},
+          {OverviewQueueOp::Toggle, 5, "win-key", nullptr, kNow - 100000LL},
+      };
+      CHECK(winome::coalesce_overview_event_batch(pair_batch, kNow).empty());
+
+      // 3 mashed fresh toggles on the same monitor collapse to 1 (keeps freshest seq).
+      HMONITOR mon_a = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x11));
+      std::vector<OverviewQueuedEvent> mash_batch = {
+          {OverviewQueueOp::Toggle, 6, "win-key", mon_a, kNow - 300000LL},
+          {OverviewQueueOp::Toggle, 7, "win-key", mon_a, kNow - 200000LL},
+          {OverviewQueueOp::Toggle, 8, "win-key", mon_a, kNow - 100000LL},
+      };
+      auto out_mash = winome::coalesce_overview_event_batch(mash_batch, kNow);
+      CHECK(out_mash.size() == 1 && out_mash[0].op == OverviewQueueOp::Toggle &&
+            out_mash[0].monitor == mon_a && out_mash[0].seq == 8);
+    }
+
+    // Capability circuit-breaker integrity: recording failure on an Active
+    // subsystem must transition it to Degraded (not leave it Active), and
+    // Degraded fallback must NOT reset failure_count before tripping.
+    {
+      winome::capability_set(winome::SubsystemId::WinRtNotifications,
+                             winome::CapabilityState::Active, "test-init");
+      winome::capability_record_failure(winome::SubsystemId::WinRtNotifications,
+                                        "timeout-1", 3);
+      auto c1 = winome::capability_get(winome::SubsystemId::WinRtNotifications);
+      CHECK(c1.state == winome::CapabilityState::Degraded && c1.failure_count == 1);
+      // Read-only fallback sets Degraded, preserving failure_count.
+      winome::capability_set(winome::SubsystemId::WinRtNotifications,
+                             winome::CapabilityState::Degraded,
+                             "WPN database read-only fallback");
+      auto c1b = winome::capability_get(winome::SubsystemId::WinRtNotifications);
+      CHECK(c1b.state == winome::CapabilityState::Degraded && c1b.failure_count == 1);
+      winome::capability_record_failure(winome::SubsystemId::WinRtNotifications,
+                                        "timeout-2", 3);
+      winome::capability_record_failure(winome::SubsystemId::WinRtNotifications,
+                                        "timeout-3", 3);
+      auto c3 = winome::capability_get(winome::SubsystemId::WinRtNotifications);
+      CHECK(c3.state == winome::CapabilityState::Tripped && c3.failure_count == 3);
     }
   }
 

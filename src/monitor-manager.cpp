@@ -47,6 +47,10 @@ struct SecondaryPanelSlot {
   RECT rect{};
 };
 
+// GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47}
+constexpr GUID kGuidConsoleDisplayState = {
+    0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
+
 struct MonitorManagerState {
   HWND primary_panel = nullptr;
   HWND watcher_hwnd = nullptr;
@@ -55,6 +59,8 @@ struct MonitorManagerState {
   bool wts_registered = false;
   HMODULE wts_dll = nullptr;
   BOOL(WINAPI* wts_unreg)(HWND) = nullptr;
+  HPOWERNOTIFY display_power_notify = nullptr;
+  DWORD last_display_power_state = 1;  // 0=off, 1=on, 2=dimmed
   guint display_debounce_id = 0;
   guint workarea_idle_id = 0;
   guint wallpaper_debounce_id = 0;
@@ -505,8 +511,17 @@ LRESULT CALLBACK watcher_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         schedule_coalesced_wallpaper_change();
       } else if (wParam == SPI_SETWORKAREA) {
         invalidate_monitor_cache();
-        if (g_mm.workarea_idle_id == 0)
-          g_mm.workarea_idle_id = g_idle_add(idle_handle_workarea_change, nullptr);
+        // Coalesce bursts of Explorer SPI_SETWORKAREA resets (toasts, hourly
+        // tray wakes, post-wake resets) until Explorer settles instead of
+        // immediately ping-ponging DWM MPO surfaces on every message.
+        if (g_mm.workarea_idle_id != 0)
+          g_source_remove(g_mm.workarea_idle_id);
+        const int raw_delay = (g_mm.cbs.workarea_coalesce_delay_ms != nullptr)
+                                  ? g_mm.cbs.workarea_coalesce_delay_ms()
+                                  : 900;
+        const guint delay_ms = static_cast<guint>(std::max(100, raw_delay));
+        g_mm.workarea_idle_id =
+            g_timeout_add(delay_ms, idle_handle_workarea_change, nullptr);
       } else if (area != nullptr &&
                  (_wcsicmp(area, L"ImmersiveColorSet") == 0 ||
                   _wcsicmp(area, L"WindowsThemeElement") == 0 ||
@@ -517,11 +532,33 @@ LRESULT CALLBACK watcher_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
       return 0;
     }
 
+    case WM_POWERBROADCAST:
+      if (wParam == PBT_APMRESUMESUSPEND || wParam == PBT_APMRESUMEAUTOMATIC) {
+        if (g_mm.cbs.on_power_resume_or_unlock != nullptr)
+          g_mm.cbs.on_power_resume_or_unlock();
+      } else if (wParam == PBT_POWERSETTINGCHANGE && lParam != 0) {
+        const auto* ps = reinterpret_cast<const POWERBROADCAST_SETTING*>(lParam);
+        if (IsEqualGUID(ps->PowerSetting, kGuidConsoleDisplayState) &&
+            ps->DataLength >= sizeof(DWORD)) {
+          DWORD state = 1;
+          std::memcpy(&state, ps->Data, sizeof(DWORD));
+          if (state == 1 && g_mm.last_display_power_state != 1 &&
+              g_mm.cbs.on_power_resume_or_unlock != nullptr) {
+            g_mm.cbs.on_power_resume_or_unlock();
+          }
+          g_mm.last_display_power_state = state;
+        }
+      }
+      return TRUE;
+
     case WM_WTSSESSION_CHANGE:
-      if (wParam == kWtsSessionLock)
+      if (wParam == kWtsSessionLock) {
         g_idle_add(idle_handle_session_lock, reinterpret_cast<gpointer>(static_cast<gintptr>(1)));
-      else if (wParam == kWtsSessionUnlock)
+      } else if (wParam == kWtsSessionUnlock) {
+        if (g_mm.cbs.on_power_resume_or_unlock != nullptr)
+          g_mm.cbs.on_power_resume_or_unlock();
         g_idle_add(idle_handle_session_lock, reinterpret_cast<gpointer>(static_cast<gintptr>(0)));
+      }
       return 0;
 
     default:
@@ -1176,6 +1213,9 @@ void monitor_manager_init(HWND primary_panel_hwnd,
       if (reg_fn != nullptr && reg_fn(g_mm.watcher_hwnd, kNotifyForThisSession))
         g_mm.wts_registered = true;
     }
+    g_mm.display_power_notify = RegisterPowerSettingNotification(
+        g_mm.watcher_hwnd, &kGuidConsoleDisplayState,
+        DEVICE_NOTIFY_WINDOW_HANDLE);
   }
 
   add_config_listener(on_monitor_config_changed, nullptr);
@@ -1226,6 +1266,10 @@ void monitor_manager_shutdown() {
   destroy_all_secondary_panels();
 
   if (g_mm.watcher_hwnd != nullptr) {
+    if (g_mm.display_power_notify != nullptr) {
+      UnregisterPowerSettingNotification(g_mm.display_power_notify);
+      g_mm.display_power_notify = nullptr;
+    }
     if (g_mm.wts_registered && g_mm.wts_unreg != nullptr)
       g_mm.wts_unreg(g_mm.watcher_hwnd);
     DestroyWindow(g_mm.watcher_hwnd);

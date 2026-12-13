@@ -60,24 +60,43 @@ enum class WorkareaAssertAction {
 // while recovering quickly without multi-second unreserved gaps.
 struct WorkareaAssertGuard {
   static constexpr int64_t kMinApplyIntervalMs = 120;
-  static constexpr int64_t kBurstWindowMs = 3000;
-  static constexpr int kMaxBurstApplies = 8;
-  static constexpr int64_t kSustainedWindowMs = 20000;
-  static constexpr int kMaxSustainedApplies = kMaxBurstApplies;
-  static constexpr int64_t kBackoffDurationMs = 1000;
-  static constexpr int64_t kMaxBackoffDurationMs = 8000;
+  static constexpr int64_t kBurstWindowMs = 5000;
+  static constexpr int kMaxBurstApplies = 3;
+  static constexpr int64_t kSustainedWindowMs = 60000;
+  static constexpr int kMaxSustainedApplies = 3;
+  static constexpr int64_t kBackoffDurationMs = 2000;
+  static constexpr int64_t kResumeBackoffDurationMs = 4000;
+  static constexpr int64_t kMaxBackoffDurationMs = 30000;
   static constexpr int64_t kWorkareaSettleGraceMs = 600;
-  static constexpr int64_t kStableResetMs = 1500;
+  static constexpr int64_t kStableResetMs = 3000;
+  static constexpr int64_t kResumeQuietWindowMs = 180000;
+  static constexpr int kNormalCoalesceDelayMs = 900;
+  static constexpr int kResumeCoalesceDelayMs = 2000;
 
   int64_t last_apply_ms = -1;
   int64_t burst_window_start_ms = -1;
   int64_t sustained_window_start_ms = -1;
   int64_t backoff_until_ms = 0;
   int64_t workarea_settle_until_ms = 0;
+  int64_t resume_quiet_until_ms = 0;
   int burst_count = 0;
   int sustained_count = 0;
   int consecutive_backoff_count = 0;
   bool pending_after_defer = false;
+
+  void note_resume_or_unlock(int64_t now_ms) {
+    resume_quiet_until_ms = std::max(resume_quiet_until_ms,
+                                     now_ms + kResumeQuietWindowMs);
+  }
+
+  bool in_resume_quiet_window(int64_t now_ms) const {
+    return now_ms < resume_quiet_until_ms;
+  }
+
+  int coalesce_delay_ms(int64_t now_ms) const {
+    return in_resume_quiet_window(now_ms) ? kResumeCoalesceDelayMs
+                                          : kNormalCoalesceDelayMs;
+  }
 
   bool in_settle_grace(int64_t now_ms) const {
     return now_ms < workarea_settle_until_ms;
@@ -111,6 +130,8 @@ struct WorkareaAssertGuard {
       if (stable && now_ms >= backoff_until_ms) {
         backoff_until_ms = 0;
         consecutive_backoff_count = 0;
+        burst_window_start_ms = -1;
+        burst_count = 0;
         sustained_window_start_ms = -1;
         sustained_count = 0;
       }
@@ -172,8 +193,11 @@ struct WorkareaAssertGuard {
     }
 
     if (should_backoff) {
-      const int shift = std::min(consecutive_backoff_count, 3);
-      const int64_t dur = std::min<int64_t>(kBackoffDurationMs << shift,
+      const int shift = std::min(consecutive_backoff_count, 4);
+      const int64_t base_dur = in_resume_quiet_window(now_ms)
+                                   ? kResumeBackoffDurationMs
+                                   : kBackoffDurationMs;
+      const int64_t dur = std::min<int64_t>(base_dur << shift,
                                             kMaxBackoffDurationMs);
       ++consecutive_backoff_count;
       backoff_until_ms = now_ms + dur;
@@ -493,6 +517,14 @@ void notify_show_desktop_hint_async(void);
 
 // Immediately re-assert panel workarea & toolwindow style (e.g. SPI_SETWORKAREA).
 void reassert_panel_workarea_now(void);
+
+// Record a display-on / sleep-resume / workstation-unlock transition so
+// workarea re-assertions use a wider coalescing window and stricter backoff
+// while the display driver & DWM MPO planes settle.
+void note_workarea_resume_or_unlock(void);
+
+// Coalesce delay (ms) for incoming WM_SETTINGCHANGE(SPI_SETWORKAREA) events.
+int workarea_coalesce_delay_ms(void);
 
 // True while the primary panel is hidden (fullscreen app on primary or locked).
 bool panel_hidden(void);

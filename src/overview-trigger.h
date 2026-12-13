@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace winome {
 
@@ -273,6 +274,75 @@ inline VdComboInProcessAction resolve_vd_combo_in_process_action(
                : VdComboInProcessAction::Passthrough;
   }
   return VdComboInProcessAction::Passthrough;
+}
+
+enum class OverviewQueueOp {
+  Open,
+  CloseAll,
+  CloseMonitor,
+  Toggle,
+};
+
+struct OverviewQueuedEvent {
+  OverviewQueueOp op = OverviewQueueOp::Toggle;
+  uint64_t seq = 0;
+  const char* source = nullptr;
+  HMONITOR monitor = nullptr;
+  int64_t enqueued_us = 0;
+};
+
+// Pure helper (unit-tested in winome-tests): coalesce a drained batch of
+// overview trigger events after a main-thread stall (e.g. GPU/DWM reset) so
+// stale or back-to-back queued Win-key toggles never replay a rapid
+// open/close storm.
+inline std::vector<OverviewQueuedEvent> coalesce_overview_event_batch(
+    const std::vector<OverviewQueuedEvent>& batch,
+    int64_t now_us,
+    int64_t stale_threshold_us = 1500LL * 1000LL) {
+  std::vector<OverviewQueuedEvent> fresh;
+  fresh.reserve(batch.size());
+  for (const auto& ev : batch) {
+    const bool is_close = (ev.op == OverviewQueueOp::CloseAll ||
+                           ev.op == OverviewQueueOp::CloseMonitor);
+    const bool is_stale =
+        !is_close && ev.enqueued_us > 0 && now_us > ev.enqueued_us &&
+        (now_us - ev.enqueued_us) >= stale_threshold_us;
+    if (is_stale)
+      continue;
+    fresh.push_back(ev);
+  }
+
+  std::vector<OverviewQueuedEvent> out;
+  out.reserve(fresh.size());
+  for (size_t i = 0; i < fresh.size();) {
+    const auto& cur = fresh[i];
+    if (cur.op == OverviewQueueOp::Toggle) {
+      size_t j = i + 1;
+      while (j < fresh.size() && fresh[j].op == OverviewQueueOp::Toggle &&
+             fresh[j].monitor == cur.monitor) {
+        ++j;
+      }
+      const size_t run_len = j - i;
+      if (run_len == 1) {
+        out.push_back(cur);
+      } else if (run_len >= 3) {
+        // Stall backlog of 3+ mashed toggles: collapse to a single toggle
+        // using the freshest event instead of oscillating open/close repeatedly.
+        out.push_back(fresh[j - 1]);
+      }
+      // run_len == 2 in a single drained burst cancels out cleanly (open+close).
+      i = j;
+      continue;
+    }
+    if (!out.empty() && out.back().op == cur.op &&
+        out.back().monitor == cur.monitor) {
+      out.back() = cur;
+    } else {
+      out.push_back(cur);
+    }
+    ++i;
+  }
+  return out;
 }
 
 // Callback invoked (on the main thread) whenever the Activities overview opens

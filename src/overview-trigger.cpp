@@ -137,21 +137,7 @@ std::array<std::atomic<HWND>, kMaxCachedPanels> g_cached_panel_hwnds{};
 OverviewStateCallback g_state_cb = nullptr;
 void *g_state_cb_data = nullptr;
 
-enum class OverviewQueueOp {
-  Open,
-  Toggle,
-  CloseMonitor,
-  CloseAll,
-};
-
-struct OverviewStateData {
-  OverviewQueueOp op = OverviewQueueOp::Toggle;
-  uint64_t seq = 0;
-  const char *source = nullptr;
-  HMONITOR monitor = nullptr;
-};
-
-std::queue<OverviewStateData> g_pending_events;
+std::vector<OverviewQueuedEvent> g_pending_events;
 bool g_dispatch_scheduled = false;
 
 void
@@ -260,7 +246,7 @@ dispatch_overview_events_idle (gpointer data G_GNUC_UNUSED)
 {
   bool saw_transition = false;
   for (;;) {
-    OverviewStateData ev{};
+    std::vector<OverviewQueuedEvent> raw_batch;
     OverviewStateCallback cb = nullptr;
     void *cb_data = nullptr;
     {
@@ -271,86 +257,94 @@ dispatch_overview_events_idle (gpointer data G_GNUC_UNUSED)
           request_keyboard_hook_refresh_async ();
         return G_SOURCE_REMOVE;
       }
-      ev = g_pending_events.front ();
-      g_pending_events.pop ();
+      raw_batch.swap (g_pending_events);
       cb = g_state_cb;
       cb_data = g_state_cb_data;
     }
 
-    saw_transition = true;
-    const bool linked = get_config ().multi_monitor_overview_linked;
-    HMONITOR target =
-        (ev.monitor != nullptr) ? ev.monitor : monitor_manager_active_monitor ();
-    const bool target_open = overview_is_open_for_monitor (target);
-    const bool any_open = overview_any_open ();
-
-    UnifiedOverviewAction act = UnifiedOverviewAction::None;
-    if (ev.op == OverviewQueueOp::CloseAll) {
-      act = any_open ? UnifiedOverviewAction::CloseAll
-                     : UnifiedOverviewAction::None;
-    } else if (ev.op == OverviewQueueOp::CloseMonitor) {
-      if (linked) {
-        act = any_open ? UnifiedOverviewAction::CloseAll
-                       : UnifiedOverviewAction::None;
-      } else if (target_open) {
-        act = UnifiedOverviewAction::CloseMonitor;
-      } else if (any_open) {
-        act = UnifiedOverviewAction::CloseAll;
-      }
-    } else {
-      act = decide_unified_overview_action (
-          linked, ev.op == OverviewQueueOp::Toggle, target_open, any_open);
+    const std::vector<OverviewQueuedEvent> batch =
+        coalesce_overview_event_batch (raw_batch, g_get_monotonic_time ());
+    if (batch.size () < raw_batch.size ()) {
+      g_print ("[trig] coalesced overview event burst %zu -> %zu\n",
+               raw_batch.size (), batch.size ());
     }
 
-    switch (act) {
-      case UnifiedOverviewAction::None:
-        break;
-      case UnifiedOverviewAction::OpenMonitor: {
-        g_running.store (true, std::memory_order_release);
-        g_print ("[trig] open_overview (%s mon=%p linked=0)\n",
-                 ev.source != nullptr ? ev.source : "?",
-                 static_cast<void *> (target));
-        if (cb != nullptr)
-          cb (true, target, cb_data);
-        overview_show_for_monitor (target);
-        refresh_cached_window_handles ();
-        break;
-      }
-      case UnifiedOverviewAction::OpenAllLinked: {
-        g_running.store (true, std::memory_order_release);
-        g_print ("[trig] open_overview (%s mon=%p linked=1)\n",
-                 ev.source != nullptr ? ev.source : "?",
-                 static_cast<void *> (target));
-        if (cb != nullptr)
-          cb (true, nullptr, cb_data);
-        overview_show_all_linked (target);
-        refresh_cached_window_handles ();
-        break;
-      }
-      case UnifiedOverviewAction::CloseMonitor: {
-        g_last_win_press_us.store (0, std::memory_order_release);
-        g_print ("[trig] close_overview (%s mon=%p)\n",
-                 ev.source != nullptr ? ev.source : "?",
-                 static_cast<void *> (target));
-        overview_hide_for_monitor (target);
-        refresh_cached_window_handles ();
-        if (!overview_any_open ()) {
-          g_running.store (false, std::memory_order_release);
-          if (cb != nullptr)
-            cb (false, target, cb_data);
+    for (const OverviewQueuedEvent &ev : batch) {
+      saw_transition = true;
+      const bool linked = get_config ().multi_monitor_overview_linked;
+      HMONITOR target =
+          (ev.monitor != nullptr) ? ev.monitor : monitor_manager_active_monitor ();
+      const bool target_open = overview_is_open_for_monitor (target);
+      const bool any_open = overview_any_open ();
+
+      UnifiedOverviewAction act = UnifiedOverviewAction::None;
+      if (ev.op == OverviewQueueOp::CloseAll) {
+        act = any_open ? UnifiedOverviewAction::CloseAll
+                       : UnifiedOverviewAction::None;
+      } else if (ev.op == OverviewQueueOp::CloseMonitor) {
+        if (linked) {
+          act = any_open ? UnifiedOverviewAction::CloseAll
+                         : UnifiedOverviewAction::None;
+        } else if (target_open) {
+          act = UnifiedOverviewAction::CloseMonitor;
+        } else if (any_open) {
+          act = UnifiedOverviewAction::CloseAll;
         }
-        break;
+      } else {
+        act = decide_unified_overview_action (
+            linked, ev.op == OverviewQueueOp::Toggle, target_open, any_open);
       }
-      case UnifiedOverviewAction::CloseAll: {
-        g_last_win_press_us.store (0, std::memory_order_release);
-        g_running.store (false, std::memory_order_release);
-        g_print ("[trig] close_overview (%s all)\n",
-                 ev.source != nullptr ? ev.source : "?");
-        overview_hide_all ();
-        refresh_cached_window_handles ();
-        if (cb != nullptr)
-          cb (false, nullptr, cb_data);
-        break;
+
+      switch (act) {
+        case UnifiedOverviewAction::None:
+          break;
+        case UnifiedOverviewAction::OpenMonitor: {
+          g_running.store (true, std::memory_order_release);
+          g_print ("[trig] open_overview (%s mon=%p linked=0)\n",
+                   ev.source != nullptr ? ev.source : "?",
+                   static_cast<void *> (target));
+          if (cb != nullptr)
+            cb (true, target, cb_data);
+          overview_show_for_monitor (target);
+          refresh_cached_window_handles ();
+          break;
+        }
+        case UnifiedOverviewAction::OpenAllLinked: {
+          g_running.store (true, std::memory_order_release);
+          g_print ("[trig] open_overview (%s mon=%p linked=1)\n",
+                   ev.source != nullptr ? ev.source : "?",
+                   static_cast<void *> (target));
+          if (cb != nullptr)
+            cb (true, nullptr, cb_data);
+          overview_show_all_linked (target);
+          refresh_cached_window_handles ();
+          break;
+        }
+        case UnifiedOverviewAction::CloseMonitor: {
+          g_last_win_press_us.store (0, std::memory_order_release);
+          g_print ("[trig] close_overview (%s mon=%p)\n",
+                   ev.source != nullptr ? ev.source : "?",
+                   static_cast<void *> (target));
+          overview_hide_for_monitor (target);
+          refresh_cached_window_handles ();
+          if (!overview_any_open ()) {
+            g_running.store (false, std::memory_order_release);
+            if (cb != nullptr)
+              cb (false, target, cb_data);
+          }
+          break;
+        }
+        case UnifiedOverviewAction::CloseAll: {
+          g_last_win_press_us.store (0, std::memory_order_release);
+          g_running.store (false, std::memory_order_release);
+          g_print ("[trig] close_overview (%s all)\n",
+                   ev.source != nullptr ? ev.source : "?");
+          overview_hide_all ();
+          refresh_cached_window_handles ();
+          if (cb != nullptr)
+            cb (false, nullptr, cb_data);
+          break;
+        }
       }
     }
   }
@@ -1234,8 +1228,9 @@ uint64_t enqueue_overview_op_locked(OverviewQueueOp op,
                                     HMONITOR monitor,
                                     bool *out_schedule) {
   const uint64_t seq = g_state_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
-  g_pending_events.push(OverviewStateData{
-      op, seq, source != nullptr ? source : "?", monitor});
+  g_pending_events.push_back(OverviewQueuedEvent{
+      op, seq, source != nullptr ? source : "?", monitor,
+      g_get_monotonic_time()});
   if (!g_dispatch_scheduled) {
     g_dispatch_scheduled = true;
     *out_schedule = true;

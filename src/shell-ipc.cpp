@@ -699,10 +699,19 @@ class PipeSecurity {
   SECURITY_ATTRIBUTES sa_dacl_{};
 };
 
+std::wstring resolve_shell_pipe_name() {
+  wchar_t env_buf[256] = {};
+  const DWORD n = GetEnvironmentVariableW(L"WINOME_IPC_PIPE_NAME", env_buf, 256);
+  if (n > 0 && n < 256)
+    return std::wstring(env_buf, n);
+  return std::wstring(kShellPipeName);
+}
+
 HANDLE create_pipe_instance(PipeSecurity* sec) {
-  auto make_pipe = [](LPSECURITY_ATTRIBUTES sa) {
+  const std::wstring pipe_name = resolve_shell_pipe_name();
+  auto make_pipe = [&pipe_name](LPSECURITY_ATTRIBUTES sa) {
     return CreateNamedPipeW(
-        kShellPipeName,
+        pipe_name.c_str(),
         PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
         PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
         4,
@@ -1831,11 +1840,12 @@ bool ipc_query_running_shell(const std::string& req_json,
     return false;
   out_resp->clear();
 
+  const std::wstring pipe_name = resolve_shell_pipe_name();
   const DWORD total_wait = static_cast<DWORD>(std::max(100, timeout_ms));
   const ULONGLONG deadline = GetTickCount64() + total_wait;
   HANDLE pipe = INVALID_HANDLE_VALUE;
   for (;;) {
-    pipe = CreateFileW(kShellPipeName, GENERIC_READ | GENERIC_WRITE,
+    pipe = CreateFileW(pipe_name.c_str(), GENERIC_READ | GENERIC_WRITE,
                        0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (pipe != INVALID_HANDLE_VALUE)
       break;
@@ -1848,7 +1858,7 @@ bool ipc_query_running_shell(const std::string& req_json,
     if (now >= deadline)
       return false;
     const DWORD rem = static_cast<DWORD>(deadline - now);
-    WaitNamedPipeW(kShellPipeName, std::min<DWORD>(rem, 100));
+    WaitNamedPipeW(pipe_name.c_str(), std::min<DWORD>(rem, 100));
   }
 
   std::string framed = req_json;

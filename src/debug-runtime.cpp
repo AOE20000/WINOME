@@ -172,7 +172,18 @@ void emit_completed_line_locked(DebugStore& s, FILE* stream, const char* default
   s.last_stream = stream;
 
   std::vector<std::string> out_lines;
-  s.folder.push(line, make_timestamp_prefix(), &out_lines);
+  const std::string ts_prefix = make_timestamp_prefix();
+  // Never fold [workarea] lines into "previous line repeated N times": exact
+  // per-event timestamps are essential for correlating DWM/MPO black flashes.
+  if (line.rfind("[workarea]", 0) == 0) {
+    s.folder.flush(ts_prefix, &out_lines);
+    if (LogRepeatFolder::has_existing_timestamp(line))
+      out_lines.push_back(line);
+    else
+      out_lines.push_back(ts_prefix + line);
+  } else {
+    s.folder.push(line, ts_prefix, &out_lines);
+  }
   write_lines_to_stream_locked(s, stream, out_lines);
   maybe_rotate_log_locked(s);
 

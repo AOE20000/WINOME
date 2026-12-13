@@ -439,7 +439,8 @@ void capability_record_failure(SubsystemId id,
   c.detail = detail;
   if (trip_threshold > 0 && c.failure_count >= trip_threshold)
     c.state = CapabilityState::Tripped;
-  else if (c.state == CapabilityState::Unknown)
+  else if (c.state == CapabilityState::Unknown ||
+           c.state == CapabilityState::Active)
     c.state = CapabilityState::Degraded;
   emit_capability_event_locked(c);
 }

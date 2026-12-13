@@ -122,6 +122,11 @@ class EchoDomainHandler final : public winome::IWorkerDomainHandler {
                  std::string* out_data_json,
                  std::string* out_err) override {
     if (op == "echo") {
+      int64_t sleep_ms = 0;
+      if (winome::worker_json_get_int64(params_json, "sleep_ms", &sleep_ms) &&
+          sleep_ms > 0) {
+        Sleep(static_cast<DWORD>(std::min<int64_t>(sleep_ms, 10000)));
+      }
       std::string msg;
       (void)winome::worker_json_get_string(params_json, "msg", &msg);
       *out_data_json =
@@ -379,8 +384,20 @@ class WorkerServiceHub {
     if (is_shared_client && (op == "fault.crash" || op == "fault.hang"))
       return reply_err("forbidden_for_shared_client");
 
-    if (op == "ping")
+    if (op == "fault.hang") {
+      // Deliberately simulate an unresponsive worker for heartbeat watchdog tests.
+      fault_hung_.store(true, std::memory_order_release);
+      return true;
+    }
+
+    if (op == "ping") {
+      if (fault_hung_.load(std::memory_order_acquire))
+        return true;
+      const int64_t since = op_in_flight_since_ms_.load(std::memory_order_acquire);
+      if (since > 0 && (steady_now_ms() - since) >= kMaxOpStallBeforeHangMs)
+        return true;
       return reply_ok(build_ping_data_json());
+    }
 
     if (op == "service.info")
       return reply_ok(build_service_info_json());
@@ -432,9 +449,28 @@ class WorkerServiceHub {
     bool ok = false;
     {
       std::lock_guard<std::mutex> lk(op_mu_);
+      op_in_flight_since_ms_.store(steady_now_ms(), std::memory_order_release);
       ok = handler_->handle_op(op, params_raw, primary_pipe_, &data_json, &err);
+      op_in_flight_since_ms_.store(0, std::memory_order_release);
     }
     return ok ? reply_ok(data_json) : reply_err(err);
+  }
+
+  // Classify control-plane ops that must never be head-of-line blocked by slow
+  // domain RPCs (Bluetooth inquiry, Wi-Fi scans, WinRT queries) on the primary
+  // pipe reader thread.
+  static bool is_control_op(const std::string& payload) {
+    std::string type;
+    if (!winome::worker_json_get_string(payload, "type", &type) ||
+        type != "req") {
+      return true;
+    }
+    std::string op;
+    if (!winome::worker_json_get_string(payload, "op", &op))
+      return true;
+    return op == "ping" || op == "shutdown" || op == "service.info" ||
+           op == "service.subscribe" || op == "service.unsubscribe" ||
+           op == "fault.hang";
   }
 
   void broadcast_event(const std::string& frame) {
@@ -629,6 +665,9 @@ class WorkerServiceHub {
   bool allow_client_shutdown_ = false;
   int idle_exit_sec_ = 0;
   std::atomic<int64_t> last_activity_ms_{0};
+  static constexpr int64_t kMaxOpStallBeforeHangMs = 45000;
+  std::atomic<bool> fault_hung_{false};
+  std::atomic<int64_t> op_in_flight_since_ms_{0};
   std::atomic<bool> stopped_{false};
   std::mutex op_mu_;
   std::mutex clients_mu_;
@@ -770,6 +809,45 @@ int main(int argc, char** argv) {
         break;
     }
   } else {
+    // Decouple domain RPC execution from the primary pipe reader loop so slow
+    // blocking operations (e.g. Bluetooth inquiry/connect, Wi-Fi scan) never
+    // head-of-line block heartbeat "ping" frames and trigger false
+    // heartbeat_hang_timeout kills. Control ops run inline on the reader loop;
+    // genuine deadlocks (>45s) still stall ping and trigger recovery.
+    std::mutex primary_q_mu;
+    std::condition_variable primary_q_cv;
+    std::deque<std::string> primary_q;
+    bool primary_q_closed = false;
+
+    std::thread primary_op_thread([&]() {
+      while (true) {
+        std::string req_payload;
+        {
+          std::unique_lock<std::mutex> lk(primary_q_mu);
+          primary_q_cv.wait(lk, [&]() {
+            return primary_q_closed || !primary_q.empty() ||
+                   exiting.load(std::memory_order_acquire);
+          });
+          if (primary_q.empty()) {
+            if (primary_q_closed || exiting.load(std::memory_order_acquire))
+              break;
+            continue;
+          }
+          req_payload = std::move(primary_q.front());
+          primary_q.pop_front();
+        }
+        if (exiting.load(std::memory_order_acquire))
+          break;
+        const bool keep_running = hub.handle_request(
+            req_payload, /*is_shared_client=*/false,
+            [&pipe, stop_event](const std::string& resp) {
+              return pipe.write_frame(resp, 2000, stop_event);
+            });
+        if (!keep_running)
+          break;
+      }
+    });
+
     while (!exiting.load(std::memory_order_acquire)) {
       std::string payload;
       bool timed_out = false;
@@ -778,14 +856,32 @@ int main(int argc, char** argv) {
           continue;
         break;
       }
-      const bool keep_running = hub.handle_request(
-          payload, /*is_shared_client=*/false,
-          [&pipe, stop_event](const std::string& resp) {
-            return pipe.write_frame(resp, 2000, stop_event);
-          });
-      if (!keep_running)
-        break;
+      if (WorkerServiceHub::is_control_op(payload)) {
+        const bool keep_running = hub.handle_request(
+            payload, /*is_shared_client=*/false,
+            [&pipe, stop_event](const std::string& resp) {
+              return pipe.write_frame(resp, 2000, stop_event);
+            });
+        if (!keep_running)
+          break;
+      } else {
+        {
+          std::lock_guard<std::mutex> lk(primary_q_mu);
+          primary_q.push_back(std::move(payload));
+        }
+        primary_q_cv.notify_one();
+      }
     }
+
+    exiting.store(true, std::memory_order_release);
+    SetEvent(stop_event);
+    {
+      std::lock_guard<std::mutex> lk(primary_q_mu);
+      primary_q_closed = true;
+    }
+    primary_q_cv.notify_all();
+    if (primary_op_thread.joinable())
+      primary_op_thread.join();
   }
 
   exiting.store(true, std::memory_order_release);

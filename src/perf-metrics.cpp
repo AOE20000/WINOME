@@ -321,8 +321,12 @@ void capability_record_failure(SubsystemId id,
       g_print("[abi] circuit-breaker TRIPPED for %s after %u failures (%s)\n",
               c.name, c.failure_count, detail.c_str());
     }
-  } else if (c.state == CapabilityState::Unknown) {
+  } else if (c.state == CapabilityState::Unknown ||
+             c.state == CapabilityState::Active) {
     c.state = CapabilityState::Degraded;
+    if (!detail.empty()) {
+      g_print("[abi] %s -> degraded (%s)\n", c.name, detail.c_str());
+    }
   }
 }
 

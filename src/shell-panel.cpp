@@ -1207,6 +1207,8 @@ on_popover_after_paint (GdkFrameClock *clock G_GNUC_UNUSED, gpointer data)
   complete_popover_open_uncloak (pp, FALSE);
 }
 
+static gboolean popover_raise_idle (gpointer data);
+
 static gboolean
 popover_uncloak_fallback_cb (gpointer data)
 {
@@ -1216,6 +1218,14 @@ popover_uncloak_fallback_cb (gpointer data)
     return G_SOURCE_REMOVE;
   }
   pp->uncloak_fallback_id = 0;
+  // Guarantee raise#0 (geometry clamp + HWND_TOPMOST + overview_restack) runs
+  // BEFORE uncloaking even when the first layout/paint stalled > fallback ms.
+  if (pp->open && !pp->open_raise_done) {
+    panel_popover_cancel_raise (pp);
+    popover_raise_idle (pp);
+    if (!pp->pending_open_uncloak)
+      return G_SOURCE_REMOVE;
+  }
   complete_popover_open_uncloak (pp, TRUE);
   return G_SOURCE_REMOVE;
 }
@@ -1741,18 +1751,18 @@ popover_raise_idle (gpointer data)
                (int)IsWindowVisible (hwnd), (int)cloaked);
       panel_popover_sync_size_ex (pp, TRUE);
     } else {
-      // Subsequent follow-up passes only re-assert HWND_TOPMOST without
-      // touching size/frame so inline drawer animations resize smoothly.
-      SetWindowPos (hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      // Subsequent follow-up passes only re-assert HWND_TOPMOST if GDK/OS
+      // actually demoted the popover out of the topmost band, avoiding
+      // redundant SetWindowPos churn against DWM MPO planes.
+      if ((GetWindowLongPtrW (hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+        SetWindowPos (hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+      }
     }
   }
 
   // Keep the full shell order (this popover > panel > overview) once right
-  // after the map; fullscreen-watcher re-asserts it every 400ms thereafter, so
-  // there is no need to churn SWP_FRAMECHANGED on the panel/overview every
-  // 100ms for a full second (that churn made the popover flicker against the
-  // overview while opening).
+  // after the map; fullscreen-watcher re-asserts it when needed thereafter.
   if (pp->raise_attempts == 0) {
     winome::overview_restack ();
     if (pp->pending_open_uncloak) {
@@ -1761,7 +1771,7 @@ popover_raise_idle (gpointer data)
     }
   }
 
-  if (++pp->raise_attempts < 10) {
+  if (++pp->raise_attempts < 4) {
     pp->raise_source_id = g_timeout_add (100, popover_raise_idle, pp);
     return G_SOURCE_REMOVE;
   }
@@ -1785,7 +1795,8 @@ on_popover_map (GtkWidget *widget, gpointer data)
     g_source_remove (pp->stale_hover_id);
     pp->stale_hover_id = 0;
   }
-  pp->raise_source_id = g_idle_add (popover_raise_idle, pp);
+  pp->raise_source_id =
+      g_idle_add_full (G_PRIORITY_HIGH_IDLE, popover_raise_idle, pp, nullptr);
 }
 
 static void ensure_popover_mouse_hook (void);
@@ -1912,8 +1923,10 @@ panel_popover_open (PanelPopover *pp)
     pp->pending_open_uncloak = TRUE;
     pp->open_frame_painted = FALSE;
     pp->open_raise_done = FALSE;
-    pp->uncloak_fallback_id =
-        g_timeout_add (90, popover_uncloak_fallback_cb, pp);
+    // Lower priority than popover_raise_idle (G_PRIORITY_HIGH_IDLE) so the
+    // fallback timer can never preempt raise#0 on a slow first layout/paint.
+    pp->uncloak_fallback_id = g_timeout_add_full (
+        G_PRIORITY_DEFAULT_IDLE, 150, popover_uncloak_fallback_cb, pp, nullptr);
     if (pp->wrap != nullptr) {
       winome::cancel_tween (pp->wrap, winome::TweenTarget::Kind::opacity);
       gtk_widget_set_opacity (pp->wrap, 0.0);
@@ -1947,7 +1960,8 @@ panel_popover_open (PanelPopover *pp)
     g_source_remove (pp->stale_hover_id);
     pp->stale_hover_id = 0;
   }
-  pp->raise_source_id = g_idle_add (popover_raise_idle, pp);
+  pp->raise_source_id =
+      g_idle_add_full (G_PRIORITY_HIGH_IDLE, popover_raise_idle, pp, nullptr);
 
   g_open_popovers = g_list_append (g_open_popovers, pp);
   ensure_popover_mouse_hook ();

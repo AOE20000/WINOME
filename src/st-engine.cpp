@@ -29,6 +29,9 @@ StEngine::~StEngine() {
 
 bool StEngine::load_stylesheet(const std::string& path) {
   GFile* file = g_file_new_for_path(path.c_str());
+  // Unload any prior copy of this stylesheet so repeated theme reloads do not
+  // accumulate duplicate CRStyleSheet instances on StTheme::custom_stylesheets.
+  st_theme_unload_stylesheet(static_cast<StTheme*>(theme_), file);
   GError* error = nullptr;
   bool ok = st_theme_load_stylesheet(static_cast<StTheme*>(theme_), file,
                                      &error);
@@ -43,6 +46,7 @@ bool StEngine::load_stylesheet(const std::string& path) {
 
 bool StEngine::load_stylesheet_resource(const std::string& resource_uri) {
   GFile* file = g_file_new_for_uri(resource_uri.c_str());
+  st_theme_unload_stylesheet(static_cast<StTheme*>(theme_), file);
   GError* error = nullptr;
   bool ok = st_theme_load_stylesheet(static_cast<StTheme*>(theme_), file,
                                      &error);

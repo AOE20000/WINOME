@@ -384,15 +384,22 @@ std::string WorkerDomainClient::domain() const {
 
 void WorkerDomainClient::set_state(WorkerState st, const std::string& detail) {
   std::function<void(WorkerState, const std::string&)> cb;
+  bool notify_cb = false;
   {
     std::lock_guard<std::mutex> lk(mu_);
+    const bool state_changed = (health_.state != st);
+    const bool detail_changed =
+        !detail.empty() && (health_.last_error != detail);
     health_.state = st;
     if (!detail.empty())
       health_.last_error = detail;
-    cb = cfg_.on_state_changed;
+    if (state_changed || detail_changed) {
+      cb = cfg_.on_state_changed;
+      notify_cb = static_cast<bool>(cb);
+    }
   }
   state_cv_.notify_all();
-  if (cb)
+  if (notify_cb)
     cb(st, detail);
 }
 
@@ -497,10 +504,17 @@ void WorkerDomainClient::reader_loop(std::shared_ptr<RunSession> session) {
 void WorkerDomainClient::supervisor_loop() {
   uint64_t gen = 0;
   int consecutive_failures = 0;
+  std::string pending_restart_reason;
 
   while (!stop_requested_.load(std::memory_order_acquire)) {
     ++gen;
-    set_state(gen == 1 ? WorkerState::Starting : WorkerState::Restarting, {});
+    if (gen == 1) {
+      set_state(WorkerState::Starting, {});
+    } else {
+      std::string reason = std::move(pending_restart_reason);
+      pending_restart_reason.clear();
+      set_state(WorkerState::Restarting, reason);
+    }
 
     auto session = std::make_shared<RunSession>();
     session->generation = gen;
@@ -735,8 +749,10 @@ void WorkerDomainClient::supervisor_loop() {
     if (stop_requested_.load(std::memory_order_acquire))
       break;
 
-    if (manual_restart)
+    if (manual_restart) {
+      pending_restart_reason = fail_reason;
       continue;
+    }
 
     ++consecutive_failures;
     const bool tripped = record_crash_and_check_trip(steady_now_ms());

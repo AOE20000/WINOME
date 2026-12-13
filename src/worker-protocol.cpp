@@ -312,7 +312,7 @@ std::wstring worker_service_mutex_name(const std::string& domain,
   return name;
 }
 
-std::wstring worker_build_user_sddl() {
+std::wstring worker_build_user_dacl_sddl() {
   HANDLE token = nullptr;
   std::wstring user_sid;
   if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) {
@@ -336,8 +336,11 @@ std::wstring worker_build_user_sddl() {
     sddl += L"(A;;GA;;;" + user_sid + L")";
   else
     sddl += L"(A;;GA;;;AU)";
-  sddl += L"S:(ML;;NW;;;ME)";
   return sddl;
+}
+
+std::wstring worker_build_user_sddl() {
+  return worker_build_user_dacl_sddl() + L"S:(ML;;NW;;;ME)";
 }
 
 std::string worker_json_escape(const std::string& s) {
@@ -494,25 +497,33 @@ WorkerPipeChannel::~WorkerPipeChannel() {
 bool WorkerPipeChannel::create_server(const std::wstring& pipe_name) {
   close();
 
-  SECURITY_ATTRIBUTES sa{};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = FALSE;
-  PSECURITY_DESCRIPTOR sd = nullptr;
-  const std::wstring sddl = worker_build_user_sddl();
-  if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
-    sa.lpSecurityDescriptor = sd;
+  auto create_pipe_with_sddl = [&](const std::wstring& sddl) -> HANDLE {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = FALSE;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+      sa.lpSecurityDescriptor = sd;
+    }
+    HANDLE pipe = CreateNamedPipeW(
+        pipe_name.c_str(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+            PIPE_REJECT_REMOTE_CLIENTS,
+        1, 65536, 65536, 0, sd ? &sa : nullptr);
+    const DWORD err = (pipe == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    if (sd != nullptr)
+      LocalFree(sd);
+    if (pipe == INVALID_HANDLE_VALUE)
+      SetLastError(err);
+    return pipe;
+  };
+
+  HANDLE h = create_pipe_with_sddl(worker_build_user_sddl());
+  if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PRIVILEGE_NOT_HELD) {
+    h = create_pipe_with_sddl(worker_build_user_dacl_sddl());
   }
-
-  HANDLE h = CreateNamedPipeW(
-      pipe_name.c_str(),
-      PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
-          PIPE_REJECT_REMOTE_CLIENTS,
-      1, 65536, 65536, 0, sd ? &sa : nullptr);
-
-  if (sd != nullptr)
-    LocalFree(sd);
 
   if (h == INVALID_HANDLE_VALUE)
     return false;
@@ -538,27 +549,35 @@ bool WorkerPipeChannel::create_server_multi(const std::wstring& pipe_name,
                                             DWORD max_instances) {
   close();
 
-  SECURITY_ATTRIBUTES sa{};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = FALSE;
-  PSECURITY_DESCRIPTOR sd = nullptr;
-  const std::wstring sddl = worker_build_user_sddl();
-  if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
-    sa.lpSecurityDescriptor = sd;
-  }
-
   const DWORD clamped_instances =
       (max_instances == 0) ? 1u : max_instances;
-  HANDLE h = CreateNamedPipeW(
-      pipe_name.c_str(),
-      PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
-          PIPE_REJECT_REMOTE_CLIENTS,
-      clamped_instances, 65536, 65536, 0, sd ? &sa : nullptr);
+  auto create_pipe_with_sddl = [&](const std::wstring& sddl) -> HANDLE {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = FALSE;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+      sa.lpSecurityDescriptor = sd;
+    }
+    HANDLE pipe = CreateNamedPipeW(
+        pipe_name.c_str(),
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+            PIPE_REJECT_REMOTE_CLIENTS,
+        clamped_instances, 65536, 65536, 0, sd ? &sa : nullptr);
+    const DWORD err = (pipe == INVALID_HANDLE_VALUE) ? GetLastError() : 0;
+    if (sd != nullptr)
+      LocalFree(sd);
+    if (pipe == INVALID_HANDLE_VALUE)
+      SetLastError(err);
+    return pipe;
+  };
 
-  if (sd != nullptr)
-    LocalFree(sd);
+  HANDLE h = create_pipe_with_sddl(worker_build_user_sddl());
+  if (h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PRIVILEGE_NOT_HELD) {
+    h = create_pipe_with_sddl(worker_build_user_dacl_sddl());
+  }
 
   if (h == INVALID_HANDLE_VALUE)
     return false;

@@ -70,23 +70,31 @@ bool WorkerShmDoubleBuffer::create(const std::wstring& name,
   if (total > 0x7FFFFFFFull)
     return false;
 
-  SECURITY_ATTRIBUTES sa{};
-  sa.nLength = sizeof(sa);
-  sa.bInheritHandle = FALSE;
-  PSECURITY_DESCRIPTOR sd = nullptr;
-  const std::wstring sddl = worker_build_user_sddl();
-  if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
-          sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
-    sa.lpSecurityDescriptor = sd;
+  auto create_mapping_with_sddl = [&](const std::wstring& sddl) -> HANDLE {
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = FALSE;
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.c_str(), SDDL_REVISION_1, &sd, nullptr)) {
+      sa.lpSecurityDescriptor = sd;
+    }
+    HANDLE mapping = CreateFileMappingW(
+        INVALID_HANDLE_VALUE, sd ? &sa : nullptr, PAGE_READWRITE,
+        static_cast<DWORD>(total >> 32), static_cast<DWORD>(total & 0xFFFFFFFFu),
+        name.c_str());
+    const DWORD err = (mapping == nullptr) ? GetLastError() : 0;
+    if (sd != nullptr)
+      LocalFree(sd);
+    if (mapping == nullptr)
+      SetLastError(err);
+    return mapping;
+  };
+
+  HANDLE h = create_mapping_with_sddl(worker_build_user_sddl());
+  if (h == nullptr && GetLastError() == ERROR_PRIVILEGE_NOT_HELD) {
+    h = create_mapping_with_sddl(worker_build_user_dacl_sddl());
   }
-
-  HANDLE h = CreateFileMappingW(
-      INVALID_HANDLE_VALUE, sd ? &sa : nullptr, PAGE_READWRITE,
-      static_cast<DWORD>(total >> 32), static_cast<DWORD>(total & 0xFFFFFFFFu),
-      name.c_str());
-
-  if (sd != nullptr)
-    LocalFree(sd);
 
   if (h == nullptr)
     return false;

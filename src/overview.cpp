@@ -505,6 +505,7 @@ static void on_overview_config_changed_global (void *user_data);
 static void schedule_dynamic_workspaces_check (guint delay_ms = 250);
 static bool is_external_foreground_target (HWND fg);
 static void mark_ws_switch_settled_for_live_watch (void);
+static void sync_live_window_stamps_after_rebuild (void);
 
 // --- helpers -----------------------------------------------------------------
 
@@ -3242,7 +3243,10 @@ struct OverviewView {
   bool m_gl_backing_sanitized = false;
   bool m_open_perf_pending = false;
   bool m_anim_includes_ws_switch = false;
+  bool m_in_place_overview = false;
   HWND m_pending_close_hwnd = nullptr;
+  HWND m_last_stubborn_close_hwnd = nullptr;
+  gint64 m_last_stubborn_close_us = 0;
   gint64 m_open_perf_show_us = 0;
   gint64 m_open_perf_trans_us = 0;
   gint64 m_open_perf_tick0_enter_us = 0;
@@ -5360,6 +5364,13 @@ place_overview_locked (bool opening, int switch_dir = 0,
 {
   if (m_window == nullptr || !gtk_widget_get_visible (m_window))
     return;
+  if (m_in_place_overview)
+    return;
+  struct PlaceGuard {
+    bool &flag;
+    explicit PlaceGuard (bool &f) : flag (f) { flag = true; }
+    ~PlaceGuard () { flag = false; }
+  } place_guard (m_in_place_overview);
 
   // A plain relayout (window closed etc.) ends any in-flight workspace
   // switch instantly: the rebuilt slots are the new truth.
@@ -5878,6 +5889,8 @@ place_overview_locked (bool opening, int switch_dir = 0,
   }
   if (opening) {
     sync_live_window_watch (true);
+  } else {
+    sync_live_window_stamps_after_rebuild ();
   }
   if (debug_get_flags ().zorder_trace)
     dump_zorder (this, "placed");
@@ -6999,6 +7012,8 @@ finish_hide (void)
   set_hover (-1, true);
   cancel_pending_place_idles ();
   cancel_delayed_rebuild ();
+  m_last_stubborn_close_hwnd = nullptr;
+  m_last_stubborn_close_us = 0;
   m_opening_in_progress = false;
   if (m_anim.source != 0) {
     gtk_widget_remove_tick_callback (m_window, m_anim.source);
@@ -7247,7 +7262,9 @@ delayed_rebuild_cb (gpointer user_data G_GNUC_UNUSED)
           dismiss ("ov-close-confirm");
           return G_SOURCE_REMOVE;
         }
-        g_print ("[ov] close target=%p still open after delay (no-op rebuild skipped)\n",
+        m_last_stubborn_close_hwnd = closed;
+        m_last_stubborn_close_us = g_get_monotonic_time ();
+        g_print ("[ov] close target=%p still open after delay (no-op rebuild skipped; click again to focus)\n",
                  static_cast<void *> (closed));
         return G_SOURCE_REMOVE;
       }
@@ -7861,9 +7878,35 @@ can_auto_focus_overview_search (void)
 }
 
 void
+ensure_gtk_window_active_if_foreground (void)
+{
+  if (m_window == nullptr || m_hwnd == nullptr || m_cloaked_for_open ||
+      !m_placed || m_anim.source != 0) {
+    return;
+  }
+  if (GetForegroundWindow () == m_hwnd &&
+      !gtk_window_is_active (GTK_WINDOW (m_window))) {
+    // Only nudge Win32 keyboard focus when already uncloaked and settled;
+    // never forge synchronous WM_ACTIVATE into GDK4's Win32 WndProc.
+    if (GetFocus () != m_hwnd)
+      SetFocus (m_hwnd);
+  }
+}
+
+void
 focus_overview_window (bool focus_search)
 {
-  acquire_overview_foreground (m_hwnd);
+  const bool was_fg_and_active =
+      (m_window != nullptr && m_hwnd != nullptr &&
+       GetForegroundWindow () == m_hwnd &&
+       gtk_window_is_active (GTK_WINDOW (m_window)));
+  const bool was_dormant =
+      (m_search != nullptr &&
+       gtk_widget_has_css_class (m_search, "search-dormant"));
+  const bool was_search_focused = is_search_focused ();
+
+  if (!was_fg_and_active)
+    acquire_overview_foreground (m_hwnd);
   if (m_window == nullptr)
     return;
   // Keep GTK/IME focus armed on m_search's GtkText at all times while overview
@@ -7878,12 +7921,21 @@ focus_overview_window (bool focus_search)
   } else if (m_root != nullptr) {
     gtk_widget_grab_focus (m_root);
   }
+  const bool now_dormant =
+      (m_search != nullptr &&
+       gtk_widget_has_css_class (m_search, "search-dormant"));
   HWND cur_fg = GetForegroundWindow ();
+  const bool now_active = gtk_window_is_active (GTK_WINDOW (m_window));
+  const bool now_search_focused = is_search_focused ();
+  if (was_fg_and_active && cur_fg == m_hwnd && now_active &&
+      was_dormant == now_dormant && was_search_focused == now_search_focused) {
+    return;
+  }
   g_print ("[ov-focus] focus_overview search=%d fg_ok=%d(%s) active=%d search_focus=%d\n",
            focus_search ? 1 : 0, cur_fg == m_hwnd ? 1 : 0,
            hwnd_class_utf8_diag (cur_fg).c_str (),
-           gtk_window_is_active (GTK_WINDOW (m_window)) ? 1 : 0,
-           is_search_focused () ? 1 : 0);
+           now_active ? 1 : 0,
+           now_search_focused ? 1 : 0);
 }
 
 void
@@ -7930,8 +7982,10 @@ focus_verify_cb (gpointer user_data G_GNUC_UNUSED)
   if (should_reclaim_overview_foreground (fg)) {
     acquire_overview_foreground (m_hwnd);
   }
-  if (GetForegroundWindow () == m_hwnd)
+  if (GetForegroundWindow () == m_hwnd) {
+    ensure_gtk_window_active_if_foreground ();
     ensure_search_entry_focus ();
+  }
   HWND after_fg = GetForegroundWindow ();
   g_print ("[ov-focus] verify fg_ok=%d(%s) active=%d search_focus=%d dormant=%d\n",
            after_fg == m_hwnd ? 1 : 0,
@@ -7962,8 +8016,10 @@ recheck_overview_search_focus_on_settle (const char *tag)
   HWND fg = GetForegroundWindow ();
   if (should_reclaim_overview_foreground (fg))
     acquire_overview_foreground (m_hwnd);
-  if (GetForegroundWindow () == m_hwnd)
+  if (GetForegroundWindow () == m_hwnd) {
+    ensure_gtk_window_active_if_foreground ();
     ensure_search_entry_focus ();
+  }
   HWND after_fg = GetForegroundWindow ();
   g_print ("[ov-focus] settle(%s) fg_ok=%d(%s) active=%d search_focus=%d dormant=%d\n",
            tag != nullptr ? tag : "?", after_fg == m_hwnd ? 1 : 0,
@@ -9722,7 +9778,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       return;
     ensure_overview_visible_on_active_desktop (active_index);
     schedule_vd_cloak_guard (60);
-    if (!m_placed)
+    if (!m_placed || m_in_place_overview)
       return;
     const bool count_changed = (count != (int)m_desktops.size ());
     const bool active_changed =
@@ -9791,6 +9847,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     m_overview_surface_hooked = false;
     cancel_pending_place_idles ();
     cancel_delayed_rebuild ();
+    m_last_stubborn_close_hwnd = nullptr;
+    m_last_stubborn_close_us = 0;
     cancel_hover_idle ();
     cancel_focus_verify ();
     cancel_settle_hover ();
@@ -10301,6 +10359,20 @@ on_chrome_clicked (GtkButton *btn G_GNUC_UNUSED,
                    gpointer user_data G_GNUC_UNUSED)
 {
   HWND target = g_chrome_target;
+  OverviewView *owner = g_chrome_owner_view;
+  if (owner != nullptr && target != nullptr && IsWindow (target) &&
+      owner->m_last_stubborn_close_hwnd == target &&
+      (g_get_monotonic_time () - owner->m_last_stubborn_close_us) <=
+          8LL * 1000LL * 1000LL) {
+    owner->m_last_stubborn_close_hwnd = nullptr;
+    owner->m_last_stubborn_close_us = 0;
+    g_print ("[ov] close target=%p clicked again while still open -> focusing for in-app dialog\n",
+             static_cast<void *> (target));
+    owner->set_hover (-1, true);
+    g_pending_activate_hwnd = target;
+    owner->dismiss ("ov-close-stubborn-focus");
+    return;
+  }
   if (target != nullptr && IsWindow (target)) {
     const BOOL posted = PostMessageW (target, WM_CLOSE, 0, 0);
     const DWORD gle = posted ? 0 : GetLastError ();
@@ -10310,7 +10382,6 @@ on_chrome_clicked (GtkButton *btn G_GNUC_UNUSED,
     if (!posted)
       PostMessageW (target, WM_SYSCOMMAND, SC_CLOSE, 0);
   }
-  OverviewView *owner = g_chrome_owner_view;
   if (owner != nullptr) {
     owner->set_hover (-1, true);
     owner->schedule_delayed_rebuild (250, target);
@@ -11871,13 +11942,13 @@ hide_idle (gpointer user_data G_GNUC_UNUSED)
 static gboolean
 shift_app_grid_idle (gpointer user_data G_GNUC_UNUSED)
 {
-  g_print ("[trig] double win-key -> app-grid\n");
   OverviewView *v = active_chrome_or_focused_view ();
   if (!overview_active () || v == nullptr || v->m_window == nullptr) {
     g_pending_shift_app_grid.store (false, std::memory_order_release);
     return G_SOURCE_REMOVE;
   }
   if (!gtk_widget_get_visible (v->m_window) || !v->m_placed) {
+    g_print ("[trig] double win-key -> app-grid\n");
     g_pending_shift_app_grid.store (true, std::memory_order_release);
     v->m_pending_show_state = ControlsState::APP_GRID;
     g_atomic_can_shift_app_grid.store (false, std::memory_order_release);
@@ -11886,6 +11957,7 @@ shift_app_grid_idle (gpointer user_data G_GNUC_UNUSED)
   g_pending_shift_app_grid.store (false, std::memory_order_release);
   if (v->m_target_state == ControlsState::HIDDEN)
     return G_SOURCE_REMOVE;
+  g_print ("[trig] double win-key -> app-grid\n");
   if (v->m_target_state == ControlsState::WINDOW_PICKER)
     v->start_state_transition (ControlsState::APP_GRID, kOpenMs);
   restack_locked ();
@@ -12027,11 +12099,25 @@ live_window_poll_cb (gpointer user_data G_GNUC_UNUSED)
 }
 
 static gint64 g_live_last_ws_switch_us = 0;
+static gint64 g_live_last_rebuild_us = 0;
 
 static void
 mark_ws_switch_settled_for_live_watch (void)
 {
   g_live_last_ws_switch_us = g_get_monotonic_time ();
+  if (!g_live_watch_active)
+    return;
+  if (g_live_reconcile_timer != 0) {
+    g_source_remove (g_live_reconcile_timer);
+    g_live_reconcile_timer = 0;
+  }
+  g_live_window_stamps = capture_live_window_stamps ();
+}
+
+static void
+sync_live_window_stamps_after_rebuild (void)
+{
+  g_live_last_rebuild_us = g_get_monotonic_time ();
   if (!g_live_watch_active)
     return;
   if (g_live_reconcile_timer != 0) {
@@ -12059,12 +12145,16 @@ reconcile_live_windows_now (void)
   if (!overview_window_stamps_changed (g_live_window_stamps, current))
     return;
   // Explorer flips DWM_CLOAKED_SHELL (0x2) on windows across desktops right
-  // after an Overview workspace switch. If ONLY shell-cloak bits changed
-  // within 600ms of our own switch, absorb the updated stamps without firing
-  // a spurious full overview rebuild + 200ms relayout animation.
+  // after an Overview workspace switch or dynamic workspace rebuild. If ONLY
+  // shell-cloak bits changed within 600ms of our own switch/rebuild, absorb
+  // the updated stamps without firing a spurious full overview rebuild.
   const gint64 now_us = g_get_monotonic_time ();
-  if (g_live_last_ws_switch_us > 0 &&
-      (now_us - g_live_last_ws_switch_us) < 600LL * 1000LL &&
+  const bool recent_ws_or_rebuild =
+      (g_live_last_ws_switch_us > 0 &&
+       (now_us - g_live_last_ws_switch_us) < 600LL * 1000LL) ||
+      (g_live_last_rebuild_us > 0 &&
+       (now_us - g_live_last_rebuild_us) < 600LL * 1000LL);
+  if (recent_ws_or_rebuild &&
       !overview_window_stamps_changed_ignoring_shell_cloak (
           g_live_window_stamps, current)) {
     g_live_window_stamps = std::move (current);

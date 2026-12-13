@@ -14,6 +14,7 @@
 #include <shobjidl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <condition_variable>
@@ -1054,6 +1055,18 @@ bool winrt_get_notifications(std::vector<WinomeSystemNotification>* out,
     return false;
   out->clear();
 
+  static std::atomic<int64_t> g_tripped_until_ms{0};
+  constexpr int64_t kTrippedRetryIntervalMs = 5LL * 60LL * 1000LL;
+  const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (capability_get(SubsystemId::WinRtNotifications).state ==
+          CapabilityState::Tripped &&
+      now_ms < g_tripped_until_ms.load(std::memory_order_acquire)) {
+    if (access_allowed != nullptr)
+      *access_allowed = false;
+    return read_wpn_database_fallback(out);
+  }
+
   struct State {
     bool ok = false;
     bool allowed = false;
@@ -1179,9 +1192,21 @@ bool winrt_get_notifications(std::vector<WinomeSystemNotification>* out,
   if (!completed) {
     capability_record_failure(SubsystemId::WinRtNotifications,
                               "WinRT UserNotificationListener timed out");
+    const CapabilityStatus cap =
+        capability_get(SubsystemId::WinRtNotifications);
+    if (cap.state == CapabilityState::Tripped) {
+      const int64_t after_ms =
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()).count();
+      g_tripped_until_ms.store(after_ms + kTrippedRetryIntervalMs,
+                               std::memory_order_release);
+    }
     if (read_wpn_database_fallback(out)) {
-      capability_set(SubsystemId::WinRtNotifications, CapabilityState::Active,
-                     "WPN database read-only fallback");
+      if (cap.state != CapabilityState::Tripped) {
+        capability_set(SubsystemId::WinRtNotifications,
+                       CapabilityState::Degraded,
+                       "WPN database read-only fallback");
+      }
       if (access_allowed != nullptr)
         *access_allowed = false;
       return true;
@@ -1192,13 +1217,18 @@ bool winrt_get_notifications(std::vector<WinomeSystemNotification>* out,
   }
   if (!st->ok || !st->allowed) {
     if (read_wpn_database_fallback(out)) {
-      capability_set(SubsystemId::WinRtNotifications, CapabilityState::Active,
-                     "WPN database read-only fallback");
+      if (capability_get(SubsystemId::WinRtNotifications).state !=
+          CapabilityState::Tripped) {
+        capability_set(SubsystemId::WinRtNotifications,
+                       CapabilityState::Degraded,
+                       "WPN database read-only fallback");
+      }
       if (access_allowed != nullptr)
         *access_allowed = false;
       return true;
     }
   }
+  g_tripped_until_ms.store(0, std::memory_order_release);
   if (access_allowed != nullptr)
     *access_allowed = st->allowed;
 
