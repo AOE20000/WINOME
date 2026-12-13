@@ -681,8 +681,10 @@ void submit_run_command(const std::string& raw,
           } else {
             set_description_status(
                 r->err.empty() ? "Command failed" : r->err, true);
-            if (g_run.entry != nullptr)
+            if (g_run.entry != nullptr) {
               gtk_widget_grab_focus(g_run.entry);
+              gtk_editable_select_region(GTK_EDITABLE(g_run.entry), 0, -1);
+            }
           }
           return G_SOURCE_REMOVE;
         },
@@ -1157,6 +1159,164 @@ std::string run_complete_filesystem_path(const std::string& prefix) {
   return suffix.empty() ? base_utf8 : (base_utf8 + suffix);
 }
 
+namespace {
+
+struct ResolvedRunTarget {
+  bool found = false;
+  bool is_uri = false;
+  bool is_direct_exe = false;
+  std::wstring target;
+};
+
+bool has_exe_extension_ci(const std::wstring& path) {
+  if (path.size() < 4)
+    return false;
+  const std::wstring ext = path.substr(path.size() - 4);
+  return _wcsicmp(ext.c_str(), L".exe") == 0;
+}
+
+std::wstring expand_run_path_tokens(const std::wstring& raw) {
+  if (raw.empty())
+    return {};
+  std::wstring s = raw;
+  if (s[0] == L'~' && (s.size() == 1 || s[1] == L'\\' || s[1] == L'/')) {
+    wchar_t home[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableW(L"USERPROFILE", home, MAX_PATH);
+    if (n > 0 && n < MAX_PATH)
+      s = std::wstring(home, n) + s.substr(1);
+  }
+  if (s.find(L'%') != std::wstring::npos) {
+    wchar_t expanded[1024] = {};
+    const DWORD n = ExpandEnvironmentStringsW(s.c_str(), expanded, 1024);
+    if (n > 0 && n < 1024)
+      s.assign(expanded, n - 1);
+  }
+  return s;
+}
+
+bool is_registered_uri_scheme(const std::wstring& s) {
+  const size_t colon = s.find(L':');
+  if (colon == std::wstring::npos || colon < 2 || colon > 32)
+    return false;
+  if (!iswalpha(s[0]))
+    return false;
+  for (size_t i = 1; i < colon; ++i) {
+    const wchar_t c = s[i];
+    if (!iswalnum(c) && c != L'+' && c != L'-' && c != L'.')
+      return false;
+  }
+  const std::wstring scheme = s.substr(0, colon);
+  if (_wcsicmp(scheme.c_str(), L"http") == 0 ||
+      _wcsicmp(scheme.c_str(), L"https") == 0 ||
+      _wcsicmp(scheme.c_str(), L"ms-settings") == 0 ||
+      _wcsicmp(scheme.c_str(), L"shell") == 0 ||
+      _wcsicmp(scheme.c_str(), L"mailto") == 0 ||
+      _wcsicmp(scheme.c_str(), L"file") == 0) {
+    return true;
+  }
+  HKEY hk = nullptr;
+  bool ok = false;
+  if (RegOpenKeyExW(HKEY_CLASSES_ROOT, scheme.c_str(), 0, KEY_READ, &hk) ==
+      ERROR_SUCCESS) {
+    DWORD type = 0;
+    DWORD cb = 0;
+    if (RegQueryValueExW(hk, L"URL Protocol", nullptr, &type, nullptr, &cb) ==
+        ERROR_SUCCESS) {
+      ok = true;
+    }
+    RegCloseKey(hk);
+  }
+  return ok;
+}
+
+bool query_app_paths_registry(const std::wstring& exe_name,
+                              std::wstring* out_path) {
+  if (exe_name.empty() || exe_name.find_first_of(L"\\/:") != std::wstring::npos)
+    return false;
+  std::wstring key_names[2] = {exe_name, exe_name + L".exe"};
+  const int count = has_exe_extension_ci(exe_name) ? 1 : 2;
+  const HKEY roots[2] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+  for (int i = 0; i < count; ++i) {
+    const std::wstring subkey =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\" +
+        key_names[i];
+    for (HKEY root : roots) {
+      wchar_t buf[1024] = {};
+      DWORD cb = sizeof(buf);
+      DWORD type = 0;
+      if (RegGetValueW(root, subkey.c_str(), nullptr,
+                       RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, &type, buf,
+                       &cb) == ERROR_SUCCESS &&
+          buf[0] != L'\0') {
+        std::wstring p = expand_run_path_tokens(buf);
+        if (p.size() >= 2 && p.front() == L'"' && p.back() == L'"')
+          p = p.substr(1, p.size() - 2);
+        if (!p.empty() &&
+            GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+          if (out_path != nullptr)
+            *out_path = std::move(p);
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Silently resolves a user-typed Run target before invoking Explorer's
+// IShellDispatch2::ShellExecute (which lacks SEE_MASK_FLAG_NO_UI and would
+// otherwise pop up a native "Windows cannot find '...'" modal dialog).
+ResolvedRunTarget resolve_run_target_silently(const std::wstring& raw_target) {
+  ResolvedRunTarget res{};
+  const std::wstring expanded = expand_run_path_tokens(raw_target);
+  if (expanded.empty())
+    return res;
+
+  if (is_registered_uri_scheme(expanded)) {
+    res.found = true;
+    res.is_uri = true;
+    res.target = expanded;
+    return res;
+  }
+
+  const DWORD attrs = GetFileAttributesW(expanded.c_str());
+  if (attrs != INVALID_FILE_ATTRIBUTES) {
+    res.found = true;
+    res.is_direct_exe =
+        ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) && has_exe_extension_ci(expanded);
+    res.target = expanded;
+    return res;
+  }
+
+  // SearchPathW checks WinOME's full PATH (including user/MSYS2 tools) and
+  // System32 without ever displaying a Windows error dialog.
+  static constexpr const wchar_t* kExts[] = {
+      nullptr, L".exe", L".com", L".bat", L".cmd", L".msc", L".cpl"};
+  wchar_t found_buf[1024] = {};
+  for (const wchar_t* ext : kExts) {
+    const DWORD n = SearchPathW(nullptr, expanded.c_str(), ext, 1024,
+                                found_buf, nullptr);
+    if (n > 0 && n < 1024) {
+      res.found = true;
+      res.target.assign(found_buf, n);
+      res.is_direct_exe = has_exe_extension_ci(res.target);
+      return res;
+    }
+  }
+
+  std::wstring app_path;
+  if (query_app_paths_registry(expanded, &app_path)) {
+    res.found = true;
+    res.target = std::move(app_path);
+    res.is_direct_exe = has_exe_extension_ci(res.target);
+    return res;
+  }
+
+  return res;
+}
+
+}  // namespace
+
 bool execute_run_command_with_monitor(const std::string& raw_cmd,
                                       bool in_terminal,
                                       bool run_as_admin,
@@ -1170,8 +1330,16 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
   if (trimmed.empty())
     return false;
 
-  const auto action =
-      classify_run_internal_command(trimmed, get_config().developer_mode);
+  const bool dev_mode = get_config().developer_mode;
+  const auto action = classify_run_internal_command(trimmed, dev_mode);
+  if (action == RunInternalAction::None && !dev_mode &&
+      classify_run_internal_command(trimmed, true) != RunInternalAction::None) {
+    if (out_err != nullptr) {
+      *out_err = tr("Enable Developer Mode in Settings to run this command",
+                    "请先在设置中开启开发者模式以运行该指令");
+    }
+    return false;
+  }
   switch (action) {
     case RunInternalAction::OpenLookingGlass:
       if (cbs.open_looking_glass && cbs.open_looking_glass())
@@ -1215,8 +1383,18 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
 
   debug_append_log("run", std::string("[run] exec: ") + trimmed);
 
+  const bool want_deelevate = should_deelevate_launch(
+      is_process_elevated(), run_as_admin, get_config().deelevate_launched_apps);
+
   if (in_terminal) {
     const std::wstring wargs = L"/k " + utf8_to_wide(trimmed);
+    if (want_deelevate) {
+      const ResolvedRunTarget cmd_res = resolve_run_target_silently(L"cmd.exe");
+      if (cmd_res.found && cmd_res.is_direct_exe &&
+          create_process_deelevated(cmd_res.target, wargs, L"", SW_SHOWNORMAL)) {
+        return true;
+      }
+    }
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
@@ -1242,10 +1420,38 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
   const std::wstring wfile = utf8_to_wide(parts.executable);
   const std::wstring wargs = utf8_to_wide(parts.arguments);
 
-  if (should_deelevate_launch(is_process_elevated(), run_as_admin,
-                              get_config().deelevate_launched_apps)) {
-    if (shell_execute_deelevated(wfile, wargs, L"", SW_SHOWNORMAL))
-      return true;
+  if (want_deelevate) {
+    // Check unquoted full path with spaces first so Explorer never receives a
+    // truncated prefix like "C:\Program".
+    ResolvedRunTarget resolved{};
+    std::wstring effective_args = wargs;
+    if (!parts.arguments.empty()) {
+      const std::wstring wfull = expand_run_path_tokens(utf8_to_wide(trimmed));
+      const DWORD full_attrs = GetFileAttributesW(wfull.c_str());
+      if (full_attrs != INVALID_FILE_ATTRIBUTES) {
+        resolved.found = true;
+        resolved.target = wfull;
+        resolved.is_direct_exe = ((full_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) &&
+                                 has_exe_extension_ci(wfull);
+        effective_args.clear();
+      }
+    }
+    if (!resolved.found)
+      resolved = resolve_run_target_silently(wfile);
+
+    if (resolved.found) {
+      if (resolved.is_direct_exe) {
+        if (create_process_deelevated(resolved.target, effective_args, L"",
+                                      SW_SHOWNORMAL)) {
+          return true;
+        }
+        // Do NOT fall through to IShellDispatch2::ShellExecute for a .exe:
+        // Explorer lacks SEE_MASK_FLAG_NO_UI and would show a native error box.
+      } else if (shell_execute_deelevated(resolved.target, effective_args, L"",
+                                          SW_SHOWNORMAL)) {
+        return true;
+      }
+    }
   }
 
   SHELLEXECUTEINFOW sei{};
@@ -1265,7 +1471,7 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
   const DWORD err = GetLastError();
   // Fall back to full-line path check (handles unquoted path with spaces).
   if (!parts.arguments.empty()) {
-    const std::wstring wfull = utf8_to_wide(trimmed);
+    const std::wstring wfull = expand_run_path_tokens(utf8_to_wide(trimmed));
     if (GetFileAttributesW(wfull.c_str()) != INVALID_FILE_ATTRIBUTES) {
       SHELLEXECUTEINFOW sei2{};
       sei2.cbSize = sizeof(sei2);
@@ -1282,8 +1488,15 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
     }
   }
 
-  if (out_err != nullptr)
-    *out_err = format_win32_error_utf8(err);
+  if (out_err != nullptr) {
+    const std::string sys_err = format_win32_error_utf8(err);
+    if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
+      *out_err = std::string(tr("Cannot find '", "找不到 '")) +
+                 parts.executable + tr("': ", "'：") + sys_err;
+    } else {
+      *out_err = sys_err;
+    }
+  }
   return false;
 }
 
