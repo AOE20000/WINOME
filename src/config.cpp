@@ -424,6 +424,12 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += ",";
   out += nl;
   out += ind;
+  out += "\"deelevate_launched_apps\":";
+  out += sp;
+  out += cfg.deelevate_launched_apps ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
   out += "\"overview_window_blacklist\":";
   out += sp;
   out += cfg.overview_window_blacklist ? "true" : "false";
@@ -640,6 +646,8 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_bool(json, &pos, &cfg.start_in_overview);
     else if (key == "auto_elevate")
       ok = parse_json_bool(json, &pos, &cfg.auto_elevate);
+    else if (key == "deelevate_launched_apps")
+      ok = parse_json_bool(json, &pos, &cfg.deelevate_launched_apps);
     else if (key == "overview_window_blacklist")
       ok = parse_json_bool(json, &pos, &cfg.overview_window_blacklist);
     else if (key == "live_wallpaper_mode")

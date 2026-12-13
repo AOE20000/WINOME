@@ -7645,6 +7645,31 @@ int main() {
     CHECK(!winome::is_anticheat_or_game_process_name(L"chrome.exe"));
   }
 
+  // Phase 4 (#8): Medium-IL child launch de-elevation policy & config roundtrip.
+  {
+    winome::WinomeConfig cfg4{};
+    CHECK(cfg4.deelevate_launched_apps);  // default ON for safe Medium-IL launches
+    cfg4.deelevate_launched_apps = false;
+    const std::string j4 = winome::serialize_config(cfg4, false);
+    CHECK(j4.find("\"deelevate_launched_apps\":false") != std::string::npos);
+    winome::WinomeConfig p4{};
+    CHECK(winome::parse_config(j4, &p4));
+    CHECK(!p4.deelevate_launched_apps);
+
+    // Exhaustive truth table for should_deelevate_launch(elevated, as_admin, cfg).
+    CHECK(winome::should_deelevate_launch(true, false, true));
+    CHECK(!winome::should_deelevate_launch(true, true, true));
+    CHECK(!winome::should_deelevate_launch(true, false, false));
+    CHECK(!winome::should_deelevate_launch(true, true, false));
+    CHECK(!winome::should_deelevate_launch(false, false, true));
+    CHECK(!winome::should_deelevate_launch(false, true, true));
+    CHECK(!winome::should_deelevate_launch(false, false, false));
+    CHECK(!winome::should_deelevate_launch(false, true, false));
+
+    // Empty path guard returns false cleanly.
+    CHECK(!winome::shell_execute_deelevated(L""));
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

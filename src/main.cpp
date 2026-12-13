@@ -1138,6 +1138,8 @@ apply_config_set_kv (const std::string &key, const std::string &val)
     ok = parse_bool (&cfg.start_in_overview);
   else if (key == "auto_elevate")
     ok = parse_bool (&cfg.auto_elevate);
+  else if (key == "deelevate_launched_apps")
+    ok = parse_bool (&cfg.deelevate_launched_apps);
   else if (key == "overview_window_blacklist")
     ok = parse_bool (&cfg.overview_window_blacklist);
   else if (key == "dash_isolate_workspaces")
@@ -1332,7 +1334,8 @@ on_activate (GtkApplication      *app,
     // Validate on caller thread; execute listener updates on GTK main thread.
     static const char *const kAllowed[] = {
         "developer_mode", "hot_corner_enabled", "win_key_overview",
-        "start_in_overview", "auto_elevate", "overview_window_blacklist",
+        "start_in_overview", "auto_elevate", "deelevate_launched_apps",
+        "overview_window_blacklist",
         "dash_isolate_workspaces", "multi_monitor_panels",
         "multi_monitor_overview_linked", "sync_windows_primary_display",
         "end_session_confirm", "unify_dark_titlebars", "unify_rounded_corners",

@@ -177,6 +177,7 @@ bool apply_local_kv(WinomeConfig* cfg,
   if (key == "win_key_overview")              { cfg->win_key_overview = b; return true; }
   if (key == "start_in_overview")             { cfg->start_in_overview = b; return true; }
   if (key == "auto_elevate")                  { cfg->auto_elevate = b; return true; }
+  if (key == "deelevate_launched_apps")       { cfg->deelevate_launched_apps = b; return true; }
   if (key == "overview_window_blacklist")     { cfg->overview_window_blacklist = b; return true; }
   if (key == "dash_isolate_workspaces")       { cfg->dash_isolate_workspaces = b; return true; }
   if (key == "multi_monitor_panels")          { cfg->multi_monitor_panels = b; return true; }

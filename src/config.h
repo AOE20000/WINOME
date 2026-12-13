@@ -21,6 +21,7 @@ struct WinomeConfig {
   bool win_key_overview = true;
   bool start_in_overview = true;  // GNOME 40+ default: start directly in Activities Overview
   bool auto_elevate = true;
+  bool deelevate_launched_apps = true;    // #8 launch child apps at Medium IL via Explorer IShellDispatch2
   bool overview_window_blacklist = true;
   std::string live_wallpaper_mode = "live";  // "live", "snapshot", "off"
   bool dash_isolate_workspaces = false;  // false = all workspaces, true = active workspace only

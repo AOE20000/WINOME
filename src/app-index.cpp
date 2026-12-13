@@ -2975,6 +2975,12 @@ shell_execute_async (std::wstring verb,
   watch_launched_window_for_monitor (mon);
   std::thread ([v = std::move (verb), f = std::move (file),
                 p = std::move (params), mon] () {
+    const bool explicit_admin = (_wcsicmp (v.c_str (), L"runas") == 0);
+    if (should_deelevate_launch (is_process_elevated (), explicit_admin,
+                                 get_config ().deelevate_launched_apps)) {
+      if (shell_execute_deelevated (f, p, L"", SW_SHOWNORMAL))
+        return;
+    }
     HRESULT hr = CoInitializeEx (
         nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     SHELLEXECUTEINFOW sei {};

@@ -8,6 +8,7 @@
 #include "debug-runtime.h"
 #include "diagnostics-export.h"
 #include "fonts.h"
+#include "host-utils.h"
 #include "i18n.h"
 #include "looking-glass.h"
 #include "monitor-manager.h"
@@ -1678,6 +1679,15 @@ bool try_launch_external_settings(const char* page_name) {
                           &wp[0], wn);
       panel_arg = L" --panel=" + wp;
     }
+  }
+
+  if (should_deelevate_launch(is_process_elevated(), false,
+                              get_config().deelevate_launched_apps)) {
+    std::wstring trimmed_arg = panel_arg;
+    while (!trimmed_arg.empty() && trimmed_arg.front() == L' ')
+      trimmed_arg.erase(trimmed_arg.begin());
+    if (shell_execute_deelevated(exe_path, trimmed_arg, dir, SW_SHOWNORMAL))
+      return true;
   }
 
   std::wstring cmdline = L"\"" + exe_path + L"\"" + panel_arg;

@@ -1242,6 +1242,12 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
   const std::wstring wfile = utf8_to_wide(parts.executable);
   const std::wstring wargs = utf8_to_wide(parts.arguments);
 
+  if (should_deelevate_launch(is_process_elevated(), run_as_admin,
+                              get_config().deelevate_launched_apps)) {
+    if (shell_execute_deelevated(wfile, wargs, L"", SW_SHOWNORMAL))
+      return true;
+  }
+
   SHELLEXECUTEINFOW sei{};
   sei.cbSize = sizeof(sei);
   sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;

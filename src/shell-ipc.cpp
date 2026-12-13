@@ -958,6 +958,8 @@ bool apply_config_kv_default(const std::string& key, const std::string& val) {
     ok = parse_bool_str(&cfg.start_in_overview);
   else if (key == "auto_elevate")
     ok = parse_bool_str(&cfg.auto_elevate);
+  else if (key == "deelevate_launched_apps")
+    ok = parse_bool_str(&cfg.deelevate_launched_apps);
   else if (key == "overview_window_blacklist")
     ok = parse_bool_str(&cfg.overview_window_blacklist);
   else if (key == "dash_isolate_workspaces")

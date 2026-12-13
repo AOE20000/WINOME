@@ -21,6 +21,24 @@ bool enable_privilege(const wchar_t* name);
 // token (TokenElevation).
 bool is_process_elevated();
 
+// Pure decision helper (#8): launch a child app at Medium IL via Explorer's
+// IShellDispatch2::ShellExecute whenever WINOME itself is elevated, the user
+// did not explicitly ask for "Run as Administrator", and de-elevation is enabled.
+inline bool should_deelevate_launch(bool process_elevated,
+                                    bool explicit_as_admin,
+                                    bool config_deelevate_enabled) {
+  return process_elevated && !explicit_as_admin && config_deelevate_enabled;
+}
+
+// Launch @file at Medium IL (standard user token) via Explorer's documented
+// IShellWindows -> IShellBrowser -> IShellFolderViewDual -> IShellDispatch2
+// automation interface (zero injection). Returns false if Explorer automation
+// is unavailable so callers can cleanly fall back to ShellExecuteExW.
+bool shell_execute_deelevated(const std::wstring& file,
+                              const std::wstring& params = L"",
+                              const std::wstring& working_dir = L"",
+                              int show_cmd = SW_SHOWNORMAL);
+
 // Pure helpers controlling startup self-elevation and safe relaunch arguments.
 inline bool should_attempt_auto_elevate(bool config_enabled,
                                         bool already_elevated,

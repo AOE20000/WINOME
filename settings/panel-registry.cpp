@@ -761,6 +761,15 @@ GtkWidget* create_system_panel(SettingsContext* ctx) {
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(svc_group),
       make_switch_row(
+          ctx, "Launch Apps at Standard User Privilege (De-elevate)",
+          "以标准用户权限启动应用（自动降权，推荐）",
+          "When WINOME runs elevated, launch apps via Explorer IShellDispatch2 at Medium IL so drag-and-drop and sandboxes work normally",
+          "当 WINOME 以管理员身份运行时，通过 Explorer IShellDispatch2 以标准权限启动应用，避免拖放失效与浏览器沙盒警告",
+          "deelevate_launched_apps", ctx->config.deelevate_launched_apps));
+
+  adw_preferences_group_add(
+      ADW_PREFERENCES_GROUP(svc_group),
+      make_switch_row(
           ctx, "Developer Mode", "开发者模式",
           "Enable Looking Glass, Alt+F2 developer commands and diagnostics tools",
           "启用 Looking Glass、Alt+F2 开发者指令与扩展诊断工具",

@@ -6,6 +6,9 @@
 
 #include "jump-list.h"
 
+#include "config.h"
+#include "host-utils.h"
+
 #include <objbase.h>
 #include <objidl.h>
 #include <shellapi.h>
@@ -367,6 +370,13 @@ std::vector<JumpListEntry> jump_list_query_for_app(const std::string& app_id,
 bool jump_list_launch_entry(const JumpListEntry& entry) {
   if (entry.target_path.empty())
     return false;
+  if (should_deelevate_launch(is_process_elevated(), false,
+                              get_config().deelevate_launched_apps)) {
+    if (shell_execute_deelevated(entry.target_path, entry.arguments, L"",
+                                 SW_SHOWNORMAL)) {
+      return true;
+    }
+  }
   SHELLEXECUTEINFOW sei{};
   sei.cbSize = sizeof(sei);
   sei.fMask = SEE_MASK_FLAG_NO_UI;

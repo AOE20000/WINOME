@@ -29,6 +29,8 @@ winome_settings_deps = [
   winome_service_client_dep,
   cc.find_library('advapi32', required: true),
   cc.find_library('dwmapi', required: true),
+  cc.find_library('ole32', required: true),
+  cc.find_library('oleaut32', required: true),
   cc.find_library('shell32', required: true),
   cc.find_library('shlwapi', required: true),
   cc.find_library('user32', required: true),

@@ -6,7 +6,15 @@
 
 #include <windows.h>
 #include <dwmapi.h>
+#include <exdisp.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <shellapi.h>
 #include <shellscalingapi.h>
+#include <shldisp.h>
+#include <shlguid.h>
+#include <shlobj.h>
+#include <shobjidl.h>
 
 #include <cctype>
 #include <cwchar>
@@ -71,6 +79,122 @@ bool is_process_elevated() {
                                       sizeof(elev), &ret_len);
   CloseHandle(token);
   return ok != FALSE && elev.TokenIsElevated != 0;
+}
+
+bool shell_execute_deelevated(const std::wstring& file,
+                              const std::wstring& params,
+                              const std::wstring& working_dir,
+                              int show_cmd) {
+  if (file.empty())
+    return false;
+
+  const HRESULT hr_co = CoInitializeEx(
+      nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  const bool need_uninit = SUCCEEDED(hr_co);
+  if (FAILED(hr_co) && hr_co != RPC_E_CHANGED_MODE)
+    return false;
+
+  bool launched = false;
+  IShellWindows* psw = nullptr;
+  if (SUCCEEDED(CoCreateInstance(CLSID_ShellWindows, nullptr,
+                                 CLSCTX_LOCAL_SERVER, IID_IShellWindows,
+                                 reinterpret_cast<void**>(&psw))) &&
+      psw != nullptr) {
+    VARIANT v_loc{};
+    VariantInit(&v_loc);
+    v_loc.vt = VT_I4;
+    v_loc.lVal = CSIDL_DESKTOP;
+    VARIANT v_empty{};
+    VariantInit(&v_empty);
+    long hwnd_desktop = 0;
+    IDispatch* pdisp_win = nullptr;
+    if (SUCCEEDED(psw->FindWindowSW(&v_loc, &v_empty, SWC_DESKTOP,
+                                    &hwnd_desktop, SWFO_NEEDDISPATCH,
+                                    &pdisp_win)) &&
+        pdisp_win != nullptr) {
+      IServiceProvider* psp = nullptr;
+      if (SUCCEEDED(pdisp_win->QueryInterface(
+              IID_IServiceProvider, reinterpret_cast<void**>(&psp))) &&
+          psp != nullptr) {
+        IShellBrowser* psb = nullptr;
+        if (SUCCEEDED(psp->QueryService(SID_STopLevelBrowser, IID_IShellBrowser,
+                                        reinterpret_cast<void**>(&psb))) &&
+            psb != nullptr) {
+          IShellView* psv = nullptr;
+          if (SUCCEEDED(psb->QueryActiveShellView(&psv)) && psv != nullptr) {
+            IDispatch* pdisp_view = nullptr;
+            if (SUCCEEDED(psv->GetItemObject(
+                    SVGIO_BACKGROUND, IID_IDispatch,
+                    reinterpret_cast<void**>(&pdisp_view))) &&
+                pdisp_view != nullptr) {
+              IShellFolderViewDual* psfvd = nullptr;
+              if (SUCCEEDED(pdisp_view->QueryInterface(
+                      IID_IShellFolderViewDual,
+                      reinterpret_cast<void**>(&psfvd))) &&
+                  psfvd != nullptr) {
+                IDispatch* pdisp_app = nullptr;
+                if (SUCCEEDED(psfvd->get_Application(&pdisp_app)) &&
+                    pdisp_app != nullptr) {
+                  IShellDispatch2* psd = nullptr;
+                  if (SUCCEEDED(pdisp_app->QueryInterface(
+                          IID_IShellDispatch2,
+                          reinterpret_cast<void**>(&psd))) &&
+                      psd != nullptr) {
+                    BSTR b_file = SysAllocString(file.c_str());
+                    VARIANT v_args{};
+                    VariantInit(&v_args);
+                    if (!params.empty()) {
+                      v_args.vt = VT_BSTR;
+                      v_args.bstrVal = SysAllocString(params.c_str());
+                    }
+                    VARIANT v_dir{};
+                    VariantInit(&v_dir);
+                    if (!working_dir.empty()) {
+                      v_dir.vt = VT_BSTR;
+                      v_dir.bstrVal = SysAllocString(working_dir.c_str());
+                    }
+                    VARIANT v_op{};
+                    VariantInit(&v_op);
+                    v_op.vt = VT_BSTR;
+                    v_op.bstrVal = SysAllocString(L"open");
+                    VARIANT v_show{};
+                    VariantInit(&v_show);
+                    v_show.vt = VT_I4;
+                    v_show.lVal = show_cmd;
+
+                    if (b_file != nullptr &&
+                        SUCCEEDED(psd->ShellExecute(b_file, v_args, v_dir, v_op,
+                                                    v_show))) {
+                      launched = true;
+                    }
+                    if (b_file != nullptr)
+                      SysFreeString(b_file);
+                    VariantClear(&v_args);
+                    VariantClear(&v_dir);
+                    VariantClear(&v_op);
+                    VariantClear(&v_show);
+                    psd->Release();
+                  }
+                  pdisp_app->Release();
+                }
+                psfvd->Release();
+              }
+              pdisp_view->Release();
+            }
+            psv->Release();
+          }
+          psb->Release();
+        }
+        psp->Release();
+      }
+      pdisp_win->Release();
+    }
+    psw->Release();
+  }
+
+  if (need_uninit)
+    CoUninitialize();
+  return launched;
 }
 
 bool set_process_dpi_aware() {
