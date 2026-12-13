@@ -16,6 +16,7 @@
 #include "fonts.h"
 #include "host-utils.h"
 #include "i18n.h"
+#include "jump-list.h"
 #include "monitor-manager.h"
 #include "notifications.h"
 #include "overview-secondary.h"
@@ -1030,6 +1031,53 @@ show_dash_context_menu (WinomeDash *self, int index)
       ++shown;
     }
     gtk_box_append (GTK_BOX (box), make_dash_sep ());
+  }
+
+  // Section 1.5 (#5/#1990): Zero-injection Windows Jump List recent items / tasks.
+  {
+    const auto jl_items = jump_list_query_for_app (app.id, app.exe_path, 5);
+    if (!jl_items.empty ()) {
+      GtkWidget *jhdr = gtk_label_new (tr ("Recent & Tasks", "最近使用与任务"));
+      gtk_label_set_xalign (GTK_LABEL (jhdr), 0.0f);
+      gtk_widget_add_css_class (jhdr, "popup-menu-item");
+      gtk_widget_add_css_class (jhdr, "popup-inactive-menu-item");
+      gtk_widget_set_sensitive (jhdr, FALSE);
+      gtk_box_append (GTK_BOX (box), jhdr);
+
+      for (const auto &je : jl_items) {
+        GtkWidget *jbtn = gtk_button_new_with_label (je.title.c_str ());
+        gtk_widget_set_name (jbtn, "winome-dash-ctx-item");
+        gtk_widget_add_css_class (jbtn, "popup-menu-item");
+        gtk_widget_set_focus_on_click (jbtn, FALSE);
+        GtkWidget *jlbl = gtk_button_get_child (GTK_BUTTON (jbtn));
+        if (GTK_IS_LABEL (jlbl)) {
+          gtk_label_set_xalign (GTK_LABEL (jlbl), 0.0f);
+          gtk_label_set_max_width_chars (GTK_LABEL (jlbl), 30);
+          gtk_label_set_ellipsize (GTK_LABEL (jlbl), PANGO_ELLIPSIZE_END);
+        }
+        struct JumpMenuCtx {
+          WinomeDash *dash;
+          JumpListEntry entry;
+        };
+        auto *jctx = new JumpMenuCtx {self, je};
+        g_signal_connect_data (
+            jbtn, "clicked",
+            G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+              auto *p = static_cast<JumpMenuCtx *> (ud);
+              if (p == nullptr)
+                return;
+              if (p->dash != nullptr && p->dash->active_menu != nullptr)
+                gtk_popover_popdown (GTK_POPOVER (p->dash->active_menu));
+              jump_list_launch_entry (p->entry);
+              close_overview ("dash-jump-list");
+            }),
+            jctx,
+            [] (gpointer p, GClosure *) { delete static_cast<JumpMenuCtx *> (p); },
+            static_cast<GConnectFlags> (0));
+        gtk_box_append (GTK_BOX (box), jbtn);
+      }
+      gtk_box_append (GTK_BOX (box), make_dash_sep ());
+    }
   }
 
   // Section 2: New Window / Open & Run as Administrator.

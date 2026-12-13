@@ -9321,6 +9321,45 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     g_signal_connect (ws_scroll, "scroll", G_CALLBACK (on_overview_scroll_cb), this);
     gtk_widget_add_controller (m_window, ws_scroll);
 
+    // #23 Touchscreen swipe gestures (horizontal = switch workspace,
+    // vertical up = App Grid, vertical down = return/dismiss).
+    GtkGesture *touch_swipe = gtk_gesture_swipe_new ();
+    gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (touch_swipe), TRUE);
+    g_signal_connect (
+        touch_swipe, "swipe",
+        G_CALLBACK (+[] (GtkGestureSwipe *, double vx, double vy, gpointer ud) {
+          auto *self = static_cast<OverviewView *> (ud);
+          if (self == nullptr || !get_config ().touch_gestures_enabled ||
+              !self->m_placed || self->m_drag_active || self->m_search_mode ||
+              self->m_folder_dialog_open) {
+            return;
+          }
+          const double ax = std::fabs (vx);
+          const double ay = std::fabs (vy);
+          if (ax > ay * 1.4 && ax > 220.0) {
+            if (self->m_desktops.size () > 1 && self->m_desktop_active >= 0) {
+              const int step = (vx < 0.0) ? 1 : -1;
+              const int target = self->m_desktop_active + step;
+              if (target >= 0 &&
+                  target < static_cast<int> (self->m_desktops.size ())) {
+                self->switch_workspace_from_user (target);
+              }
+            }
+          } else if (ay > ax * 1.4 && ay > 280.0) {
+            if (vy < 0.0) {
+              if (!self->m_app_grid_mode)
+                self->on_dash_show_apps_clicked (nullptr);
+            } else {
+              if (self->m_app_grid_mode)
+                self->on_dash_show_apps_clicked (nullptr);
+              else
+                self->dismiss ("touch-swipe");
+            }
+          }
+        }),
+        this);
+    gtk_widget_add_controller (m_window, GTK_EVENT_CONTROLLER (touch_swipe));
+
     g_signal_connect (
         m_window, "close-request",
         G_CALLBACK (+[] (GtkWindow *w G_GNUC_UNUSED, gpointer ud) -> gboolean {

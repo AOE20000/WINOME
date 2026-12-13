@@ -532,6 +532,18 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += ",";
   out += nl;
   out += ind;
+  out += "\"touch_gestures_enabled\":";
+  out += sp;
+  out += cfg.touch_gestures_enabled ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"game_quiet_mode\":";
+  out += sp;
+  out += cfg.game_quiet_mode ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
   out += "\"developer_mode\":";
   out += sp;
   out += cfg.developer_mode ? "true" : "false";
@@ -547,6 +559,19 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
       out += sp;
     }
     append_escaped_json_string(cfg.pinned_apps[i], &out);
+  }
+  out += "],";
+  out += nl;
+  out += ind;
+  out += "\"pinned_tray_icons\":";
+  out += sp;
+  out += "[";
+  for (size_t i = 0; i < cfg.pinned_tray_icons.size(); ++i) {
+    if (i > 0) {
+      out += ",";
+      out += sp;
+    }
+    append_escaped_json_string(cfg.pinned_tray_icons[i], &out);
   }
   out += "],";
   out += nl;
@@ -651,10 +676,16 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_bool(json, &pos, &cfg.parse_title_unread_badges);
     else if (key == "show_ime_indicator")
       ok = parse_json_bool(json, &pos, &cfg.show_ime_indicator);
+    else if (key == "touch_gestures_enabled")
+      ok = parse_json_bool(json, &pos, &cfg.touch_gestures_enabled);
+    else if (key == "game_quiet_mode")
+      ok = parse_json_bool(json, &pos, &cfg.game_quiet_mode);
     else if (key == "developer_mode")
       ok = parse_json_bool(json, &pos, &cfg.developer_mode);
     else if (key == "pinned_apps")
       ok = parse_json_string_array(json, &pos, &cfg.pinned_apps);
+    else if (key == "pinned_tray_icons")
+      ok = parse_json_string_array(json, &pos, &cfg.pinned_tray_icons);
     else if (key == "disabled_plugins")
       ok = parse_json_string_array(json, &pos, &cfg.disabled_plugins);
     else

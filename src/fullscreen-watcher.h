@@ -862,4 +862,35 @@ struct MaximizedRefitGuard {
   }
 };
 
+// #9 Game / anti-cheat process matcher (pure, unit-tested).
+inline bool is_anticheat_or_game_process_name(const wchar_t* proc_name) {
+  if (proc_name == nullptr || proc_name[0] == L'\0')
+    return false;
+  // Match basename only if a full path was passed.
+  const wchar_t* base = proc_name;
+  for (const wchar_t* p = proc_name; *p != L'\0'; ++p) {
+    if (*p == L'\\' || *p == L'/')
+      base = p + 1;
+  }
+  static const wchar_t* const kKnown[] = {
+      L"vgtray.exe", L"vgc.exe",
+      L"easyanticheat.exe", L"easyanticheat_eos.exe",
+      L"beservice.exe", L"bedaisy.exe",
+      L"faceitclient.exe", L"ace-tray.exe", L"sguard64.exe", L"sguardsvc64.exe",
+      L"worldofwarships64.exe", L"worldofwarships.exe",
+      L"genshinimpact.exe", L"starrail.exe", L"zenlesszonezero.exe",
+      L"valorant-win64-shipping.exe", L"cs2.exe", L"dota2.exe",
+      L"r5apex.exe", L"tslgame.exe", L"overwatch.exe",
+  };
+  for (const wchar_t* k : kKnown) {
+    if (_wcsicmp(base, k) == 0)
+      return true;
+  }
+  return false;
+}
+
+// Returns true when Game/Anti-Cheat Auto-Quiet Mode (#9) is enabled and an
+// active fullscreen app/game or anti-cheat foreground process is detected.
+bool fullscreen_watcher_is_game_quiet_active();
+
 }  // namespace winome

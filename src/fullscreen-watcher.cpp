@@ -3,6 +3,7 @@
 // Event-driven per-monitor fullscreen detection & lock-screen panel hiding.
 
 #include "fullscreen-watcher.h"
+#include "config.h"
 #include "host-utils.h"
 #include "hot-corner.h"
 #include "monitor-manager.h"
@@ -1071,6 +1072,8 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
 }
 
 void reassert_primary_workarea_and_styles() {
+  if (fullscreen_watcher_is_game_quiet_active())
+    return;
   const bool ov_blocking = is_overview_blocking_workarea();
   HMONITOR primary_mon =
       MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
@@ -1724,6 +1727,24 @@ void stop_fullscreen_watcher(void) {
   g_refit_guard.reset();
   g_session_locked = false;
   g_bg_fs_defer_logged = false;
+}
+
+bool fullscreen_watcher_is_game_quiet_active() {
+  if (!get_config().game_quiet_mode)
+    return false;
+  if (any_panel_currently_hidden())
+    return true;
+  HWND fg = GetForegroundWindow();
+  if (fg == nullptr || !IsWindow(fg))
+    return false;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(fg, &pid);
+  if (pid == 0 || pid == GetCurrentProcessId())
+    return false;
+  auto it = g_pid_name_cache.find(pid);
+  if (it != g_pid_name_cache.end())
+    return is_anticheat_or_game_process_name(it->second.base.c_str());
+  return false;
 }
 
 }  // namespace winome

@@ -5,6 +5,7 @@
 // Implements virtual-desktop.h and systray.h with zero COM/UIA inside winome.exe.
 
 #include "explorer-worker-proxy.h"
+#include "fullscreen-watcher.h"
 
 #include "fullscreen-watcher.h"
 #include "native-taskbar.h"
@@ -853,6 +854,8 @@ void systray_shutdown() {
 }
 
 void systray_refresh_async(bool force) {
+  if (!force && fullscreen_watcher_is_game_quiet_active())
+    return;
   if (force)
     NativeTaskbar::suspend_keeper_ms(2000);
   (void)ecache().client.send_async(

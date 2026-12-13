@@ -1180,6 +1180,10 @@ apply_config_set_kv (const std::string &key, const std::string &val)
     ok = parse_bool (&cfg.parse_title_unread_badges);
   else if (key == "show_ime_indicator")
     ok = parse_bool (&cfg.show_ime_indicator);
+  else if (key == "touch_gestures_enabled")
+    ok = parse_bool (&cfg.touch_gestures_enabled);
+  else if (key == "game_quiet_mode")
+    ok = parse_bool (&cfg.game_quiet_mode);
   else if (key == "hot_corner_cooldown_ms") {
     cfg.hot_corner_cooldown_ms = std::atoi (val.c_str ());
     ok = true;
@@ -1336,6 +1340,7 @@ on_activate (GtkApplication      *app,
         "clock_show_seconds", "show_battery_percentage", "auto_time_sync",
         "custom_win_x_menu", "show_app_unread_badges",
         "parse_title_unread_badges", "show_ime_indicator",
+        "touch_gestures_enabled", "game_quiet_mode",
         "hot_corner_cooldown_ms", "language", "clock_format",
         "live_wallpaper_mode", "multi_monitor_workspace_mode",
         "font_profile"};

@@ -17,6 +17,7 @@
 #include "host-utils.h"
 #include "hot-corner.h"
 #include "i18n.h"
+#include "jump-list.h"
 #include "winome-i18n.h"
 #include "live-wallpaper.h"
 #include "osd-window.h"
@@ -7602,6 +7603,46 @@ int main() {
     CHECK(winome::evaluate_run_calculator("2^10", &cres) && cres == "1024");
     CHECK(!winome::evaluate_run_calculator("notepad.exe", &cres));
     CHECK(!winome::evaluate_run_calculator("10 / 0", &cres));
+  }
+
+  // Phase 3: touch_gestures / game_quiet_mode / pinned_tray_icons config,
+  // #5/#1990 Jump List CRC-64 AppID hash & KnownFolder normalization,
+  // #9 Game/Anti-Cheat process matching.
+  {
+    winome::WinomeConfig cfg3{};
+    CHECK(cfg3.touch_gestures_enabled);
+    CHECK(cfg3.game_quiet_mode);
+    CHECK(cfg3.pinned_tray_icons.empty());
+    cfg3.touch_gestures_enabled = false;
+    cfg3.game_quiet_mode = false;
+    cfg3.pinned_tray_icons = {"Clash Verge", "WeChat"};
+    const std::string j3 = winome::serialize_config(cfg3, false);
+    winome::WinomeConfig p3{};
+    CHECK(winome::parse_config(j3, &p3));
+    CHECK(!p3.touch_gestures_enabled);
+    CHECK(!p3.game_quiet_mode);
+    CHECK(p3.pinned_tray_icons.size() == 2);
+    CHECK(p3.pinned_tray_icons[0] == "Clash Verge");
+    CHECK(p3.pinned_tray_icons[1] == "WeChat");
+
+    // #5/#1990 Jump List KnownFolder normalization & CRC-64 hash.
+    const std::wstring np = winome::jump_list_normalize_known_folder_path(
+        L"C:\\Windows\\System32\\notepad.exe");
+    CHECK(np == L"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\notepad.exe");
+    const std::string h1 = winome::jump_list_compute_app_id_hash(np);
+    const std::string h2 = winome::jump_list_compute_app_id_hash(
+        L"{1ac14e77-02e7-4e5d-b744-2eb1ae5198b7}\\NOTEPAD.EXE");
+    CHECK(h1.size() == 16);
+    CHECK(h1 == h2);  // case-insensitive uppercase UTF-16LE CRC-64
+    CHECK(h1 == "9b9cdc69c1c24e2b");  // official Windows Notepad Jump List AppID
+
+    // #9 Anti-cheat & game process matching.
+    CHECK(winome::is_anticheat_or_game_process_name(L"C:\\Program Files\\Riot Vanguard\\vgtray.exe"));
+    CHECK(winome::is_anticheat_or_game_process_name(L"EasyAntiCheat_EOS.exe"));
+    CHECK(winome::is_anticheat_or_game_process_name(L"SGuard64.exe"));
+    CHECK(winome::is_anticheat_or_game_process_name(L"WorldOfWarships64.exe"));
+    CHECK(!winome::is_anticheat_or_game_process_name(L"C:\\Windows\\notepad.exe"));
+    CHECK(!winome::is_anticheat_or_game_process_name(L"chrome.exe"));
   }
 
   if (g_failures == 0)

@@ -2800,6 +2800,7 @@ typedef struct PanelStatus {
   GtkWidget *quick_settings;
   GtkWidget *date_menu;
   GtkWidget *tray_button;
+  GtkWidget *tray_pinned_box;
   GtkWidget *tray_inline_box;
   GtkWidget *plugin_box;
   GtkWidget *tray_menu;
@@ -3374,6 +3375,51 @@ rebuild_tray_views (PanelStatus *st)
     gtk_widget_set_tooltip_text (st->tray_button, tip);
   }
 
+  // #2 Pinned Tray Icons: render user-pinned tray items directly inline on top bar.
+  if (st->tray_pinned_box != nullptr) {
+    clear_box_children (st->tray_pinned_box);
+    const auto &pinned = winome::get_config ().pinned_tray_icons;
+    const bool show_panel_tray = (winome::get_config ().tray_location == "panel");
+    int pinned_shown = 0;
+    if (show_panel_tray && !pinned.empty ()) {
+      auto is_tray_pinned = [&] (const winome::TrayIconEntry &it) -> bool {
+        const std::string key = compact_tray_label (it.title, it.app_hint);
+        for (const auto &p : pinned) {
+          if (_stricmp (p.c_str (), key.c_str ()) == 0 ||
+              (!it.app_hint.empty () &&
+               _stricmp (p.c_str (), it.app_hint.c_str ()) == 0)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      for (const auto &item : items) {
+        if (!is_tray_pinned (item) || pinned_shown >= 6)
+          continue;
+        GtkWidget *pbtn = gtk_button_new ();
+        gtk_widget_add_css_class (pbtn, "panel-button");
+        gtk_widget_set_focus_on_click (pbtn, FALSE);
+        gtk_widget_set_tooltip_text (pbtn, item.title.c_str ());
+        gtk_button_set_child (GTK_BUTTON (pbtn), make_tray_image (item, 16));
+
+        TrayRowPayload *pl = g_new (TrayRowPayload, 1);
+        pl->id = item.id;
+        g_object_set_data_full (G_OBJECT (pbtn), "tray-payload", pl, g_free);
+        g_signal_connect (pbtn, "clicked", G_CALLBACK (on_tray_item_clicked),
+                          nullptr);
+        GtkGesture *rc = gtk_gesture_click_new ();
+        gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (rc),
+                                       GDK_BUTTON_SECONDARY);
+        g_signal_connect (rc, "released", G_CALLBACK (on_tray_item_right_click),
+                          pbtn);
+        gtk_widget_add_controller (pbtn, GTK_EVENT_CONTROLLER (rc));
+        gtk_box_append (GTK_BOX (st->tray_pinned_box), pbtn);
+        ++pinned_shown;
+      }
+    }
+    gtk_widget_set_visible (st->tray_pinned_box, pinned_shown > 0 ? TRUE : FALSE);
+  }
+
   if (st->tray_count_badge != nullptr) {
     if (items.empty ()) {
       gtk_widget_set_visible (st->tray_count_badge, FALSE);
@@ -3423,7 +3469,11 @@ rebuild_tray_views (PanelStatus *st)
       gtk_box_append (GTK_BOX (tile_box), icon);
       gtk_box_append (GTK_BOX (tile_box), lbl);
       gtk_button_set_child (GTK_BUTTON (tile), tile_box);
-      gtk_widget_set_tooltip_text (tile, item.title.c_str ());
+      const std::string tile_tip =
+          item.title + "\n" +
+          winome::tr ("Middle-click to pin/unpin to top bar",
+                      "中键点击：固定/取消固定到顶栏");
+      gtk_widget_set_tooltip_text (tile, tile_tip.c_str ());
 
       TrayRowPayload *payload = g_new (TrayRowPayload, 1);
       payload->id = item.id;
@@ -3437,6 +3487,34 @@ rebuild_tray_views (PanelStatus *st)
       g_signal_connect (right_click, "released",
                         G_CALLBACK (on_tray_item_right_click), tile);
       gtk_widget_add_controller (tile, GTK_EVENT_CONTROLLER (right_click));
+
+      // Middle-click toggles pinning this tray app directly to top bar (#2).
+      GtkGesture *mid_click = gtk_gesture_click_new ();
+      gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (mid_click),
+                                     GDK_BUTTON_MIDDLE);
+      auto *pin_key = new std::string (short_name);
+      g_signal_connect_data (
+          mid_click, "released",
+          G_CALLBACK (+[] (GtkGestureClick *, int, double, double, gpointer ud) {
+            auto *k = static_cast<std::string *> (ud);
+            if (k == nullptr || k->empty ())
+              return;
+            winome::WinomeConfig cfg = winome::get_config ();
+            auto it = std::find_if (
+                cfg.pinned_tray_icons.begin (), cfg.pinned_tray_icons.end (),
+                [&] (const std::string &s) {
+                  return _stricmp (s.c_str (), k->c_str ()) == 0;
+                });
+            if (it != cfg.pinned_tray_icons.end ())
+              cfg.pinned_tray_icons.erase (it);
+            else
+              cfg.pinned_tray_icons.push_back (*k);
+            winome::update_config (cfg);
+          }),
+          pin_key,
+          [] (gpointer p, GClosure *) { delete static_cast<std::string *> (p); },
+          static_cast<GConnectFlags> (0));
+      gtk_widget_add_controller (tile, GTK_EVENT_CONTROLLER (mid_click));
 
       gtk_grid_attach (GTK_GRID (st->tray_grid), tile, idx % kCols, idx / kCols,
                        1, 1);
@@ -4098,6 +4176,7 @@ on_panel_config_changed (void *data)
     }
     gtk_widget_set_visible (st->tray_button, show_top_tray ? TRUE : FALSE);
   }
+  rebuild_tray_views (st);
   if (st->ime_button != nullptr) {
     gtk_widget_set_visible (st->ime_button,
                             winome::get_config ().show_ime_indicator ? TRUE : FALSE);
@@ -4770,6 +4849,9 @@ build_shell_panel (bool primary)
     rebuild_panel_plugin_slots_for_box (plugin_box);
 
     gtk_box_append (GTK_BOX (right_box), create_ime_button (status));
+    status->tray_pinned_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_visible (status->tray_pinned_box, FALSE);
+    gtk_box_append (GTK_BOX (right_box), status->tray_pinned_box);
     gtk_box_append (GTK_BOX (right_box), create_tray_button (status));
     gtk_box_append (GTK_BOX (right_box), create_quick_settings (status));
   }

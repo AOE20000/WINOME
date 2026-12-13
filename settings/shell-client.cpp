@@ -191,6 +191,8 @@ bool apply_local_kv(WinomeConfig* cfg,
   if (key == "show_app_unread_badges")        { cfg->show_app_unread_badges = b; return true; }
   if (key == "parse_title_unread_badges")     { cfg->parse_title_unread_badges = b; return true; }
   if (key == "show_ime_indicator")            { cfg->show_ime_indicator = b; return true; }
+  if (key == "touch_gestures_enabled")        { cfg->touch_gestures_enabled = b; return true; }
+  if (key == "game_quiet_mode")               { cfg->game_quiet_mode = b; return true; }
   if (key == "developer_mode")                { cfg->developer_mode = b; return true; }
   return false;
 }

@@ -7,6 +7,7 @@
 #include "panel-registry.h"
 
 #include "host-utils.h"
+#include "panels-extended.h"
 #include "panels-hardware.h"
 #include "shell-client.h"
 #include "winome-fonts.h"
@@ -983,21 +984,26 @@ const std::vector<PanelDescriptor>& registered_panels() {
       {"mouse", "Mouse & Touchpad", "鼠标与触控",
        "input-mouse-symbolic",
        "mouse touchpad touchscreen gestures scroll pointer 鼠标 触控板 触摸屏 手势",
-       "ms-settings:mousetouchpad", PanelSection::Hardware, false, nullptr},
+       "ms-settings:mousetouchpad", PanelSection::Hardware, true,
+       &create_mouse_panel},
       {"printers", "Printers", "打印机",
        "printer-symbolic", "printer scanner 打印机 扫描",
-       "ms-settings:printers", PanelSection::Hardware, false, nullptr},
+       "ms-settings:printers", PanelSection::Hardware, true,
+       &create_printers_panel},
 
       // System
       {"applications", "Apps", "应用",
        "view-app-grid-symbolic", "apps applications default programs 应用 默认程序",
-       "ms-settings:appsfeatures", PanelSection::System, false, nullptr},
+       "ms-settings:appsfeatures", PanelSection::System, true,
+       &create_applications_panel},
       {"privacy", "Privacy & Security", "隐私与安全",
-       "preferences-system-privacy-symbolic", "privacy security permissions 隐私 安全 权限",
-       "ms-settings:privacy", PanelSection::System, false, nullptr},
+       "preferences-system-privacy-symbolic", "privacy security permissions game anticheat 隐私 安全 权限 游戏 反作弊",
+       "ms-settings:privacy", PanelSection::System, true,
+       &create_privacy_panel},
       {"universal-access", "Accessibility", "辅助功能",
-       "preferences-desktop-accessibility-symbolic", "accessibility high contrast zoom 辅助功能 无障碍",
-       "ms-settings:easeofaccess", PanelSection::System, false, nullptr},
+       "preferences-desktop-accessibility-symbolic", "accessibility high contrast zoom motion 辅助功能 无障碍 动画",
+       "ms-settings:easeofaccess", PanelSection::System, true,
+       &create_accessibility_panel},
       {"system", "System", "系统",
        "preferences-system-symbolic",
        "system about diagnostics language region datetime version license 系统 关于 诊断 语言 时间 版本 协议",

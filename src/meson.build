@@ -17,6 +17,7 @@ winome_sources = files(
   'overview-search.cpp',
   'overview-thumbs.cpp',
   'app-index.cpp',
+  'jump-list.cpp',
   'app-grid-layout.cpp',
   'app-grid.cpp',
   'explorer-worker-proxy.cpp',

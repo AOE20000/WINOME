@@ -1000,6 +1000,10 @@ bool apply_config_kv_default(const std::string& key, const std::string& val) {
     ok = parse_bool_str(&cfg.parse_title_unread_badges);
   else if (key == "show_ime_indicator")
     ok = parse_bool_str(&cfg.show_ime_indicator);
+  else if (key == "touch_gestures_enabled")
+    ok = parse_bool_str(&cfg.touch_gestures_enabled);
+  else if (key == "game_quiet_mode")
+    ok = parse_bool_str(&cfg.game_quiet_mode);
   else if (key == "hot_corner_cooldown_ms") {
     cfg.hot_corner_cooldown_ms = std::atoi(val.c_str());
     ok = true;
