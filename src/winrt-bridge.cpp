@@ -11,6 +11,7 @@
 #include <objbase.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <shobjidl.h>
 
 #include <algorithm>
@@ -1527,6 +1528,203 @@ std::string extract_notification_url(const std::string& launch_args,
   return find_first_http_url(body);
 }
 
+namespace {
+
+// Standard Windows INotificationActivationCallback COM interface
+// (notificationactivationcallback.h, IID 53E31837-6600-4A81-9395-75CFFE746F94).
+struct WinomeNotifUserInputData {
+  LPCWSTR Key;
+  LPCWSTR Value;
+};
+
+constexpr IID kIID_INotificationActivationCallback = {
+    0x53E31837,
+    0x6600,
+    0x4A81,
+    {0x93, 0x95, 0x75, 0xCF, 0xFE, 0x74, 0x6F, 0x94}};
+
+struct IWinomeNotificationActivationCallback : IUnknown {
+  virtual HRESULT STDMETHODCALLTYPE Activate(
+      LPCWSTR appUserModelId,
+      LPCWSTR invokedArgs,
+      const WinomeNotifUserInputData* data,
+      ULONG count) = 0;
+};
+
+bool lookup_custom_activator_clsid(const std::string& app_id, CLSID* out_clsid) {
+  if (app_id.empty() || out_clsid == nullptr)
+    return false;
+  const std::wstring subkey =
+      L"SOFTWARE\\Classes\\AppUserModelId\\" + utf8_to_wide(app_id);
+  const HKEY roots[2] = {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+  for (HKEY root : roots) {
+    wchar_t buf[128] = {};
+    DWORD sz = sizeof(buf);
+    if (RegGetValueW(root, subkey.c_str(), L"CustomActivator", RRF_RT_REG_SZ,
+                     nullptr, buf, &sz) == ERROR_SUCCESS &&
+        buf[0] != L'\0') {
+      if (SUCCEEDED(CLSIDFromString(buf, out_clsid)))
+        return true;
+    }
+  }
+  return false;
+}
+
+bool activate_via_custom_activator(
+    const std::string& app_id,
+    const std::string& launch_args,
+    const std::vector<WinomeNotificationInput>& user_inputs) {
+  CLSID clsid{};
+  if (!lookup_custom_activator_clsid(app_id, &clsid))
+    return false;
+
+  const HRESULT co_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  const bool need_uninit = SUCCEEDED(co_hr);
+  IWinomeNotificationActivationCallback* cb = nullptr;
+  HRESULT hr = CoCreateInstance(clsid, nullptr, CLSCTX_LOCAL_SERVER,
+                                kIID_INotificationActivationCallback,
+                                reinterpret_cast<void**>(&cb));
+  bool ok = false;
+  if (SUCCEEDED(hr) && cb != nullptr) {
+    const std::wstring aumid_w = utf8_to_wide(app_id);
+    const std::wstring args_w = utf8_to_wide(launch_args);
+    std::vector<std::wstring> wide_keys;
+    std::vector<std::wstring> wide_vals;
+    std::vector<WinomeNotifUserInputData> data;
+    wide_keys.reserve(user_inputs.size());
+    wide_vals.reserve(user_inputs.size());
+    data.reserve(user_inputs.size());
+    for (const auto& inp : user_inputs) {
+      wide_keys.push_back(utf8_to_wide(inp.id));
+      wide_vals.push_back(utf8_to_wide(inp.value));
+    }
+    for (size_t i = 0; i < wide_keys.size(); ++i) {
+      data.push_back(
+          WinomeNotifUserInputData{wide_keys[i].c_str(), wide_vals[i].c_str()});
+    }
+    hr = cb->Activate(aumid_w.c_str(), args_w.c_str(),
+                      data.empty() ? nullptr : data.data(),
+                      static_cast<ULONG>(data.size()));
+    cb->Release();
+    ok = SUCCEEDED(hr);
+  }
+  if (need_uninit)
+    CoUninitialize();
+  return ok;
+}
+
+std::string percent_decode_utf8(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  auto hex_val = [](char c) -> int {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+  };
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] == '%' && i + 2 < s.size()) {
+      const int hi = hex_val(s[i + 1]);
+      const int lo = hex_val(s[i + 2]);
+      if (hi >= 0 && lo >= 0) {
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+        continue;
+      }
+    }
+    out.push_back(s[i]);
+  }
+  return out;
+}
+
+}  // namespace
+
+std::string resolve_toast_image_src(const std::string& src,
+                                    const std::string& package_install_path) {
+  std::string s = trim_whitespace(src);
+  if (s.empty())
+    return {};
+  const std::string lower = ascii_lower(s);
+  // Privacy & responsiveness: never fetch remote HTTP(S) images from toasts.
+  if (lower.rfind("http://", 0) == 0 || lower.rfind("https://", 0) == 0)
+    return {};
+
+  if (lower.rfind("file:///", 0) == 0) {
+    s = percent_decode_utf8(s.substr(8));
+    std::replace(s.begin(), s.end(), '/', '\\');
+    return s;
+  }
+  if (lower.rfind("file://", 0) == 0) {
+    s = percent_decode_utf8(s.substr(7));
+    if (!s.empty() && s[0] == '/' && s.size() >= 3 && s[2] == ':')
+      s.erase(s.begin());
+    std::replace(s.begin(), s.end(), '/', '\\');
+    return s;
+  }
+  if (lower.rfind("ms-appx:///", 0) == 0) {
+    if (package_install_path.empty())
+      return {};
+    std::string rel = percent_decode_utf8(s.substr(11));
+    std::replace(rel.begin(), rel.end(), '/', '\\');
+    std::string base = package_install_path;
+    while (!base.empty() && (base.back() == '\\' || base.back() == '/'))
+      base.pop_back();
+    return base + "\\" + rel;
+  }
+  // Local absolute Windows drive path (e.g. C:\Users\...\icon.png).
+  if (s.size() >= 3 && std::isalpha(static_cast<unsigned char>(s[0])) &&
+      s[1] == ':' && (s[2] == '\\' || s[2] == '/')) {
+    std::replace(s.begin(), s.end(), '/', '\\');
+    return s;
+  }
+  return {};
+}
+
+std::string resolve_ms_resource_label(const std::string& raw,
+                                      const std::string& package_full_name) {
+  const std::string s = trim_whitespace(raw);
+  const std::string lower = ascii_lower(s);
+  if (lower.rfind("ms-resource:", 0) != 0)
+    return s;
+
+  if (!package_full_name.empty()) {
+    std::string rest = s.substr(12);
+    while (!rest.empty() && rest[0] == '/')
+      rest.erase(rest.begin());
+    const std::wstring indirect =
+        L"@{" + utf8_to_wide(package_full_name) + L"?ms-resource://" +
+        utf8_to_wide(rest) + L"}";
+    wchar_t out_buf[256] = {};
+    if (SUCCEEDED(SHLoadIndirectString(indirect.c_str(), out_buf, 256, nullptr)) &&
+        out_buf[0] != L'\0') {
+      return wide_to_utf8(out_buf, static_cast<UINT32>(wcslen(out_buf)));
+    }
+  }
+
+  // Human-friendly fallback when package PRI lookup is unavailable (fixes
+  // Seelen-UI #1377 raw "ms-resource:dismiss" / "ms-resource:snooze").
+  std::string leaf = s.substr(12);
+  const size_t slash = leaf.find_last_of("/:");
+  if (slash != std::string::npos)
+    leaf = leaf.substr(slash + 1);
+  const std::string leaf_low = ascii_lower(leaf);
+  if (leaf_low == "dismiss") return "Dismiss";
+  if (leaf_low == "snooze")  return "Snooze";
+  if (leaf_low == "reply")   return "Reply";
+  if (leaf_low == "send")    return "Send";
+  if (leaf_low == "open")    return "Open";
+  if (leaf_low == "close")   return "Close";
+  if (leaf_low == "accept")  return "Accept";
+  if (leaf_low == "decline") return "Decline";
+  if (!leaf.empty()) {
+    std::string pretty = leaf;
+    std::replace(pretty.begin(), pretty.end(), '_', ' ');
+    pretty[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(pretty[0])));
+    return pretty;
+  }
+  return s;
+}
+
 bool parse_wpn_toast_xml_full(const std::string& xml,
                               WinomeSystemNotification* out) {
   if (out == nullptr || xml.empty())
@@ -1536,6 +1734,10 @@ bool parse_wpn_toast_xml_full(const std::string& xml,
   out->launch_args.clear();
   out->activation_type.clear();
   out->url.clear();
+  out->image_logo_path.clear();
+  out->image_hero_path.clear();
+  out->input_id.clear();
+  out->input_placeholder.clear();
   out->actions.clear();
 
   // 1. Parse <toast launch="..." activationType="...">
@@ -1553,6 +1755,75 @@ bool parse_wpn_toast_xml_full(const std::string& xml,
   // 2. Parse visible <text> lines.
   if (!parse_wpn_toast_xml(xml, &out->title, &out->body))
     return false;
+  out->title = resolve_ms_resource_label(out->title);
+
+  // 2.5 Parse <image placement="appLogoOverride|hero|inline" src="..."/>
+  {
+    size_t ipos = 0;
+    while (ipos < xml.size()) {
+      const size_t open = xml.find("<image", ipos);
+      if (open == std::string::npos)
+        break;
+      const size_t after = open + 6;
+      if (after >= xml.size() ||
+          (!std::isspace(static_cast<unsigned char>(xml[after])) &&
+           xml[after] != '>' && xml[after] != '/')) {
+        ipos = after;
+        continue;
+      }
+      const size_t end = xml.find('>', after);
+      if (end == std::string::npos)
+        break;
+      ipos = end + 1;
+
+      const std::string attrs = xml.substr(after, end - after);
+      const std::string src = extract_xml_attr(attrs, "src");
+      const std::string resolved = resolve_toast_image_src(src);
+      if (resolved.empty())
+        continue;
+      const std::string placement = ascii_lower(extract_xml_attr(attrs, "placement"));
+      if (placement == "applogooverride") {
+        if (out->image_logo_path.empty())
+          out->image_logo_path = resolved;
+      } else {
+        if (out->image_hero_path.empty())
+          out->image_hero_path = resolved;
+      }
+    }
+  }
+
+  // 2.6 Parse <input id="..." type="text" placeHolderContent="..."/> (inline reply)
+  {
+    size_t inpos = 0;
+    while (inpos < xml.size()) {
+      const size_t open = xml.find("<input", inpos);
+      if (open == std::string::npos)
+        break;
+      const size_t after = open + 6;
+      if (after >= xml.size() ||
+          (!std::isspace(static_cast<unsigned char>(xml[after])) &&
+           xml[after] != '>' && xml[after] != '/')) {
+        inpos = after;
+        continue;
+      }
+      const size_t end = xml.find('>', after);
+      if (end == std::string::npos)
+        break;
+      inpos = end + 1;
+
+      const std::string attrs = xml.substr(after, end - after);
+      const std::string type = ascii_lower(extract_xml_attr(attrs, "type"));
+      if (!type.empty() && type != "text")
+        continue;
+      const std::string id = extract_xml_attr(attrs, "id");
+      if (!id.empty()) {
+        out->input_id = id;
+        out->input_placeholder =
+            resolve_ms_resource_label(extract_xml_attr(attrs, "placeHolderContent"));
+        break;
+      }
+    }
+  }
 
   // 3. Parse interactive <action .../> buttons (skip system & contextMenu).
   size_t pos = 0;
@@ -1578,10 +1849,14 @@ bool parse_wpn_toast_xml_full(const std::string& xml,
       continue;
     const std::string act_type =
         ascii_lower(extract_xml_attr(attrs, "activationType"));
-    if (act_type == "system" || act_type == "background")
+    if (act_type == "system")
+      continue;
+    // Allow background actions when an inline reply input exists (e.g. chat Send).
+    if (act_type == "background" && out->input_id.empty())
       continue;
 
-    const std::string label = extract_xml_attr(attrs, "content");
+    const std::string label =
+        resolve_ms_resource_label(extract_xml_attr(attrs, "content"));
     const std::string args = extract_xml_attr(attrs, "arguments");
     if (label.empty())
       continue;
@@ -1598,18 +1873,29 @@ bool parse_wpn_toast_xml_full(const std::string& xml,
   return true;
 }
 
-bool winrt_activate_notification(const std::string& app_id,
-                                 const std::string& app_name,
-                                 const std::string& launch_args,
-                                 const std::string& activation_type,
-                                 const std::string& fallback_url) {
+bool winrt_activate_notification(
+    const std::string& app_id,
+    const std::string& app_name,
+    const std::string& launch_args,
+    const std::string& activation_type,
+    const std::string& fallback_url,
+    const std::vector<WinomeNotificationInput>& user_inputs) {
   (void)app_name;
 
   // 1. Direct protocol / deep-link URI (e.g. https://, ms-settings:, vscode://).
   const std::string trimmed_launch = trim_whitespace(launch_args);
-  if (is_safe_protocol_uri(trimmed_launch, activation_type)) {
+  if (user_inputs.empty() &&
+      is_safe_protocol_uri(trimmed_launch, activation_type)) {
     if (shell_open_wide(utf8_to_wide(trimmed_launch)))
       return true;
+  }
+
+  // 1.5 Registered COM CustomActivator (INotificationActivationCallback):
+  // fixes unpackaged Win32 apps like Firefox (#1780) and delivers inline reply
+  // inputs (#1134) without erroneously hitting shell:AppsFolder\.
+  if (!app_id.empty() &&
+      activate_via_custom_activator(app_id, trimmed_launch, user_inputs)) {
+    return true;
   }
 
   // 2. Standard Windows Action Center COM activation (passes launch arguments

@@ -6,6 +6,7 @@ winome_test_inc = include_directories('../src')
 test_deps = [
   gtk4_dep,
   winome_fonts_dep,
+  winome_i18n_dep,
   sqlite3_dep,
   zlib_dep,
   stcompat_dep,

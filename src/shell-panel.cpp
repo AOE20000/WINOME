@@ -28,6 +28,7 @@
 #include "wifi-networks.h"
 #include "quick-settings.h"
 #include "notifications.h"
+#include "osd-window.h"
 #include "systray.h"
 #include "overview-secondary.h"
 #include "overview-trigger.h"
@@ -3594,6 +3595,59 @@ create_tray_button (PanelStatus *st)
   return button;
 }
 
+static gboolean
+on_volume_icon_scroll (GtkEventControllerScroll *ctrl,
+                       double /*dx*/,
+                       double dy,
+                       gpointer ud)
+{
+  if (dy == 0.0)
+    return FALSE;
+  double vol = 0.5;
+  bool muted = false;
+  (void)winome::get_volume (&vol);
+  (void)winome::get_mute (&muted);
+
+  GdkEvent *ev = gtk_event_controller_get_current_event (
+      GTK_EVENT_CONTROLLER (ctrl));
+  const bool fine =
+      ev != nullptr &&
+      (gdk_event_get_modifier_state (ev) & GDK_SHIFT_MASK) != 0;
+  const double step = fine ? 0.02 : 0.05;
+  const double next = std::clamp (vol + (dy < 0.0 ? step : -step), 0.0, 1.0);
+  if (dy < 0.0 && muted) {
+    winome::toggle_mute ();
+    muted = false;
+  }
+  winome::set_volume (next);
+  winome::osd_show_volume_async (next, muted);
+  if (auto *st = static_cast<PanelStatus *> (ud)) {
+    if (st->quick_settings != nullptr)
+      winome_quick_settings_refresh (st->quick_settings);
+  }
+  return TRUE;
+}
+
+static void
+on_volume_icon_middle_click (GtkGestureClick *gesture,
+                             int /*n_press*/,
+                             double /*x*/,
+                             double /*y*/,
+                             gpointer ud)
+{
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  double vol = 0.5;
+  bool muted = false;
+  (void)winome::get_volume (&vol);
+  (void)winome::get_mute (&muted);
+  winome::toggle_mute ();
+  winome::osd_show_volume_async (vol, !muted);
+  if (auto *st = static_cast<PanelStatus *> (ud)) {
+    if (st->quick_settings != nullptr)
+      winome_quick_settings_refresh (st->quick_settings);
+  }
+}
+
 static GtkWidget *
 create_quick_settings (PanelStatus *st)
 {
@@ -3618,9 +3672,24 @@ create_quick_settings (PanelStatus *st)
   gtk_box_append (GTK_BOX (status_box),
                   make_indicator (&st->bluetooth_icon,
                                   "bluetooth-active-symbolic"));
-  gtk_box_append (GTK_BOX (status_box),
-                  make_indicator (&st->volume_icon,
-                                  "audio-volume-high-symbolic"));
+  GtkWidget *vol_ind =
+      make_indicator (&st->volume_icon, "audio-volume-high-symbolic");
+  GtkEventController *vol_scroll = gtk_event_controller_scroll_new (
+      static_cast<GtkEventControllerScrollFlags> (
+          GTK_EVENT_CONTROLLER_SCROLL_VERTICAL |
+          GTK_EVENT_CONTROLLER_SCROLL_DISCRETE));
+  g_signal_connect (vol_scroll, "scroll", G_CALLBACK (on_volume_icon_scroll),
+                    st);
+  gtk_widget_add_controller (vol_ind, vol_scroll);
+
+  GtkGesture *vol_mid = gtk_gesture_click_new ();
+  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (vol_mid), GDK_BUTTON_MIDDLE);
+  gtk_event_controller_set_propagation_phase (GTK_EVENT_CONTROLLER (vol_mid),
+                                              GTK_PHASE_CAPTURE);
+  g_signal_connect (vol_mid, "pressed",
+                    G_CALLBACK (on_volume_icon_middle_click), st);
+  gtk_widget_add_controller (vol_ind, GTK_EVENT_CONTROLLER (vol_mid));
+  gtk_box_append (GTK_BOX (status_box), vol_ind);
 
   st->battery_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_add_css_class (st->battery_box, "panel-status-indicators-box");

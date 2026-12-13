@@ -4,27 +4,31 @@
 
 #include "i18n.h"
 #include "config.h"
-#include "system-status.h"
+#include "winome-i18n.h"
 
 #include <cstring>
 
 namespace winome {
 
-const char* current_language() {
+const char* current_locale() {
   const WinomeConfig& cfg = get_config();
-  if (cfg.language == "zh")
-    return "zh";
-  if (cfg.language == "en")
-    return "en";
-  return get_system_language();
+  i18n::set_active_locale(cfg.language);
+  return i18n::active_locale().c_str();
+}
+
+const char* current_language() {
+  (void)current_locale();
+  return i18n::is_chinese_locale() ? "zh" : "en";
 }
 
 bool is_zh() {
-  return std::strcmp(current_language(), "zh") == 0;
+  (void)current_locale();
+  return i18n::is_chinese_locale();
 }
 
 const char* tr(const char* en, const char* zh) {
-  return is_zh() ? zh : en;
+  (void)current_locale();
+  return i18n::translate(en, zh);
 }
 
 }  // namespace winome

@@ -227,19 +227,25 @@ void parse_wifi_networks_json(const std::string& arr_raw,
   for (const auto& item : items) {
     WinomeWifiNetwork net{};
     std::string ssid;
-    int64_t sig = 0;
-    bool conn = false, sec = false, connectable = false, has_prof = false;
+    int64_t sig = 0, freq_khz = 0, wifi_gen = 0;
+    bool conn = false, sec = false, connectable = false, has_prof = false, wpa3 = false;
     (void)winome::worker_json_get_string(item, "ssid", &ssid);
     (void)winome::worker_json_get_int64(item, "signal", &sig);
+    (void)winome::worker_json_get_int64(item, "freq_khz", &freq_khz);
+    (void)winome::worker_json_get_int64(item, "wifi_gen", &wifi_gen);
     (void)winome::worker_json_get_bool(item, "connected", &conn);
     (void)winome::worker_json_get_bool(item, "secured", &sec);
     (void)winome::worker_json_get_bool(item, "connectable", &connectable);
     (void)winome::worker_json_get_bool(item, "has_profile", &has_prof);
+    (void)winome::worker_json_get_bool(item, "wpa3", &wpa3);
     g_strlcpy(net.ssid, ssid.c_str(), sizeof(net.ssid));
     net.signal_quality = static_cast<int>(sig);
+    net.frequency_khz = static_cast<int>(freq_khz);
+    net.wifi_gen = static_cast<int>(wifi_gen);
     net.connected = conn ? TRUE : FALSE;
     net.secured = sec ? TRUE : FALSE;
     net.connectable = connectable ? TRUE : FALSE;
+    net.wpa3 = wpa3 ? TRUE : FALSE;
     out_nets->push_back(net);
     if (has_prof && out_profiles != nullptr && !ssid.empty())
       out_profiles->insert(ssid);
@@ -414,6 +420,11 @@ void apply_notifications_event(const std::string& data) {
         (void)winome::worker_json_get_string(item, "activation_type",
                                              &n.activation_type);
         (void)winome::worker_json_get_string(item, "url", &n.url);
+        (void)winome::worker_json_get_string(item, "image_logo", &n.image_logo_path);
+        (void)winome::worker_json_get_string(item, "image_hero", &n.image_hero_path);
+        (void)winome::worker_json_get_string(item, "input_id", &n.input_id);
+        (void)winome::worker_json_get_string(item, "input_placeholder",
+                                             &n.input_placeholder);
 
         std::string acts_raw;
         if (winome::worker_json_get_raw(item, "actions", &acts_raw)) {
@@ -1104,17 +1115,24 @@ bool winrt_clear_notifications() {
   return cache().client.send_async("winrt.clear_notifications", "{}");
 }
 
-bool winrt_activate_notification(const std::string& app_id,
-                                 const std::string& app_name,
-                                 const std::string& launch_args,
-                                 const std::string& activation_type,
-                                 const std::string& fallback_url) {
-  const std::string params =
+bool winrt_activate_notification(
+    const std::string& app_id,
+    const std::string& app_name,
+    const std::string& launch_args,
+    const std::string& activation_type,
+    const std::string& fallback_url,
+    const std::vector<WinomeNotificationInput>& user_inputs) {
+  std::string params =
       "{\"app_id\":" + worker_json_escape(app_id) +
       ",\"app_name\":" + worker_json_escape(app_name) +
       ",\"launch_args\":" + worker_json_escape(launch_args) +
       ",\"activation_type\":" + worker_json_escape(activation_type) +
-      ",\"fallback_url\":" + worker_json_escape(fallback_url) + "}";
+      ",\"fallback_url\":" + worker_json_escape(fallback_url);
+  if (!user_inputs.empty()) {
+    params += ",\"input_id\":" + worker_json_escape(user_inputs[0].id) +
+              ",\"input_value\":" + worker_json_escape(user_inputs[0].value);
+  }
+  params += "}";
   std::string resp;
   if (!cache().client.request_sync("winrt.activate_notification", params, &resp,
                                    nullptr, 3000)) {

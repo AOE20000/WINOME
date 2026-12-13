@@ -31,6 +31,11 @@ struct WinomeNotificationAction {
   std::string activation_type;  // "foreground" | "protocol" | "background"
 };
 
+struct WinomeNotificationInput {
+  std::string id;
+  std::string value;
+};
+
 struct WinomeSystemNotification {
   uint32_t id = 0;
   int64_t timestamp_unix = 0;
@@ -41,6 +46,10 @@ struct WinomeSystemNotification {
   std::string launch_args;      // <toast launch="...">
   std::string activation_type;  // <toast activationType="...">
   std::string url;              // direct protocol URI or first HTTP(S) link
+  std::string image_logo_path;  // resolved local path for appLogoOverride
+  std::string image_hero_path;  // resolved local path for hero / inline image
+  std::string input_id;         // <input id="..." type="text"/>
+  std::string input_placeholder;
   std::vector<WinomeNotificationAction> actions;
 };
 
@@ -60,21 +69,27 @@ bool winrt_get_notifications(std::vector<WinomeSystemNotification>* out,
 bool winrt_remove_notification(uint32_t id);
 bool winrt_clear_notifications();
 
-// Activate a notification's protocol URI, deep-link launch payload, or source
-// application (via ShellExecuteW / IApplicationActivationManager / exe focus).
-bool winrt_activate_notification(const std::string& app_id,
-                                 const std::string& app_name,
-                                 const std::string& launch_args,
-                                 const std::string& activation_type,
-                                 const std::string& fallback_url);
+// Activate a notification's protocol URI, CustomActivator COM callback (with
+// optional inline reply inputs), deep-link launch payload, or source app.
+bool winrt_activate_notification(
+    const std::string& app_id,
+    const std::string& app_name,
+    const std::string& launch_args,
+    const std::string& activation_type,
+    const std::string& fallback_url,
+    const std::vector<WinomeNotificationInput>& user_inputs = {});
 
-// Pure helpers for Windows WPN toast XML parsing, URI extraction, and handler
-// ID formatting (unit-tested in winome-tests).
+// Pure helpers for Windows WPN toast XML parsing, URI extraction, image path
+// sanitization, ms-resource: resolution, and handler ID formatting.
 bool parse_wpn_toast_xml(const std::string& xml,
                          std::string* out_title,
                          std::string* out_body);
 bool parse_wpn_toast_xml_full(const std::string& xml,
                               WinomeSystemNotification* out);
+std::string resolve_toast_image_src(const std::string& src,
+                                    const std::string& package_install_path = "");
+std::string resolve_ms_resource_label(const std::string& raw,
+                                      const std::string& package_full_name = "");
 bool is_safe_protocol_uri(const std::string& value,
                           const std::string& activation_type);
 std::string extract_notification_url(const std::string& launch_args,

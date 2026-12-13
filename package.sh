@@ -258,6 +258,10 @@ if [ -d "$PROJ/examples/plugins" ]; then
   mkdir -p "$STAGE_DIR/examples"
   cp -r "$PROJ/examples/plugins" "$STAGE_DIR/examples/"
 fi
+if [ -d "$PROJ/i18n/locales" ]; then
+  mkdir -p "$STAGE_DIR/locales"
+  cp -f "$PROJ/i18n/locales/"*.json "$STAGE_DIR/locales/" 2>/dev/null || true
+fi
 
 # 8. Helper scripts, VERSION.txt, and portable usage note (CRLF line endings)
 printf '@echo off\r\n"%%~dp0winome.exe" --restore\r\n' > "$STAGE_DIR/restore-taskbar.bat"

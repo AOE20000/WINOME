@@ -115,7 +115,8 @@ bool apply_local_kv(WinomeConfig* cfg,
     return false;
   bool b = false;
   if (key == "language") {
-    if (val == "auto" || val == "zh" || val == "en") {
+    if (val == "auto" || val == "zh" || val == "en" || val == "zh-CN" ||
+        val == "zh-TW" || val == "ja" || val == "ko") {
       cfg->language = val;
       return true;
     }

@@ -256,7 +256,10 @@ bool skip_json_value(const std::string& s, size_t* pos) {
 }
 
 void sanitize_config(WinomeConfig* cfg) {
-  if (cfg->language != "auto" && cfg->language != "zh" && cfg->language != "en")
+  if (cfg->language != "auto" && cfg->language != "zh" &&
+      cfg->language != "en" && cfg->language != "zh-CN" &&
+      cfg->language != "zh-TW" && cfg->language != "ja" &&
+      cfg->language != "ko")
     cfg->language = "auto";
   if (cfg->clock_format != "auto" && cfg->clock_format != "24h" &&
       cfg->clock_format != "12h")

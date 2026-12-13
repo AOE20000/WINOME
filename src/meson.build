@@ -86,7 +86,7 @@ winome_ver_res = windows.compile_resources(winome_rc)
 
 executable('winome',
   [winome_sources, resources, winome_ver_res],
-  dependencies: [gtk4_dep, winome_fonts_dep, zlib_dep, shell32_dep, user32_dep, gdi32_dep, psapi_dep, shlwapi_dep, advapi32_dep, ole32_dep, oleaut32_dep, dwmapi_dep, version_dep, stcompat_dep, epoxy_dep],
+  dependencies: [gtk4_dep, winome_fonts_dep, winome_i18n_dep, zlib_dep, shell32_dep, user32_dep, gdi32_dep, psapi_dep, shlwapi_dep, advapi32_dep, ole32_dep, oleaut32_dep, dwmapi_dep, version_dep, stcompat_dep, epoxy_dep],
   include_directories: [winome_src_inc, winome_root_inc, include_directories('.')],
   cpp_args: ['-DUNICODE', '-D_UNICODE', '-DWINOME_SHELL_MEDIA_PROXY'],
   win_subsystem: 'windows',

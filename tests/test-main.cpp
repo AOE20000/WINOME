@@ -17,6 +17,7 @@
 #include "host-utils.h"
 #include "hot-corner.h"
 #include "i18n.h"
+#include "winome-i18n.h"
 #include "live-wallpaper.h"
 #include "osd-window.h"
 #include "wallpaper-resolver.h"
@@ -7435,6 +7436,92 @@ int main() {
           winome::RunInternalAction::ReloadTheme);
     CHECK(winome::classify_run_internal_command("settings", false) ==
           winome::RunInternalAction::OpenSettings);
+  }
+
+  // Phase 1 (P1-0 ~ P1-4): libwinome-i18n, Notifications (ms-resource/images/
+  // inline-reply), PWA identity/relaunch icons, Wi-Fi band/gen/WPA3, Systray.
+  {
+    // P1-0: libwinome-i18n locale normalization, catalogs & hot overrides.
+    CHECK(winome::i18n::normalize_locale_tag("zh-TW") == "zh-TW");
+    CHECK(winome::i18n::normalize_locale_tag("zh-Hant-HK") == "zh-TW");
+    CHECK(winome::i18n::normalize_locale_tag("zh-CN") == "zh-CN");
+    CHECK(winome::i18n::normalize_locale_tag("ja-JP") == "ja");
+    CHECK(winome::i18n::normalize_locale_tag("ko-KR") == "ko");
+    CHECK(winome::i18n::normalize_locale_tag("en-US") == "en");
+    winome::i18n::set_active_locale("zh-TW");
+    CHECK_STREQ(winome::i18n::translate("Settings", "设置"), "設定");
+    winome::i18n::set_active_locale("ja");
+    CHECK_STREQ(winome::i18n::translate("Power Off", "关机"), "電源オフ");
+    winome::i18n::set_active_locale("ko");
+    CHECK_STREQ(winome::i18n::translate("Settings", "设置"), "설정");
+    CHECK(winome::i18n::load_catalog_json_string(
+        "ja", "{\"Custom Phase1 Key\":\"カスタムテスト\"}"));
+    winome::i18n::set_active_locale("ja");
+    CHECK_STREQ(winome::i18n::translate("Custom Phase1 Key", "自定义"),
+                "カスタムテスト");
+    winome::i18n::set_active_locale("auto");
+
+    // P1-1: ms-resource resolution, image sanitization, and full XML parsing.
+    CHECK(winome::resolve_ms_resource_label("ms-resource:dismiss") == "Dismiss");
+    CHECK(winome::resolve_ms_resource_label("ms-resource://Resources/snooze") == "Snooze");
+    CHECK(winome::resolve_toast_image_src("https://evil.example/a.png").empty());
+    CHECK(winome::resolve_toast_image_src("file:///C:/Users/Test%20User/a.png") ==
+          "C:\\Users\\Test User\\a.png");
+    winome::WinomeSystemNotification parsed{};
+    const std::string rich_xml =
+        "<toast launch=\"arg1\"><visual><binding template=\"ToastGeneric\">"
+        "<text>Alice</text><text>Hello there</text>"
+        "<image placement=\"appLogoOverride\" src=\"file:///C:/tmp/avatar.png\"/>"
+        "<image placement=\"hero\" src=\"file:///C:/tmp/photo.jpg\"/>"
+        "</binding></visual><actions>"
+        "<input id=\"tbReply\" type=\"text\" placeHolderContent=\"Reply here\"/>"
+        "<action content=\"ms-resource:send\" arguments=\"act=reply\" activationType=\"background\"/>"
+        "<action content=\"ms-resource:dismiss\" arguments=\"act=dismiss\"/>"
+        "</actions></toast>";
+    CHECK(winome::parse_wpn_toast_xml_full(rich_xml, &parsed));
+    CHECK(parsed.image_logo_path == "C:\\tmp\\avatar.png");
+    CHECK(parsed.image_hero_path == "C:\\tmp\\photo.jpg");
+    CHECK(parsed.input_id == "tbReply");
+    CHECK(parsed.input_placeholder == "Reply here");
+    CHECK(parsed.actions.size() == 2);
+    CHECK(parsed.actions[0].label == "Send");
+    CHECK(parsed.actions[1].label == "Dismiss");
+
+    // P1-2: PWA --app-id extraction, identity detection, and RelaunchIcon parsing.
+    CHECK(winome::extract_pwa_app_id(
+              L"--profile-directory=Default --app-id=cinhimbnkkaeohfgghhklpknlkffjgod") ==
+          L"cinhimbnkkaeohfgghhklpknlkffjgod");
+    CHECK(winome::is_pwa_window_identity(L"Chrome._crx_abcdef", L"", L"C:\\chrome.exe"));
+    CHECK(winome::is_pwa_window_identity(L"", L"chrome.exe --app-id=abc123", L"C:\\chrome.exe"));
+    CHECK(winome::is_pwa_window_identity(L"", L"", L"C:\\Program Files\\Google\\Chrome\\Application\\chrome_proxy.exe"));
+    CHECK(!winome::is_pwa_window_identity(L"Chrome", L"", L"C:\\chrome.exe"));
+    CHECK(winome::parse_relaunch_icon_path(L"\"C:\\Apps\\icon.ico\",0") ==
+          L"C:\\Apps\\icon.ico");
+
+    // P1-3: Wi-Fi band, PHY generation, and WPA3-SAE profile XML.
+    CHECK_STREQ(winome_wifi_band_label(2437000), "2.4 GHz");
+    CHECK_STREQ(winome_wifi_band_label(5180000), "5 GHz");
+    CHECK_STREQ(winome_wifi_band_label(6175000), "6 GHz");
+    CHECK_STREQ(winome_wifi_band_label(0), "");
+    CHECK(winome_wifi_phy_to_gen(7) == 4);
+    CHECK(winome_wifi_phy_to_gen(8) == 5);
+    CHECK(winome_wifi_phy_to_gen(9) == 6);
+    CHECK(winome_wifi_phy_to_gen(10) == 7);
+    gchar* wpa3_xml =
+        winome_wifi_build_profile_xml_ex("TestNet6E", "Secret123!", FALSE, TRUE);
+    CHECK(wpa3_xml != nullptr);
+    if (wpa3_xml != nullptr) {
+      CHECK(std::string(wpa3_xml).find("<authentication>WPA3SAE</authentication>") !=
+            std::string::npos);
+      CHECK(std::string(wpa3_xml).find("<PMF>required</PMF>") != std::string::npos);
+      g_free(wpa3_xml);
+    }
+
+    // P1-4: Locale-independent UIA AutomationId system tray filtering.
+    CHECK(winome::is_system_builtin_tray_item("Any Localized Label", "Chevron"));
+    CHECK(winome::is_system_builtin_tray_item("Any Localized Label", "ControlCenter"));
+    CHECK(winome::is_system_builtin_tray_item("Any Localized Label", "InputIndicator"));
+    CHECK(!winome::is_system_builtin_tray_item("Clash Verge", "NotifyIcon_123"));
   }
 
   if (g_failures == 0)

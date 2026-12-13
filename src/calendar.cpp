@@ -579,6 +579,59 @@ on_notif_action_clicked (GtkButton *btn, gpointer G_GNUC_UNUSED user_data)
   }
 }
 
+#include <set>
+#include <unordered_map>
+
+static std::set<std::string> g_expanded_notif_groups;
+
+static GdkTexture *
+load_safe_cal_notif_texture (const std::string &path_utf8)
+{
+  if (path_utf8.empty ())
+    return nullptr;
+  WIN32_FILE_ATTRIBUTE_DATA fad {};
+  const int wn = MultiByteToWideChar (CP_UTF8, 0, path_utf8.c_str (),
+                                      static_cast<int> (path_utf8.size ()),
+                                      nullptr, 0);
+  if (wn <= 0)
+    return nullptr;
+  std::wstring wpath (static_cast<size_t> (wn), L'\0');
+  MultiByteToWideChar (CP_UTF8, 0, path_utf8.c_str (),
+                       static_cast<int> (path_utf8.size ()), &wpath[0], wn);
+  if (!GetFileAttributesExW (wpath.c_str (), GetFileExInfoStandard, &fad) ||
+      (fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    return nullptr;
+  const uint64_t fsize = (static_cast<uint64_t> (fad.nFileSizeHigh) << 32) |
+                         static_cast<uint64_t> (fad.nFileSizeLow);
+  if (fsize == 0 || fsize > 4u * 1024u * 1024u)
+    return nullptr;
+  GError *err = nullptr;
+  GdkTexture *tex = gdk_texture_new_from_filename (path_utf8.c_str (), &err);
+  if (err != nullptr)
+    g_error_free (err);
+  return tex;
+}
+
+struct NotifReplyData {
+  uint64_t key = 0;
+  int action_index = -1;
+  std::string input_id;
+  GtkWidget *entry = nullptr;
+};
+
+static void
+on_notif_reply_submit (GtkWidget * /*w*/, gpointer ud)
+{
+  auto *d = static_cast<NotifReplyData *> (ud);
+  if (d == nullptr || d->entry == nullptr)
+    return;
+  const char *txt = gtk_editable_get_text (GTK_EDITABLE (d->entry));
+  if (txt == nullptr || txt[0] == '\0')
+    return;
+  winome::notifications_activate_with_input (d->key, d->action_index,
+                                             d->input_id, txt);
+}
+
 static GtkWidget *
 create_notification_card (const winome::ShellNotification &notif,
                           int64_t now_unix)
@@ -665,6 +718,17 @@ create_notification_card (const winome::ShellNotification &notif,
   GtkWidget *body_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, cal_msg_box_spacing ());
   gtk_widget_add_css_class (body_row, "message-box");
 
+  if (!notif.image_logo_path.empty ()) {
+    if (GdkTexture *logo_tex = load_safe_cal_notif_texture (notif.image_logo_path)) {
+      GtkWidget *logo_pic = gtk_picture_new_for_paintable (GDK_PAINTABLE (logo_tex));
+      g_object_unref (logo_tex);
+      gtk_picture_set_content_fit (GTK_PICTURE (logo_pic), GTK_CONTENT_FIT_COVER);
+      gtk_widget_set_size_request (logo_pic, 36, 36);
+      gtk_widget_set_valign (logo_pic, GTK_ALIGN_START);
+      gtk_box_append (GTK_BOX (body_row), logo_pic);
+    }
+  }
+
   GtkWidget *content = gtk_box_new (GTK_ORIENTATION_VERTICAL, cal_msg_content_spacing ());
   gtk_widget_add_css_class (content, "message-content");
   gtk_widget_set_hexpand (content, TRUE);
@@ -679,6 +743,39 @@ create_notification_card (const winome::ShellNotification &notif,
   }
   if (body != nullptr)
     gtk_box_append (GTK_BOX (content), body);
+
+  if (!notif.image_hero_path.empty ()) {
+    if (GdkTexture *hero_tex = load_safe_cal_notif_texture (notif.image_hero_path)) {
+      GtkWidget *hero_pic = gtk_picture_new_for_paintable (GDK_PAINTABLE (hero_tex));
+      g_object_unref (hero_tex);
+      gtk_picture_set_content_fit (GTK_PICTURE (hero_pic), GTK_CONTENT_FIT_CONTAIN);
+      gtk_widget_set_size_request (hero_pic, -1, 120);
+      gtk_box_append (GTK_BOX (content), hero_pic);
+    }
+  }
+
+  if (!notif.input_id.empty ()) {
+    GtkWidget *reply_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *entry = gtk_entry_new ();
+    gtk_widget_set_hexpand (entry, TRUE);
+    gtk_entry_set_placeholder_text (
+        GTK_ENTRY (entry),
+        notif.input_placeholder.empty ()
+            ? winome::tr ("Reply…", "回复…")
+            : notif.input_placeholder.c_str ());
+    GtkWidget *send_btn = gtk_button_new_with_label (winome::tr ("Send", "发送"));
+    gtk_widget_add_css_class (send_btn, "notification-button");
+    int reply_act_idx = notif.actions.empty () ? -1 : 0;
+    auto *rd = new NotifReplyData {notif.key, reply_act_idx, notif.input_id, entry};
+    g_object_set_data_full (
+        G_OBJECT (reply_row), "reply-data", rd,
+        [] (gpointer p) { delete static_cast<NotifReplyData *> (p); });
+    g_signal_connect (entry, "activate", G_CALLBACK (on_notif_reply_submit), rd);
+    g_signal_connect (send_btn, "clicked", G_CALLBACK (on_notif_reply_submit), rd);
+    gtk_box_append (GTK_BOX (reply_row), entry);
+    gtk_box_append (GTK_BOX (reply_row), send_btn);
+    gtk_box_append (GTK_BOX (content), reply_row);
+  }
 
   if (!notif.actions.empty ()) {
     GtkWidget *actions_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
@@ -740,9 +837,94 @@ rebuild_message_list (CalendarData *data, bool force = false)
   if (media.active)
     gtk_box_append (GTK_BOX (data->message_view), create_media_card (media));
 
+  // Group notifications by application (preserving newest-first group order).
+  struct AppNotifGroup {
+    std::string group_key;
+    std::string display_name;
+    std::vector<const winome::ShellNotification *> items;
+  };
+  std::vector<AppNotifGroup> groups;
+  std::unordered_map<std::string, size_t> group_idx;
   for (const auto &notif : notifs) {
-    gtk_box_append (GTK_BOX (data->message_view),
-                    create_notification_card (notif, now_unix));
+    const std::string gkey =
+        !notif.app_id.empty () ? notif.app_id : notif.app_name;
+    auto it = group_idx.find (gkey);
+    if (it == group_idx.end ()) {
+      group_idx[gkey] = groups.size ();
+      groups.push_back (AppNotifGroup {
+          gkey,
+          notif.app_name.empty () ? "Windows" : notif.app_name,
+          {&notif}});
+    } else {
+      groups[it->second].items.push_back (&notif);
+    }
+  }
+
+  for (const auto &grp : groups) {
+    if (grp.items.size () <= 1) {
+      gtk_box_append (GTK_BOX (data->message_view),
+                      create_notification_card (*grp.items[0], now_unix));
+      continue;
+    }
+
+    const bool expanded = g_expanded_notif_groups.count (grp.group_key) > 0;
+    GtkWidget *hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_top (hdr, 4);
+    gtk_widget_set_margin_bottom (hdr, 2);
+
+    char title_buf[160];
+    std::snprintf (title_buf, sizeof (title_buf), "%s (%zu)",
+                   grp.display_name.c_str (), grp.items.size ());
+    GtkWidget *toggle_btn = gtk_button_new_with_label (
+        (std::string (expanded ? "▾ " : "▸ ") + title_buf).c_str ());
+    gtk_widget_add_css_class (toggle_btn, "flat");
+    gtk_widget_set_hexpand (toggle_btn, TRUE);
+    gtk_widget_set_halign (toggle_btn, GTK_ALIGN_START);
+    gtk_widget_set_focus_on_click (toggle_btn, FALSE);
+    struct GroupToggleCtx {
+      CalendarData *cal;
+      std::string group_key;
+    };
+    auto *tctx = new GroupToggleCtx {data, grp.group_key};
+    g_signal_connect_data (
+        toggle_btn, "clicked",
+        G_CALLBACK (+[] (GtkButton * /*b*/, gpointer ud) {
+          auto *c = static_cast<GroupToggleCtx *> (ud);
+          if (c == nullptr || c->cal == nullptr)
+            return;
+          if (g_expanded_notif_groups.count (c->group_key) > 0)
+            g_expanded_notif_groups.erase (c->group_key);
+          else
+            g_expanded_notif_groups.insert (c->group_key);
+          rebuild_message_list (c->cal, true);
+        }),
+        tctx,
+        [] (gpointer p, GClosure *) { delete static_cast<GroupToggleCtx *> (p); },
+        static_cast<GConnectFlags> (0));
+    gtk_box_append (GTK_BOX (hdr), toggle_btn);
+
+    GtkWidget *clear_grp_btn = gtk_button_new_with_label (winome::tr ("Clear", "清除"));
+    gtk_widget_add_css_class (clear_grp_btn, "flat");
+    gtk_widget_set_focus_on_click (clear_grp_btn, FALSE);
+    auto *gkey_copy = new std::string (grp.group_key);
+    g_signal_connect_data (
+        clear_grp_btn, "clicked",
+        G_CALLBACK (+[] (GtkButton * /*b*/, gpointer ud) {
+          auto *k = static_cast<std::string *> (ud);
+          if (k != nullptr)
+            winome::notifications_dismiss_group (*k);
+        }),
+        gkey_copy,
+        [] (gpointer p, GClosure *) { delete static_cast<std::string *> (p); },
+        static_cast<GConnectFlags> (0));
+    gtk_box_append (GTK_BOX (hdr), clear_grp_btn);
+    gtk_box_append (GTK_BOX (data->message_view), hdr);
+
+    const size_t show_count = expanded ? grp.items.size () : 1;
+    for (size_t i = 0; i < show_count; ++i) {
+      gtk_box_append (GTK_BOX (data->message_view),
+                      create_notification_card (*grp.items[i], now_unix));
+    }
   }
 
   const bool has_content = media.active || !notifs.empty ();

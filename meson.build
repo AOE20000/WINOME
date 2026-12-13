@@ -48,6 +48,7 @@ zlib_dep = dependency('zlib')
 cc = meson.get_compiler('cpp')
 
 subdir('st-compat')
+subdir('i18n')
 subdir('fonts')
 subdir('worker')
 subdir('src')

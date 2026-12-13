@@ -77,7 +77,38 @@ GtkWidget* g_banner_wrap = nullptr;
 GtkWidget* g_banner_app_label = nullptr;
 GtkWidget* g_banner_title_label = nullptr;
 GtkWidget* g_banner_body_label = nullptr;
+GtkWidget* g_banner_icon_img = nullptr;
+GtkWidget* g_banner_logo_pic = nullptr;
+GtkWidget* g_banner_hero_pic = nullptr;
 GtkWidget* g_banner_actions_box = nullptr;
+
+GdkTexture* load_safe_local_notif_texture(const std::string& path_utf8) {
+  if (path_utf8.empty())
+    return nullptr;
+  // Verify regular local file and cap at 4 MiB so malformed assets never stall UI.
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  const int wn = MultiByteToWideChar(CP_UTF8, 0, path_utf8.c_str(),
+                                     static_cast<int>(path_utf8.size()),
+                                     nullptr, 0);
+  if (wn <= 0)
+    return nullptr;
+  std::wstring wpath(static_cast<size_t>(wn), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, path_utf8.c_str(),
+                      static_cast<int>(path_utf8.size()), &wpath[0], wn);
+  if (!GetFileAttributesExW(wpath.c_str(), GetFileExInfoStandard, &fad))
+    return nullptr;
+  if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    return nullptr;
+  const uint64_t fsize = (static_cast<uint64_t>(fad.nFileSizeHigh) << 32) |
+                         static_cast<uint64_t>(fad.nFileSizeLow);
+  if (fsize == 0 || fsize > 4u * 1024u * 1024u)
+    return nullptr;
+  GError* err = nullptr;
+  GdkTexture* tex = gdk_texture_new_from_filename(path_utf8.c_str(), &err);
+  if (err != nullptr)
+    g_error_free(err);
+  return tex;
+}
 guint g_banner_hide_timer = 0;
 uint64_t g_banner_current_key = 0;
 uint64_t g_banner_anim_gen = 0;
@@ -380,10 +411,18 @@ void ensure_banner_window() {
   gtk_widget_add_css_class(msg_box, "message-box");
 
   GtkWidget* icon = gtk_image_new_from_icon_name("preferences-system-notifications-symbolic");
+  g_banner_icon_img = icon;
   gtk_image_set_pixel_size(GTK_IMAGE(icon), banner_themed_icon_size());
   gtk_widget_add_css_class(icon, "message-icon");
   gtk_widget_add_css_class(icon, "message-themed-icon");
   gtk_box_append(GTK_BOX(msg_box), icon);
+
+  g_banner_logo_pic = gtk_picture_new();
+  gtk_picture_set_content_fit(GTK_PICTURE(g_banner_logo_pic), GTK_CONTENT_FIT_COVER);
+  gtk_widget_set_size_request(g_banner_logo_pic, 40, 40);
+  gtk_widget_set_valign(g_banner_logo_pic, GTK_ALIGN_START);
+  gtk_widget_set_visible(g_banner_logo_pic, FALSE);
+  gtk_box_append(GTK_BOX(msg_box), g_banner_logo_pic);
 
   GtkWidget* content = gtk_box_new(GTK_ORIENTATION_VERTICAL, banner_content_spacing());
   gtk_widget_add_css_class(content, "message-content");
@@ -403,6 +442,12 @@ void ensure_banner_window() {
   gtk_label_set_lines(GTK_LABEL(g_banner_body_label), 3);
   gtk_label_set_ellipsize(GTK_LABEL(g_banner_body_label), PANGO_ELLIPSIZE_END);
   gtk_box_append(GTK_BOX(content), g_banner_body_label);
+
+  g_banner_hero_pic = gtk_picture_new();
+  gtk_picture_set_content_fit(GTK_PICTURE(g_banner_hero_pic), GTK_CONTENT_FIT_CONTAIN);
+  gtk_widget_set_size_request(g_banner_hero_pic, -1, 110);
+  gtk_widget_set_visible(g_banner_hero_pic, FALSE);
+  gtk_box_append(GTK_BOX(content), g_banner_hero_pic);
 
   g_banner_actions_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_widget_add_css_class(g_banner_actions_box, "notification-actions");
@@ -431,6 +476,33 @@ void show_banner_main(const ShellNotification& notif) {
   gtk_label_set_text(GTK_LABEL(g_banner_title_label), notif.title.c_str());
   gtk_label_set_text(GTK_LABEL(g_banner_body_label), notif.body.c_str());
   gtk_widget_set_visible(g_banner_body_label, !notif.body.empty());
+
+  if (g_banner_logo_pic != nullptr && g_banner_icon_img != nullptr) {
+    GdkTexture* logo_tex = load_safe_local_notif_texture(notif.image_logo_path);
+    if (logo_tex != nullptr) {
+      gtk_picture_set_paintable(GTK_PICTURE(g_banner_logo_pic),
+                                GDK_PAINTABLE(logo_tex));
+      g_object_unref(logo_tex);
+      gtk_widget_set_visible(g_banner_logo_pic, TRUE);
+      gtk_widget_set_visible(g_banner_icon_img, FALSE);
+    } else {
+      gtk_picture_set_paintable(GTK_PICTURE(g_banner_logo_pic), nullptr);
+      gtk_widget_set_visible(g_banner_logo_pic, FALSE);
+      gtk_widget_set_visible(g_banner_icon_img, TRUE);
+    }
+  }
+  if (g_banner_hero_pic != nullptr) {
+    GdkTexture* hero_tex = load_safe_local_notif_texture(notif.image_hero_path);
+    if (hero_tex != nullptr) {
+      gtk_picture_set_paintable(GTK_PICTURE(g_banner_hero_pic),
+                                GDK_PAINTABLE(hero_tex));
+      g_object_unref(hero_tex);
+      gtk_widget_set_visible(g_banner_hero_pic, TRUE);
+    } else {
+      gtk_picture_set_paintable(GTK_PICTURE(g_banner_hero_pic), nullptr);
+      gtk_widget_set_visible(g_banner_hero_pic, FALSE);
+    }
+  }
 
   if (g_banner_actions_box != nullptr) {
     while (GtkWidget* ch = gtk_widget_get_first_child(g_banner_actions_box))
@@ -559,6 +631,10 @@ gboolean apply_poll_on_main(gpointer user_data) {
         item.launch_args = sn.launch_args;
         item.activation_type = sn.activation_type;
         item.url = sn.url;
+        item.image_logo_path = sn.image_logo_path;
+        item.image_hero_path = sn.image_hero_path;
+        item.input_id = sn.input_id;
+        item.input_placeholder = sn.input_placeholder;
         item.actions = sn.actions;
 
         bool matched_existing = false;
@@ -823,6 +899,13 @@ uint64_t notifications_generation() {
 }
 
 void notifications_activate(uint64_t key, int action_index) {
+  notifications_activate_with_input(key, action_index, "", "");
+}
+
+void notifications_activate_with_input(uint64_t key,
+                                       int action_index,
+                                       const std::string& input_id,
+                                       const std::string& input_value) {
   ShellNotification snap;
   bool found = false;
   {
@@ -853,13 +936,18 @@ void notifications_activate(uint64_t key, int action_index) {
     fallback_url = extract_notification_url(args, act_type, "", "");
   }
 
+  std::vector<WinomeNotificationInput> inputs;
+  if (!input_id.empty())
+    inputs.push_back(WinomeNotificationInput{input_id, input_value});
+
   std::thread([app_id = std::move(snap.app_id),
                app_name = std::move(snap.app_name),
                args = std::move(args),
                act_type = std::move(act_type),
-               fallback_url = std::move(fallback_url)]() {
+               fallback_url = std::move(fallback_url),
+               inputs = std::move(inputs)]() {
     if (winrt_activate_notification(app_id, app_name, args, act_type,
-                                    fallback_url)) {
+                                    fallback_url, inputs)) {
       return;
     }
 
@@ -922,6 +1010,23 @@ void notifications_dismiss(uint64_t key) {
       g_worker.cv.notify_one();
     }
   }
+}
+
+void notifications_dismiss_group(const std::string& group_key) {
+  if (group_key.empty())
+    return;
+  std::vector<uint64_t> keys;
+  {
+    std::lock_guard<std::mutex> lock(g_state.mu);
+    for (const auto& item : g_state.items) {
+      const std::string gk =
+          !item.app_id.empty() ? item.app_id : item.app_name;
+      if (gk == group_key)
+        keys.push_back(item.key);
+    }
+  }
+  for (uint64_t k : keys)
+    notifications_dismiss(k);
 }
 
 void notifications_clear_all() {

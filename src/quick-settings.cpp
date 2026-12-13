@@ -2572,6 +2572,93 @@ build_power_menu (gpointer user_data)
 // Open handler for the system power capsule and shutdown button: toggles
 // the inline Power Off Menu directly below Row 0.
 static void
+on_settings_gear_right_click (GtkGestureClick *gesture,
+                              int /*n_press*/,
+                              double /*x*/,
+                              double /*y*/,
+                              gpointer user_data)
+{
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  GtkWidget *row = GTK_WIDGET (user_data);
+  GtkWidget *qs = find_quick_settings_root (row);
+  if (qs == nullptr || row == nullptr)
+    return;
+
+  if (quick_settings_is_menu_open_for (qs, row)) {
+    winome_quick_settings_close_menu (qs, TRUE);
+    return;
+  }
+
+  WinomeMenuEntry items[7] = {};
+  size_t n = 0;
+
+  items[n].label = tr ("WINOME Settings", "打开 WINOME 设置");
+  items[n].icon_name = "preferences-system-symbolic";
+  items[n].callback = +[] (gpointer) {
+    winome_shell_panel_close_popovers ();
+    winome::open_settings_window ();
+  };
+  ++n;
+
+  items[n].label = tr ("Appearance", "外观与主题");
+  items[n].icon_name = "preferences-desktop-appearance-symbolic";
+  items[n].callback = +[] (gpointer) {
+    winome_shell_panel_close_popovers ();
+    winome::open_settings_window_page ("appearance");
+  };
+  ++n;
+
+  items[n].label = tr ("Windows Settings", "打开 Windows 设置");
+  items[n].icon_name = "emblem-system-symbolic";
+  items[n].callback = +[] (gpointer) {
+    winome_shell_panel_close_popovers ();
+    ShellExecuteW (nullptr, L"open", L"ms-settings:", nullptr, nullptr,
+                   SW_SHOWNORMAL);
+  };
+  ++n;
+
+  items[n].label = tr ("Control Panel", "打开控制面板");
+  items[n].icon_name = "preferences-other-symbolic";
+  items[n].callback = +[] (gpointer) {
+    winome_shell_panel_close_popovers ();
+    ShellExecuteW (nullptr, L"open", L"control.exe", nullptr, nullptr,
+                   SW_SHOWNORMAL);
+  };
+  ++n;
+
+  items[n].label = nullptr;  // separator
+  ++n;
+
+  items[n].label = tr ("Reload Theme & Config", "重载主题与配置");
+  items[n].icon_name = "view-refresh-symbolic";
+  items[n].callback = +[] (gpointer) {
+    winome::reload_config ();
+    winome_shell_reload_theme ();
+  };
+  ++n;
+
+  items[n].label = tr ("Open Logs Folder", "打开日志目录");
+  items[n].icon_name = "folder-open-symbolic";
+  items[n].callback = +[] (gpointer) {
+    winome_shell_panel_close_popovers ();
+    wchar_t local_app[MAX_PATH] = {};
+    const DWORD len = GetEnvironmentVariableW (L"LOCALAPPDATA", local_app, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+      std::wstring dir = std::wstring (local_app, len) + L"\\WINOME";
+      ShellExecuteW (nullptr, L"open", dir.c_str (), nullptr, nullptr,
+                     SW_SHOWNORMAL);
+    }
+  };
+  ++n;
+
+  GtkWidget *menu = build_quick_menu_full (
+      items, n, "preferences-system-symbolic",
+      tr ("Settings Shortcut", "设置快捷菜单"), nullptr, FALSE);
+  if (menu != nullptr)
+    quick_settings_toggle_inline_menu (qs, row, menu);
+}
+
+static void
 on_power_item_clicked (GtkButton *button, gpointer user_data)
 {
   GtkWidget *qs = find_quick_settings_root (GTK_WIDGET (button));
@@ -3054,6 +3141,8 @@ wifi_menu_populate_rows (WifiMenu *m, const WinomeWifiStatus &st,
           if (cur == nullptr ||
               strcmp (cur->ssid, list[i].ssid) != 0 ||
               cur->signal_quality != list[i].signal_quality ||
+              cur->frequency_khz != list[i].frequency_khz ||
+              cur->wifi_gen != list[i].wifi_gen ||
               (cur->secured != FALSE) != (list[i].secured != FALSE) ||
               (cur->connected != FALSE) != (list[i].connected != FALSE)) {
             rows_unchanged = false;
@@ -3093,8 +3182,21 @@ wifi_menu_populate_rows (WifiMenu *m, const WinomeWifiStatus &st,
       *net = list[i];
       g_ptr_array_add (m->networks, net);
 
-      char *lbl = g_strdup_printf ("%s   %d%%", list[i].ssid,
-                                   list[i].signal_quality);
+      const char *band = winome_wifi_band_label (list[i].frequency_khz);
+      std::string meta;
+      if (band != nullptr && band[0] != '\0')
+        meta = band;
+      if (list[i].wifi_gen >= 5) {
+        if (!meta.empty ())
+          meta += " · ";
+        meta += "Wi-Fi " + std::to_string (list[i].wifi_gen);
+      }
+      char *lbl =
+          meta.empty ()
+              ? g_strdup_printf ("%s   %d%%", list[i].ssid,
+                                 list[i].signal_quality)
+              : g_strdup_printf ("%s   [%s]   %d%%", list[i].ssid,
+                                 meta.c_str (), list[i].signal_quality);
       g_ptr_array_add (m->labels, lbl);
 
       WifiRowTarget *row = g_new0 (WifiRowTarget, 1);
@@ -4537,6 +4639,14 @@ winome_quick_settings_new (void)
 
     btn = make_icon_button ("preferences-system-symbolic");
     g_signal_connect (btn, "clicked", G_CALLBACK (on_settings_clicked), NULL);
+    {
+      GtkGesture *rclick = gtk_gesture_click_new ();
+      gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (rclick),
+                                     GDK_BUTTON_SECONDARY);
+      g_signal_connect (rclick, "pressed",
+                        G_CALLBACK (on_settings_gear_right_click), row);
+      gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (rclick));
+    }
     gtk_box_append (GTK_BOX (row), btn);
 
     btn = make_icon_button ("system-lock-screen-symbolic");

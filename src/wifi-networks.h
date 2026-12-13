@@ -24,7 +24,29 @@ typedef struct {
   gboolean connected;      // associated with this network right now
   gboolean secured;        // requires a key
   gboolean connectable;    // WLAN reports it as connectable
+  int      frequency_khz;  // BSS center frequency in kHz (e.g. 2437000, 5180000, 6175000)
+  int      wifi_gen;       // 0=unknown, 4=Wi-Fi 4, 5=Wi-Fi 5, 6=Wi-Fi 6/6E, 7=Wi-Fi 7
+  gboolean wpa3;           // TRUE when AP advertises WPA3-SAE / WPA3
 } WinomeWifiNetwork;
+
+// Pure formatters for Wi-Fi frequency band ("2.4 GHz" / "5 GHz" / "6 GHz")
+// and IEEE 802.11 PHY generation (dot11_phy_type_* -> 4/5/6/7).
+static inline const char *winome_wifi_band_label (int frequency_khz) {
+  if (frequency_khz >= 5925000 && frequency_khz <= 7125000)
+    return "6 GHz";
+  if (frequency_khz >= 4900000 && frequency_khz < 5925000)
+    return "5 GHz";
+  if (frequency_khz >= 2400000 && frequency_khz <= 2500000)
+    return "2.4 GHz";
+  return "";
+}
+static inline int winome_wifi_phy_to_gen (int dot11_phy_type) {
+  if (dot11_phy_type >= 10) return 7;
+  if (dot11_phy_type == 9)  return 6;
+  if (dot11_phy_type == 8)  return 5;
+  if (dot11_phy_type == 7)  return 4;
+  return 0;
+}
 
 // One wireless interface's current association.
 typedef struct {
@@ -64,6 +86,10 @@ gboolean winome_wifi_connect_with_password (const char *ssid,
 gchar *winome_wifi_build_profile_xml (const char *ssid,
                                       const char *password,
                                       gboolean open_network);
+gchar *winome_wifi_build_profile_xml_ex (const char *ssid,
+                                         const char *password,
+                                         gboolean open_network,
+                                         gboolean use_wpa3);
 
 // Issue a non-blocking hardware WLAN scan on a background thread.
 void winome_wifi_trigger_scan_async (void);

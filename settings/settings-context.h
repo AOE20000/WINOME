@@ -7,6 +7,7 @@
 #pragma once
 
 #include "config.h"
+#include "winome-i18n.h"
 #include "worker-service-client.h"
 
 #include <adwaita.h>
@@ -33,16 +34,13 @@ struct SettingsContext {
   std::function<void(const std::string& panel_id)> select_panel;
 
   bool is_zh() const {
-    if (config.language == "zh")
-      return true;
-    if (config.language == "en")
-      return false;
-    const LANGID lang = GetUserDefaultUILanguage();
-    return PRIMARYLANGID(lang) == LANG_CHINESE;
+    winome::i18n::set_active_locale(config.language);
+    return winome::i18n::is_chinese_locale();
   }
 
   const char* tr(const char* en, const char* zh) const {
-    return is_zh() ? zh : en;
+    winome::i18n::set_active_locale(config.language);
+    return winome::i18n::translate(en, zh);
   }
 };
 

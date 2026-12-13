@@ -25,6 +25,7 @@ winome_settings_deps = [
   gtk4_dep,
   libadwaita_dep,
   winome_fonts_dep,
+  winome_i18n_dep,
   winome_service_client_dep,
   cc.find_library('advapi32', required: true),
   cc.find_library('dwmapi', required: true),

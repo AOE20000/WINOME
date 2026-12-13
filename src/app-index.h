@@ -27,6 +27,7 @@ struct AppEntry {
   std::string name_lower;   // lowercased display name
   std::string target_lower; // lowercased target exe basename
   std::wstring launch_path; // .lnk / .url / .exe path passed to ShellExecuteW
+  std::wstring launch_args; // optional arguments from .lnk (e.g. --app-id=...)
   std::wstring target_exe;  // resolved target .exe path (may be empty for UWP)
   std::wstring icon_path;   // explicit custom icon path from .lnk / .url (optional)
   int icon_index = 0;
@@ -70,6 +71,27 @@ std::vector<AppGridItem> build_app_grid_items(
 std::string app_index_debug_dump_json();
 void app_index_start_watch();
 void app_index_stop_watch();
+
+// Pure PWA helpers (unit-tested in winome-tests).
+struct WindowAppProperties {
+  std::wstring aumid;
+  std::wstring relaunch_cmd;
+  std::wstring relaunch_icon;
+  std::wstring relaunch_name;
+};
+
+// Extract Chromium/Edge PWA `--app-id=<id>` token from command-line arguments.
+std::wstring extract_pwa_app_id (const std::wstring &args);
+// True when an AUMID or RelaunchCommand identifies an isolated browser PWA
+// (e.g. `Chrome._crx_*`, `MSEdge._crx_*`, `--app-id=`, `chrome_proxy.exe`).
+bool is_pwa_window_identity (const std::wstring &aumid,
+                             const std::wstring &relaunch_cmd,
+                             const std::wstring &exe_path);
+// Normalize a RelaunchIconResource string (strips trailing ",index" and quotes).
+std::wstring parse_relaunch_icon_path (const std::wstring &raw_icon_resource);
+// Query PKEY_AppUserModel_{ID,RelaunchCommand,RelaunchIconResource,
+// RelaunchDisplayNameResource} from an HWND's property store.
+WindowAppProperties query_window_app_properties (HWND hwnd);
 
 // Pure helpers (unit-tested in winome-tests).
 bool is_ignored_shortcut_name (const std::string &name_lower);

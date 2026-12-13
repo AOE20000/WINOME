@@ -305,6 +305,18 @@ void scan_classic_toolbar(HWND toolbar,
   if (pid == 0)
     return;
 
+  // Query TB_BUTTONCOUNT BEFORE OpenProcess(PROCESS_VM_OPERATION|PROCESS_VM_READ)
+  // so Windows 11 XAML taskbars (where classic ToolbarWindow32 has 0 buttons)
+  // never touch explorer.exe with VirtualAllocEx / ReadProcessMemory.
+  DWORD_PTR count_res = 0;
+  if (!SendMessageTimeoutW(toolbar, TB_BUTTONCOUNT, 0, 0,
+                           SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &count_res)) {
+    return;
+  }
+  const LRESULT count = static_cast<LRESULT>(count_res);
+  if (count <= 0 || count > 256)
+    return;
+
   UniqueHandle proc;
   proc.h = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ |
                            PROCESS_QUERY_LIMITED_INFORMATION,
@@ -314,15 +326,6 @@ void scan_classic_toolbar(HWND toolbar,
 
   BOOL is_wow64 = FALSE;
   if (IsWow64Process(proc.h, &is_wow64) && is_wow64)
-    return;
-
-  DWORD_PTR count_res = 0;
-  if (!SendMessageTimeoutW(toolbar, TB_BUTTONCOUNT, 0, 0,
-                           SMTO_ABORTIFHUNG | SMTO_BLOCK, 100, &count_res)) {
-    return;
-  }
-  const LRESULT count = static_cast<LRESULT>(count_res);
-  if (count <= 0 || count > 256)
     return;
 
   RemoteBuffer remote_tb;
@@ -923,13 +926,13 @@ bool trigger_uia_element(IUIAutomationElement* el,
       }
     }
 
-    // Fallback 2: Real pointer right-click on temporarily uncloaked target.
+    // Fallback 2: Real pointer right-click while keeping Shell_TrayWnd cloaked
+    // so the native Windows taskbar never flashes on screen.
     RECT rc{};
     if (SUCCEEDED(el->get_CurrentBoundingRectangle(&rc)) &&
         rc.right > rc.left && rc.bottom > rc.top) {
       const int cx = (rc.left + rc.right) / 2;
       const int cy = (rc.top + rc.bottom) / 2;
-      NativeTaskbar::set_primary_cloaked(false);
       if (root_hwnd != nullptr && IsWindowVisible(root_hwnd))
         SetForegroundWindow(root_hwnd);
       Sleep(20);
@@ -1247,12 +1250,69 @@ bool toggle_native_overflow_impl(IUIAutomation* uia,
   }
 
   std::lock_guard<std::mutex> shell_lock(g_tray.shell_tray_mu);
+
+  // Primary Win11 XAML path: send tagged Win+B followed by Enter directly
+  // without touching/moving Shell_TrayWnd at all (zero taskbar flash, zero
+  // workarea/layout shift, and right-clicking inside the overflow island works
+  // cleanly). Verify an overflow island/chevron exists first so Enter never
+  // activates an unrelated tray icon when no hidden icons exist.
+  bool opened = false;
+  if (xaml_overflow != nullptr) {
+    constexpr ULONG_PTR kWinomeSyntheticExtra = 0x574E4F31u;  // 'WNO1'
+    NativeTaskbar::suspend_keeper_ms(4000);
+    INPUT winb[4]{};
+    winb[0].type = INPUT_KEYBOARD;
+    winb[0].ki.wVk = VK_LWIN;
+    winb[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+    winb[0].ki.dwExtraInfo = kWinomeSyntheticExtra;
+    winb[1].type = INPUT_KEYBOARD;
+    winb[1].ki.wVk = 'B';
+    winb[1].ki.dwExtraInfo = kWinomeSyntheticExtra;
+    winb[2].type = INPUT_KEYBOARD;
+    winb[2].ki.wVk = 'B';
+    winb[2].ki.dwFlags = KEYEVENTF_KEYUP;
+    winb[2].ki.dwExtraInfo = kWinomeSyntheticExtra;
+    winb[3].type = INPUT_KEYBOARD;
+    winb[3].ki.wVk = VK_LWIN;
+    winb[3].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+    winb[3].ki.dwExtraInfo = kWinomeSyntheticExtra;
+    SendInput(4, winb, sizeof(INPUT));
+    Sleep(55);
+
+    INPUT enter[2]{};
+    enter[0].type = INPUT_KEYBOARD;
+    enter[0].ki.wVk = VK_RETURN;
+    enter[0].ki.dwExtraInfo = kWinomeSyntheticExtra;
+    enter[1].type = INPUT_KEYBOARD;
+    enter[1].ki.wVk = VK_RETURN;
+    enter[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    enter[1].ki.dwExtraInfo = kWinomeSyntheticExtra;
+    SendInput(2, enter, sizeof(INPUT));
+
+    for (int wait_step = 0; wait_step < 10; ++wait_step) {
+      Sleep(25);
+      if (NativeTaskbar::is_tray_overflow_open()) {
+        opened = true;
+        break;
+      }
+    }
+    g_print("[systray] Win+B+Enter primary path opened=%d\n", opened ? 1 : 0);
+    if (opened) {
+      if (HWND xo = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
+        if (IsWindowVisible(xo))
+          SetForegroundWindow(xo);
+      }
+      return true;
+    }
+  }
+
+  // Fallback: cloaked UIA chevron invoke / pointer click, ALWAYS restoring
+  // Shell_TrayWnd afterward unless caller explicitly takes ownership.
   ShellTrayCloakGuardState st;
   ensure_shell_tray_accessible_cloaked(shell_tray, &st, 25);
   SetForegroundWindow(shell_tray);
   Sleep(15);
 
-  bool opened = false;
   if (uia != nullptr && invoke_uia_button(uia, shell_tray, {}, "", true, false)) {
     for (int wait_step = 0; wait_step < 10; ++wait_step) {
       Sleep(25);
@@ -1262,10 +1322,9 @@ bool toggle_native_overflow_impl(IUIAutomation* uia,
       }
     }
   }
-  g_print("[systray] UIA chevron invoke opened=%d\n", opened ? 1 : 0);
+  g_print("[systray] UIA chevron fallback invoke opened=%d\n", opened ? 1 : 0);
 
   if (!opened && uia != nullptr) {
-    // Fallback: locate chevron rectangle while cloaked & send pointer click.
     POINT saved_pt{};
     GetCursorPos(&saved_pt);
     std::vector<HWND> targets;
@@ -1303,39 +1362,6 @@ bool toggle_native_overflow_impl(IUIAutomation* uia,
     }
   }
 
-  if (!opened) {
-    // Win+B focuses system tray overflow chevron only if taskbar receives focus.
-    SetForegroundWindow(shell_tray);
-    Sleep(30);
-    if (GetForegroundWindow() == shell_tray) {
-      INPUT keys[4]{};
-      keys[0].type = INPUT_KEYBOARD;
-      keys[0].ki.wVk = VK_LWIN;
-      keys[1].type = INPUT_KEYBOARD;
-      keys[1].ki.wVk = 'B';
-      keys[2].type = INPUT_KEYBOARD;
-      keys[2].ki.wVk = 'B';
-      keys[2].ki.dwFlags = KEYEVENTF_KEYUP;
-      keys[3].type = INPUT_KEYBOARD;
-      keys[3].ki.wVk = VK_LWIN;
-      keys[3].ki.dwFlags = KEYEVENTF_KEYUP;
-      SendInput(4, keys, sizeof(INPUT));
-      Sleep(50);
-      if (GetForegroundWindow() == shell_tray) {
-        INPUT sp[2]{};
-        sp[0].type = INPUT_KEYBOARD;
-        sp[0].ki.wVk = VK_SPACE;
-        sp[1].type = INPUT_KEYBOARD;
-        sp[1].ki.wVk = VK_SPACE;
-        sp[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        SendInput(2, sp, sizeof(INPUT));
-        Sleep(60);
-      }
-      opened = NativeTaskbar::is_tray_overflow_open();
-      g_print("[systray] Win+B+Space fallback opened=%d\n", opened ? 1 : 0);
-    }
-  }
-
   if (opened) {
     if (HWND xo = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
       if (IsWindowVisible(xo))
@@ -1346,6 +1372,8 @@ bool toggle_native_overflow_impl(IUIAutomation* uia,
       *out_shell_tray = shell_tray;
       *out_tray_st = st;
       *out_owns_tray_st = true;
+    } else {
+      restore_shell_tray_if_hidden(shell_tray, st);
     }
   } else {
     restore_shell_tray_if_hidden(shell_tray, st);
@@ -1986,10 +2014,17 @@ bool is_system_builtin_tray_item(const std::string& title,
       "showhiddenicons",
       "notifyiconoverflowbutton",
       "systemtrayicon",
+      "systemtray",
+      "chevron",
       "showdesktop",
       "clockbutton",
       "notificationcenterbutton",
       "controlcenterbutton",
+      "controlcenter",
+      "inputindicator",
+      "touchkeyboard",
+      "virtualtouchpad",
+      "penmenu",
       "startbutton",
   };
   if (contains_any(a, kBuiltinIds, sizeof(kBuiltinIds) / sizeof(kBuiltinIds[0])))

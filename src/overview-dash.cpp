@@ -2241,6 +2241,7 @@ overview_dash_repopulate (
     std::string id;
     std::wstring exe;
     std::string name;
+    bool is_pwa = false;
     std::vector<HWND> windows;
     std::vector<int> window_desktops;
   };
@@ -2248,8 +2249,15 @@ overview_dash_repopulate (
 
   for (const DashWindowEntry &we : windows) {
     HWND hwnd = we.hwnd;
-    std::wstring aumid = window_aumid (hwnd);
+    const WindowAppProperties props = query_window_app_properties (hwnd);
+    std::wstring aumid = !props.aumid.empty () ? props.aumid : window_aumid (hwnd);
     std::wstring exe = window_exe_path (hwnd);
+    const bool pwa = is_pwa_window_identity (aumid, props.relaunch_cmd, exe);
+    if (aumid.empty () && pwa) {
+      const std::wstring pwa_id = extract_pwa_app_id (props.relaunch_cmd);
+      if (!pwa_id.empty ())
+        aumid = L"pwa._crx_" + pwa_id;
+    }
     std::string id = canonical_app_id (aumid, exe, std::wstring{});
     if (id.empty ())
       continue;
@@ -2265,7 +2273,12 @@ overview_dash_repopulate (
       RunningGroup g;
       g.id = id;
       g.exe = exe;
-      g.name = display_name_for_window (hwnd, exe);
+      g.is_pwa = pwa;
+      if (pwa && !props.relaunch_name.empty () && props.relaunch_name[0] != L'@') {
+        g.name = utf8 (props.relaunch_name);
+      } else {
+        g.name = display_name_for_window (hwnd, exe);
+      }
       running.push_back (std::move (g));
       idx = running.size () - 1;
     }
@@ -2281,7 +2294,10 @@ overview_dash_repopulate (
         continue;
       if (running[i].id == pin_id)
         return i;
-      if (normalize_app_id (utf8 (running[i].exe)) == pin_id)
+      // Never swallow an isolated PWA window into its host browser pin
+      // (chrome.exe / msedge.exe) just because they share the same exe path.
+      if (!running[i].is_pwa &&
+          normalize_app_id (utf8 (running[i].exe)) == pin_id)
         return i;
     }
     return SIZE_MAX;

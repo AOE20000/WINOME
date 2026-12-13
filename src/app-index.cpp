@@ -212,6 +212,12 @@ resolve_shortcut_info (const std::wstring &lnk_path, AppEntry *entry)
           entry->target_exe = target;
       }
 
+      wchar_t args_buf[1024] = L"";
+      if (SUCCEEDED (link->GetArguments (args_buf, 1024)) &&
+          args_buf[0] != L'\0') {
+        entry->launch_args = args_buf;
+      }
+
       wchar_t icon_buf[MAX_PATH] = L"";
       int icon_idx = 0;
       if (SUCCEEDED (link->GetIconLocation (icon_buf, MAX_PATH, &icon_idx)) &&
@@ -246,6 +252,17 @@ resolve_shortcut_info (const std::wstring &lnk_path, AppEntry *entry)
     }
     PropVariantClear (&pv);
     store->Release ();
+  }
+
+  // Synthesize a distinct canonical PWA AUMID for browser shortcuts with
+  // --app-id=<id> (chrome_proxy.exe / msedge_proxy.exe / chrome.exe) when the
+  // shortcut has no explicit PKEY_AppUserModel_ID, so PWAs never collide with
+  // the parent browser entry.
+  if (entry->aumid.empty () && !entry->launch_args.empty ()) {
+    const std::wstring pwa_id = extract_pwa_app_id (entry->launch_args);
+    if (!pwa_id.empty ()) {
+      entry->aumid = L"pwa._crx_" + pwa_id;
+    }
   }
 
   link->Release ();
@@ -905,6 +922,123 @@ app_utf8_tolower (const std::string &s)
   std::string out (down);
   g_free (down);
   return out;
+}
+
+std::wstring
+extract_pwa_app_id (const std::wstring &args)
+{
+  if (args.empty ())
+    return {};
+  std::wstring lower = args;
+  std::transform (lower.begin (), lower.end (), lower.begin (),
+                  [] (wchar_t c) { return static_cast<wchar_t> (towlower (c)); });
+  const size_t pos = lower.find (L"--app-id=");
+  if (pos == std::wstring::npos)
+    return {};
+  size_t val_start = pos + 9;
+  if (val_start >= args.size ())
+    return {};
+  bool quoted = false;
+  if (args[val_start] == L'"') {
+    quoted = true;
+    ++val_start;
+  }
+  size_t val_end = val_start;
+  while (val_end < args.size ()) {
+    const wchar_t c = args[val_end];
+    if (quoted ? (c == L'"') : (c == L' ' || c == L'\t' || c == L'"'))
+      break;
+    ++val_end;
+  }
+  return args.substr (val_start, val_end - val_start);
+}
+
+bool
+is_pwa_window_identity (const std::wstring &aumid,
+                        const std::wstring &relaunch_cmd,
+                        const std::wstring &exe_path)
+{
+  auto to_low = [] (const std::wstring &s) {
+    std::wstring out = s;
+    std::transform (out.begin (), out.end (), out.begin (),
+                    [] (wchar_t c) { return static_cast<wchar_t> (towlower (c)); });
+    return out;
+  };
+  if (!extract_pwa_app_id (relaunch_cmd).empty ())
+    return true;
+  const std::wstring a_low = to_low (aumid);
+  if (a_low.find (L"._crx_") != std::wstring::npos ||
+      a_low.find (L"_crx_") != std::wstring::npos ||
+      a_low.rfind (L"pwa.", 0) == 0)
+    return true;
+  const std::wstring e_low = to_low (exe_path);
+  if (e_low.find (L"chrome_proxy.exe") != std::wstring::npos ||
+      e_low.find (L"msedge_proxy.exe") != std::wstring::npos)
+    return true;
+  return false;
+}
+
+std::wstring
+parse_relaunch_icon_path (const std::wstring &raw_icon_resource)
+{
+  std::wstring s = raw_icon_resource;
+  while (!s.empty () && (s.front () == L' ' || s.front () == L'"'))
+    s.erase (s.begin ());
+  while (!s.empty () && (s.back () == L' ' || s.back () == L'"'))
+    s.pop_back ();
+  if (s.empty () || s[0] == L'@')
+    return {};
+  const size_t comma = s.find_last_of (L',');
+  if (comma != std::wstring::npos) {
+    // Strip trailing ",0" or ",-101" icon resource index.
+    bool numeric = (comma + 1 < s.size ());
+    for (size_t i = comma + 1; i < s.size (); ++i) {
+      if (!(iswdigit (s[i]) || (i == comma + 1 && s[i] == L'-'))) {
+        numeric = false;
+        break;
+      }
+    }
+    if (numeric)
+      s.resize (comma);
+  }
+  while (!s.empty () && (s.back () == L' ' || s.back () == L'"'))
+    s.pop_back ();
+  return expand_env_wide_local (s);
+}
+
+WindowAppProperties
+query_window_app_properties (HWND hwnd)
+{
+  WindowAppProperties props;
+  if (hwnd == nullptr || !IsWindow (hwnd))
+    return props;
+  IPropertyStore *store = nullptr;
+  if (FAILED (SHGetPropertyStoreForWindow (hwnd, IID_PPV_ARGS (&store))) ||
+      store == nullptr) {
+    return props;
+  }
+  struct WinomePropKey {
+    GUID fmtid;
+    DWORD pid;
+  };
+  auto read_str_pid = [&] (DWORD pid) -> std::wstring {
+    WinomePropKey pk{kPKEY_AppUserModel_ID_fmt, pid};
+    PROPVARIANT pv;
+    PropVariantInit (&pv);
+    std::wstring out;
+    if (SUCCEEDED (store->GetValue (*reinterpret_cast<PROPERTYKEY *> (&pk), &pv)) &&
+        pv.vt == VT_LPWSTR && pv.pwszVal != nullptr) {
+      out = pv.pwszVal;
+    }
+    PropVariantClear (&pv);
+    return out;
+  };
+  props.relaunch_cmd = read_str_pid (2);
+  props.relaunch_icon = read_str_pid (3);
+  props.relaunch_name = read_str_pid (4);
+  props.aumid = read_str_pid (5);
+  store->Release ();
+  return props;
 }
 
 bool
@@ -2903,7 +3037,42 @@ app_index_launch_id (const std::string &id_or_aumid,
                          target_monitor);
     return true;
   }
-  if (id_or_aumid.find ('!') != std::string::npos) {
+  if (id_or_aumid.rfind ("relaunch:", 0) == 0) {
+    std::wstring cmd = app_utf8_to_wide (id_or_aumid.substr (9));
+    while (!cmd.empty () && cmd.front () == L' ')
+      cmd.erase (cmd.begin ());
+    if (cmd.empty ())
+      return false;
+    std::wstring file;
+    std::wstring params;
+    if (cmd.front () == L'"') {
+      const size_t close = cmd.find (L'"', 1);
+      if (close != std::wstring::npos) {
+        file = cmd.substr (1, close - 1);
+        if (close + 1 < cmd.size ())
+          params = cmd.substr (close + 1);
+      } else {
+        file = cmd.substr (1);
+      }
+    } else {
+      const size_t sp = cmd.find (L' ');
+      if (sp != std::wstring::npos) {
+        file = cmd.substr (0, sp);
+        params = cmd.substr (sp + 1);
+      } else {
+        file = cmd;
+      }
+    }
+    while (!params.empty () && params.front () == L' ')
+      params.erase (params.begin ());
+    if (!file.empty ()) {
+      shell_execute_async (as_admin ? L"runas" : L"open", file, params,
+                           target_monitor);
+      return true;
+    }
+  }
+  if (id_or_aumid.find ('!') != std::string::npos ||
+      id_or_aumid.find ("._crx_") != std::string::npos) {
     shell_execute_async (L"open", L"shell:AppsFolder\\" + wide, L"",
                          target_monitor);
     return true;
@@ -3252,6 +3421,38 @@ app_icon_for_window (HWND hwnd, const std::wstring &exe, int size,
   }
 
   GdkTexture *texture = nullptr;
+  // PWA / custom-AUMID windows (Chrome/Edge/Firefox web apps) expose their
+  // dedicated high-resolution .ico in PKEY_AppUserModel_RelaunchIconResource
+  // and/or match an indexed Start Menu PWA shortcut. Always check those FIRST
+  // so running PWAs never degrade into the generic chrome.exe/msedge.exe icon
+  // when Dash requests 96-256px textures.
+  if (hwnd != nullptr && IsWindow (hwnd)) {
+    const WindowAppProperties props = query_window_app_properties (hwnd);
+    if (!props.relaunch_icon.empty ()) {
+      const std::wstring icon_path = parse_relaunch_icon_path (props.relaunch_icon);
+      if (!icon_path.empty () &&
+          GetFileAttributesW (icon_path.c_str ()) != INVALID_FILE_ATTRIBUTES) {
+        texture = load_shell_image_for_path (icon_path, size);
+        if (texture != nullptr) {
+          if (!key.empty ())
+            app_icon_cache_store (key, size, texture);
+          return texture;
+        }
+      }
+    }
+    if (!props.aumid.empty ()) {
+      AppEntry matched;
+      if (app_index_find_by_id (app_wide_to_utf8 (props.aumid), &matched)) {
+        texture = app_icon_for_entry (matched, size);
+        if (texture != nullptr) {
+          if (!key.empty ())
+            app_icon_cache_store (key, size, texture);
+          return texture;
+        }
+      }
+    }
+  }
+
   // WM_GETICON / GCLP_HICON return 32x32 icons that would be discarded when
   // requesting high-DPI icons (>48px) and an executable path is available.
   // Skip the cross-process 100ms SendMessageTimeoutW round-trip in that case.

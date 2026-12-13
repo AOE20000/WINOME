@@ -593,10 +593,13 @@ GtkWidget* create_system_panel(SettingsContext* ctx) {
           "language",
           {
               {"auto", "Follow Windows", "跟随 Windows 系统"},
-              {"zh", "简体中文", "简体中文"},
+              {"zh-CN", "简体中文", "简体中文"},
+              {"zh-TW", "繁體中文", "繁體中文"},
+              {"ja", "日本語", "日本語"},
+              {"ko", "한국어", "한국어"},
               {"en", "English", "English"},
           },
-          ctx->config.language));
+          ctx->config.language == "zh" ? "zh-CN" : ctx->config.language));
 
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(lang_group),

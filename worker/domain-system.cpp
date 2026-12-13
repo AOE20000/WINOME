@@ -41,14 +41,17 @@ std::string serialize_wifi_networks_array(const WinomeWifiNetwork* nets,
     if (i > 0)
       out.push_back(',');
     const bool has_prof = winome_wifi_has_profile(nets[i].ssid) != FALSE;
-    char buf[192];
+    char buf[256];
     std::snprintf(buf, sizeof(buf),
                   "\"signal\":%d,\"connected\":%s,\"secured\":%s,"
-                  "\"connectable\":%s,\"has_profile\":%s",
+                  "\"connectable\":%s,\"has_profile\":%s,"
+                  "\"freq_khz\":%d,\"wifi_gen\":%d,\"wpa3\":%s",
                   nets[i].signal_quality, nets[i].connected ? "true" : "false",
                   nets[i].secured ? "true" : "false",
                   nets[i].connectable ? "true" : "false",
-                  has_prof ? "true" : "false");
+                  has_prof ? "true" : "false",
+                  nets[i].frequency_khz, nets[i].wifi_gen,
+                  nets[i].wpa3 ? "true" : "false");
     out += "{\"ssid\":" + worker_json_escape(nets[i].ssid) + "," + buf + "}";
   }
   out.push_back(']');
@@ -85,7 +88,12 @@ std::string serialize_notifications_payload(
            ",\"body\":" + worker_json_escape(n.body) +
            ",\"launch_args\":" + worker_json_escape(n.launch_args) +
            ",\"activation_type\":" + worker_json_escape(n.activation_type) +
-           ",\"url\":" + worker_json_escape(n.url) + ",\"actions\":[";
+           ",\"url\":" + worker_json_escape(n.url) +
+           ",\"image_logo\":" + worker_json_escape(n.image_logo_path) +
+           ",\"image_hero\":" + worker_json_escape(n.image_hero_path) +
+           ",\"input_id\":" + worker_json_escape(n.input_id) +
+           ",\"input_placeholder\":" + worker_json_escape(n.input_placeholder) +
+           ",\"actions\":[";
     for (size_t j = 0; j < n.actions.size(); ++j) {
       if (j > 0)
         out.push_back(',');
@@ -421,13 +429,19 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
     }
     if (op == "winrt.activate_notification") {
       std::string app_id, app_name, launch_args, act_type, fallback_url;
+      std::string input_id, input_val;
       (void)worker_json_get_string(params_json, "app_id", &app_id);
       (void)worker_json_get_string(params_json, "app_name", &app_name);
       (void)worker_json_get_string(params_json, "launch_args", &launch_args);
       (void)worker_json_get_string(params_json, "activation_type", &act_type);
       (void)worker_json_get_string(params_json, "fallback_url", &fallback_url);
+      (void)worker_json_get_string(params_json, "input_id", &input_id);
+      (void)worker_json_get_string(params_json, "input_value", &input_val);
+      std::vector<WinomeNotificationInput> inputs;
+      if (!input_id.empty())
+        inputs.push_back(WinomeNotificationInput{input_id, input_val});
       const bool ok = winrt_activate_notification(
-          app_id, app_name, launch_args, act_type, fallback_url);
+          app_id, app_name, launch_args, act_type, fallback_url, inputs);
       *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
       return true;
     }

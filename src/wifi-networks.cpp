@@ -36,6 +36,9 @@ struct WlanApi {
                                  PVOID, PDWORD, PVOID *, PWLAN_OPCODE_VALUE_TYPE);
   DWORD (WINAPI *GetAvailableNetworkList)(HANDLE, const GUID *, DWORD, PVOID,
                                           PWLAN_AVAILABLE_NETWORK_LIST *);
+  DWORD (WINAPI *GetNetworkBssList)(HANDLE, const GUID *, const PDOT11_SSID,
+                                    DOT11_BSS_TYPE, WINBOOL, PVOID,
+                                    PWLAN_BSS_LIST *);
   DWORD (WINAPI *SetInterface)(HANDLE, const GUID *, WLAN_INTF_OPCODE,
                                DWORD, const PVOID, PVOID);
   DWORD (WINAPI *Scan)(HANDLE, const GUID *, const PDOT11_SSID,
@@ -82,6 +85,7 @@ load_api ()
   WINOME_LOAD_WLAN (EnumInterfaces, "WlanEnumInterfaces");
   WINOME_LOAD_WLAN (QueryInterface, "WlanQueryInterface");
   WINOME_LOAD_WLAN (GetAvailableNetworkList, "WlanGetAvailableNetworkList");
+  WINOME_LOAD_WLAN (GetNetworkBssList, "WlanGetNetworkBssList");
   WINOME_LOAD_WLAN (SetInterface, "WlanSetInterface");
   WINOME_LOAD_WLAN (Scan, "WlanScan");
   WINOME_LOAD_WLAN (Connect, "WlanConnect");
@@ -415,6 +419,12 @@ winome_wifi_get_status (WinomeWifiStatus *out)
   return ok;
 }
 
+static bool is_wpa3_auth_algo (DOT11_AUTH_ALGORITHM algo);
+static void enrich_networks_with_bss_info (HANDLE client,
+                                           const GUID &iface_guid,
+                                           WinomeWifiNetwork *nets,
+                                           DWORD count);
+
 gboolean
 winome_wifi_scan (WinomeWifiNetwork **out, guint *out_count)
 {
@@ -490,8 +500,11 @@ winome_wifi_scan (WinomeWifiNetwork **out, guint *out_count)
           slot->connected =
               (current_ssid[0] != '\0' &&
                strcmp (current_ssid, slot->ssid) == 0);
+          slot->wpa3 = is_wpa3_auth_algo (net.dot11DefaultAuthAlgorithm);
           count++;
         }
+        enrich_networks_with_bss_info (client, info->InterfaceGuid, result,
+                                       count);
         winome_wifi_sort_networks (result, count);
         store_wifi_cache (result, count, true);
         *out = result;
@@ -508,6 +521,96 @@ winome_wifi_scan (WinomeWifiNetwork **out, guint *out_count)
   free (result);
   g_api.FreeMemory (list);
   return ok;
+}
+
+static bool
+is_wpa3_auth_algo (DOT11_AUTH_ALGORITHM algo)
+{
+  const int v = static_cast<int> (algo);
+  // DOT11_AUTH_ALGO_WPA3 = 8, DOT11_AUTH_ALGO_WPA3_SAE = 9,
+  // DOT11_AUTH_ALGO_WPA3_ENT_192 = 10, DOT11_AUTH_ALGO_WPA3_ENT = 11.
+  return v >= 8 && v <= 11;
+}
+
+static void
+enrich_networks_with_bss_info (HANDLE client,
+                               const GUID &iface_guid,
+                               WinomeWifiNetwork *nets,
+                               DWORD count)
+{
+  if (g_api.GetNetworkBssList == nullptr || nets == nullptr || count == 0)
+    return;
+
+  // Query active BSSID if connected so dual-band SSIDs show the actual
+  // associated band (e.g. 5 GHz vs 2.4 GHz) rather than a random neighbor AP.
+  bool have_cur_bssid = false;
+  DOT11_MAC_ADDRESS cur_bssid{};
+  {
+    DWORD sz = 0;
+    PVOID data = nullptr;
+    WLAN_OPCODE_VALUE_TYPE op = wlan_opcode_value_type_invalid;
+    if (g_api.QueryInterface (client, &iface_guid,
+                              wlan_intf_opcode_current_connection, nullptr, &sz,
+                              &data, &op) == ERROR_SUCCESS &&
+        data != nullptr) {
+      const auto *conn = static_cast<const WLAN_CONNECTION_ATTRIBUTES *> (data);
+      memcpy (cur_bssid, conn->wlanAssociationAttributes.dot11Bssid,
+              sizeof (cur_bssid));
+      have_cur_bssid = true;
+      g_api.FreeMemory (data);
+    }
+  }
+
+  PWLAN_BSS_LIST bss = nullptr;
+  if (g_api.GetNetworkBssList (client, &iface_guid, nullptr,
+                               dot11_BSS_type_infrastructure, FALSE, nullptr,
+                               &bss) != ERROR_SUCCESS ||
+      bss == nullptr) {
+    return;
+  }
+
+  struct BestBss {
+    LONG rssi = -1000;
+    bool matched_connected = false;
+    int freq_khz = 0;
+    int gen = 0;
+  };
+  std::vector<BestBss> best (count);
+
+  for (DWORD b = 0; b < bss->dwNumberOfItems; ++b) {
+    const WLAN_BSS_ENTRY &e = bss->wlanBssEntries[b];
+    char ssid_buf[97] = "";
+    copy_ssid (e.dot11Ssid, ssid_buf, sizeof (ssid_buf));
+    if (ssid_buf[0] == '\0')
+      continue;
+
+    const int freq = static_cast<int> (e.ulChCenterFrequency);
+    const int gen = winome_wifi_phy_to_gen (static_cast<int> (e.dot11BssPhyType));
+    const bool is_cur =
+        have_cur_bssid &&
+        memcmp (e.dot11Bssid, cur_bssid, sizeof (cur_bssid)) == 0;
+
+    for (DWORD i = 0; i < count; ++i) {
+      if (strcmp (nets[i].ssid, ssid_buf) != 0)
+        continue;
+      if (is_cur || (!best[i].matched_connected && e.lRssi > best[i].rssi)) {
+        best[i].matched_connected = is_cur;
+        best[i].rssi = e.lRssi;
+        best[i].freq_khz = freq;
+        best[i].gen = gen;
+      }
+      break;
+    }
+  }
+
+  for (DWORD i = 0; i < count; ++i) {
+    if (best[i].freq_khz > 0)
+      nets[i].frequency_khz = best[i].freq_khz;
+    if (best[i].gen > 0)
+      nets[i].wifi_gen = best[i].gen;
+  }
+
+  g_api.FreeMemory (bss);
 }
 
 void
@@ -623,9 +726,10 @@ winome_wifi_has_profile (const char *ssid)
 }
 
 gchar *
-winome_wifi_build_profile_xml (const char *ssid,
-                               const char *password,
-                               gboolean open_network)
+winome_wifi_build_profile_xml_ex (const char *ssid,
+                                  const char *password,
+                                  gboolean open_network,
+                                  gboolean use_wpa3)
 {
   if (ssid == nullptr || ssid[0] == '\0')
     return nullptr;
@@ -642,7 +746,7 @@ winome_wifi_build_profile_xml (const char *ssid,
 
   std::string esc_name = xml_escape (ssid);
   std::string xml;
-  xml.reserve (640);
+  xml.reserve (700);
   xml += "<?xml version=\"1.0\"?>\n";
   xml += "<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">\n";
   xml += "  <name>" + esc_name + "</name>\n";
@@ -663,9 +767,13 @@ winome_wifi_build_profile_xml (const char *ssid,
     xml += "        <useOneX>false</useOneX>\n";
     xml += "      </authEncryption>\n";
   } else {
-    xml += "        <authentication>WPA2PSK</authentication>\n";
+    xml += use_wpa3 ? "        <authentication>WPA3SAE</authentication>\n"
+                    : "        <authentication>WPA2PSK</authentication>\n";
     xml += "        <encryption>AES</encryption>\n";
     xml += "        <useOneX>false</useOneX>\n";
+    if (use_wpa3) {
+      xml += "        <PMF>required</PMF>\n";
+    }
     xml += "      </authEncryption>\n";
     xml += "      <sharedKey>\n";
     xml += "        <keyType>passPhrase</keyType>\n";
@@ -677,6 +785,14 @@ winome_wifi_build_profile_xml (const char *ssid,
   xml += "  </MSM>\n";
   xml += "</WLANProfile>\n";
   return g_strdup (xml.c_str ());
+}
+
+gchar *
+winome_wifi_build_profile_xml (const char *ssid,
+                               const char *password,
+                               gboolean open_network)
+{
+  return winome_wifi_build_profile_xml_ex (ssid, password, open_network, FALSE);
 }
 
 gboolean
@@ -837,8 +953,11 @@ winome_wifi_query_snapshot_threadsafe (WinomeWifiStatus *status_out,
               slot->connectable = net.bNetworkConnectable != 0;
               slot->connected =
                   (st.ssid[0] != '\0' && strcmp (st.ssid, slot->ssid) == 0);
+              slot->wpa3 = is_wpa3_auth_algo (net.dot11DefaultAuthAlgorithm);
               count++;
             }
+            enrich_networks_with_bss_info (client, info->InterfaceGuid, result,
+                                           count);
             winome_wifi_sort_networks (result, count);
             store_wifi_cache (result, count, true);
             *nets_out = result;

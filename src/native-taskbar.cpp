@@ -369,6 +369,39 @@ bool NativeTaskbar::is_tray_overflow_open() {
     if (IsWindowVisible(menu) != FALSE)
       return true;
   }
+  // Also recognize third-party custom-drawn tray context menus (Electron /
+  // Chromium / Qt / WinUI popups such as Steam, WeChat, Clash, Discord) so the
+  // taskbar keeper does not interfere while the user navigates a tray menu.
+  if (HWND fg = GetForegroundWindow()) {
+    if (IsWindowVisible(fg) != FALSE) {
+      DWORD pid = 0;
+      GetWindowThreadProcessId(fg, &pid);
+      if (pid != 0 && pid != GetCurrentProcessId()) {
+        const LONG_PTR style = GetWindowLongPtrW(fg, GWL_STYLE);
+        const LONG_PTR ex = GetWindowLongPtrW(fg, GWL_EXSTYLE);
+        const bool is_popup = (style & WS_POPUP) != 0 && (style & WS_CAPTION) == 0;
+        const bool is_tool_or_top = (ex & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW)) != 0;
+        if (is_popup && is_tool_or_top) {
+          RECT rc{};
+          if (GetWindowRect(fg, &rc)) {
+            const int w = rc.right - rc.left;
+            const int h = rc.bottom - rc.top;
+            if (w >= 60 && w <= 560 && h >= 40 && h <= 760) {
+              wchar_t cls[96] = {};
+              if (GetClassNameW(fg, cls, 96) > 0) {
+                if (wcsstr(cls, L"Popup") != nullptr ||
+                    wcsstr(cls, L"Menu") != nullptr ||
+                    wcscmp(cls, L"Xaml_WindowedPopupClass") == 0 ||
+                    wcscmp(cls, L"Chrome_WidgetWin_1") == 0) {
+                  return true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
   return false;
 }
 

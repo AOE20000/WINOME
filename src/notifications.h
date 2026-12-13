@@ -25,6 +25,10 @@ struct ShellNotification {
   std::string launch_args;
   std::string activation_type;
   std::string url;
+  std::string image_logo_path;
+  std::string image_hero_path;
+  std::string input_id;
+  std::string input_placeholder;
   std::vector<WinomeNotificationAction> actions;
 };
 
@@ -48,7 +52,12 @@ uint64_t notifications_generation();
 // Trigger activation (open protocol/URL, deep-link launch, or focus/launch
 // source app), dismissal, clearing, or SMTC playback commands asynchronously.
 void notifications_activate(uint64_t key, int action_index = -1);
+void notifications_activate_with_input(uint64_t key,
+                                       int action_index,
+                                       const std::string& input_id,
+                                       const std::string& input_value);
 void notifications_dismiss(uint64_t key);
+void notifications_dismiss_group(const std::string& group_key);
 void notifications_clear_all();
 void notifications_media_action(WinomeMediaAction action);
 
