@@ -918,7 +918,7 @@ void shell_open_async(std::wstring target) {
   }).detach();
 }
 
-void on_export_diagnostics_clicked(GtkButton* btn, gpointer ud G_GNUC_UNUSED) {
+DiagnosticsExportOptions build_live_diagnostics_options() {
   debug_flush_log_repeats();
 
   const ProcessTelemetry tel = perf_sample_process_telemetry();
@@ -988,6 +988,39 @@ void on_export_diagnostics_clicked(GtkButton* btn, gpointer ud G_GNUC_UNUSED) {
     opts.extra_files.push_back(
         {"debug/live-logs.json", debug_logs_to_json(live_logs)});
   }
+  return opts;
+}
+
+std::string json_escape_diag_str(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 2);
+  out.push_back('"');
+  for (unsigned char ch : s) {
+    switch (ch) {
+      case '"':  out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\b': out += "\\b"; break;
+      case '\f': out += "\\f"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (ch < 0x20) {
+          char esc[8];
+          std::snprintf(esc, sizeof(esc), "\\u%04x", ch);
+          out += esc;
+        } else {
+          out.push_back(static_cast<char>(ch));
+        }
+        break;
+    }
+  }
+  out.push_back('"');
+  return out;
+}
+
+void on_export_diagnostics_clicked(GtkButton* btn, gpointer ud G_GNUC_UNUSED) {
+  DiagnosticsExportOptions opts = build_live_diagnostics_options();
 
   GtkWidget* btn_ref = btn != nullptr ? GTK_WIDGET(g_object_ref(G_OBJECT(btn))) : nullptr;
   if (btn_ref != nullptr)
@@ -1833,6 +1866,48 @@ void close_settings_window() {
 bool is_settings_window_open() {
   return g_ui.window != nullptr &&
          gtk_widget_get_visible(GTK_WIDGET(g_ui.window));
+}
+
+std::string export_live_diagnostics_bundle_json() {
+  DiagnosticsExportOptions opts = build_live_diagnostics_options();
+  const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  const auto wins = debug_inspect_windows();
+  if (!wins.empty()) {
+    opts.extra_files.push_back(
+        {"debug/zorder-windows.json", debug_windows_to_json(wins)});
+  }
+  DiagnosticsExportResult res = export_diagnostics_bundle(opts);
+  if (res.ok)
+    reveal_file_in_explorer(res.zip_path);
+  if (SUCCEEDED(hr_co))
+    CoUninitialize();
+
+  if (!res.ok) {
+    return std::string("{\"ok\":false,\"error\":") +
+           json_escape_diag_str(res.error.empty() ? "export failed" : res.error) +
+           "}";
+  }
+
+  std::string zip_utf8;
+  if (!res.zip_path.empty()) {
+    const int need = WideCharToMultiByte(
+        CP_UTF8, 0, res.zip_path.data(), static_cast<int>(res.zip_path.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (need > 0) {
+      zip_utf8.resize(static_cast<size_t>(need));
+      WideCharToMultiByte(CP_UTF8, 0, res.zip_path.data(),
+                          static_cast<int>(res.zip_path.size()),
+                          zip_utf8.data(), need, nullptr, nullptr);
+    }
+  }
+
+  char num_buf[128];
+  std::snprintf(num_buf, sizeof(num_buf),
+                "\"file_count\":%zu,\"compressed_bytes\":%llu",
+                res.file_count,
+                static_cast<unsigned long long>(res.compressed_bytes));
+  return std::string("{\"ok\":true,\"result\":{\"zip_path\":") +
+         json_escape_diag_str(zip_utf8) + "," + num_buf + "}}";
 }
 
 }  // namespace winome

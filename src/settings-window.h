@@ -98,4 +98,9 @@ void close_settings_window();
 // Return true if the settings window is currently created and visible.
 bool is_settings_window_open();
 
+// Collect live shell telemetry, worker status, logs, config and crash dumps,
+// write a WINOME-diagnostics-*.zip bundle on Desktop, reveal it in Explorer,
+// and return a JSON payload (`{"ok":true,"result":{...}}` or error).
+std::string export_live_diagnostics_bundle_json();
+
 }  // namespace winome

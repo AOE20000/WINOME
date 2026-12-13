@@ -3,6 +3,9 @@
 
 #include "shell-client.h"
 
+#include "diagnostics-export.h"
+
+#include <objbase.h>
 #include <windows.h>
 
 #include <algorithm>
@@ -412,6 +415,108 @@ bool query_shell_status(std::string* out_status_json) {
   if (out_status_json != nullptr)
     *out_status_json = resp;
   return resp.find("\"ok\":true") != std::string::npos;
+}
+
+DiagnosticsExportUiSummary request_diagnostics_bundle_export() {
+  DiagnosticsExportUiSummary out;
+
+  auto extract_json_str_field = [](const std::string& json,
+                                   const char* key) -> std::string {
+    const std::string pat = std::string("\"") + key + "\":\"";
+    const size_t pos = json.find(pat);
+    if (pos == std::string::npos)
+      return {};
+    size_t i = pos + pat.size();
+    std::string val;
+    while (i < json.size()) {
+      char c = json[i++];
+      if (c == '"')
+        break;
+      if (c == '\\' && i < json.size()) {
+        char e = json[i++];
+        switch (e) {
+          case '"':  val.push_back('"'); break;
+          case '\\': val.push_back('\\'); break;
+          case '/':  val.push_back('/'); break;
+          case 'n':  val.push_back('\n'); break;
+          case 'r':  val.push_back('\r'); break;
+          case 't':  val.push_back('\t'); break;
+          default:   val.push_back(e); break;
+        }
+      } else {
+        val.push_back(c);
+      }
+    }
+    return val;
+  };
+  auto extract_json_u64_field = [](const std::string& json,
+                                   const char* key) -> uint64_t {
+    const std::string pat = std::string("\"") + key + "\":";
+    const size_t pos = json.find(pat);
+    if (pos == std::string::npos)
+      return 0;
+    size_t i = pos + pat.size();
+    while (i < json.size() && std::isspace(static_cast<unsigned char>(json[i])))
+      ++i;
+    uint64_t v = 0;
+    while (i < json.size() && std::isdigit(static_cast<unsigned char>(json[i]))) {
+      v = v * 10 + static_cast<uint64_t>(json[i] - '0');
+      ++i;
+    }
+    return v;
+  };
+
+  // Prefer live shell IPC so the bundle captures active perf telemetry,
+  // subsystem capabilities, worker snapshots, live logs, and Z-order state.
+  std::string resp;
+  if (shell_ipc_query("{\"cmd\":\"diagnostics.export\"}", &resp, 20000)) {
+    out.via_shell_ipc = true;
+    if (resp.find("\"ok\":true") != std::string::npos) {
+      out.ok = true;
+      out.zip_path_utf8 = extract_json_str_field(resp, "zip_path");
+      out.file_count =
+          static_cast<size_t>(extract_json_u64_field(resp, "file_count"));
+      out.compressed_bytes = extract_json_u64_field(resp, "compressed_bytes");
+      return out;
+    }
+    out.error = extract_json_str_field(resp, "error");
+    if (out.error.empty())
+      out.error = resp;
+    return out;
+  }
+
+  // Offline fallback: export logs, config.json, crash dumps and monitor/OS
+  // summary directly from winome-settings.exe even when winome.exe is stopped.
+  const HRESULT hr_co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  winome::DiagnosticsExportOptions opts{};
+  opts.extra_summary_text =
+      "Export Mode    : offline (winome-settings standalone)\n"
+      "Shell IPC Err  : " +
+      (g_last_ipc_error.empty() ? std::string("offline") : g_last_ipc_error) +
+      "\n";
+  opts.flush_stdio = false;
+  winome::DiagnosticsExportResult res = winome::export_diagnostics_bundle(opts);
+  if (res.ok)
+    winome::reveal_file_in_explorer(res.zip_path);
+  if (SUCCEEDED(hr_co))
+    CoUninitialize();
+
+  out.ok = res.ok;
+  out.file_count = res.file_count;
+  out.compressed_bytes = res.compressed_bytes;
+  out.error = res.error;
+  if (!res.zip_path.empty()) {
+    const int need = WideCharToMultiByte(
+        CP_UTF8, 0, res.zip_path.data(), static_cast<int>(res.zip_path.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (need > 0) {
+      out.zip_path_utf8.resize(static_cast<size_t>(need));
+      WideCharToMultiByte(CP_UTF8, 0, res.zip_path.data(),
+                          static_cast<int>(res.zip_path.size()),
+                          out.zip_path_utf8.data(), need, nullptr, nullptr);
+    }
+  }
+  return out;
 }
 
 std::string normalize_panel_id(const std::string& raw) {

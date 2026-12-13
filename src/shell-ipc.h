@@ -51,6 +51,9 @@ struct IpcCallbacks {
                           std::string* out_err) = nullptr;
   // Universal developer-mode shell subsystem operation dispatcher (shell.*).
   DevShellOpCallback dev_shell_op;
+  // Exports a live troubleshooting .zip bundle (with shell telemetry, workers,
+  // logs and crash dumps) and returns JSON response body.
+  std::string (*diagnostics_export_json)() = nullptr;
   void (*quit)() = nullptr;
 };
 

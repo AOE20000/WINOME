@@ -1392,6 +1392,7 @@ on_activate (GtkApplication      *app,
     g_idle_add (idle_ipc_theme_reload, nullptr);
     return true;
   };
+  g_main_ipc_cbs.diagnostics_export_json = winome::export_live_diagnostics_bundle_json;
   g_main_ipc_cbs.looking_glass_open = +[] () -> bool {
     if (!winome::get_config ().developer_mode)
       return false;

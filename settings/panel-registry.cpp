@@ -19,6 +19,7 @@
 
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace winome::settings {
@@ -723,6 +724,9 @@ GtkWidget* create_system_panel(SettingsContext* ctx) {
       ctx->tr("winome-settings runs as an independent Medium-IL process connected via Named Pipes.",
               "winome-settings 以独立中等完整性进程运行，通过命名管道与桌面及 Worker 通信。"));
 
+  const std::string ipc_err = shell_ipc_last_error();
+  const bool ipc_access_denied =
+      (ipc_err.find("gle=5") != std::string::npos);
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(svc_group),
       make_info_row(
@@ -730,8 +734,11 @@ GtkWidget* create_system_panel(SettingsContext* ctx) {
           ctx->shell_online
               ? ctx->tr("Connected (\\\\.\\pipe\\WINOME_Shell_IPC)",
                         "已连接 (\\\\.\\pipe\\WINOME_Shell_IPC)")
-              : ctx->tr("Standalone mode (winome.exe not running; editing config.json directly)",
-                        "独立模式（winome.exe 未运行，直接读写 config.json）")));
+              : (ipc_access_denied
+                     ? ctx->tr("Access denied (gle=5 — executable folder has Low Integrity Level; move to a normal folder or set Medium IL)",
+                               "访问被拒绝（gle=5 — 程序目录带有 Low 完整性标签导致降级；请移至普通目录或恢复 Medium 标签）")
+                     : ctx->tr("Standalone mode (winome.exe not running; editing config.json directly)",
+                               "独立模式（winome.exe 未运行，直接读写 config.json）"))));
 
   std::string worker_status;
   if (ctx->system_worker_connected) {
@@ -777,6 +784,114 @@ GtkWidget* create_system_panel(SettingsContext* ctx) {
 
   // Diagnostics quick actions row (parity with legacy Settings diagnostics tab)
   {
+    GtkWidget* export_row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(export_row), FALSE);
+    adw_preferences_row_set_title(
+        ADW_PREFERENCES_ROW(export_row),
+        ctx->tr("Troubleshooting Bundle (.zip)", "一键导出排障信息压缩包"));
+    adw_action_row_set_subtitle(
+        ADW_ACTION_ROW(export_row),
+        ctx->tr("Package logs, crash dumps, config.json, workers and live telemetry onto Desktop",
+                "将日志、崩溃转储、配置、Worker 状态与实时遥测打包为 .zip 到桌面并定位"));
+    adw_action_row_add_prefix(
+        ADW_ACTION_ROW(export_row),
+        gtk_image_new_from_icon_name("document-save-symbolic"));
+    GtkWidget* export_btn = gtk_button_new_with_label(
+        ctx->tr("Export .zip", "一键导出排障包"));
+    gtk_widget_set_valign(export_btn, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(export_btn, "suggested-action");
+
+    struct ExportRowCtx {
+      SettingsContext* ctx = nullptr;
+      GtkWidget* row = nullptr;
+      GtkWidget* btn = nullptr;
+    };
+    auto* ectx = new ExportRowCtx{ctx, export_row, export_btn};
+    g_object_set_data_full(
+        G_OBJECT(export_btn), "export-row-ctx", ectx,
+        +[](gpointer p) { delete static_cast<ExportRowCtx*>(p); });
+
+    g_signal_connect(
+        export_btn, "clicked",
+        G_CALLBACK(+[](GtkButton* btn, gpointer ud) {
+          auto* ec = static_cast<ExportRowCtx*>(ud);
+          if (ec == nullptr || ec->ctx == nullptr)
+            return;
+          gtk_widget_set_sensitive(GTK_WIDGET(btn), FALSE);
+          adw_action_row_set_subtitle(
+              ADW_ACTION_ROW(ec->row),
+              ec->ctx->tr("Exporting diagnostics bundle…",
+                          "正在打包导出排障信息…"));
+
+          struct DonePayload {
+            SettingsContext* ctx = nullptr;
+            GtkWidget* row = nullptr;
+            GtkWidget* btn = nullptr;
+            DiagnosticsExportUiSummary res;
+          };
+          GtkWidget* row_ref = GTK_WIDGET(g_object_ref(G_OBJECT(ec->row)));
+          GtkWidget* btn_ref = GTK_WIDGET(g_object_ref(G_OBJECT(ec->btn)));
+          SettingsContext* sctx = ec->ctx;
+
+          std::thread([sctx, row_ref, btn_ref]() {
+            DiagnosticsExportUiSummary res = request_diagnostics_bundle_export();
+            auto* payload = new DonePayload{sctx, row_ref, btn_ref, std::move(res)};
+            g_idle_add(
+                +[](gpointer p) -> gboolean {
+                  auto* dp = static_cast<DonePayload*>(p);
+                  if (dp->btn != nullptr && GTK_IS_WIDGET(dp->btn))
+                    gtk_widget_set_sensitive(dp->btn, TRUE);
+                  if (dp->res.ok) {
+                    char sz_buf[64];
+                    if (dp->res.compressed_bytes >= 1024ULL * 1024ULL) {
+                      std::snprintf(sz_buf, sizeof(sz_buf), "%.1f MiB",
+                                    static_cast<double>(dp->res.compressed_bytes) /
+                                        (1024.0 * 1024.0));
+                    } else {
+                      std::snprintf(sz_buf, sizeof(sz_buf), "%.1f KiB",
+                                    static_cast<double>(dp->res.compressed_bytes) /
+                                        1024.0);
+                    }
+                    std::string msg =
+                        std::string(dp->ctx->tr("Exported ", "已导出 ")) +
+                        std::to_string(dp->res.file_count) +
+                        dp->ctx->tr(" files (", " 个文件（") + sz_buf +
+                        dp->ctx->tr("): ", "）：") + dp->res.zip_path_utf8;
+                    if (dp->row != nullptr && ADW_IS_ACTION_ROW(dp->row)) {
+                      adw_action_row_set_subtitle(ADW_ACTION_ROW(dp->row),
+                                                  msg.c_str());
+                    }
+                    if (dp->ctx != nullptr && dp->ctx->show_toast) {
+                      dp->ctx->show_toast(
+                          dp->ctx->tr("Diagnostics bundle exported to Desktop",
+                                      "排障包已导出到桌面并在资源管理器中定位"));
+                    }
+                  } else {
+                    std::string err_msg =
+                        std::string(dp->ctx->tr("Export failed: ", "导出失败：")) +
+                        (dp->res.error.empty() ? "unknown error" : dp->res.error);
+                    if (dp->row != nullptr && ADW_IS_ACTION_ROW(dp->row)) {
+                      adw_action_row_set_subtitle(ADW_ACTION_ROW(dp->row),
+                                                  err_msg.c_str());
+                    }
+                    if (dp->ctx != nullptr && dp->ctx->show_toast)
+                      dp->ctx->show_toast(err_msg);
+                  }
+                  if (dp->row != nullptr)
+                    g_object_unref(dp->row);
+                  if (dp->btn != nullptr)
+                    g_object_unref(dp->btn);
+                  delete dp;
+                  return G_SOURCE_REMOVE;
+                },
+                payload);
+          }).detach();
+        }),
+        ectx);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(export_row), export_btn);
+    adw_action_row_set_activatable_widget(ADW_ACTION_ROW(export_row), export_btn);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(svc_group), export_row);
+
     GtkWidget* logs_row = adw_action_row_new();
     adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(logs_row), FALSE);
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(logs_row),
@@ -1015,7 +1130,7 @@ const std::vector<PanelDescriptor>& registered_panels() {
        &create_accessibility_panel},
       {"system", "System", "系统",
        "preferences-system-symbolic",
-       "system about diagnostics language region datetime version license 系统 关于 诊断 语言 时间 版本 协议",
+       "system about diagnostics export bundle zip language region datetime version license 系统 关于 诊断 排障 排障包 导出 语言 时间 版本 协议",
        "ms-settings:about", PanelSection::System, true, &create_system_panel},
   };
   return kPanels;

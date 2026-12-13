@@ -10,9 +10,19 @@
 
 #include "config.h"
 
+#include <cstdint>
 #include <string>
 
 namespace winome::settings {
+
+struct DiagnosticsExportUiSummary {
+  bool ok = false;
+  bool via_shell_ipc = false;
+  size_t file_count = 0;
+  uint64_t compressed_bytes = 0;
+  std::string zip_path_utf8;
+  std::string error;
+};
 
 // Low-level JSON request/response against \\.\pipe\WINOME_Shell_IPC
 // (honors WINOME_IPC_PIPE_NAME environment override for test isolation).
@@ -44,6 +54,11 @@ bool request_shell_looking_glass_open();
 
 // Queries `status` JSON from running winome.exe.
 bool query_shell_status(std::string* out_status_json);
+
+// Exports a WINOME troubleshooting .zip bundle (via live `diagnostics.export`
+// Shell IPC when online, or direct in-process offline fallback when offline)
+// and reveals the archive in Explorer.
+DiagnosticsExportUiSummary request_diagnostics_bundle_export();
 
 // Resolves a normalized panel ID from legacy or alias names
 // (e.g. "behavior" -> "multitasking", "about"/"diagnostics" -> "system").

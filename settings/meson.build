@@ -24,6 +24,7 @@ winome_settings_res = windows.compile_resources(
 winome_settings_deps = [
   gtk4_dep,
   libadwaita_dep,
+  zlib_dep,
   winome_fonts_dep,
   winome_i18n_dep,
   winome_service_client_dep,
@@ -44,6 +45,7 @@ winome_settings_sources = files(
   'panels-extended.cpp',
   'settings-window.cpp',
   '../src/config.cpp',
+  '../src/diagnostics-export.cpp',
   '../src/host-utils.cpp',
 )
 winome_settings_inc = include_directories('.')

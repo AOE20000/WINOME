@@ -1233,6 +1233,11 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
     const bool ok = cbs.theme_reload ? cbs.theme_reload() : false;
     return ok ? "{\"ok\":true}" : json_error("theme reload unavailable");
   }
+  if (req.cmd == "diagnostics.export") {
+    if (cbs.diagnostics_export_json == nullptr)
+      return json_error("diagnostics export unavailable");
+    return cbs.diagnostics_export_json();
+  }
   if (req.cmd == "looking_glass.open") {
     const bool ok = cbs.looking_glass_open ? cbs.looking_glass_open() : false;
     return ok ? "{\"ok\":true}"
