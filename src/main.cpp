@@ -809,6 +809,11 @@ position_panel (GtkWidget *panel)
     winome::evaluate_fullscreen_state ();
     winome::ws::on_monitors_changed ();
     winome::overview_reposition ();
+    winome::plugin_host_emit_monitors_changed (
+        std::max (1, GetSystemMetrics (SM_CMONITORS)),
+        static_cast<int> (primary_rect.right - primary_rect.left),
+        static_cast<int> (primary_rect.bottom - primary_rect.top),
+        winome_shell_panel_height ());
   };
   mm_cbs.on_workarea_changed = winome::reassert_panel_workarea_now;
   mm_cbs.on_power_resume_or_unlock = winome::note_workarea_resume_or_unlock;
@@ -863,6 +868,11 @@ position_panel (GtkWidget *panel)
     winome::hot_corner_refresh_bounds ();
     winome::evaluate_fullscreen_state ();
     winome::ws::on_monitors_changed ();
+    winome::plugin_host_emit_monitors_changed (
+        std::max (1, GetSystemMetrics (SM_CMONITORS)),
+        static_cast<int> (g_primary_monitor.right - g_primary_monitor.left),
+        static_cast<int> (g_primary_monitor.bottom - g_primary_monitor.top),
+        winome_shell_panel_height ());
     winome::overview_reposition ();
     g_timeout_add (250, pin_shell_windows, nullptr);
   };

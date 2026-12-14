@@ -53,6 +53,7 @@
 
 #include "overview.h"
 #include "overview-secondary.h"
+#include "plugin-host.h"
 #include "app-grid.h"
 #include "app-index.h"
 #include "config.h"
@@ -279,6 +280,27 @@ std::vector<WorkspaceWallpaperSlot> g_workspace_wallpapers;
 std::unordered_map<HMONITOR, std::wstring> g_monitor_ids;
 std::shared_ptr<WallpaperAsset> g_fallback_wallpaper_asset;
 winome::ResolvedWallpaper g_fallback_wallpaper_resolved;
+
+bool g_has_emitted_wp_baseline = false;
+std::wstring g_last_emitted_wp_path;
+FILETIME g_last_emitted_wp_mtime{};
+uint64_t g_last_emitted_wp_size = 0;
+uint32_t g_last_emitted_wp_color = 0;
+winome::WallpaperKind g_last_emitted_wp_kind = winome::WallpaperKind::SolidColor;
+
+std::string overview_wide_to_utf8 (const std::wstring &w) {
+  if (w.empty ())
+    return {};
+  const int need = WideCharToMultiByte (
+      CP_UTF8, 0, w.data (), static_cast<int> (w.size ()), nullptr, 0, nullptr,
+      nullptr);
+  if (need <= 0)
+    return {};
+  std::string out (static_cast<size_t> (need), '\0');
+  WideCharToMultiByte (CP_UTF8, 0, w.data (), static_cast<int> (w.size ()),
+                       out.data (), need, nullptr, nullptr);
+  return out;
+}
 
 // Shared hover-chrome toplevels (at most one monitor is hovered at a time).
 GtkWidget *g_chrome_window = nullptr;
@@ -1870,6 +1892,16 @@ load_wallpapers_sync_for_monitor (HMONITOR monitor,
     if (static_cast<int> (i) == safe_active) {
       g_fallback_wallpaper_asset = asset;
       g_fallback_wallpaper_resolved = rw;
+      if (!g_has_emitted_wp_baseline) {
+        g_has_emitted_wp_baseline = true;
+        g_last_emitted_wp_kind = rw.kind;
+        g_last_emitted_wp_path = rw.path;
+        g_last_emitted_wp_color = rw.color_rgb;
+        if (asset && asset->key.valid) {
+          g_last_emitted_wp_mtime = asset->key.mtime;
+          g_last_emitted_wp_size = asset->key.size;
+        }
+      }
     }
   }
   prune_unused_wallpaper_assets (1);
@@ -2008,6 +2040,11 @@ on_async_wallpaper_batch_ready (gpointer user_data)
     };
 
     bool any_changed = false;
+    bool have_primary_wp = false;
+    std::wstring primary_wp_mon_id;
+    winome::ResolvedWallpaper primary_wp_resolved{};
+    DecodedWallpaperKey primary_wp_dkey{};
+    const HMONITOR primary_mon = winome::monitor_manager_primary_monitor ();
     std::vector<WorkspaceWallpaperKey> live_slot_keys;
     for (const auto &mb : res->monitors) {
       if (mb.monitor != nullptr && !mb.monitor_id.empty ())
@@ -2032,7 +2069,48 @@ on_async_wallpaper_batch_ready (gpointer user_data)
         if (static_cast<int> (i) == safe_active) {
           g_fallback_wallpaper_asset = asset;
           g_fallback_wallpaper_resolved = rw;
+          if (!have_primary_wp ||
+              (primary_mon != nullptr && mb.monitor == primary_mon)) {
+            have_primary_wp = true;
+            primary_wp_mon_id = mb.monitor_id;
+            primary_wp_resolved = rw;
+            if (i < mb.asset_keys.size ())
+              primary_wp_dkey = mb.asset_keys[i];
+            else
+              primary_wp_dkey = DecodedWallpaperKey{};
+          }
         }
+      }
+    }
+    if (have_primary_wp) {
+      const bool wp_diff =
+          !g_has_emitted_wp_baseline ||
+          primary_wp_resolved.kind != g_last_emitted_wp_kind ||
+          primary_wp_resolved.path != g_last_emitted_wp_path ||
+          primary_wp_resolved.color_rgb != g_last_emitted_wp_color ||
+          (primary_wp_dkey.valid &&
+           (primary_wp_dkey.mtime.dwLowDateTime !=
+                g_last_emitted_wp_mtime.dwLowDateTime ||
+            primary_wp_dkey.mtime.dwHighDateTime !=
+                g_last_emitted_wp_mtime.dwHighDateTime ||
+            primary_wp_dkey.size != g_last_emitted_wp_size));
+      const bool was_initialized = g_has_emitted_wp_baseline;
+      g_has_emitted_wp_baseline = true;
+      g_last_emitted_wp_kind = primary_wp_resolved.kind;
+      g_last_emitted_wp_path = primary_wp_resolved.path;
+      g_last_emitted_wp_color = primary_wp_resolved.color_rgb;
+      if (primary_wp_dkey.valid) {
+        g_last_emitted_wp_mtime = primary_wp_dkey.mtime;
+        g_last_emitted_wp_size = primary_wp_dkey.size;
+      } else {
+        g_last_emitted_wp_mtime = FILETIME{};
+        g_last_emitted_wp_size = 0;
+      }
+      if (was_initialized && wp_diff) {
+        winome::plugin_host_emit_wallpaper_changed (
+            overview_wide_to_utf8 (primary_wp_mon_id),
+            overview_wide_to_utf8 (primary_wp_resolved.path),
+            primary_wp_resolved.color_rgb);
       }
     }
     // Drop slots for disconnected monitors or removed virtual desktops so
