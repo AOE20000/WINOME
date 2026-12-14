@@ -67,7 +67,19 @@ std::string dev_channel_exec_batch(const std::vector<DevOpRequest>& ops,
                                    const DevShellOpCallback& shell_cb,
                                    bool summary_only = false);
 
-// Cleanup live injected debug CSS provider on shell shutdown (safe if unused).
+// Cleanup live injected debug CSS providers on shell shutdown (safe if unused).
 void dev_channel_shutdown();
+
+// --- Scoped In-Memory DEV Style Layers (per-plugin / per-module / manual) ----
+// Each layer maintains its own isolated GtkCssProvider in memory (never touches
+// user-debug.css and never triggers a full shell theme.reload). Requires
+// config.developer_mode && !is_safe_mode() to activate.
+bool dev_style_upsert(const std::string& layer_id,
+                      const std::string& css,
+                      std::string* out_err = nullptr);
+bool dev_style_remove(const std::string& layer_id);
+size_t dev_style_remove_by_prefix(const std::string& prefix);
+void dev_style_clear_all();
+std::string dev_style_list_json();
 
 }  // namespace winome

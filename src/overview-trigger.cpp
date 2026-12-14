@@ -29,6 +29,7 @@
 #include "overview-dash.h"
 #include "overview-secondary.h"
 #include "overview.h"
+#include "plugin-host.h"
 #include "run-dialog.h"
 #include "shell-panel.h"
 #include "monitor-manager.h"
@@ -1396,7 +1397,9 @@ bool overview_active() {
 }
 
 void sync_overview_active_state(bool active) {
-  g_running.store(active, std::memory_order_release);
+  const bool prev = g_running.exchange(active, std::memory_order_acq_rel);
+  if (prev != active)
+    plugin_host_emit_overview_changed(active ? "window_picker" : "hidden");
 }
 
 void set_panic_exit_callback(PanicExitCallback cb) {

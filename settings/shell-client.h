@@ -9,6 +9,7 @@
 #pragma once
 
 #include "config.h"
+#include "dev-modules.h"
 #include "plugin-ui-schema.h"
 
 #include <cstdint>
@@ -72,6 +73,9 @@ struct PluginListEntry {
   std::string dir_utf8;
   std::string state;  // Running / Starting / Stopped / Tripped / Disabled / Offline
   bool enabled = true;
+  bool deelevated = false;
+  bool declares_dev = false;
+  bool dev_allowed = false;
   uint32_t pid = 0;
   int crash_count = 0;
   int max_memory_mb = 64;
@@ -104,6 +108,29 @@ bool request_plugin_action(WinomeConfig* cfg,
 // Queries live declarative UI slots registered by running plugins (`plugin.ui_slots`).
 bool query_plugin_ui_slots(std::vector<PluginUiSlotSpec>* out,
                            const std::string& slot_filter = {});
+
+struct DevModuleListEntry {
+  DevModuleSpec spec;
+  bool active = false;
+  uint64_t run_count = 0;
+  std::string last_error;
+};
+
+struct DevModulesSnapshot {
+  bool via_ipc = false;
+  bool developer_mode = false;
+  std::string modules_dir_utf8;
+  std::vector<DevModuleListEntry> modules;
+};
+
+bool query_dev_modules_list(const WinomeConfig& cfg, DevModulesSnapshot* out);
+bool request_dev_module_save(const DevModuleSpec& spec,
+                             bool* out_via_ipc = nullptr,
+                             std::string* out_err = nullptr);
+bool request_dev_module_action(const std::string& op,  // run | enable | disable | delete | reload
+                               const std::string& module_id,
+                               bool* out_via_ipc = nullptr,
+                               std::string* out_err = nullptr);
 
 // Dispatches a declarative UI widget event back to a running plugin (`plugin.ui_event`).
 bool send_plugin_ui_event(const std::string& plugin_id,

@@ -324,7 +324,153 @@ struct ExtensionsPanelState {
   GtkWidget* list_group = nullptr;
   std::vector<GtkWidget*> list_rows;
   std::string plugins_dir_utf8;
+  GtkWidget* modules_group = nullptr;
+  std::vector<GtkWidget*> module_rows;
+  std::string modules_dir_utf8;
 };
+
+void rebuild_dev_modules_list(ExtensionsPanelState* st);
+
+void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
+  auto* s = static_cast<ExtensionsPanelState*>(ud);
+  GtkWidget* win = adw_window_new();
+  gtk_window_set_title(
+      GTK_WINDOW(win),
+      s->ctx->tr("New Standalone DEV Module", "新建独立 DEV 控制模块"));
+  gtk_window_set_default_size(GTK_WINDOW(win), 520, 480);
+  if (s->page != nullptr) {
+    GtkRoot* root = gtk_widget_get_root(s->page);
+    if (root && GTK_IS_WINDOW(root))
+      gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(root));
+  }
+  GtkWidget* tv = adw_toolbar_view_new();
+  GtkWidget* hb = adw_header_bar_new();
+  GtkWidget* save_btn = gtk_button_new_with_label(s->ctx->tr("Save", "保存"));
+  gtk_widget_add_css_class(save_btn, "suggested-action");
+  adw_header_bar_pack_end(ADW_HEADER_BAR(hb), save_btn);
+  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(tv), hb);
+
+  GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 10);
+  gtk_widget_set_margin_top(box, 14);
+  gtk_widget_set_margin_bottom(box, 14);
+  gtk_widget_set_margin_start(box, 16);
+  gtk_widget_set_margin_end(box, 16);
+
+  GtkWidget* id_entry = gtk_entry_new();
+  gtk_entry_set_placeholder_text(
+      GTK_ENTRY(id_entry),
+      s->ctx->tr("Module ID (e.g. my-overview-style)",
+                 "模块 ID（例如 my-overview-style）"));
+  gtk_box_append(GTK_BOX(box), id_entry);
+
+  GtkWidget* name_entry = gtk_entry_new();
+  gtk_entry_set_placeholder_text(
+      GTK_ENTRY(name_entry), s->ctx->tr("Display Name", "显示名称"));
+  gtk_box_append(GTK_BOX(box), name_entry);
+
+  static const char* kTriggers[] = {
+      "manual", "startup", "overview_open", "wallpaper_changed",
+      "desktop_changed", nullptr};
+  GtkWidget* trig_dd = gtk_drop_down_new_from_strings(kTriggers);
+  gtk_box_append(GTK_BOX(box), trig_dd);
+
+  GtkWidget* cmd_lbl = gtk_label_new(
+      s->ctx->tr("DEV Commands (one per line):", "DEV 控制命令（每行一条）："));
+  gtk_label_set_xalign(GTK_LABEL(cmd_lbl), 0.0f);
+  gtk_box_append(GTK_BOX(box), cmd_lbl);
+
+  GtkWidget* cmd_view = gtk_text_view_new();
+  gtk_text_view_set_monospace(GTK_TEXT_VIEW(cmd_view), TRUE);
+  gtk_widget_set_size_request(cmd_view, -1, 130);
+  GtkWidget* cmd_sc = gtk_scrolled_window_new();
+  gtk_widget_set_vexpand(cmd_sc, TRUE);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(cmd_sc), cmd_view);
+  gtk_box_append(GTK_BOX(box), cmd_sc);
+
+  GtkWidget* cln_lbl = gtk_label_new(
+      s->ctx->tr("Cleanup Commands (optional, one per line):",
+                 "清理命令（可选，每行一条）："));
+  gtk_label_set_xalign(GTK_LABEL(cln_lbl), 0.0f);
+  gtk_box_append(GTK_BOX(box), cln_lbl);
+
+  GtkWidget* cln_view = gtk_text_view_new();
+  gtk_text_view_set_monospace(GTK_TEXT_VIEW(cln_view), TRUE);
+  gtk_widget_set_size_request(cln_view, -1, 72);
+  GtkWidget* cln_sc = gtk_scrolled_window_new();
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(cln_sc), cln_view);
+  gtk_box_append(GTK_BOX(box), cln_sc);
+
+  struct NewModCtx {
+    ExtensionsPanelState* st;
+    GtkWidget* win;
+    GtkWidget* id_entry;
+    GtkWidget* name_entry;
+    GtkWidget* trig_dd;
+    GtkWidget* cmd_view;
+    GtkWidget* cln_view;
+  };
+  auto* nctx = new NewModCtx{s, win, id_entry, name_entry, trig_dd,
+                             cmd_view, cln_view};
+  auto on_save = +[](GtkButton*, gpointer ud2) {
+    auto* c = static_cast<NewModCtx*>(ud2);
+    auto read_lines = [](GtkWidget* tv_w) {
+      std::vector<std::string> lines;
+      GtkTextBuffer* b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv_w));
+      GtkTextIter s0, s1;
+      gtk_text_buffer_get_bounds(b, &s0, &s1);
+      char* txt = gtk_text_buffer_get_text(b, &s0, &s1, FALSE);
+      if (txt != nullptr) {
+        std::string all(txt);
+        g_free(txt);
+        size_t p = 0;
+        while (p < all.size()) {
+          size_t nl = all.find('\n', p);
+          if (nl == std::string::npos) nl = all.size();
+          std::string ln = all.substr(p, nl - p);
+          while (!ln.empty() && (ln.back() == '\r' || ln.back() == ' '))
+            ln.pop_back();
+          if (!ln.empty()) lines.push_back(std::move(ln));
+          p = (nl < all.size()) ? (nl + 1) : all.size();
+        }
+      }
+      return lines;
+    };
+    DevModuleSpec spec;
+    spec.id = gtk_editable_get_text(GTK_EDITABLE(c->id_entry));
+    spec.name = gtk_editable_get_text(GTK_EDITABLE(c->name_entry));
+    spec.owner_plugin.clear();  // Explicitly standalone decoupled module.
+    static const char* kT[] = {"manual", "startup", "overview_open",
+                               "wallpaper_changed", "desktop_changed"};
+    const guint tidx = gtk_drop_down_get_selected(GTK_DROP_DOWN(c->trig_dd));
+    spec.trigger = (tidx < 5) ? kT[tidx] : "manual";
+    spec.enabled = true;
+    spec.commands = read_lines(c->cmd_view);
+    spec.cleanup_commands = read_lines(c->cln_view);
+
+    bool via_ipc = false;
+    std::string err;
+    if (!request_dev_module_save(spec, &via_ipc, &err)) {
+      if (c->st->ctx->show_toast)
+        c->st->ctx->show_toast(err);
+      return;
+    }
+    if (c->st->ctx->show_toast) {
+      c->st->ctx->show_toast(
+          c->st->ctx->tr("Saved standalone DEV module",
+                         "已保存独立外置 DEV 模块"));
+    }
+    gtk_window_close(GTK_WINDOW(c->win));
+    rebuild_dev_modules_list(c->st);
+  };
+  g_signal_connect_data(
+      save_btn, "clicked", G_CALLBACK(on_save), nctx,
+      [](gpointer p, GClosure*) { delete static_cast<NewModCtx*>(p); },
+      static_cast<GConnectFlags>(0));
+
+  adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(tv), box);
+  adw_window_set_content(ADW_WINDOW(win), tv);
+  gtk_window_present(GTK_WINDOW(win));
+}
 
 void show_plugin_prefs_window(ExtensionsPanelState* st,
                               const PluginListEntry& entry,
@@ -670,14 +816,66 @@ void rebuild_extensions_list(ExtensionsPanelState* st) {
       char stats_buf[256];
       std::snprintf(
           stats_buf, sizeof(stats_buf),
-          st->ctx->tr("ID: %s · PID: %u · Memory Cap: %d MB · Crashes: %d",
-                      "ID：%s · PID：%u · 内存上限：%d MB · 崩溃次数：%d"),
-          entry.id.c_str(), entry.pid, entry.max_memory_mb, entry.crash_count);
+          st->ctx->tr("ID: %s · PID: %u · Sandbox: %s · Memory Cap: %d MB · Crashes: %d",
+                      "ID：%s · PID：%u · 沙箱：%s · 内存上限：%d MB · 崩溃次数：%d"),
+          entry.id.c_str(), entry.pid,
+          entry.deelevated ? "Medium IL" : "Inherited",
+          entry.max_memory_mb, entry.crash_count);
       std::string meta = stats_buf;
       if (!entry.author.empty())
         meta += std::string(" · ") + entry.author;
       adw_action_row_set_subtitle(ADW_ACTION_ROW(rt_row), meta.c_str());
       adw_expander_row_add_row(ADW_EXPANDER_ROW(exp), rt_row);
+    }
+
+    // Detail Row 2.5: Explicit per-plugin DEV Broker grant (only for plugins declaring "dev" / "dev:*").
+    if (entry.declares_dev) {
+      GtkWidget* dev_row = adw_switch_row_new();
+      adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(dev_row), FALSE);
+      adw_preferences_row_set_title(
+          ADW_PREFERENCES_ROW(dev_row),
+          st->ctx->tr("Allow DEV Channel & Bound Modules",
+                      "允许调用 DEV 调试通道与绑定模块"));
+      adw_action_row_set_subtitle(
+          ADW_ACTION_ROW(dev_row),
+          st->ctx->config.developer_mode
+              ? st->ctx->tr("Grants scoped stdio dev.invoke / isolated CSS / bound disk DEV modules",
+                            "允许通过宿主代理执行已声明域的 DEV 命令、独立内存样式与自动绑定磁盘模块")
+              : st->ctx->tr("Requires Developer Mode to be enabled first",
+                            "需先在「多任务与桌面」中开启开发者模式后才生效"));
+      g_object_set_data(G_OBJECT(dev_row), "winome-syncing", GINT_TO_POINTER(1));
+      adw_switch_row_set_active(ADW_SWITCH_ROW(dev_row),
+                                entry.dev_allowed ? TRUE : FALSE);
+      g_object_set_data(G_OBJECT(dev_row), "winome-syncing", nullptr);
+      auto* dctx = new ActionCtx{st, "", entry.id, ""};
+      g_signal_connect_data(
+          dev_row, "notify::active",
+          G_CALLBACK(+[](GObject* obj, GParamSpec*, gpointer ud) {
+            if (g_object_get_data(obj, "winome-syncing") != nullptr)
+              return;
+            auto* c = static_cast<ActionCtx*>(ud);
+            if (!c) return;
+            const bool allow =
+                adw_switch_row_get_active(ADW_SWITCH_ROW(obj)) != FALSE;
+            bool via_ipc = false;
+            std::string err;
+            const bool ok = request_plugin_action(
+                &c->st->ctx->config, allow ? "dev_allow" : "dev_revoke",
+                c->plugin_id, &via_ipc, &err);
+            if (c->st->ctx->show_toast) {
+              c->st->ctx->show_toast(
+                  ok ? (allow ? c->st->ctx->tr("DEV access granted to extension",
+                                               "已授予此扩展 DEV 通道权限")
+                              : c->st->ctx->tr("DEV access revoked & styles cleared",
+                                               "已撤销 DEV 权限并清理其样式/模块"))
+                     : err);
+            }
+            rebuild_extensions_list(c->st);
+            rebuild_dev_modules_list(c->st);
+          }),
+          dctx, [](gpointer p, GClosure*) { delete static_cast<ActionCtx*>(p); },
+          static_cast<GConnectFlags>(0));
+      adw_expander_row_add_row(ADW_EXPANDER_ROW(exp), dev_row);
     }
 
     // Detail Row 3: Lifecycle Action Buttons.
@@ -1024,8 +1222,210 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
   adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                            ADW_PREFERENCES_GROUP(st->list_group));
 
+  // --- Group 3: Decoupled External DEV Control Modules (Disk) ---
+  st->modules_group = adw_preferences_group_new();
+  adw_preferences_group_set_title(
+      ADW_PREFERENCES_GROUP(st->modules_group),
+      ctx->tr("External DEV Control Modules (Disk)", "外置 DEV 控制模块（磁盘）"));
+  adw_preferences_group_set_description(
+      ADW_PREFERENCES_GROUP(st->modules_group),
+      ctx->tr("Saved DEV command sequences stored under dev-modules/*.json. "
+              "Plugin-created modules bind automatically to their plugin; "
+              "standalone modules run independently whenever Developer Mode is ON.",
+              "保存在磁盘 dev-modules/*.json 中的 DEV 控制命令集合。由插件创建的模块会自动绑定并随插件启停清理；独立外置模块无需插件即可独立运行（受开发者模式开关控制）。"));
+
+  GtkWidget* mod_hdr_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  GtkWidget* new_mod_btn =
+      gtk_button_new_with_label(ctx->tr("New Standalone…", "新建独立模块…"));
+  gtk_widget_add_css_class(new_mod_btn, "flat");
+  g_signal_connect(new_mod_btn, "clicked",
+                   G_CALLBACK(on_new_standalone_mod_clicked), st);
+  gtk_box_append(GTK_BOX(mod_hdr_box), new_mod_btn);
+
+  GtkWidget* mod_dir_btn =
+      gtk_button_new_from_icon_name("folder-open-symbolic");
+  gtk_widget_add_css_class(mod_dir_btn, "flat");
+  gtk_widget_set_tooltip_text(
+      mod_dir_btn, ctx->tr("Open dev-modules Folder", "打开 dev-modules 目录"));
+  g_signal_connect(
+      mod_dir_btn, "clicked",
+      G_CALLBACK(+[](GtkButton*, gpointer ud) {
+        auto* s = static_cast<ExtensionsPanelState*>(ud);
+        if (!s->modules_dir_utf8.empty()) {
+          const std::wstring wdir = utf8_to_wide_ext(s->modules_dir_utf8);
+          CreateDirectoryW(wdir.c_str(), nullptr);
+          ShellExecuteW(nullptr, L"open", wdir.c_str(), nullptr, nullptr,
+                        SW_SHOWNORMAL);
+        }
+      }),
+      st);
+  gtk_box_append(GTK_BOX(mod_hdr_box), mod_dir_btn);
+  adw_preferences_group_set_header_suffix(
+      ADW_PREFERENCES_GROUP(st->modules_group), mod_hdr_box);
+  adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
+                           ADW_PREFERENCES_GROUP(st->modules_group));
+
   rebuild_extensions_list(st);
+  rebuild_dev_modules_list(st);
   return page;
 }
+
+namespace {
+void rebuild_dev_modules_list(ExtensionsPanelState* st) {
+  if (st == nullptr || st->modules_group == nullptr)
+    return;
+  for (GtkWidget* r : st->module_rows)
+    adw_preferences_group_remove(ADW_PREFERENCES_GROUP(st->modules_group), r);
+  st->module_rows.clear();
+
+  DevModulesSnapshot snap;
+  query_dev_modules_list(st->ctx->config, &snap);
+  st->modules_dir_utf8 = snap.modules_dir_utf8;
+
+  if (snap.modules.empty()) {
+    GtkWidget* empty = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(empty), FALSE);
+    adw_preferences_row_set_title(
+        ADW_PREFERENCES_ROW(empty),
+        st->ctx->tr("No External DEV Modules Found", "尚无外置 DEV 控制模块"));
+    const std::string hint =
+        std::string(st->ctx->tr("Click 'New Standalone…' or save JSON files in: ",
+                                "点击右上角「新建独立模块…」，或将 JSON 放入目录：")) +
+        snap.modules_dir_utf8;
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(empty), hint.c_str());
+    adw_action_row_add_prefix(
+        ADW_ACTION_ROW(empty),
+        gtk_image_new_from_icon_name("utilities-terminal-symbolic"));
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(st->modules_group), empty);
+    st->module_rows.push_back(empty);
+    return;
+  }
+
+  for (const auto& entry : snap.modules) {
+    GtkWidget* exp = adw_expander_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(exp), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(exp),
+                                  entry.spec.name.c_str());
+
+    const bool standalone = entry.spec.owner_plugin.empty();
+    std::string sub = standalone
+                          ? std::string(st->ctx->tr("Standalone", "独立运行"))
+                          : (std::string(st->ctx->tr("Bound to plugin: ",
+                                                     "绑定插件：")) +
+                             entry.spec.owner_plugin);
+    sub += " · " + entry.spec.trigger;
+    if (!entry.spec.description.empty())
+      sub += " · " + entry.spec.description;
+    if (!entry.last_error.empty())
+      sub += " · " + entry.last_error;
+    adw_expander_row_set_subtitle(ADW_EXPANDER_ROW(exp), sub.c_str());
+    adw_expander_row_add_prefix(
+        ADW_EXPANDER_ROW(exp),
+        gtk_image_new_from_icon_name(
+            standalone ? "utilities-terminal-symbolic"
+                       : "application-x-addon-symbolic"));
+
+    // Ownership badge.
+    GtkWidget* badge = gtk_label_new(
+        standalone ? st->ctx->tr("Standalone", "独立")
+                   : st->ctx->tr("Bound", "绑定"));
+    gtk_widget_add_css_class(badge, "caption");
+    gtk_widget_add_css_class(badge, standalone ? "accent" : "dim-label");
+    gtk_widget_set_valign(badge, GTK_ALIGN_CENTER);
+    adw_expander_row_add_suffix(ADW_EXPANDER_ROW(exp), badge);
+
+    // Run button.
+    GtkWidget* run_btn =
+        gtk_button_new_from_icon_name("media-playback-start-symbolic");
+    gtk_widget_add_css_class(run_btn, "flat");
+    gtk_widget_set_valign(run_btn, GTK_ALIGN_CENTER);
+    gtk_widget_set_tooltip_text(
+        run_btn, st->ctx->tr("Run DEV Module Now", "立即执行此 DEV 模块"));
+    gtk_widget_set_sensitive(
+        run_btn, snap.via_ipc && snap.developer_mode && entry.spec.enabled);
+    auto* rctx = new ActionCtx{st, "run", entry.spec.id, ""};
+    g_signal_connect_data(
+        run_btn, "clicked",
+        G_CALLBACK(+[](GtkButton*, gpointer ud) {
+          auto* c = static_cast<ActionCtx*>(ud);
+          if (!c) return;
+          bool via_ipc = false;
+          std::string err;
+          const bool ok =
+              request_dev_module_action("run", c->plugin_id, &via_ipc, &err);
+          if (c->st->ctx->show_toast) {
+            c->st->ctx->show_toast(
+                ok ? c->st->ctx->tr("DEV module executed", "外置 DEV 模块已执行")
+                   : err);
+          }
+          rebuild_dev_modules_list(c->st);
+        }),
+        rctx, [](gpointer p, GClosure*) { delete static_cast<ActionCtx*>(p); },
+        static_cast<GConnectFlags>(0));
+    adw_expander_row_add_suffix(ADW_EXPANDER_ROW(exp), run_btn);
+
+    // Enable / Disable switch.
+    GtkWidget* sw = gtk_switch_new();
+    gtk_widget_set_valign(sw, GTK_ALIGN_CENTER);
+    g_object_set_data(G_OBJECT(sw), "winome-syncing", GINT_TO_POINTER(1));
+    gtk_switch_set_active(GTK_SWITCH(sw), entry.spec.enabled ? TRUE : FALSE);
+    g_object_set_data(G_OBJECT(sw), "winome-syncing", nullptr);
+    auto* sctx = new ActionCtx{st, "", entry.spec.id, ""};
+    g_signal_connect_data(
+        sw, "notify::active",
+        G_CALLBACK(+[](GObject* obj, GParamSpec*, gpointer ud) {
+          if (g_object_get_data(obj, "winome-syncing") != nullptr) return;
+          auto* c = static_cast<ActionCtx*>(ud);
+          if (!c) return;
+          const bool on = gtk_switch_get_active(GTK_SWITCH(obj)) != FALSE;
+          bool via_ipc = false;
+          std::string err;
+          request_dev_module_action(on ? "enable" : "disable", c->plugin_id,
+                                    &via_ipc, &err);
+          rebuild_dev_modules_list(c->st);
+        }),
+        sctx, [](gpointer p, GClosure*) { delete static_cast<ActionCtx*>(p); },
+        static_cast<GConnectFlags>(0));
+    adw_expander_row_add_suffix(ADW_EXPANDER_ROW(exp), sw);
+
+    // Detail row: commands summary & Delete button.
+    GtkWidget* det = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(det), FALSE);
+    char det_title[160];
+    std::snprintf(
+        det_title, sizeof(det_title),
+        st->ctx->tr("%zu command(s) · %zu cleanup · Runs: %llu",
+                    "%zu 条命令 · %zu 条清理命令 · 执行次数：%llu"),
+        entry.spec.commands.size(), entry.spec.cleanup_commands.size(),
+        static_cast<unsigned long long>(entry.run_count));
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(det), det_title);
+    const std::string preview =
+        join_csv(entry.spec.commands, st->ctx->tr("(empty)", "（空）"));
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(det), preview.c_str());
+
+    GtkWidget* del_btn = gtk_button_new_from_icon_name("user-trash-symbolic");
+    gtk_widget_add_css_class(del_btn, "destructive-action");
+    gtk_widget_set_valign(del_btn, GTK_ALIGN_CENTER);
+    auto* dctx = new ActionCtx{st, "delete", entry.spec.id, ""};
+    g_signal_connect_data(
+        del_btn, "clicked",
+        G_CALLBACK(+[](GtkButton*, gpointer ud) {
+          auto* c = static_cast<ActionCtx*>(ud);
+          if (!c) return;
+          bool via_ipc = false;
+          std::string err;
+          request_dev_module_action("delete", c->plugin_id, &via_ipc, &err);
+          rebuild_dev_modules_list(c->st);
+        }),
+        dctx, [](gpointer p, GClosure*) { delete static_cast<ActionCtx*>(p); },
+        static_cast<GConnectFlags>(0));
+    adw_action_row_add_suffix(ADW_ACTION_ROW(det), del_btn);
+    adw_expander_row_add_row(ADW_EXPANDER_ROW(exp), det);
+
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(st->modules_group), exp);
+    st->module_rows.push_back(exp);
+  }
+}
+}  // namespace
 
 }  // namespace winome::settings

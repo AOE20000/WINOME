@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "dev-channel.h"
 #include "plugin-ui-schema.h"
 
 #include <cstdint>
@@ -68,6 +69,7 @@ struct PluginHostCallbacks {
   void (*plugins_changed)() = nullptr;
   void (*ui_slots_changed)() = nullptr;
   void (*dialog_show)(const PluginDialogSpec& spec) = nullptr;
+  DevShellOpCallback dev_shell_op;
 };
 
 // Rate limiter bounding incoming messages per monotonic time window.
@@ -103,6 +105,14 @@ class PluginCrashTracker {
 
 const char* plugin_state_name(PluginState s);
 bool plugin_has_capability(const PluginManifest& m, const char* cap);
+// Returns true if manifest declares "dev" or any "dev:<prefix>" capability.
+bool plugin_declares_dev_capability(const PluginManifest& m);
+// Pure check: verifies whether @m permits DEV op @op under manifest scopes
+// ("dev" = all ops, "dev:<prefix>" = prefix match, e.g. "dev:win.").
+bool plugin_manifest_allows_dev_op(const PluginManifest& m,
+                                   const std::string& op);
+// Returns private per-plugin persistent data directory (%LOCALAPPDATA%\WINOME\plugin-data\<id>).
+std::wstring plugin_data_directory(const std::string& plugin_id);
 
 bool parse_plugin_manifest(const std::string& json_text,
                            const std::wstring& plugin_dir,
@@ -132,6 +142,14 @@ void plugin_host_emit_quicktoggle(const std::string& plugin_id,
                                   const std::string& slot,
                                   bool active);
 void plugin_host_emit_desktop_changed(int count, int active);
+void plugin_host_emit_overview_changed(const std::string& state);
+void plugin_host_emit_wallpaper_changed(const std::string& monitor_id,
+                                        const std::string& path_utf8,
+                                        uint32_t color_rgb);
+void plugin_host_emit_monitors_changed(int count,
+                                       int primary_w,
+                                       int primary_h,
+                                       int panel_height);
 
 // Universal declarative UI slots, search providers, and context menus (P5-3/P5-4).
 std::vector<PluginUiSlotSpec> plugin_host_snapshot_ui_slots(

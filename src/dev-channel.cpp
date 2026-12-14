@@ -267,6 +267,43 @@ bool run_on_gtk_main_sync(std::function<void()> fn, int timeout_ms = 5000) {
 
 static std::string g_live_debug_css_text;
 
+struct NamedStyleLayer {
+  std::string css;
+  GtkCssProvider* provider = nullptr;
+};
+std::mutex g_style_layers_mu;
+std::map<std::string, NamedStyleLayer> g_named_style_layers;
+constexpr size_t kMaxStyleLayerBytes = 256 * 1024;
+
+bool is_safe_layer_id(const std::string& id) {
+  if (id.empty() || id.size() > 96)
+    return false;
+  for (unsigned char c : id) {
+    if (!(std::isalnum(c) || c == ':' || c == '.' || c == '_' || c == '-'))
+      return false;
+  }
+  return true;
+}
+
+void attach_provider_on_gtk_main(GtkCssProvider** slot, const std::string& css) {
+  if (!gtk_is_initialized())
+    return;
+  GdkDisplay* disp = gdk_display_get_default();
+  if (*slot != nullptr) {
+    if (disp != nullptr)
+      gtk_style_context_remove_provider_for_display(disp,
+                                                    GTK_STYLE_PROVIDER(*slot));
+    g_clear_object(slot);
+  }
+  if (!css.empty() && disp != nullptr) {
+    *slot = gtk_css_provider_new();
+    gtk_css_provider_load_from_string(*slot, css.c_str());
+    gtk_style_context_add_provider_for_display(
+        disp, GTK_STYLE_PROVIDER(*slot),
+        GTK_STYLE_PROVIDER_PRIORITY_USER - 1);
+  }
+}
+
 HWND gtk_widget_hwnd(GtkWidget* w) {
   if (w == nullptr || !GTK_IS_NATIVE(w))
     return nullptr;
@@ -1026,10 +1063,7 @@ bool exec_dev_op_inner(const DevOpRequest& req,
   }
 
   if (op == "gtk.css") {
-    if (!gtk_is_initialized()) {
-      *out_err = "GTK is not initialized";
-      return false;
-    }
+    const std::string layer = arg_str(req.args, "layer");
     const bool clear_flag = arg_bool(req.args, "clear", false);
     std::string action = to_lower_ascii(arg_str(req.args, "action"));
     if (clear_flag)
@@ -1040,6 +1074,54 @@ bool exec_dev_op_inner(const DevOpRequest& req,
     if (action != "replace" && action != "append" &&
         action != "list" && action != "clear") {
       *out_err = "unknown gtk.css action: " + action;
+      return false;
+    }
+
+    // Named isolated memory style layer (`layer=<id>`): avoids colliding with
+    // other plugins, DEV modules, or user-debug.css.
+    if (!layer.empty()) {
+      if (action == "clear") {
+        const bool removed = dev_style_remove(layer);
+        *out_data_json =
+            std::string("{\"action\":\"clear\",\"layer\":") +
+            [&]() {
+              std::string q;
+              append_json_str(layer, &q);
+              return q;
+            }() +
+            ",\"removed\":" + (removed ? "true}" : "false}");
+        return true;
+      }
+      if (action == "list") {
+        *out_data_json = dev_style_list_json();
+        return true;
+      }
+      std::string next_css = css;
+      if (action == "append") {
+        std::lock_guard<std::mutex> lk(g_style_layers_mu);
+        auto it = g_named_style_layers.find(layer);
+        if (it != g_named_style_layers.end() && !it->second.css.empty()) {
+          next_css = it->second.css;
+          if (!next_css.empty() && next_css.back() != '\n')
+            next_css.push_back('\n');
+          next_css += css;
+        }
+      }
+      std::string serr;
+      if (!dev_style_upsert(layer, next_css, &serr)) {
+        *out_err = serr.empty() ? "failed to apply style layer" : serr;
+        return false;
+      }
+      std::string q;
+      append_json_str(layer, &q);
+      *out_data_json = "{\"action\":\"" + action + "\",\"layer\":" + q +
+                       ",\"applied\":true,\"bytes\":" +
+                       std::to_string(next_css.size()) + "}";
+      return true;
+    }
+
+    if (!gtk_is_initialized()) {
+      *out_err = "GTK is not initialized";
       return false;
     }
     std::string res_json;
@@ -1053,6 +1135,8 @@ bool exec_dev_op_inner(const DevOpRequest& req,
                           g_live_debug_css_text.size());
             res_json = head;
             append_json_str(g_live_debug_css_text, &res_json);
+            res_json += ",\"named_layers\":";
+            res_json += dev_style_list_json();
             res_json += "}";
             return;
           }
@@ -2011,6 +2095,7 @@ std::string dev_channel_exec_batch(const std::vector<DevOpRequest>& ops,
 }
 
 void dev_channel_shutdown() {
+  dev_style_clear_all();
   if (!gtk_is_initialized())
     return;
   if (g_live_debug_css_provider != nullptr) {
@@ -2020,6 +2105,135 @@ void dev_channel_shutdown() {
     }
     g_clear_object(&g_live_debug_css_provider);
   }
+}
+
+bool dev_style_upsert(const std::string& layer_id,
+                      const std::string& css,
+                      std::string* out_err) {
+  if (!get_config().developer_mode || is_safe_mode()) {
+    if (out_err) *out_err = "dev style layers require developer_mode=true";
+    return false;
+  }
+  if (!is_safe_layer_id(layer_id)) {
+    if (out_err) *out_err = "invalid style layer_id";
+    return false;
+  }
+  if (css.size() > kMaxStyleLayerBytes) {
+    if (out_err) *out_err = "style layer exceeds 256 KB limit";
+    return false;
+  }
+  if (css.empty()) {
+    dev_style_remove(layer_id);
+    return true;
+  }
+
+  GtkCssProvider* old_prov = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_style_layers_mu);
+    auto& entry = g_named_style_layers[layer_id];
+    entry.css = css;
+    old_prov = entry.provider;
+    entry.provider = nullptr;
+  }
+
+  if (gtk_is_initialized()) {
+    GtkCssProvider* new_prov = nullptr;
+    run_on_gtk_main_sync([&] {
+      attach_provider_on_gtk_main(&old_prov, "");
+      attach_provider_on_gtk_main(&new_prov, css);
+    });
+    std::lock_guard<std::mutex> lk(g_style_layers_mu);
+    auto it = g_named_style_layers.find(layer_id);
+    if (it != g_named_style_layers.end()) {
+      it->second.provider = new_prov;
+    } else if (new_prov != nullptr) {
+      run_on_gtk_main_sync([&] { attach_provider_on_gtk_main(&new_prov, ""); });
+    }
+  }
+  debug_append_log("dev", "style layer upserted: " + layer_id + " (" +
+                              std::to_string(css.size()) + " bytes)");
+  return true;
+}
+
+bool dev_style_remove(const std::string& layer_id) {
+  GtkCssProvider* old_prov = nullptr;
+  bool found = false;
+  {
+    std::lock_guard<std::mutex> lk(g_style_layers_mu);
+    auto it = g_named_style_layers.find(layer_id);
+    if (it != g_named_style_layers.end()) {
+      old_prov = it->second.provider;
+      g_named_style_layers.erase(it);
+      found = true;
+    }
+  }
+  if (old_prov != nullptr && gtk_is_initialized()) {
+    run_on_gtk_main_sync([&] { attach_provider_on_gtk_main(&old_prov, ""); });
+  }
+  return found;
+}
+
+size_t dev_style_remove_by_prefix(const std::string& prefix) {
+  std::vector<GtkCssProvider*> to_remove;
+  size_t count = 0;
+  {
+    std::lock_guard<std::mutex> lk(g_style_layers_mu);
+    for (auto it = g_named_style_layers.begin();
+         it != g_named_style_layers.end();) {
+      if (it->first.rfind(prefix, 0) == 0) {
+        if (it->second.provider != nullptr)
+          to_remove.push_back(it->second.provider);
+        it = g_named_style_layers.erase(it);
+        ++count;
+      } else {
+        ++it;
+      }
+    }
+  }
+  if (!to_remove.empty() && gtk_is_initialized()) {
+    run_on_gtk_main_sync([&] {
+      for (auto* p : to_remove) {
+        GtkCssProvider* tmp = p;
+        attach_provider_on_gtk_main(&tmp, "");
+      }
+    });
+  }
+  return count;
+}
+
+void dev_style_clear_all() {
+  std::vector<GtkCssProvider*> to_remove;
+  {
+    std::lock_guard<std::mutex> lk(g_style_layers_mu);
+    for (auto& kv : g_named_style_layers) {
+      if (kv.second.provider != nullptr)
+        to_remove.push_back(kv.second.provider);
+    }
+    g_named_style_layers.clear();
+  }
+  if (!to_remove.empty() && gtk_is_initialized()) {
+    run_on_gtk_main_sync([&] {
+      for (auto* p : to_remove) {
+        GtkCssProvider* tmp = p;
+        attach_provider_on_gtk_main(&tmp, "");
+      }
+    });
+  }
+}
+
+std::string dev_style_list_json() {
+  std::lock_guard<std::mutex> lk(g_style_layers_mu);
+  std::string out = "{\"layers\":[";
+  bool first = true;
+  for (const auto& kv : g_named_style_layers) {
+    if (!first) out.push_back(',');
+    first = false;
+    out += "{\"id\":";
+    append_json_str(kv.first, &out);
+    out += ",\"bytes\":" + std::to_string(kv.second.css.size()) + "}";
+  }
+  out += "]}";
+  return out;
 }
 
 }  // namespace winome

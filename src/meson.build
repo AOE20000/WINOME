@@ -39,6 +39,8 @@ winome_sources = files(
   'diagnostics-export.cpp',
   'debug-runtime.cpp',
   'dev-channel.cpp',
+  'dev-modules-store.cpp',
+  'dev-modules.cpp',
   'looking-glass.cpp',
   'plugin-host.cpp',
   'plugin-ui-schema.cpp',

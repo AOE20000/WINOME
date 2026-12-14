@@ -47,6 +47,7 @@ winome_settings_sources = files(
   'panels-extended.cpp',
   'settings-window.cpp',
   '../src/config.cpp',
+  '../src/dev-modules-store.cpp',
   '../src/diagnostics-export.cpp',
   '../src/host-utils.cpp',
   '../src/plugin-ui-schema.cpp',

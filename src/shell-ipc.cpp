@@ -8,6 +8,7 @@
 #include "app-index.h"
 #include "config.h"
 #include "debug-runtime.h"
+#include "dev-modules.h"
 #include "perf-metrics.h"
 #include "run-dialog.h"
 #include "systray.h"
@@ -1412,7 +1413,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
   if (req.cmd == "plugin.start" || req.cmd == "plugin.stop" ||
       req.cmd == "plugin.restart" || req.cmd == "plugin.enable" ||
       req.cmd == "plugin.disable" || req.cmd == "plugin.reset" ||
-      req.cmd == "plugin.reload") {
+      req.cmd == "plugin.reload" || req.cmd == "plugin.dev_allow" ||
+      req.cmd == "plugin.dev_revoke") {
     if (!caller_can_admin_settings)
       return json_error("plugin_action_denied: requires elevated client or WINOME Settings");
     const std::string op = req.cmd.substr(7);
@@ -1423,6 +1425,73 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
         cbs.plugin_action ? cbs.plugin_action(op, req.name, &err) : false;
     return ok ? "{\"ok\":true}"
               : json_error(err.empty() ? "plugin action unavailable" : err);
+  }
+  if (req.cmd == "dev.style.list") {
+    return std::string("{\"ok\":true,\"result\":") + dev_style_list_json() + "}";
+  }
+  if (req.cmd == "dev.style.clear") {
+    if (!caller_can_admin_settings)
+      return json_error("dev_module_denied: requires elevated client or WINOME Settings");
+    if (!req.name.empty())
+      dev_style_remove(req.name);
+    else
+      dev_style_clear_all();
+    return "{\"ok\":true}";
+  }
+  if (req.cmd == "dev.module.list") {
+    return std::string("{\"ok\":true,\"result\":") + dev_modules_list_json() + "}";
+  }
+  if (req.cmd == "dev.module.reload") {
+    if (!caller_can_admin_settings)
+      return json_error("dev_module_denied: requires elevated client or WINOME Settings");
+    std::string err;
+    const bool ok = dev_modules_reload(&err);
+    return ok ? "{\"ok\":true}" : json_error(err);
+  }
+  if (req.cmd == "dev.module.save") {
+    if (!caller_can_admin_settings)
+      return json_error("dev_module_denied: requires elevated client or WINOME Settings");
+    DevModuleSpec spec;
+    std::string err;
+    const std::string payload = !req.body.empty() ? req.body : req_json;
+    if (!parse_dev_module_json(payload, &spec, &err))
+      return json_error(err.empty() ? "invalid dev module JSON" : err);
+    if (!dev_modules_save_and_reload(spec, "", &err))
+      return json_error(err.empty() ? "failed saving dev module" : err);
+    return "{\"ok\":true}";
+  }
+  if (req.cmd == "dev.module.run") {
+    if (!caller_can_admin_settings)
+      return json_error("dev_module_denied: requires elevated client or WINOME Settings");
+    if (req.name.empty())
+      return json_error("dev.module.run requires module id in name");
+    std::string res_json;
+    std::string err;
+    const bool ok = dev_modules_run(req.name, "", &res_json, &err);
+    if (ok) {
+      return std::string("{\"ok\":true,\"result\":") +
+             (res_json.empty() ? "{}" : res_json) + "}";
+    }
+    return json_error(err.empty() ? "dev module execution failed" : err);
+  }
+  if (req.cmd == "dev.module.enable" || req.cmd == "dev.module.disable") {
+    if (!caller_can_admin_settings)
+      return json_error("dev_module_denied: requires elevated client or WINOME Settings");
+    if (req.name.empty())
+      return json_error(req.cmd + " requires module id in name");
+    std::string err;
+    const bool ok = dev_modules_set_enabled(
+        req.name, req.cmd == "dev.module.enable", "", &err);
+    return ok ? "{\"ok\":true}" : json_error(err);
+  }
+  if (req.cmd == "dev.module.delete") {
+    if (!caller_can_admin_settings)
+      return json_error("dev_module_denied: requires elevated client or WINOME Settings");
+    if (req.name.empty())
+      return json_error("dev.module.delete requires module id in name");
+    std::string err;
+    const bool ok = dev_modules_delete(req.name, "", &err);
+    return ok ? "{\"ok\":true}" : json_error(err);
   }
   if (req.cmd == "overview.open") {
     if (cbs.overview_open)

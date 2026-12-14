@@ -592,6 +592,19 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
     }
     append_escaped_json_string(cfg.disabled_plugins[i], &out);
   }
+  out += "],";
+  out += nl;
+  out += ind;
+  out += "\"dev_allowed_plugins\":";
+  out += sp;
+  out += "[";
+  for (size_t i = 0; i < cfg.dev_allowed_plugins.size(); ++i) {
+    if (i > 0) {
+      out += ",";
+      out += sp;
+    }
+    append_escaped_json_string(cfg.dev_allowed_plugins[i], &out);
+  }
   out += "]";
   out += nl;
   out += "}";
@@ -696,6 +709,8 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_string_array(json, &pos, &cfg.pinned_tray_icons);
     else if (key == "disabled_plugins")
       ok = parse_json_string_array(json, &pos, &cfg.disabled_plugins);
+    else if (key == "dev_allowed_plugins")
+      ok = parse_json_string_array(json, &pos, &cfg.dev_allowed_plugins);
     else
       ok = skip_json_value(json, &pos);
 

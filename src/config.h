@@ -46,6 +46,7 @@ struct WinomeConfig {
   std::vector<std::string> pinned_apps;
   std::vector<std::string> pinned_tray_icons;  // #2 tray items pinned inline on top bar
   std::vector<std::string> disabled_plugins;
+  std::vector<std::string> dev_allowed_plugins;
 };
 
 // Runtime-only Safe Mode flag (enabled via --safe-mode; disables third-party

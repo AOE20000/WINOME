@@ -7,10 +7,12 @@
 
 #include "config.h"
 #include "debug-runtime.h"
+#include "dev-modules.h"
 #include "host-utils.h"
 #include "i18n.h"
 
 #include <windows.h>
+#include <sddl.h>
 #include <glib.h>
 
 #include <algorithm>
@@ -20,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -361,13 +364,94 @@ std::wstring resolve_exec_path(const std::wstring& plugin_dir,
       return candidate;
     }
   }
+  // PATH lookup for bare interpreter names (e.g. "pythonw.exe", "python", "node").
+  if (!is_abs && raw.find(L'\\') == std::wstring::npos &&
+      raw.find(L'/') == std::wstring::npos) {
+    wchar_t found[MAX_PATH * 2] = {};
+    const DWORD n = SearchPathW(nullptr, raw.c_str(), L".exe",
+                                static_cast<DWORD>(sizeof(found) / sizeof(wchar_t)),
+                                found, nullptr);
+    if (n > 0 && n < sizeof(found) / sizeof(wchar_t))
+      return std::wstring(found, n);
+  }
   return raw;
+}
+
+DWORD query_current_process_il() {
+  HANDLE tok = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) || tok == nullptr)
+    return SECURITY_MANDATORY_MEDIUM_RID;
+  DWORD needed = 0;
+  GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &needed);
+  DWORD rid = SECURITY_MANDATORY_MEDIUM_RID;
+  if (needed > 0) {
+    std::vector<uint8_t> buf(needed);
+    if (GetTokenInformation(tok, TokenIntegrityLevel, buf.data(), needed, &needed)) {
+      auto* tml = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data());
+      if (tml->Label.Sid != nullptr) {
+        const PUCHAR count = GetSidSubAuthorityCount(tml->Label.Sid);
+        if (count != nullptr && *count > 0)
+          rid = *GetSidSubAuthority(tml->Label.Sid, static_cast<DWORD>(*count - 1));
+      }
+    }
+  }
+  CloseHandle(tok);
+  return rid;
+}
+
+// Builds a Medium-IL restricted primary token from our own elevated token so
+// plugins launched by an elevated winome.exe NEVER inherit High IL privileges
+// while still allowing CreateProcessAsUserW(..., bInheritHandles=TRUE, ...)
+// for stdio pipes. Returns nullptr when current process is already <= Medium IL.
+HANDLE create_medium_il_plugin_token() {
+  if (query_current_process_il() <= SECURITY_MANDATORY_MEDIUM_RID)
+    return nullptr;
+
+  HANDLE self_tok = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(),
+                        TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_QUERY |
+                            TOKEN_ADJUST_DEFAULT | TOKEN_ADJUST_SESSIONID,
+                        &self_tok) ||
+      self_tok == nullptr) {
+    return nullptr;
+  }
+
+  HANDLE restricted = nullptr;
+  const BOOL ok_res = CreateRestrictedToken(
+      self_tok, DISABLE_MAX_PRIVILEGE, 0, nullptr, 0, nullptr, 0, nullptr,
+      &restricted);
+  CloseHandle(self_tok);
+  if (!ok_res || restricted == nullptr)
+    return nullptr;
+
+  PSID med_sid = nullptr;
+  if (ConvertStringSidToSidW(L"S-1-16-8192", &med_sid) && med_sid != nullptr) {
+    TOKEN_MANDATORY_LABEL tml{};
+    tml.Label.Attributes = SE_GROUP_INTEGRITY;
+    tml.Label.Sid = med_sid;
+    if (!SetTokenInformation(restricted, TokenIntegrityLevel, &tml,
+                             sizeof(tml) + GetLengthSid(med_sid))) {
+      CloseHandle(restricted);
+      restricted = nullptr;
+    }
+    LocalFree(med_sid);
+  } else {
+    CloseHandle(restricted);
+    restricted = nullptr;
+  }
+  return restricted;
 }
 
 struct ParsedPluginMsg {
   std::string type;
   std::string slot;
   std::string item_id;
+  std::string req_id;
+  std::string op;
+  std::string command;
+  std::string css;
+  std::string topic;
+  std::string module_id;
   std::string icon;
   std::string text;
   std::string label;
@@ -380,10 +464,61 @@ struct ParsedPluginMsg {
   std::string app_name;
   std::string keywords;
   std::string app_filter;
+  std::map<std::string, std::string> args;
   int priority = 0;
   bool active = false;
   bool has_active = false;
 };
+
+bool parse_json_flat_args_map(const std::string& s,
+                              size_t* pos,
+                              std::map<std::string, std::string>* out) {
+  skip_ws(s, pos);
+  if (*pos >= s.size() || s[*pos] != '{')
+    return false;
+  ++(*pos);
+  out->clear();
+  while (*pos < s.size()) {
+    skip_ws(s, pos);
+    if (*pos >= s.size())
+      return false;
+    if (s[*pos] == '}') {
+      ++(*pos);
+      return true;
+    }
+    if (s[*pos] == ',') {
+      ++(*pos);
+      continue;
+    }
+    std::string k;
+    if (!parse_json_str(s, pos, &k))
+      return false;
+    skip_ws(s, pos);
+    if (*pos >= s.size() || s[*pos] != ':')
+      return false;
+    ++(*pos);
+    skip_ws(s, pos);
+    std::string v;
+    if (*pos < s.size() && s[*pos] == '"') {
+      if (!parse_json_str(s, pos, &v)) return false;
+    } else if (s.compare(*pos, 4, "true") == 0) {
+      *pos += 4;
+      v = "true";
+    } else if (s.compare(*pos, 5, "false") == 0) {
+      *pos += 5;
+      v = "false";
+    } else {
+      size_t start = *pos;
+      while (*pos < s.size() && s[*pos] != ',' && s[*pos] != '}' &&
+             !std::isspace(static_cast<unsigned char>(s[*pos]))) {
+        ++(*pos);
+      }
+      v = s.substr(start, *pos - start);
+    }
+    (*out)[std::move(k)] = sanitize_utf8(v);
+  }
+  return false;
+}
 
 bool parse_plugin_message(const std::string& line, ParsedPluginMsg* out) {
   *out = ParsedPluginMsg{};
@@ -425,6 +560,20 @@ bool parse_plugin_message(const std::string& line, ParsedPluginMsg* out) {
       if (!assign_str(&out->slot)) return false;
     } else if (key == "item_id" || key == "id" || key == "action_id") {
       if (!assign_str(&out->item_id)) return false;
+    } else if (key == "req_id") {
+      if (!assign_str(&out->req_id)) return false;
+    } else if (key == "op") {
+      if (!assign_str(&out->op)) return false;
+    } else if (key == "command") {
+      if (!assign_str(&out->command)) return false;
+    } else if (key == "css") {
+      if (!assign_str(&out->css)) return false;
+    } else if (key == "topic") {
+      if (!assign_str(&out->topic)) return false;
+    } else if (key == "module_id") {
+      if (!assign_str(&out->module_id)) return false;
+    } else if (key == "args") {
+      if (!parse_json_flat_args_map(line, &pos, &out->args)) return false;
     } else if (key == "icon") {
       if (!assign_str(&out->icon)) return false;
     } else if (key == "text") {
@@ -578,6 +727,7 @@ struct PluginRecord {
   std::shared_ptr<PluginRun> current_run;
   uint64_t generation = 0;
   DWORD pid = 0;
+  bool deelevated = false;
   int crash_count = 0;
   int64_t last_msg_ms = 0;
   std::string last_error;
@@ -628,6 +778,28 @@ struct ActiveWorkerGuard {
 bool is_disabled_in_config(const std::string& id) {
   const auto& dis = get_config().disabled_plugins;
   return std::find(dis.begin(), dis.end(), id) != dis.end();
+}
+
+bool is_dev_allowed_in_config(const std::string& id) {
+  const auto& allowed = get_config().dev_allowed_plugins;
+  return std::find(allowed.begin(), allowed.end(), id) != allowed.end();
+}
+
+void set_dev_allowed_in_config(const std::string& id, bool allow) {
+  WinomeConfig cfg = get_config();
+  auto it = std::find(cfg.dev_allowed_plugins.begin(),
+                      cfg.dev_allowed_plugins.end(), id);
+  if (allow) {
+    if (it == cfg.dev_allowed_plugins.end()) {
+      cfg.dev_allowed_plugins.push_back(id);
+      update_config(cfg);
+    }
+  } else {
+    if (it != cfg.dev_allowed_plugins.end()) {
+      cfg.dev_allowed_plugins.erase(it);
+      update_config(cfg);
+    }
+  }
 }
 
 void set_disabled_in_config(const std::string& id, bool disabled) {
@@ -835,10 +1007,20 @@ void emit_clear_slots_async(const std::string& plugin_id,
 
 void send_hello_to_run(const std::shared_ptr<PluginRun>& run,
                        const PluginManifest& m) {
-  std::string msg = "{\"type\":\"hello\",\"protocol\":1,\"plugin_id\":";
+  const std::wstring ddir = plugin_data_directory(m.id);
+  if (!ddir.empty())
+    CreateDirectoryW(ddir.c_str(), nullptr);
+  const bool dev_ok = get_config().developer_mode && !is_safe_mode() &&
+                      plugin_declares_dev_capability(m) &&
+                      is_dev_allowed_in_config(m.id);
+  std::string msg = "{\"type\":\"hello\",\"protocol\":2,\"plugin_id\":";
   append_json_escaped(m.id, &msg);
   msg += ",\"developer_mode\":";
   msg += (get_config().developer_mode ? "true" : "false");
+  msg += ",\"dev_allowed\":";
+  msg += (dev_ok ? "true" : "false");
+  msg += ",\"data_dir\":";
+  append_json_escaped(utf8_from_wide(ddir), &msg);
   msg += ",\"capabilities\":[";
   for (size_t i = 0; i < m.capabilities.size(); ++i) {
     if (i > 0) msg.push_back(',');
@@ -903,6 +1085,26 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
   PluginDialogSpec dialog_spec {};
   bool do_dialog = false;
 
+  // Deferred DEV broker / readonly query operations (executed outside g_mu).
+  bool do_ready_dev_modules = false;
+  bool ready_dev_authorized = false;
+  bool do_dev_invoke = false;
+  DevOpRequest dev_invoke_req {};
+  std::string dev_req_id;
+  DevShellOpCallback dev_shell_cb_copy;
+  bool do_dev_style_upsert = false;
+  bool do_dev_style_remove = false;
+  std::string dev_style_layer;
+  std::string dev_style_css;
+  bool do_dev_mod_save = false;
+  DevModuleSpec dev_mod_spec {};
+  bool do_dev_mod_run = false;
+  bool do_dev_mod_delete = false;
+  std::string dev_mod_id;
+  bool do_query_context = false;
+  std::string query_req_id;
+  std::string query_data_dir;
+
   {
     std::lock_guard<std::mutex> lock(g_mu);
     if (g_shutting_down)
@@ -927,6 +1129,10 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
           rec->last_error.clear();
           state_changed = true;
         }
+        do_ready_dev_modules = true;
+        ready_dev_authorized = get_config().developer_mode && !is_safe_mode() &&
+                               plugin_declares_dev_capability(rec->manifest) &&
+                               is_dev_allowed_in_config(rec->manifest.id);
       } else if (msg.type == "pong") {
         // Last message timestamp updated above.
       } else if (msg.type == "log") {
@@ -1166,6 +1372,116 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
           untrack_key(&rec->owned_quicktoggle_keys, qs_remove_key);
           do_qs_remove = true;
         }
+      } else if (msg.type == "query") {
+        if (msg.topic == "shell.context" || msg.topic.empty()) {
+          do_query_context = true;
+          query_req_id = msg.req_id;
+          query_data_dir = utf8_from_wide(plugin_data_directory(rec->manifest.id));
+        } else {
+          rec->last_error = "unknown query topic: " + msg.topic;
+        }
+      } else if (msg.type == "dev.invoke") {
+        DevOpRequest req_parsed;
+        std::string parse_err;
+        bool parsed_ok = false;
+        if (!msg.command.empty()) {
+          parsed_ok = dev_parse_op_shorthand(msg.command, &req_parsed, &parse_err);
+        } else if (!msg.op.empty()) {
+          req_parsed.op = msg.op;
+          req_parsed.args = msg.args;
+          parsed_ok = true;
+        }
+        if (!parsed_ok || req_parsed.op.empty()) {
+          rec->last_error = "invalid dev.invoke payload: " + parse_err;
+          append_recent_plugin_log_locked(rec, rec->last_error);
+        } else if (!get_config().developer_mode || is_safe_mode() ||
+                   !is_dev_allowed_in_config(rec->manifest.id) ||
+                   !plugin_manifest_allows_dev_op(rec->manifest, req_parsed.op)) {
+          cap_denied = true;
+          denied_op = "dev.invoke:" + req_parsed.op;
+          rec->last_error = "dev access denied (requires developer_mode + plugin DEV grant + matching capability)";
+          append_recent_plugin_log_locked(rec, rec->last_error);
+        } else {
+          // Namespace plugin-issued gtk.css calls so they never clobber user-debug or other plugins.
+          if (req_parsed.op == "gtk.css") {
+            const std::string pfx = "plugin:" + rec->manifest.id + ":";
+            auto it = req_parsed.args.find("layer");
+            if (it == req_parsed.args.end() || it->second.empty())
+              req_parsed.args["layer"] = pfx + "default";
+            else if (it->second.rfind(pfx, 0) != 0)
+              it->second = pfx + it->second;
+          }
+          do_dev_invoke = true;
+          dev_invoke_req = std::move(req_parsed);
+          dev_req_id = msg.req_id;
+          dev_shell_cb_copy = g_cbs.dev_shell_op;
+          append_recent_plugin_log_locked(rec, "[dev.invoke] " + dev_invoke_req.op);
+        }
+      } else if (msg.type == "dev.style.upsert") {
+        if (!get_config().developer_mode || is_safe_mode() ||
+            !is_dev_allowed_in_config(rec->manifest.id) ||
+            !plugin_manifest_allows_dev_op(rec->manifest, "gtk.css")) {
+          cap_denied = true;
+          denied_op = msg.type;
+          rec->last_error = "dev.style denied (requires developer_mode + plugin DEV grant)";
+        } else {
+          const std::string lid = msg.item_id.empty() ? "default" : msg.item_id;
+          dev_style_layer = "plugin:" + rec->manifest.id + ":" + lid;
+          dev_style_css = msg.css;
+          do_dev_style_upsert = true;
+          dev_req_id = msg.req_id;
+        }
+      } else if (msg.type == "dev.style.remove") {
+        if (!get_config().developer_mode || is_safe_mode() ||
+            !is_dev_allowed_in_config(rec->manifest.id) ||
+            !plugin_manifest_allows_dev_op(rec->manifest, "gtk.css")) {
+          cap_denied = true;
+          denied_op = msg.type;
+        } else {
+          const std::string lid = msg.item_id.empty() ? "default" : msg.item_id;
+          dev_style_layer = "plugin:" + rec->manifest.id + ":" + lid;
+          do_dev_style_remove = true;
+          dev_req_id = msg.req_id;
+        }
+      } else if (msg.type == "dev.module.save") {
+        if (!get_config().developer_mode || is_safe_mode() ||
+            !is_dev_allowed_in_config(rec->manifest.id) ||
+            !plugin_declares_dev_capability(rec->manifest)) {
+          cap_denied = true;
+          denied_op = msg.type;
+          rec->last_error = "dev.module.save denied (requires developer_mode + plugin DEV grant)";
+        } else {
+          std::string perr;
+          if (!parse_dev_module_json(line, &dev_mod_spec, &perr)) {
+            rec->last_error = "invalid dev.module.save: " + perr;
+            append_recent_plugin_log_locked(rec, rec->last_error);
+          } else {
+            do_dev_mod_save = true;
+            dev_req_id = msg.req_id;
+          }
+        }
+      } else if (msg.type == "dev.module.run") {
+        if (!get_config().developer_mode || is_safe_mode() ||
+            !is_dev_allowed_in_config(rec->manifest.id) ||
+            !plugin_declares_dev_capability(rec->manifest)) {
+          cap_denied = true;
+          denied_op = msg.type;
+        } else {
+          dev_mod_id = !msg.module_id.empty() ? msg.module_id : msg.item_id;
+          do_dev_mod_run = !dev_mod_id.empty();
+          dev_req_id = msg.req_id;
+        }
+      } else if (msg.type == "dev.module.delete") {
+        if (!get_config().developer_mode || is_safe_mode() ||
+            !is_dev_allowed_in_config(rec->manifest.id) ||
+            !plugin_declares_dev_capability(rec->manifest)) {
+          cap_denied = true;
+          denied_op = msg.type;
+        } else {
+          dev_mod_id = !msg.module_id.empty() ? msg.module_id : msg.item_id;
+          do_dev_mod_delete = !dev_mod_id.empty();
+          dev_req_id = msg.req_id;
+        }
       } else if (msg.type == "notify") {
         if (!plugin_has_capability(rec->manifest, "notify")) {
           cap_denied = true;
@@ -1200,6 +1516,107 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
   if (do_dialog) schedule_dialog_show(dialog_spec);
   if (ui_slots_dirty) schedule_ui_slots_changed();
   if (state_changed) schedule_plugins_changed();
+  if (do_ready_dev_modules)
+    dev_modules_on_plugin_started(run->plugin_id, ready_dev_authorized);
+
+  if (do_query_context) {
+    const auto cfg = get_config();
+    std::string reply = "{\"type\":\"query.result\",\"req_id\":";
+    append_json_escaped(query_req_id, &reply);
+    reply += ",\"topic\":\"shell.context\",\"result\":{\"developer_mode\":";
+    reply += (cfg.developer_mode ? "true" : "false");
+    reply += ",\"safe_mode\":";
+    reply += (is_safe_mode() ? "true" : "false");
+    reply += ",\"theme_mode\":";
+    append_json_escaped(cfg.shell_theme_mode, &reply);
+    reply += ",\"language\":";
+    append_json_escaped(cfg.language, &reply);
+    reply += ",\"data_dir\":";
+    append_json_escaped(query_data_dir, &reply);
+    reply += "}}";
+    run->write_line(reply);
+  }
+  if (do_dev_invoke) {
+    debug_append_log(log_tag.c_str(), "dev.invoke op=" + dev_invoke_req.op);
+    const std::string res = dev_channel_exec_op(
+        dev_invoke_req, 0, false, "", dev_shell_cb_copy);
+    std::string reply = "{\"type\":\"dev.result\",\"req_id\":";
+    append_json_escaped(dev_req_id, &reply);
+    reply += ",\"op\":";
+    append_json_escaped(dev_invoke_req.op, &reply);
+    reply += ",\"response\":";
+    reply += res;
+    reply.push_back('}');
+    run->write_line(reply);
+  }
+  if (do_dev_style_upsert) {
+    std::string serr;
+    const bool ok = dev_style_upsert(dev_style_layer, dev_style_css, &serr);
+    std::string reply = "{\"type\":\"dev.result\",\"req_id\":";
+    append_json_escaped(dev_req_id, &reply);
+    reply += ",\"op\":\"dev.style.upsert\",\"ok\":";
+    reply += (ok ? "true" : "false");
+    if (!ok && !serr.empty()) {
+      reply += ",\"error\":";
+      append_json_escaped(serr, &reply);
+    }
+    reply.push_back('}');
+    run->write_line(reply);
+  }
+  if (do_dev_style_remove) {
+    const bool removed = dev_style_remove(dev_style_layer);
+    std::string reply = "{\"type\":\"dev.result\",\"req_id\":";
+    append_json_escaped(dev_req_id, &reply);
+    reply += ",\"op\":\"dev.style.remove\",\"ok\":true,\"removed\":";
+    reply += (removed ? "true}" : "false}");
+    run->write_line(reply);
+  }
+  if (do_dev_mod_save) {
+    std::string merr;
+    const bool ok = dev_modules_save_and_reload(dev_mod_spec, run->plugin_id, &merr);
+    std::string reply = "{\"type\":\"dev.result\",\"req_id\":";
+    append_json_escaped(dev_req_id, &reply);
+    reply += ",\"op\":\"dev.module.save\",\"ok\":";
+    reply += (ok ? "true" : "false");
+    if (!ok && !merr.empty()) {
+      reply += ",\"error\":";
+      append_json_escaped(merr, &reply);
+    }
+    reply.push_back('}');
+    run->write_line(reply);
+  }
+  if (do_dev_mod_run) {
+    std::string mres;
+    std::string merr;
+    const bool ok = dev_modules_run(dev_mod_id, run->plugin_id, &mres, &merr);
+    std::string reply = "{\"type\":\"dev.result\",\"req_id\":";
+    append_json_escaped(dev_req_id, &reply);
+    reply += ",\"op\":\"dev.module.run\",\"ok\":";
+    reply += (ok ? "true" : "false");
+    if (!mres.empty()) {
+      reply += ",\"response\":";
+      reply += mres;
+    } else if (!merr.empty()) {
+      reply += ",\"error\":";
+      append_json_escaped(merr, &reply);
+    }
+    reply.push_back('}');
+    run->write_line(reply);
+  }
+  if (do_dev_mod_delete) {
+    std::string merr;
+    const bool ok = dev_modules_delete(dev_mod_id, run->plugin_id, &merr);
+    std::string reply = "{\"type\":\"dev.result\",\"req_id\":";
+    append_json_escaped(dev_req_id, &reply);
+    reply += ",\"op\":\"dev.module.delete\",\"ok\":";
+    reply += (ok ? "true" : "false");
+    if (!ok && !merr.empty()) {
+      reply += ",\"error\":";
+      append_json_escaped(merr, &reply);
+    }
+    reply.push_back('}');
+    run->write_line(reply);
+  }
 }
 
 void read_pipe_lines(HANDLE pipe, bool is_stderr,
@@ -1398,17 +1815,50 @@ bool launch_plugin_locked(PluginRecord* rec, std::string* out_err) {
 
   PROCESS_INFORMATION pi {};
   const wchar_t* cwd = rec->manifest.dir.empty() ? nullptr : rec->manifest.dir.c_str();
-  BOOL ok = CreateProcessW(
-      nullptr,
-      cmd_buf.data(),
-      nullptr,
-      nullptr,
-      TRUE,
-      CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
-      nullptr,
-      cwd,
-      &si,
-      &pi);
+  constexpr DWORD kCreateFlags =
+      CREATE_SUSPENDED | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
+
+  // Always launch plugin child processes at Medium IL when winome.exe is
+  // elevated so third-party plugins NEVER inherit High IL admin privileges.
+  HANDLE med_tok = create_medium_il_plugin_token();
+  BOOL ok = FALSE;
+  bool launched_deelevated = false;
+  if (med_tok != nullptr) {
+    ok = CreateProcessAsUserW(
+        med_tok,
+        nullptr,
+        cmd_buf.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        kCreateFlags,
+        nullptr,
+        cwd,
+        &si,
+        &pi);
+    CloseHandle(med_tok);
+    if (ok) {
+      launched_deelevated = true;
+    } else {
+      debug_append_log(("plugin:" + rec->manifest.id).c_str(),
+                       "CreateProcessAsUserW Medium-IL launch failed (err=" +
+                           std::to_string(GetLastError()) +
+                           "); falling back to CreateProcessW");
+    }
+  }
+  if (!ok) {
+    ok = CreateProcessW(
+        nullptr,
+        cmd_buf.data(),
+        nullptr,
+        nullptr,
+        TRUE,
+        kCreateFlags,
+        nullptr,
+        cwd,
+        &si,
+        &pi);
+  }
 
   // Close child ends immediately in parent process.
   CloseHandle(stdin_r);
@@ -1426,6 +1876,7 @@ bool launch_plugin_locked(PluginRecord* rec, std::string* out_err) {
                   static_cast<unsigned long>(gle));
     rec->last_error = buf;
     rec->state = PluginState::Stopped;
+    rec->deelevated = false;
     if (out_err) *out_err = buf;
     return false;
   }
@@ -1437,6 +1888,7 @@ bool launch_plugin_locked(PluginRecord* rec, std::string* out_err) {
 
   rec->generation += 1;
   rec->pid = pi.dwProcessId;
+  rec->deelevated = launched_deelevated;
   rec->state = PluginState::Starting;
   rec->rate_limiter.reset();
   rec->last_error.clear();
@@ -1533,6 +1985,8 @@ void on_run_unexpected_exit(const std::string& plugin_id,
   }
 
   emit_clear_slots_async(plugin_id, tb_clear, qs_clear);
+  dev_style_remove_by_prefix("plugin:" + plugin_id + ":");
+  dev_modules_on_plugin_stopped(plugin_id);
   debug_append_log(("plugin:" + plugin_id).c_str(),
                    tripped ? "circuit breaker tripped (3 crashes in 60s)"
                            : "unexpected exit; scheduling restart");
@@ -1668,6 +2122,56 @@ bool plugin_has_capability(const PluginManifest& m, const char* cap) {
       return true;
   }
   return false;
+}
+
+bool plugin_declares_dev_capability(const PluginManifest& m) {
+  for (const auto& c : m.capabilities) {
+    if (c == "dev" || c.rfind("dev:", 0) == 0)
+      return true;
+  }
+  return false;
+}
+
+bool plugin_manifest_allows_dev_op(const PluginManifest& m,
+                                   const std::string& op) {
+  if (op.empty())
+    return false;
+  for (const auto& c : m.capabilities) {
+    if (c == "dev" || c == "dev:*")
+      return true;
+    if (c.rfind("dev:", 0) == 0) {
+      std::string scope = c.substr(4);
+      if (scope.empty())
+        continue;
+      if (scope.back() == '*') {
+        scope.pop_back();
+        if (!scope.empty() && op.rfind(scope, 0) == 0)
+          return true;
+      } else if (op == scope ||
+                 (scope.back() == '.' && op.rfind(scope, 0) == 0)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::wstring plugin_data_directory(const std::string& plugin_id) {
+  if (!is_safe_plugin_id(plugin_id))
+    return {};
+  wchar_t ov[MAX_PATH] = {};
+  const DWORD len = GetEnvironmentVariableW(L"WINOME_PLUGINS_DIR", ov, MAX_PATH);
+  std::wstring root;
+  if (len > 0 && len < MAX_PATH) {
+    root = std::wstring(ov, len) + L"\\.data";
+  } else {
+    const std::wstring base = app_data_dir();
+    if (base.empty())
+      return {};
+    root = base + L"\\plugin-data";
+  }
+  CreateDirectoryW(root.c_str(), nullptr);
+  return root + L"\\" + wide_from_utf8(plugin_id);
 }
 
 bool parse_plugin_manifest(const std::string& json_text,
@@ -1906,8 +2410,11 @@ void plugin_host_shutdown() {
     g_initialized = false;
   }
 
-  for (auto& run : to_stop)
+  for (auto& run : to_stop) {
     stop_run_blocking(run);
+    dev_style_remove_by_prefix("plugin:" + run->plugin_id + ":");
+    dev_modules_on_plugin_stopped(run->plugin_id);
+  }
 
   {
     std::unique_lock<std::mutex> wlock(g_worker_mu);
@@ -1957,8 +2464,11 @@ bool plugin_host_reload(std::string* out_err) {
     g_plugins.clear();
   }
 
-  for (auto& r : old_runs)
+  for (auto& r : old_runs) {
     stop_run_blocking(r);
+    dev_style_remove_by_prefix("plugin:" + r->plugin_id + ":");
+    dev_modules_on_plugin_stopped(r->plugin_id);
+  }
   for (const auto& kv : old_tb)
     schedule_topbar_remove(kv.first, kv.second);
   for (const auto& kv : old_qs)
@@ -2104,10 +2614,34 @@ bool plugin_host_action(const std::string& op,
       rec->owned_search_items.clear();
       rec->owned_context_actions.clear();
       need_start = true;
+    } else if (op == "dev_allow") {
+      set_dev_allowed_in_config(plugin_id, true);
+      if (rec->current_run &&
+          (rec->state == PluginState::Running || rec->state == PluginState::Starting)) {
+        rec->current_run->write_line(
+            "{\"type\":\"event\",\"event\":\"dev.permission_changed\",\"dev_allowed\":true}");
+      }
+      schedule_plugins_changed();
+      return true;
+    } else if (op == "dev_revoke") {
+      set_dev_allowed_in_config(plugin_id, false);
+      if (rec->current_run &&
+          (rec->state == PluginState::Running || rec->state == PluginState::Starting)) {
+        rec->current_run->write_line(
+            "{\"type\":\"event\",\"event\":\"dev.permission_changed\",\"dev_allowed\":false}");
+      }
+      // Defer cleanup outside g_mu below.
     } else {
       if (out_err) *out_err = "unsupported plugin op: " + op;
       return false;
     }
+  }
+
+  if (op == "dev_revoke") {
+    dev_style_remove_by_prefix("plugin:" + plugin_id + ":");
+    dev_modules_on_plugin_stopped(plugin_id);
+    schedule_plugins_changed();
+    return true;
   }
 
   if (ping_run) {
@@ -2117,8 +2651,11 @@ bool plugin_host_action(const std::string& op,
     return sent;
   }
 
-  if (to_stop)
+  if (to_stop) {
     stop_run_blocking(to_stop);
+    dev_style_remove_by_prefix("plugin:" + plugin_id + ":");
+    dev_modules_on_plugin_stopped(plugin_id);
+  }
   emit_clear_slots_async(plugin_id, tb_clear, qs_clear);
 
   if (need_start) {
@@ -2168,6 +2705,14 @@ std::string plugin_host_list_json() {
                 ? "true"
                 : "false");
     out += ",\"pid\":" + std::to_string(static_cast<unsigned long>(p.pid));
+    out += ",\"deelevated\":";
+    out += (p.deelevated ? "true" : "false");
+    out += ",\"declares_dev\":";
+    out += (plugin_declares_dev_capability(p.manifest) ? "true" : "false");
+    out += ",\"dev_allowed\":";
+    out += (is_dev_allowed_in_config(p.manifest.id) ? "true" : "false");
+    out += ",\"data_dir\":";
+    append_json_escaped(utf8_from_wide(plugin_data_directory(p.manifest.id)), &out);
     out += ",\"crash_count\":" + std::to_string(p.crash_count);
     out += ",\"max_memory_mb\":" + std::to_string(p.manifest.max_memory_mb);
     out += ",\"last_error\":";
@@ -2259,6 +2804,87 @@ void plugin_host_emit_desktop_changed(int count, int active) {
   const std::string msg =
       "{\"type\":\"event\",\"event\":\"desktop.changed\",\"count\":" +
       std::to_string(count) + ",\"active\":" + std::to_string(active) + "}";
+  for (auto& run : targets)
+    run->write_line(msg);
+  dev_modules_fire_trigger("desktop_changed");
+}
+
+void plugin_host_emit_overview_changed(const std::string& state) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run &&
+          (plugin_has_capability(p.manifest, "shell.events") ||
+           plugin_has_capability(p.manifest, "overview.read"))) {
+        targets.push_back(p.current_run);
+      }
+    }
+  }
+  if (!targets.empty()) {
+    std::string msg = "{\"type\":\"event\",\"event\":\"overview.changed\",\"state\":";
+    append_json_escaped(state, &msg);
+    msg.push_back('}');
+    for (auto& run : targets)
+      run->write_line(msg);
+  }
+  if (state == "window_picker" || state == "app_grid")
+    dev_modules_fire_trigger("overview_open");
+}
+
+void plugin_host_emit_wallpaper_changed(const std::string& monitor_id,
+                                        const std::string& path_utf8,
+                                        uint32_t color_rgb) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run &&
+          (plugin_has_capability(p.manifest, "shell.events") ||
+           plugin_has_capability(p.manifest, "wallpaper.read"))) {
+        targets.push_back(p.current_run);
+      }
+    }
+  }
+  if (!targets.empty()) {
+    char hex_buf[16];
+    std::snprintf(hex_buf, sizeof(hex_buf), "#%06x",
+                  static_cast<unsigned>(color_rgb & 0xFFFFFFu));
+    std::string msg = "{\"type\":\"event\",\"event\":\"wallpaper.changed\",\"monitor_id\":";
+    append_json_escaped(monitor_id, &msg);
+    msg += ",\"path\":";
+    append_json_escaped(path_utf8, &msg);
+    msg += ",\"color\":";
+    append_json_escaped(hex_buf, &msg);
+    msg.push_back('}');
+    for (auto& run : targets)
+      run->write_line(msg);
+  }
+  dev_modules_fire_trigger("wallpaper_changed");
+}
+
+void plugin_host_emit_monitors_changed(int count,
+                                       int primary_w,
+                                       int primary_h,
+                                       int panel_height) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run &&
+          (plugin_has_capability(p.manifest, "shell.events") ||
+           plugin_has_capability(p.manifest, "monitors.read"))) {
+        targets.push_back(p.current_run);
+      }
+    }
+  }
+  if (targets.empty())
+    return;
+  const std::string msg =
+      "{\"type\":\"event\",\"event\":\"monitors.changed\",\"count\":" +
+      std::to_string(count) + ",\"primary_width\":" + std::to_string(primary_w) +
+      ",\"primary_height\":" + std::to_string(primary_h) +
+      ",\"panel_height\":" + std::to_string(panel_height) + "}";
   for (auto& run : targets)
     run->write_line(msg);
 }

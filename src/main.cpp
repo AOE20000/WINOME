@@ -27,6 +27,7 @@
 #include "crash-dialog.h"
 #include "debug-runtime.h"
 #include "dev-channel.h"
+#include "dev-modules.h"
 #include "end-session-dialog.h"
 #include "explorer-worker-proxy.h"
 #include "fonts.h"
@@ -1210,8 +1211,10 @@ apply_config_set_kv (const std::string &key, const std::string &val)
   if (!ok)
     return false;
   winome::update_config (cfg);
-  if (key == "developer_mode" && !cfg.developer_mode)
+  if (key == "developer_mode" && !cfg.developer_mode) {
     winome::close_looking_glass ();
+    winome::dev_modules_on_developer_mode_changed (false);
+  }
   if (key == "auto_time_sync" && !prev_auto_time_sync && cfg.auto_time_sync)
     winome::trigger_windows_time_resync_async ();
   if (key == "shell_theme_mode" || key == "follow_windows_accent" ||
@@ -1939,6 +1942,7 @@ on_activate (GtkApplication      *app,
           winome::plugin_host_emit_ui_event (pid, slot, wid, ev, val_json);
         });
   };
+  plugin_cbs.dev_shell_op = g_main_ipc_cbs.dev_shell_op;
 
   winome::ipc_server_start (g_main_ipc_cbs);
   winome::perf_record_phase_ms (
@@ -1987,6 +1991,7 @@ on_activate (GtkApplication      *app,
           winome::perf_record_phase_ms (
               "idle_wait", (plug_t0 - g_startup_activate_done_us) / 1000.0);
         }
+        winome::dev_modules_init (g_main_ipc_cbs.dev_shell_op);
         winome::plugin_host_init (*cbs);
         winome::vd::add_change_listener (on_vd_changed_for_plugins, nullptr);
         winome::perf_record_phase_ms (
@@ -2019,6 +2024,7 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   }
   winome::vd::remove_change_listener (on_vd_changed_for_plugins, nullptr);
   winome::plugin_host_shutdown ();
+  winome::dev_modules_shutdown ();
   winome::ipc_server_stop ();
   destroy_control_window ();
   g_gtk_app = nullptr;

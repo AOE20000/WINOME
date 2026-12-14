@@ -9,6 +9,7 @@
 #include "config.h"
 #include "crash-dialog.h"
 #include "debug-runtime.h"
+#include "dev-modules.h"
 #include "diagnostics-export.h"
 #include "end-session-dialog.h"
 #include "../ctl/ctl-protocol.h"
@@ -8086,6 +8087,223 @@ int main() {
     DeleteFileW(mpath.c_str());
     RemoveDirectoryW(sdir.c_str());
     RemoveDirectoryW(pdir.c_str());
+  }
+
+  // --- Phase 6: Decoupled Disk DEV Modules, Scoped Style Layers & DEV Broker ---
+  {
+    const auto saved_cfg = winome::get_config();
+    auto cfg = saved_cfg;
+    cfg.developer_mode = false;
+    cfg.dev_allowed_plugins.clear();
+    winome::update_config(cfg);
+
+    // 1. Manifest DEV capability prefix matching.
+    winome::PluginManifest m_full;
+    m_full.id = "full";
+    m_full.capabilities = {"dev"};
+    CHECK(winome::plugin_declares_dev_capability(m_full));
+    CHECK(winome::plugin_manifest_allows_dev_op(m_full, "gtk.css"));
+    CHECK(winome::plugin_manifest_allows_dev_op(m_full, "win.list"));
+
+    winome::PluginManifest m_scoped;
+    m_scoped.id = "scoped";
+    m_scoped.capabilities = {"dev:gtk.*", "dev:win.list"};
+    CHECK(winome::plugin_declares_dev_capability(m_scoped));
+    CHECK(winome::plugin_manifest_allows_dev_op(m_scoped, "gtk.css"));
+    CHECK(winome::plugin_manifest_allows_dev_op(m_scoped, "win.list"));
+    CHECK(!winome::plugin_manifest_allows_dev_op(m_scoped, "win.close"));
+    CHECK(!winome::plugin_manifest_allows_dev_op(m_scoped, "shell.ping"));
+
+    // 2. Scoped memory style layers reject when developer_mode=false.
+    std::string serr;
+    CHECK(!winome::dev_style_upsert("plugin:a:bg", "#x{}", &serr));
+
+    // Enable developer_mode and verify isolated named layers + prefix cleanup.
+    cfg.developer_mode = true;
+    winome::update_config(cfg);
+    CHECK(winome::dev_style_upsert("plugin:a:bg", "#overviewGroup{}", &serr));
+    CHECK(winome::dev_style_upsert("module:standalone-mod:s", "#panel{}", &serr));
+    const std::string slist1 = winome::dev_style_list_json();
+    CHECK(slist1.find("\"plugin:a:bg\"") != std::string::npos);
+    CHECK(slist1.find("\"module:standalone-mod:s\"") != std::string::npos);
+    CHECK(winome::dev_style_remove_by_prefix("plugin:a:") == 1);
+    const std::string slist2 = winome::dev_style_list_json();
+    CHECK(slist2.find("\"plugin:a:bg\"") == std::string::npos);
+    CHECK(slist2.find("\"module:standalone-mod:s\"") != std::string::npos);
+    winome::dev_style_clear_all();
+
+    // 3. Decoupled disk DEV modules (standalone vs plugin-bound).
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring dm_dir =
+        std::wstring(tmp) + L"winome_devmods_test_" +
+        std::to_wstring(GetCurrentProcessId());
+    CreateDirectoryW(dm_dir.c_str(), nullptr);
+    SetEnvironmentVariableW(L"WINOME_DEV_MODULES_DIR", dm_dir.c_str());
+
+    winome::dev_modules_init(nullptr);
+
+    // Save a standalone decoupled module (owner_plugin == "").
+    winome::DevModuleSpec standalone_mod;
+    standalone_mod.id = "standalone-mod";
+    standalone_mod.name = "Standalone Backdrop";
+    standalone_mod.owner_plugin = "";
+    standalone_mod.trigger = "manual";
+    standalone_mod.enabled = true;
+    standalone_mod.commands = {
+        "gtk.css layer=bg css=\"#overviewGroup{background:#181a20;}\""
+    };
+    std::string merr;
+    CHECK(winome::dev_modules_save_and_reload(standalone_mod, "", &merr));
+    // Reload from disk and verify round-trip.
+    CHECK(winome::dev_modules_reload(&merr));
+    const std::string dml1 = winome::dev_modules_list_json();
+    CHECK(dml1.find("\"id\":\"standalone-mod\"") != std::string::npos);
+    CHECK(dml1.find("\"standalone\":true") != std::string::npos);
+
+    // Execute standalone module with ZERO plugins loaded!
+    std::string run_res;
+    CHECK(winome::dev_modules_run("standalone-mod", "", &run_res, &merr));
+    CHECK(winome::dev_style_list_json().find("\"module:standalone-mod:bg\"") !=
+          std::string::npos);
+
+    // A plugin MUST NOT overwrite a standalone module with the same ID.
+    CHECK(!winome::dev_modules_save_and_reload(standalone_mod, "devdemo", &merr));
+
+    // Stopping any plugin MUST leave standalone module & its style layer intact!
+    winome::dev_modules_on_plugin_stopped("devdemo");
+    CHECK(winome::dev_style_list_json().find("\"module:standalone-mod:bg\"") !=
+          std::string::npos);
+
+    // 4. Live child plugin ("devbridge") with automatic module binding & DEV grant.
+    wchar_t mod_buf[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, mod_buf, MAX_PATH);
+    std::wstring exe_dir(mod_buf);
+    size_t slash = exe_dir.find_last_of(L"\\/");
+    exe_dir = (slash == std::wstring::npos) ? L"." : exe_dir.substr(0, slash);
+    const std::wstring mock_exe = exe_dir + L"\\winome-mock-plugin.exe";
+    int u8_len = WideCharToMultiByte(CP_UTF8, 0, mock_exe.c_str(), -1,
+                                     nullptr, 0, nullptr, nullptr);
+    std::string mock_utf8(static_cast<size_t>(std::max(0, u8_len - 1)), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, mock_exe.c_str(), -1, &mock_utf8[0], u8_len,
+                        nullptr, nullptr);
+    std::string mock_json_path;
+    for (char c : mock_utf8) {
+      if (c == '\\') mock_json_path += "\\\\";
+      else mock_json_path.push_back(c);
+    }
+
+    const std::wstring pdir =
+        std::wstring(tmp) + L"winome_devbridge_test_" +
+        std::to_wstring(GetCurrentProcessId());
+    const std::wstring ddir = pdir + L"\\devdemo";
+    CreateDirectoryW(pdir.c_str(), nullptr);
+    CreateDirectoryW(ddir.c_str(), nullptr);
+    const std::wstring mpath = ddir + L"\\manifest.json";
+    {
+      const std::string mf =
+          "{\"id\":\"devdemo\",\"name\":\"Dev Bridge Demo\",\"version\":\"1.0.0\","
+          "\"exec\":\"" + mock_json_path + "\",\"args\":[\"devbridge\"],"
+          "\"capabilities\":[\"dev:gtk.*\",\"shell.events\"],\"max_memory_mb\":64,\"enabled\":true}";
+      HANDLE f = CreateFileW(mpath.c_str(), GENERIC_WRITE, 0, nullptr,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (f != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(f, mf.data(), static_cast<DWORD>(mf.size()), &wr, nullptr);
+        CloseHandle(f);
+      }
+    }
+    SetEnvironmentVariableW(L"WINOME_PLUGINS_DIR", pdir.c_str());
+
+    winome::PluginHostCallbacks dcbs{};
+    winome::plugin_host_init(dcbs);
+
+    auto pump_dev = [](auto pred, int max_ms) -> bool {
+      const ULONGLONG t0 = GetTickCount64();
+      while (!pred()) {
+        while (g_main_context_pending(nullptr))
+          g_main_context_iteration(nullptr, FALSE);
+        if (pred())
+          return true;
+        if (GetTickCount64() - t0 >= static_cast<ULONGLONG>(max_ms))
+          return false;
+        Sleep(15);
+      }
+      return true;
+    };
+
+    // Wait for plugin ready; BEFORE dev_allow, its initial dev.style.upsert MUST be denied!
+    CHECK(pump_dev([&]() {
+      return winome::plugin_host_list_json().find("\"state\":\"Running\"") !=
+             std::string::npos;
+    }, 3000));
+    Sleep(100);
+    CHECK(winome::dev_style_list_json().find("\"plugin:devdemo:bg\"") ==
+          std::string::npos);
+
+    // Grant DEV access to devdemo -> plugin registers its style layer + bound disk module!
+    std::string act_err;
+    CHECK(winome::plugin_host_action("dev_allow", "devdemo", &act_err));
+    CHECK(pump_dev([&]() {
+      const std::string sl = winome::dev_style_list_json();
+      return sl.find("\"plugin:devdemo:bg\"") != std::string::npos &&
+             sl.find("\"module:bound-blur:blur\"") != std::string::npos;
+    }, 3000));
+    const std::string dml2 = winome::dev_modules_list_json();
+    CHECK(dml2.find("\"id\":\"bound-blur\"") != std::string::npos);
+    CHECK(dml2.find("\"owner_plugin\":\"devdemo\"") != std::string::npos);
+    CHECK(dml2.find("\"standalone\":false") != std::string::npos);
+
+    // Emit readonly overview.changed event and verify plugin receives it.
+    winome::plugin_host_emit_overview_changed("window_picker");
+    CHECK(pump_dev([&]() {
+      const auto logs = winome::plugin_host_get_recent_logs("devdemo");
+      for (const auto& l : logs) {
+        if (l.find("saw overview.changed") != std::string::npos)
+          return true;
+      }
+      return false;
+    }, 2000));
+
+    // Revoking DEV access cleans up plugin's styles + bound module's styles,
+    // while keeping standalone-mod completely untouched!
+    CHECK(winome::plugin_host_action("dev_revoke", "devdemo", &act_err));
+    const std::string sl_after = winome::dev_style_list_json();
+    CHECK(sl_after.find("\"plugin:devdemo:bg\"") == std::string::npos);
+    CHECK(sl_after.find("\"module:bound-blur:blur\"") == std::string::npos);
+    CHECK(sl_after.find("\"module:standalone-mod:bg\"") != std::string::npos);
+
+    // Turning developer_mode OFF tears down even standalone active style layers!
+    winome::dev_modules_on_developer_mode_changed(false);
+    CHECK(winome::dev_style_list_json().find("\"module:standalone-mod:bg\"") ==
+          std::string::npos);
+
+    // IPC trust check: arbitrary lower-IL caller cannot save/run/delete DEV modules.
+    winome::IpcCallbacks dummy_ipc{};
+    winome::IpcClientTrust low_u2{};
+    low_u2.same_or_higher_il = false;
+    low_u2.is_trusted_settings_app = false;
+    CHECK(winome::ipc_dispatch_request_json(
+              "{\"cmd\":\"dev.module.run\",\"name\":\"standalone-mod\"}",
+              dummy_ipc, &low_u2)
+              .find("dev_module_denied") != std::string::npos);
+    CHECK(winome::ipc_dispatch_request_json(
+              "{\"cmd\":\"dev.module.list\"}", dummy_ipc, &low_u2)
+              .find("\"ok\":true") != std::string::npos);
+
+    winome::plugin_host_shutdown();
+    winome::dev_modules_delete("bound-blur", "", &merr);
+    winome::dev_modules_delete("standalone-mod", "", &merr);
+    winome::dev_modules_shutdown();
+    SetEnvironmentVariableW(L"WINOME_PLUGINS_DIR", nullptr);
+    SetEnvironmentVariableW(L"WINOME_DEV_MODULES_DIR", nullptr);
+    DeleteFileW(mpath.c_str());
+    RemoveDirectoryW(ddir.c_str());
+    RemoveDirectoryW((pdir + L"\\.data\\devdemo").c_str());
+    RemoveDirectoryW((pdir + L"\\.data").c_str());
+    RemoveDirectoryW(pdir.c_str());
+    RemoveDirectoryW(dm_dir.c_str());
+    winome::update_config(saved_cfg);
   }
 
   if (g_failures == 0)

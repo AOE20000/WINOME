@@ -68,6 +68,36 @@ int main(int argc, char** argv) {
     return 0;
   }
 
+  if (mode == "devbridge") {
+    std::printf("{\"type\":\"ready\"}\n");
+    std::printf("{\"type\":\"query\",\"req_id\":\"q1\",\"topic\":\"shell.context\"}\n");
+    // Try dev.style.upsert immediately (denied before dev_allow, allowed after).
+    std::printf(
+        "{\"type\":\"dev.style.upsert\",\"req_id\":\"s0\",\"id\":\"bg\","
+        "\"css\":\"#overviewGroup { background-color: #111118; }\"}\n");
+    char buf[4096];
+    while (std::fgets(buf, sizeof(buf), stdin) != nullptr) {
+      const std::string line(buf);
+      if (line.find("\"shutdown\"") != std::string::npos)
+        return 0;
+      if (line.find("\"dev.permission_changed\"") != std::string::npos &&
+          line.find("\"dev_allowed\":true") != std::string::npos) {
+        std::printf(
+            "{\"type\":\"dev.style.upsert\",\"req_id\":\"s1\",\"id\":\"bg\","
+            "\"css\":\"#overviewGroup { background-color: #12141c; }\"}\n");
+        std::printf(
+            "{\"type\":\"dev.module.save\",\"req_id\":\"m1\",\"id\":\"bound-blur\","
+            "\"name\":\"Bound Blur\",\"trigger\":\"manual\","
+            "\"commands\":[\"gtk.css layer=blur css=\\\"#overviewGroup{background:#101218;}\\\"\"]}\n");
+        std::printf(
+            "{\"type\":\"dev.module.run\",\"req_id\":\"m2\",\"module_id\":\"bound-blur\"}\n");
+      } else if (line.find("\"overview.changed\"") != std::string::npos) {
+        std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"saw overview.changed\"}\n");
+      }
+    }
+    return 0;
+  }
+
   std::printf("{\"type\":\"ready\"}\n");
   std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"mock booted\"}\n");
   std::fprintf(stderr, "mock stderr hello\n");
