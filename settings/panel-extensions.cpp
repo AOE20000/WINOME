@@ -343,16 +343,81 @@ struct ExtensionsPanelState {
   GtkWidget* modules_group = nullptr;
   std::vector<GtkWidget*> module_rows;
   std::string modules_dir_utf8;
+  guint settle_timer_id = 0;
+  int settle_retries = 0;
+
+  ~ExtensionsPanelState() {
+    if (settle_timer_id != 0) {
+      g_source_remove(settle_timer_id);
+      settle_timer_id = 0;
+    }
+  }
 };
 
+void rebuild_extensions_list(ExtensionsPanelState* st);
 void rebuild_dev_modules_list(ExtensionsPanelState* st);
+
+gboolean on_starting_settle_timer(gpointer ud) {
+  auto* st = static_cast<ExtensionsPanelState*>(ud);
+  if (st == nullptr)
+    return G_SOURCE_REMOVE;
+  st->settle_timer_id = 0;
+  rebuild_extensions_list(st);
+  return G_SOURCE_REMOVE;
+}
+
+void schedule_starting_settle_refresh(ExtensionsPanelState* st) {
+  if (st == nullptr || st->settle_timer_id != 0 || st->settle_retries >= 5)
+    return;
+  ++st->settle_retries;
+  st->settle_timer_id = g_timeout_add(450, on_starting_settle_timer, st);
+}
+
+const char* friendly_state_label(SettingsContext* ctx, const std::string& state) {
+  if (state == "Running")  return ctx->tr("Running", "运行中");
+  if (state == "Starting") return ctx->tr("Starting", "启动中");
+  if (state == "Stopped")  return ctx->tr("Stopped", "已停止");
+  if (state == "Tripped")  return ctx->tr("Tripped", "已熔断");
+  if (state == "Disabled") return ctx->tr("Disabled", "已禁用");
+  if (state == "Offline")  return ctx->tr("Offline", "离线");
+  return state.c_str();
+}
+
+std::string friendly_slot_label(SettingsContext* ctx, const std::string& slot) {
+  if (slot.rfind("quick_settings", 0) == 0)
+    return ctx->tr("Quick Settings", "控制中心");
+  if (slot == "settings.prefs" || slot == "settings.panel")
+    return ctx->tr("Extension Preferences", "扩展设置");
+  if (slot.rfind("settings.group:", 0) == 0)
+    return ctx->tr("Settings Panel", "设置页面");
+  if (slot.rfind("topbar", 0) == 0)
+    return ctx->tr("Top Bar", "顶栏");
+  if (slot == "overview.search")
+    return ctx->tr("Overview Search", "概览搜索");
+  if (slot.rfind("calendar", 0) == 0)
+    return ctx->tr("Calendar", "日历");
+  if (slot.rfind("tray", 0) == 0)
+    return ctx->tr("System Tray", "系统托盘");
+  if (slot.find("context_menu") != std::string::npos)
+    return ctx->tr("Context Menu", "右键菜单");
+  return slot;
+}
+
+const char* friendly_trigger_label(SettingsContext* ctx, const std::string& trig) {
+  if (trig == "manual")            return ctx->tr("Manual", "手动触发");
+  if (trig == "startup")           return ctx->tr("On Startup", "启动时");
+  if (trig == "overview_open")     return ctx->tr("On Overview", "打开概览时");
+  if (trig == "wallpaper_changed") return ctx->tr("On Wallpaper Change", "切换壁纸时");
+  if (trig == "desktop_changed")   return ctx->tr("On Workspace Switch", "切换工作区时");
+  return trig.c_str();
+}
 
 void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
   auto* s = static_cast<ExtensionsPanelState*>(ud);
   GtkWidget* win = adw_window_new();
   gtk_window_set_title(
       GTK_WINDOW(win),
-      s->ctx->tr("New Standalone DEV Module", "新建独立 DEV 控制模块"));
+      s->ctx->tr("New DEV Module", "新建 DEV 模块"));
   gtk_window_set_default_size(GTK_WINDOW(win), 520, 480);
   if (s->page != nullptr) {
     GtkRoot* root = gtk_widget_get_root(s->page);
@@ -472,8 +537,7 @@ void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
     }
     if (c->st->ctx->show_toast) {
       c->st->ctx->show_toast(
-          c->st->ctx->tr("Saved standalone DEV module",
-                         "已保存独立外置 DEV 模块"));
+          c->st->ctx->tr("DEV module saved", "已保存 DEV 模块"));
     }
     gtk_window_close(GTK_WINDOW(c->win));
     rebuild_dev_modules_list(c->st);
@@ -762,12 +826,19 @@ void rebuild_extensions_list(ExtensionsPanelState* st) {
 
   int running_count = 0;
   int tripped_count = 0;
+  bool any_starting = false;
   for (const auto& p : snap.plugins) {
+    if (p.state == "Starting")
+      any_starting = true;
     if (p.state == "Running" || p.state == "Starting")
       ++running_count;
     else if (p.state == "Tripped")
       ++tripped_count;
   }
+  if (snap.via_ipc && any_starting)
+    schedule_starting_settle_refresh(st);
+  else
+    st->settle_retries = 0;
 
   char summary[256];
   if (snap.safe_mode) {
@@ -824,7 +895,7 @@ void rebuild_extensions_list(ExtensionsPanelState* st) {
         gtk_image_new_from_icon_name("application-x-addon-symbolic"));
 
     // State badge pill.
-    GtkWidget* badge = gtk_label_new(entry.state.c_str());
+    GtkWidget* badge = gtk_label_new(friendly_state_label(st->ctx, entry.state));
     gtk_widget_add_css_class(badge, "caption");
     gtk_widget_set_valign(badge, GTK_ALIGN_CENTER);
     if (entry.state == "Running")
@@ -898,44 +969,54 @@ void rebuild_extensions_list(ExtensionsPanelState* st) {
                    : (std::string(c->st->ctx->tr("Action failed: ", "操作失败：")) +
                       err));
           }
+          c->st->settle_retries = 0;
           rebuild_extensions_list(c->st);
         }),
         sw_ctx, [](gpointer p, GClosure*) { delete static_cast<ActionCtx*>(p); },
         static_cast<GConnectFlags>(0));
     adw_expander_row_add_suffix(ADW_EXPANDER_ROW(exp), sw);
 
-    // Detail Row 1: Capabilities & Mounted Slots.
+    // Detail Row 1: Permissions & UI Locations.
     {
       GtkWidget* cap_row = adw_action_row_new();
       adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(cap_row), FALSE);
       adw_preferences_row_set_title(
           ADW_PREFERENCES_ROW(cap_row),
-          st->ctx->tr("Permissions & Mounted Slots", "权限声明与已挂载槽位"));
+          st->ctx->tr("Permissions & UI Locations", "权限与界面位置"));
       const std::string caps =
           join_csv(entry.capabilities, st->ctx->tr("None", "无"));
+      std::vector<std::string> friendly_slots;
+      for (const auto& sl : entry.mounted_slots) {
+        const std::string lbl = friendly_slot_label(st->ctx, sl);
+        if (std::find(friendly_slots.begin(), friendly_slots.end(), lbl) ==
+            friendly_slots.end()) {
+          friendly_slots.push_back(lbl);
+        }
+      }
       const std::string slots =
-          join_csv(entry.mounted_slots, st->ctx->tr("None active", "当前无挂载"));
+          join_csv(friendly_slots, st->ctx->tr("None", "无"));
       const std::string sub_txt =
-          std::string(st->ctx->tr("Capabilities: ", "权限：")) + caps + "\n" +
-          st->ctx->tr("Mounted slots: ", "扩展槽：") + slots;
+          std::string(st->ctx->tr("Permissions: ", "权限：")) + caps + "\n" +
+          st->ctx->tr("UI locations: ", "显示位置：") + slots;
       adw_action_row_set_subtitle(ADW_ACTION_ROW(cap_row), sub_txt.c_str());
       adw_expander_row_add_row(ADW_EXPANDER_ROW(exp), cap_row);
     }
 
-    // Detail Row 2: Runtime Isolation Stats.
+    // Detail Row 2: Runtime Info.
     {
       GtkWidget* rt_row = adw_action_row_new();
       adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(rt_row), FALSE);
       adw_preferences_row_set_title(
           ADW_PREFERENCES_ROW(rt_row),
-          st->ctx->tr("Process Isolation & Metadata", "进程隔离与元信息"));
+          st->ctx->tr("Runtime Info", "运行信息"));
       char stats_buf[256];
       std::snprintf(
           stats_buf, sizeof(stats_buf),
-          st->ctx->tr("ID: %s · PID: %u · Sandbox: %s · Memory Cap: %d MB · Crashes: %d",
-                      "ID：%s · PID：%u · 沙箱：%s · 内存上限：%d MB · 崩溃次数：%d"),
-          entry.id.c_str(), entry.pid,
-          entry.deelevated ? "Medium IL" : "Inherited",
+          st->ctx->tr("PID %u · %s · Memory cap %d MB · Crashes: %d",
+                      "PID %u · %s · 内存上限 %d MB · 崩溃 %d 次"),
+          entry.pid,
+          entry.deelevated ? st->ctx->tr("Isolated process", "独立隔离进程")
+                           : st->ctx->tr("Standard process", "常规进程"),
           entry.max_memory_mb, entry.crash_count);
       std::string meta = stats_buf;
       if (!entry.author.empty())
@@ -944,21 +1025,20 @@ void rebuild_extensions_list(ExtensionsPanelState* st) {
       adw_expander_row_add_row(ADW_EXPANDER_ROW(exp), rt_row);
     }
 
-    // Detail Row 2.5: Explicit per-plugin DEV Broker grant (only for plugins declaring "dev" / "dev:*").
+    // Detail Row 2.5: Explicit per-plugin DEV access grant (only for plugins declaring "dev" / "dev:*").
     if (entry.declares_dev) {
       GtkWidget* dev_row = adw_switch_row_new();
       adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(dev_row), FALSE);
       adw_preferences_row_set_title(
           ADW_PREFERENCES_ROW(dev_row),
-          st->ctx->tr("Allow DEV Channel & Bound Modules",
-                      "允许调用 DEV 调试通道与绑定模块"));
+          st->ctx->tr("Allow DEV Access", "允许使用 DEV 接口"));
       adw_action_row_set_subtitle(
           ADW_ACTION_ROW(dev_row),
           st->ctx->config.developer_mode
-              ? st->ctx->tr("Grants scoped stdio dev.invoke / isolated CSS / bound disk DEV modules",
-                            "允许通过宿主代理执行已声明域的 DEV 命令、独立内存样式与自动绑定磁盘模块")
-              : st->ctx->tr("Requires Developer Mode to be enabled first",
-                            "需先在「多任务与桌面」中开启开发者模式后才生效"));
+              ? st->ctx->tr("Allow this extension to adjust shell styles or run its bundled DEV modules",
+                            "允许此扩展通过调试接口调整界面样式或运行其附带的 DEV 模块")
+              : st->ctx->tr("Enable Developer Mode in Multitasking first",
+                            "需先在「多任务与桌面」中开启开发者模式"));
       g_object_set_data(G_OBJECT(dev_row), "winome-syncing", GINT_TO_POINTER(1));
       adw_switch_row_set_active(ADW_SWITCH_ROW(dev_row),
                                 entry.dev_allowed ? TRUE : FALSE);
@@ -980,10 +1060,10 @@ void rebuild_extensions_list(ExtensionsPanelState* st) {
                 c->plugin_id, &via_ipc, &err);
             if (c->st->ctx->show_toast) {
               c->st->ctx->show_toast(
-                  ok ? (allow ? c->st->ctx->tr("DEV access granted to extension",
-                                               "已授予此扩展 DEV 通道权限")
-                              : c->st->ctx->tr("DEV access revoked & styles cleared",
-                                               "已撤销 DEV 权限并清理其样式/模块"))
+                  ok ? (allow ? c->st->ctx->tr("DEV access enabled for this extension",
+                                               "已允许此扩展使用 DEV 接口")
+                              : c->st->ctx->tr("DEV access turned off",
+                                               "已关闭此扩展的 DEV 接口权限"))
                      : err);
             }
             rebuild_extensions_list(c->st);
@@ -1029,6 +1109,7 @@ void rebuild_extensions_list(ExtensionsPanelState* st) {
                   ok ? c->st->ctx->tr("Extension restarted", "扩展已重启")
                      : err);
             }
+            c->st->settle_retries = 0;
             rebuild_extensions_list(c->st);
           }),
           rctx, [](gpointer p, GClosure*) { delete static_cast<ActionCtx*>(p); },
@@ -1134,14 +1215,14 @@ void on_import_folder_ready(GObject* src, GAsyncResult* res, gpointer ud) {
     }
     return;
   }
+  st->settle_retries = 0;
   bool via_ipc = false;
   request_plugin_action(&st->ctx->config, "reload", "", &via_ipc, &err);
   request_dev_module_action("reload", "", &via_ipc, &err);
   if (st->ctx->show_toast) {
     const char* prefix =
         is_dev_mod
-            ? st->ctx->tr("Installed standalone DEV module: ",
-                          "已安装独立 DEV 控制模块：")
+            ? st->ctx->tr("Installed DEV module: ", "已安装 DEV 模块：")
             : st->ctx->tr("Installed extension: ", "已安装扩展：");
     st->ctx->show_toast(std::string(prefix) + installed_id);
   }
@@ -1193,14 +1274,14 @@ void on_import_zip_ready(GObject* src, GAsyncResult* res, gpointer ud) {
     }
     return;
   }
+  st->settle_retries = 0;
   bool via_ipc = false;
   request_plugin_action(&st->ctx->config, "reload", "", &via_ipc, &err);
   request_dev_module_action("reload", "", &via_ipc, &err);
   if (st->ctx->show_toast) {
     const char* prefix =
         is_dev_mod
-            ? st->ctx->tr("Installed standalone DEV module: ",
-                          "已安装独立 DEV 控制模块：")
+            ? st->ctx->tr("Installed DEV module: ", "已安装 DEV 模块：")
             : st->ctx->tr("Installed extension: ", "已安装扩展：");
     st->ctx->show_toast(std::string(prefix) + installed_id);
   }
@@ -1223,18 +1304,19 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
   GtkWidget* hdr_group = adw_preferences_group_new();
   adw_preferences_group_set_title(
       ADW_PREFERENCES_GROUP(hdr_group),
-      ctx->tr("Extensions & Extension Slots", "扩展与扩展槽管理"));
+      ctx->tr("Extensions", "扩展"));
   adw_preferences_group_set_description(
       ADW_PREFERENCES_GROUP(hdr_group),
-      ctx->tr("Out-of-process stdio JSON extensions isolated via Win32 Job Objects "
-              "with declarative GNOME / Adwaita UI slots across the desktop.",
-              "通过 Win32 Job Object 隔离的进程外扩展，支持在顶栏、控制中心、日历、概览搜索、右键菜单与设置中声明式挂载 GNOME / Adwaita 组件。"));
+      ctx->tr("Manage installed WINOME extensions. Extensions run in isolated "
+              "processes and can add features to the top bar, quick settings, "
+              "search, or settings.",
+              "管理已安装的 WINOME 扩展。每个扩展都在独立进程中运行，可向顶栏、控制中心、搜索或设置添加功能。"));
 
   st->status_row = adw_action_row_new();
   adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(st->status_row), FALSE);
   adw_preferences_row_set_title(
       ADW_PREFERENCES_ROW(st->status_row),
-      ctx->tr("Extension Host Status", "扩展宿主状态"));
+      ctx->tr("Status", "运行状态"));
   adw_action_row_add_prefix(
       ADW_ACTION_ROW(st->status_row),
       gtk_image_new_from_icon_name("application-x-addon-symbolic"));
@@ -1245,6 +1327,7 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
       reload_btn, "clicked",
       G_CALLBACK(+[](GtkButton*, gpointer ud) {
         auto* s = static_cast<ExtensionsPanelState*>(ud);
+        s->settle_retries = 0;
         bool via_ipc = false;
         std::string err;
         request_plugin_action(&s->ctx->config, "reload", "", &via_ipc, &err);
@@ -1254,9 +1337,9 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
         if (s->ctx->show_toast) {
           s->ctx->show_toast(
               via_ipc ? s->ctx->tr("Extensions & DEV modules reloaded",
-                                   "已重载扩展与外置 DEV 模块")
+                                   "已重载扩展与 DEV 模块")
                       : s->ctx->tr("Rescanned local plugins folder",
-                                   "已重新扫描本地插件与模块目录"));
+                                   "已重新扫描本地插件目录"));
         }
       }),
       st);
@@ -1268,11 +1351,11 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
   adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(import_row), FALSE);
   adw_preferences_row_set_title(
       ADW_PREFERENCES_ROW(import_row),
-      ctx->tr("Install or Browse Extensions", "安装或浏览本地扩展"));
+      ctx->tr("Install Extension or DEV Module", "安装扩展或 DEV 模块"));
   adw_action_row_set_subtitle(
       ADW_ACTION_ROW(import_row),
-      ctx->tr("Import an unpacked folder or .zip containing manifest.json (plugin) or module.json (standalone DEV module)",
-              "导入包含 manifest.json（插件）或 module.json（独立 DEV 模块）的本地文件夹或 .zip 压缩包"));
+      ctx->tr("Import a local folder or .zip package, or open the plugins folder directly",
+              "选择本地文件夹或 .zip 压缩包导入，或打开插件目录手动管理"));
 
   GtkWidget* import_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_widget_set_valign(import_box, GTK_ALIGN_CENTER);
@@ -1355,21 +1438,20 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
   adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                            ADW_PREFERENCES_GROUP(st->list_group));
 
-  // --- Group 3: Decoupled External DEV Control Modules (Disk) ---
+  // --- Group 3: DEV Modules ---
   st->modules_group = adw_preferences_group_new();
   adw_preferences_group_set_title(
       ADW_PREFERENCES_GROUP(st->modules_group),
-      ctx->tr("External DEV Control Modules (Disk)", "外置 DEV 控制模块（磁盘）"));
+      ctx->tr("DEV Modules", "DEV 模块"));
   adw_preferences_group_set_description(
       ADW_PREFERENCES_GROUP(st->modules_group),
-      ctx->tr("Unified under plugins/: standalone modules live in plugins/<id>/module.json; "
-              "plugin-bundled modules live in plugins/<plugin_id>/modules/*.json and bind automatically. "
-              "Disabled or unregistered modules can never execute.",
-              "统一收纳在 plugins/ 目录下：独立模块位于 plugins/<id>/module.json，插件内置模块位于 plugins/<plugin_id>/modules/*.json 并自动绑定。未登记或已禁用的模块绝对无法执行。"));
+      ctx->tr("Saved DEV command presets runnable in Developer Mode, either "
+              "standalone or bundled with an extension. Disabled modules never run.",
+              "保存在本地的 DEV 命令脚本，可在开发者模式下手动或按触发条件运行。可独立使用，也可随扩展一起提供；禁用后不会执行。"));
 
   GtkWidget* mod_hdr_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   GtkWidget* new_mod_btn =
-      gtk_button_new_with_label(ctx->tr("New Standalone…", "新建独立模块…"));
+      gtk_button_new_with_label(ctx->tr("New Module…", "新建模块…"));
   gtk_widget_add_css_class(new_mod_btn, "flat");
   g_signal_connect(new_mod_btn, "clicked",
                    G_CALLBACK(on_new_standalone_mod_clicked), st);
@@ -1379,7 +1461,7 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
       gtk_button_new_from_icon_name("folder-open-symbolic");
   gtk_widget_add_css_class(mod_dir_btn, "flat");
   gtk_widget_set_tooltip_text(
-      mod_dir_btn, ctx->tr("Open Unified Plugins Folder", "打开统一插件与模块目录"));
+      mod_dir_btn, ctx->tr("Open Plugins Folder", "打开插件目录"));
   g_signal_connect(
       mod_dir_btn, "clicked",
       G_CALLBACK(+[](GtkButton*, gpointer ud) {
@@ -1420,11 +1502,10 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
     adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(empty), FALSE);
     adw_preferences_row_set_title(
         ADW_PREFERENCES_ROW(empty),
-        st->ctx->tr("No External DEV Modules Found", "尚无外置 DEV 控制模块"));
+        st->ctx->tr("No DEV Modules", "尚无 DEV 模块"));
     const std::string hint =
-        std::string(st->ctx->tr("Click 'New Standalone…', import a module folder/.zip, or inspect: ",
-                                "点击右上角「新建独立模块…」、导入模块文件夹/.zip，或查看统一目录：")) +
-        snap.modules_dir_utf8;
+        std::string(st->ctx->tr("Click 'New Module…' or import a module folder / .zip",
+                                "点击右上角「新建模块…」，或导入模块文件夹 / .zip"));
     adw_action_row_set_subtitle(ADW_ACTION_ROW(empty), hint.c_str());
     adw_action_row_add_prefix(
         ADW_ACTION_ROW(empty),
@@ -1443,18 +1524,15 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
     const bool standalone = entry.spec.owner_plugin.empty();
     std::string sub =
         standalone
-            ? std::string(st->ctx->tr("Standalone", "独立运行"))
-            : (std::string(entry.spec.bundled_in_plugin
-                               ? st->ctx->tr("Bundled in plugin: ",
-                                             "内置于插件：")
-                               : st->ctx->tr("Bound to plugin: ",
-                                             "绑定插件：")) +
+            ? std::string(st->ctx->tr("Standalone", "独立模块"))
+            : (std::string(st->ctx->tr("From: ", "来自扩展：")) +
                entry.spec.owner_plugin);
-    sub += " · " + entry.spec.trigger;
+    sub += " · ";
+    sub += friendly_trigger_label(st->ctx, entry.spec.trigger);
     if (!entry.spec.description.empty())
-      sub += " · " + entry.spec.description;
+      sub += "\n" + entry.spec.description;
     if (!entry.last_error.empty())
-      sub += " · " + entry.last_error;
+      sub += "\n" + entry.last_error;
     adw_expander_row_set_subtitle(ADW_EXPANDER_ROW(exp), sub.c_str());
     adw_expander_row_add_prefix(
         ADW_EXPANDER_ROW(exp),
@@ -1464,22 +1542,20 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
 
     // Ownership badge.
     GtkWidget* badge = gtk_label_new(
-        standalone
-            ? st->ctx->tr("Standalone", "独立")
-            : (entry.spec.bundled_in_plugin ? st->ctx->tr("Bundled", "内置")
-                                            : st->ctx->tr("Bound", "绑定")));
+        standalone ? st->ctx->tr("Standalone", "独立")
+                   : st->ctx->tr("Extension", "扩展附带"));
     gtk_widget_add_css_class(badge, "caption");
     gtk_widget_add_css_class(badge, standalone ? "accent" : "dim-label");
     gtk_widget_set_valign(badge, GTK_ALIGN_CENTER);
     adw_expander_row_add_suffix(ADW_EXPANDER_ROW(exp), badge);
 
-    // Run button.
+    // Run button (always runnable manually by the user whenever Developer Mode & module are enabled).
     GtkWidget* run_btn =
         gtk_button_new_from_icon_name("media-playback-start-symbolic");
     gtk_widget_add_css_class(run_btn, "flat");
     gtk_widget_set_valign(run_btn, GTK_ALIGN_CENTER);
     gtk_widget_set_tooltip_text(
-        run_btn, st->ctx->tr("Run DEV Module Now", "立即执行此 DEV 模块"));
+        run_btn, st->ctx->tr("Run Now", "手动运行"));
     gtk_widget_set_sensitive(
         run_btn, snap.via_ipc && snap.developer_mode && entry.spec.enabled);
     auto* rctx = new ActionCtx{st, "run", entry.spec.id, ""};
@@ -1494,7 +1570,7 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
               request_dev_module_action("run", c->plugin_id, &via_ipc, &err);
           if (c->st->ctx->show_toast) {
             c->st->ctx->show_toast(
-                ok ? c->st->ctx->tr("DEV module executed", "外置 DEV 模块已执行")
+                ok ? c->st->ctx->tr("DEV module executed", "DEV 模块已运行")
                    : err);
           }
           rebuild_dev_modules_list(c->st);

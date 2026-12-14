@@ -332,8 +332,12 @@ bool dev_modules_run(const std::string& module_id,
     if (out_err) *out_err = "dev module is disabled by user";
     return false;
   }
-  if (!spec.owner_plugin.empty() &&
-      !is_plugin_dev_allowed_in_config(spec.owner_plugin)) {
+  // Plugin-initiated runs require the associated plugin to have DEV access.
+  // Explicit user-initiated manual runs (enforced_owner_plugin.empty(), e.g.
+  // clicking Run in Settings) are allowed whenever Developer Mode is ON and
+  // the module itself is enabled, even if the plugin's own DEV access is off.
+  if (!enforced_owner_plugin.empty() &&
+      !is_plugin_dev_allowed_in_config(enforced_owner_plugin)) {
     if (out_err) *out_err = "bound plugin does not have DEV permission";
     return false;
   }

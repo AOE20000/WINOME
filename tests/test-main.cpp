@@ -8370,6 +8370,15 @@ int main() {
     CHECK(sl_after.find("\"module:bound-blur:blur\"") == std::string::npos);
     CHECK(sl_after.find("\"module:standalone-mod:bg\"") != std::string::npos);
 
+    // Humane rule: after revoking devdemo's DEV access, devdemo itself CANNOT
+    // run bound-blur, but the user manually running an enabled module in
+    // Settings (enforced_owner_plugin == "") IS allowed!
+    CHECK(!winome::dev_modules_run("bound-blur", "devdemo", &run_res, &merr));
+    CHECK(winome::dev_modules_run("bound-blur", "", &run_res, &merr));
+    CHECK(winome::dev_style_list_json().find("\"module:bound-blur:blur\"") !=
+          std::string::npos);
+    CHECK(winome::dev_modules_stop("bound-blur", "", &merr));
+
     // Turning developer_mode OFF tears down even standalone active style layers!
     winome::dev_modules_on_developer_mode_changed(false);
     CHECK(winome::dev_style_list_json().find("\"module:standalone-mod:bg\"") ==
