@@ -120,7 +120,7 @@ void on_app_activate(GApplication* app, gpointer ud) {
     return;
   }
 
-  gtk_window_present(state->window->window());
+  state->window->present_and_raise();
 }
 
 int on_app_command_line(GApplication* app,
@@ -209,12 +209,14 @@ int main(int argc, char** argv) {
   font_opts.set_as_default = true;
   winome::fonts::init_isolated_font_map(font_opts);
 
-  // Use a non-unique GApplication during --self-test so parallel CI runs never
-  // collide with a user's open Settings window.
+  // Use an anonymous non-unique GApplication during --self-test so parallel CI
+  // and local test runs never block on or collide with a live GDBus session bus
+  // or a user's open Settings window.
   const GApplicationFlags flags =
       self_test ? G_APPLICATION_NON_UNIQUE
                 : G_APPLICATION_HANDLES_COMMAND_LINE;
-  AdwApplication* app = adw_application_new("org.winome.Settings", flags);
+  AdwApplication* app = adw_application_new(
+      self_test ? nullptr : "org.winome.Settings", flags);
   g_signal_connect(app, "activate", G_CALLBACK(on_app_activate), &state);
   if (!self_test) {
     g_signal_connect(app, "command-line", G_CALLBACK(on_app_command_line),

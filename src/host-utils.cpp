@@ -162,6 +162,7 @@ bool shell_execute_deelevated(const std::wstring& file,
                     v_show.vt = VT_I4;
                     v_show.lVal = show_cmd;
 
+                    AllowSetForegroundWindow(ASFW_ANY);
                     if (b_file != nullptr &&
                         SUCCEEDED(psd->ShellExecute(b_file, v_args, v_dir, v_op,
                                                     v_show))) {
@@ -242,9 +243,12 @@ bool create_process_deelevated(const std::wstring& exe_path,
       si.dwFlags = STARTF_USESHOWWINDOW;
       si.wShowWindow = static_cast<WORD>(show_cmd);
       PROCESS_INFORMATION pi{};
+      AllowSetForegroundWindow(ASFW_ANY);
       if (CreateProcessWithTokenW(
               h_primary, 0, exe_path.c_str(), &cmdline[0], 0, nullptr,
               working_dir.empty() ? nullptr : working_dir.c_str(), &si, &pi)) {
+        AllowSetForegroundWindow(pi.dwProcessId);
+        AllowSetForegroundWindow(ASFW_ANY);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         ok = true;

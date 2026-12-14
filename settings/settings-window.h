@@ -34,6 +34,10 @@ class SettingsWindow {
   // WINOME came online or config changed externally.
   void refresh_live_connection();
 
+  // Presents the GTK window and explicitly restores/raises its Win32 HWND to
+  // the foreground (needed on single-instance reactivation from background).
+  void present_and_raise();
+
   // Instantiates every registered panel once (used by --self-test verification).
   size_t instantiate_all_panels_for_test();
 

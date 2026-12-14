@@ -1668,6 +1668,58 @@ GtkWidget* build_diagnostics_page() {
   return page;
 }
 
+struct ExistingSettingsFind {
+  HWND hwnd = nullptr;
+  DWORD pid = 0;
+};
+
+BOOL CALLBACK find_existing_settings_hwnd_proc(HWND hwnd, LPARAM lp) {
+  auto* out = reinterpret_cast<ExistingSettingsFind*>(lp);
+  if (hwnd == nullptr || !IsWindowVisible(hwnd))
+    return TRUE;
+  const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  if ((ex & WS_EX_TOOLWINDOW) != 0)
+    return TRUE;
+  if (GetWindow(hwnd, GW_OWNER) != nullptr && (ex & WS_EX_APPWINDOW) == 0)
+    return TRUE;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == 0 || pid == GetCurrentProcessId())
+    return TRUE;
+  HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (hproc == nullptr)
+    return TRUE;
+  wchar_t path_buf[MAX_PATH] = {};
+  DWORD path_len = MAX_PATH;
+  const bool got_name =
+      QueryFullProcessImageNameW(hproc, 0, path_buf, &path_len) != FALSE;
+  CloseHandle(hproc);
+  if (!got_name || path_len == 0)
+    return TRUE;
+  const std::wstring img(path_buf, path_len);
+  const size_t sl = img.find_last_of(L"\\/");
+  const std::wstring leaf =
+      (sl != std::wstring::npos) ? img.substr(sl + 1) : img;
+  if (_wcsicmp(leaf.c_str(), L"winome-settings.exe") == 0) {
+    out->hwnd = hwnd;
+    out->pid = pid;
+    return FALSE;
+  }
+  return TRUE;
+}
+
+void raise_existing_settings_hwnd(HWND hwnd, DWORD pid) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+  if (pid != 0)
+    AllowSetForegroundWindow(pid);
+  AllowSetForegroundWindow(ASFW_ANY);
+  if (IsIconic(hwnd))
+    ShowWindow(hwnd, SW_RESTORE);
+  BringWindowToTop(hwnd);
+  SetForegroundWindow(hwnd);
+}
+
 bool try_launch_external_settings(const char* page_name) {
   wchar_t legacy_env[16] = {};
   const DWORD env_len = GetEnvironmentVariableW(L"WINOME_LEGACY_SETTINGS", legacy_env, 16);
@@ -1690,6 +1742,16 @@ bool try_launch_external_settings(const char* page_name) {
     return false;
   const std::wstring& exe_dir = dir;
 
+  // Detect any already-running winome-settings.exe top-level window so clicking
+  // Settings a second time from Quick Settings immediately raises it above
+  // existing windows while GApplication switches to the requested panel.
+  ExistingSettingsFind existing{};
+  EnumWindows(find_existing_settings_hwnd_proc,
+              reinterpret_cast<LPARAM>(&existing));
+  if (existing.pid != 0)
+    AllowSetForegroundWindow(existing.pid);
+  AllowSetForegroundWindow(ASFW_ANY);
+
   std::wstring panel_arg;
   if (page_name != nullptr && page_name[0] != '\0') {
     const SettingsPanelRoute route = resolve_settings_panel_route(page_name);
@@ -1706,6 +1768,23 @@ bool try_launch_external_settings(const char* page_name) {
     }
   }
 
+  auto schedule_raise_existing = [&existing]() {
+    if (existing.hwnd == nullptr || !IsWindow(existing.hwnd))
+      return;
+    raise_existing_settings_hwnd(existing.hwnd, existing.pid);
+    auto* copy = new ExistingSettingsFind(existing);
+    g_timeout_add(
+        140,
+        +[](gpointer p) -> gboolean {
+          auto* f = static_cast<ExistingSettingsFind*>(p);
+          if (f->hwnd != nullptr && IsWindow(f->hwnd))
+            raise_existing_settings_hwnd(f->hwnd, f->pid);
+          delete f;
+          return G_SOURCE_REMOVE;
+        },
+        copy);
+  };
+
   // Launch our own sibling winome-settings.exe directly via
   // CreateProcessWithTokenW (Medium IL, using Explorer's token) instead of
   // Explorer IShellDispatch2::ShellExecute so Windows Security / SmartScreen
@@ -1715,8 +1794,10 @@ bool try_launch_external_settings(const char* page_name) {
     std::wstring trimmed_arg = panel_arg;
     while (!trimmed_arg.empty() && trimmed_arg.front() == L' ')
       trimmed_arg.erase(trimmed_arg.begin());
-    if (create_process_deelevated(exe_path, trimmed_arg, exe_dir, SW_SHOWNORMAL))
+    if (create_process_deelevated(exe_path, trimmed_arg, exe_dir, SW_SHOWNORMAL)) {
+      schedule_raise_existing();
       return true;
+    }
   }
 
   std::wstring cmdline = L"\"" + exe_path + L"\"" + panel_arg;
@@ -1728,8 +1809,10 @@ bool try_launch_external_settings(const char* page_name) {
                       FALSE, 0, nullptr, exe_dir.c_str(), &si, &pi)) {
     return false;
   }
+  AllowSetForegroundWindow(pi.dwProcessId);
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
+  schedule_raise_existing();
   return true;
 }
 

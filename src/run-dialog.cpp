@@ -28,6 +28,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace winome {
@@ -605,6 +606,80 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
 
 namespace {
 
+struct RunForegroundWatch {
+  std::unordered_set<HWND> baseline;
+  uint64_t deadline_ms = 0;
+  guint timer_id = 0;
+};
+
+RunForegroundWatch g_fg_watch;
+
+BOOL CALLBACK collect_visible_top_windows_proc(HWND hwnd, LPARAM lp) {
+  auto* out = reinterpret_cast<std::vector<HWND>*>(lp);
+  if (hwnd == nullptr || !IsWindowVisible(hwnd))
+    return TRUE;
+  const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+  if ((ex & WS_EX_TOOLWINDOW) != 0)
+    return TRUE;
+  if (GetWindow(hwnd, GW_OWNER) != nullptr && (ex & WS_EX_APPWINDOW) == 0)
+    return TRUE;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == 0 || pid == GetCurrentProcessId())
+    return TRUE;
+  RECT rc{};
+  if (!GetWindowRect(hwnd, &rc) || (rc.right - rc.left) < 40 ||
+      (rc.bottom - rc.top) < 30) {
+    return TRUE;
+  }
+  out->push_back(hwnd);
+  return TRUE;
+}
+
+void cancel_run_foreground_watch() {
+  if (g_fg_watch.timer_id != 0) {
+    g_source_remove(g_fg_watch.timer_id);
+    g_fg_watch.timer_id = 0;
+  }
+  g_fg_watch.baseline.clear();
+  g_fg_watch.deadline_ms = 0;
+}
+
+gboolean run_foreground_watch_tick(gpointer ud G_GNUC_UNUSED) {
+  if (GetTickCount64() >= g_fg_watch.deadline_ms) {
+    g_fg_watch.timer_id = 0;
+    g_fg_watch.baseline.clear();
+    return G_SOURCE_REMOVE;
+  }
+  std::vector<HWND> now_wins;
+  EnumWindows(collect_visible_top_windows_proc,
+              reinterpret_cast<LPARAM>(&now_wins));
+  for (HWND h : now_wins) {
+    if (g_fg_watch.baseline.find(h) != g_fg_watch.baseline.end())
+      continue;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != 0)
+      AllowSetForegroundWindow(pid);
+    AllowSetForegroundWindow(ASFW_ANY);
+    if (IsIconic(h))
+      ShowWindow(h, SW_RESTORE);
+    BringWindowToTop(h);
+    SetForegroundWindow(h);
+    g_fg_watch.timer_id = 0;
+    g_fg_watch.baseline.clear();
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+void arm_run_foreground_watch(std::unordered_set<HWND> baseline) {
+  cancel_run_foreground_watch();
+  g_fg_watch.baseline = std::move(baseline);
+  g_fg_watch.deadline_ms = GetTickCount64() + 1800;
+  g_fg_watch.timer_id = g_timeout_add(40, run_foreground_watch_tick, nullptr);
+}
+
 void submit_run_command(const std::string& raw,
                         bool in_terminal,
                         bool run_as_admin = false) {
@@ -644,6 +719,15 @@ void submit_run_command(const std::string& raw,
   // spawning the worker thread (GTK/GDK and monitor-manager are main-thread only).
   HMONITOR target_mon = monitor_manager_monitor_for_widget(g_run.window);
   watch_launched_window_for_monitor(target_mon);
+  AllowSetForegroundWindow(ASFW_ANY);
+
+  std::unordered_set<HWND> fg_baseline;
+  {
+    std::vector<HWND> cur_wins;
+    EnumWindows(collect_visible_top_windows_proc,
+                reinterpret_cast<LPARAM>(&cur_wins));
+    fg_baseline.insert(cur_wins.begin(), cur_wins.end());
+  }
 
   const uint64_t gen = ++g_run.launch_gen;
   if (g_run.entry != nullptr)
@@ -655,7 +739,8 @@ void submit_run_command(const std::string& raw,
       false);
 
   const RunDialogCallbacks cbs_copy = g_run.cbs;
-  std::thread([trimmed, in_terminal, run_as_admin, cbs_copy, target_mon, gen]() {
+  std::thread([trimmed, in_terminal, run_as_admin, cbs_copy, target_mon, gen,
+               fg_baseline = std::move(fg_baseline)]() mutable {
     HRESULT hr = CoInitializeEx(
         nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     std::string err;
@@ -667,8 +752,9 @@ void submit_run_command(const std::string& raw,
       uint64_t gen;
       bool ok;
       std::string err;
+      std::unordered_set<HWND> baseline;
     };
-    auto* res = new Result{gen, ok, std::move(err)};
+    auto* res = new Result{gen, ok, std::move(err), std::move(fg_baseline)};
     g_idle_add(
         +[](gpointer p) -> gboolean {
           std::unique_ptr<Result> r(static_cast<Result*>(p));
@@ -677,6 +763,8 @@ void submit_run_command(const std::string& raw,
           if (g_run.entry != nullptr)
             gtk_widget_set_sensitive(g_run.entry, TRUE);
           if (r->ok) {
+            AllowSetForegroundWindow(ASFW_ANY);
+            arm_run_foreground_watch(std::move(r->baseline));
             run_dialog_close();
           } else {
             set_description_status(

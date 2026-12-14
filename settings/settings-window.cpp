@@ -357,6 +357,19 @@ void SettingsWindow::apply_dwm_dark_frame() {
   DwmSetWindowAttribute(hwnd, kDwmwaUseImmersiveDarkMode, &dark, sizeof(dark));
 }
 
+void SettingsWindow::present_and_raise() {
+  if (window_ == nullptr)
+    return;
+  gtk_window_present(GTK_WINDOW(window_));
+  HWND hwnd = hwnd_for_gtk_window(window_);
+  if (hwnd != nullptr && IsWindow(hwnd)) {
+    if (IsIconic(hwnd))
+      ShowWindow(hwnd, SW_RESTORE);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+  }
+}
+
 void SettingsWindow::show_toast(const std::string& message) {
   if (toast_overlay_ == nullptr || message.empty())
     return;
