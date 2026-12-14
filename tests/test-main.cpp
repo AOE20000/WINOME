@@ -4783,19 +4783,48 @@ void test_popover_occupies_top_band() {
 }
 
 void test_p1_p2_theming_accent_and_vd_abi() {
-  // P1: Accent CSS generation and WCAG contrast threshold.
+  // P1: Accent CSS generation, selector coverage, and WCAG contrast threshold.
   const std::string blue_css = winome_shell_build_accent_override_css(0x1A5FB4u);
   CHECK(blue_css.find("rgb(26, 95, 180)") != std::string::npos);
   CHECK(blue_css.find("rgb(44, 113, 198)") != std::string::npos);
   CHECK(blue_css.find("rgb(10, 79, 164)") != std::string::npos);
   CHECK(blue_css.find("color: #ffffff;") != std::string::npos);
   CHECK(blue_css.find(".quick-toggle:checked") != std::string::npos);
+  CHECK(blue_css.find(".quick-toggle-has-menu .quick-toggle-menu-button:checked") !=
+        std::string::npos);
+  CHECK(blue_css.find(".quick-menu-toggle") == std::string::npos);
+  CHECK(blue_css.find(".quick-toggle-has-menu:checked .quick-toggle-separator") !=
+        std::string::npos);
+  CHECK(blue_css.find(".quick-toggle-menu .header .icon.active") !=
+        std::string::npos);
+  CHECK(blue_css.find(".icon-button:focus") != std::string::npos);
+  CHECK(blue_css.find(".calendar .calendar-day.calendar-today") !=
+        std::string::npos);
   CHECK(blue_css.find(".workspace-thumbnail-indicator") != std::string::npos);
   CHECK(blue_css.find(".app-grid-drop-indicator") != std::string::npos);
 
   const std::string bright_css = winome_shell_build_accent_override_css(0xF6D32Du);
   CHECK(bright_css.find("rgb(246, 211, 45)") != std::string::npos);
   CHECK(bright_css.find("color: #1c1c1f;") != std::string::npos);
+
+  // Dark auto-colorized accents (#282055 / #5C1C18) are lifted in dark mode
+  // while preserving hue so active pills & sliders stay clearly visible.
+  const uint32_t lifted_indigo =
+      winome_shell_adapt_accent_for_theme(0x282055u, /*light_mode=*/false);
+  const int li_r = static_cast<int>((lifted_indigo >> 16) & 0xFFu);
+  const int li_g = static_cast<int>((lifted_indigo >> 8) & 0xFFu);
+  const int li_b = static_cast<int>(lifted_indigo & 0xFFu);
+  CHECK(li_b > li_r && li_r > li_g);  // preserves indigo hue
+  CHECK(li_b >= 150);                 // lifted well above dark #2d2d30 surface
+  const uint32_t lifted_crimson =
+      winome_shell_adapt_accent_for_theme(0x5C1C18u, /*light_mode=*/false);
+  const int lc_r = static_cast<int>((lifted_crimson >> 16) & 0xFFu);
+  const int lc_g = static_cast<int>((lifted_crimson >> 8) & 0xFFu);
+  const int lc_b = static_cast<int>(lifted_crimson & 0xFFu);
+  CHECK(lc_r > lc_g && lc_r > lc_b);  // preserves crimson hue
+  CHECK(lc_r >= 170);                 // legible on dark surface
+  // Mid-tone accent (#E74856) remains faithful in dark mode.
+  CHECK(winome_shell_adapt_accent_for_theme(0xE74856u, false) == 0xE74856u);
 
   // P2.1: External window titlebar dark-mode policy across dark/light/auto.
   CHECK(!winome::resolve_window_theming_dark_mode(false, "dark", false));

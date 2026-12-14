@@ -13,6 +13,7 @@
 
 #include "overview-thumbs.h"
 #include "overview-layout.h"
+#include "shell-panel.h"
 #include "st-engine.h"
 
 #include <algorithm>
@@ -220,6 +221,13 @@ winome_thumbs_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
                                      (float)self->indicator_radius);
     float widths[4] = {(float)bw, (float)bw, (float)bw, (float)bw};
     GdkRGBA hi = {0.48f, 0.72f, 0.98f, 1.0f};
+    GdkRGBA active_accent{};
+    if (winome_shell_active_accent_rgba (&active_accent)) {
+      hi.red = active_accent.red * 0.75f + 0.25f;
+      hi.green = active_accent.green * 0.75f + 0.25f;
+      hi.blue = active_accent.blue * 0.75f + 0.25f;
+      hi.alpha = 1.0f;
+    }
     GdkRGBA colors[4] = {hi, hi, hi, hi};
     gtk_snapshot_append_border (snapshot, &outline, widths, colors);
   }
@@ -252,8 +260,11 @@ winome_thumbs_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
                                      (float)self->indicator_radius);
     float widths[4] = {(float)bwidth, (float)bwidth, (float)bwidth,
                        (float)bwidth};
-    GdkRGBA colors[4] = {self->indicator_color, self->indicator_color,
-                         self->indicator_color, self->indicator_color};
+    GdkRGBA ind = self->indicator_color;
+    GdkRGBA active_accent{};
+    if (winome_shell_active_accent_rgba (&active_accent))
+      ind = active_accent;
+    GdkRGBA colors[4] = {ind, ind, ind, ind};
     gtk_snapshot_append_border (snapshot, &outline, widths, colors);
   }
 

@@ -116,6 +116,7 @@ class SettingsWindow {
   GFileMonitor* config_monitor_ = nullptr;
   guint config_sync_timer_id_ = 0;
   guint reconnect_timer_id_ = 0;
+  GtkCssProvider* accent_css_provider_ = nullptr;
 };
 
 }  // namespace winome::settings

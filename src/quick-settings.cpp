@@ -608,11 +608,16 @@ struct SliderTheme {
 };
 
 static SliderTheme g_slider_theme;
+static std::vector<GtkWidget *> g_live_sliders;
 
 void
 winome_quick_settings_invalidate_theme_cache (void)
 {
   g_slider_theme = SliderTheme{};
+  for (GtkWidget *w : g_live_sliders) {
+    if (w != nullptr)
+      gtk_widget_queue_draw (w);
+  }
 }
 
 static const SliderTheme &
@@ -829,13 +834,26 @@ winome_quick_slider_init (WinomeQuickSlider *self)
   gtk_widget_add_controller (widget, GTK_EVENT_CONTROLLER (gesture));
 
   gtk_widget_set_focusable (widget, TRUE);
+  g_live_sliders.push_back (widget);
+}
+
+static void
+winome_quick_slider_dispose (GObject *object)
+{
+  GtkWidget *widget = GTK_WIDGET (object);
+  g_live_sliders.erase (
+      std::remove (g_live_sliders.begin (), g_live_sliders.end (), widget),
+      g_live_sliders.end ());
+  G_OBJECT_CLASS (winome_quick_slider_parent_class)->dispose (object);
 }
 
 static void
 winome_quick_slider_class_init (WinomeQuickSliderClass *klass)
 {
+  GObjectClass *object_class = G_OBJECT_CLASS (klass);
   GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
 
+  object_class->dispose = winome_quick_slider_dispose;
   widget_class->snapshot = winome_quick_slider_snapshot;
   widget_class->measure = winome_quick_slider_measure;
   gtk_widget_class_set_css_name (widget_class, "slider");

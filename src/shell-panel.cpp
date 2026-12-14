@@ -3933,7 +3933,7 @@ build_light_shell_overlay_css (void)
       "  background-color: rgba(53, 132, 228, 0.12);\n"
       "}\n"
       ".quick-toggle,\n"
-      ".quick-menu-toggle .quick-toggle-menu-button,\n"
+      ".quick-toggle-has-menu .quick-toggle-menu-button,\n"
       ".icon-button,\n"
       ".message,\n"
       ".events-button,\n"
@@ -3944,7 +3944,7 @@ build_light_shell_overlay_css (void)
       "  color: #1e1e22;\n"
       "}\n"
       ".quick-toggle:hover,\n"
-      ".quick-menu-toggle .quick-toggle-menu-button:hover,\n"
+      ".quick-toggle-has-menu .quick-toggle-menu-button:hover,\n"
       ".icon-button:hover,\n"
       ".popup-menu-item:hover {\n"
       "  background-color: rgba(0, 0, 0, 0.11);\n"
@@ -3985,11 +3985,13 @@ winome_shell_sync_dynamic_theme (void)
   if (use_light)
     css += build_light_shell_overlay_css ();
 
+  uint32_t raw_accent_rgb = 0;
   uint32_t accent_rgb = 0;
   bool next_accent_active = false;
   GdkRGBA next_accent_rgba{};
   if (cfg.follow_windows_accent &&
-      winome_shell_query_windows_accent_rgb (&accent_rgb)) {
+      winome_shell_query_windows_accent_rgb (&raw_accent_rgb)) {
+    accent_rgb = winome_shell_adapt_accent_for_theme (raw_accent_rgb, use_light);
     next_accent_active = true;
     next_accent_rgba = GdkRGBA{
         static_cast<float> ((accent_rgb >> 16) & 0xFFu) / 255.0f,

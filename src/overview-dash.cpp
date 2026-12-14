@@ -22,6 +22,7 @@
 #include "overview-secondary.h"
 #include "overview-trigger.h"
 #include "plugin-host.h"
+#include "shell-panel.h"
 #include "st-engine.h"
 #include "system-status.h"
 #include "virtual-desktop.h"
@@ -1729,7 +1730,12 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       gtk_snapshot_append_color (snapshot, bg_tile, &rect);
       gtk_snapshot_pop (snapshot);
       if (is_show_apps && unpin_highlight) {
-        const GdkRGBA accent = {0.208f, 0.518f, 0.894f, 0.90f};
+        GdkRGBA accent = {0.208f, 0.518f, 0.894f, 0.90f};
+        GdkRGBA active_accent{};
+        if (winome_shell_active_accent_rgba (&active_accent)) {
+          accent = active_accent;
+          accent.alpha = 0.90f;
+        }
         const float bw[4] = {2.0f, 2.0f, 2.0f, 2.0f};
         const GdkRGBA bc[4] = {accent, accent, accent, accent};
         gtk_snapshot_append_border (snapshot, &rounded, bw, bc);
