@@ -8455,6 +8455,17 @@ int main() {
               dummy_ipc, &low_u2)
               .find("dev_module_denied") != std::string::npos);
     CHECK(winome::ipc_dispatch_request_json(
+              "{\"cmd\":\"dev.module.stop\",\"name\":\"standalone-mod\"}",
+              dummy_ipc, &low_u2)
+              .find("dev_module_denied") != std::string::npos);
+    winome::IpcClientTrust settings_u2{};
+    settings_u2.same_or_higher_il = true;
+    settings_u2.is_trusted_settings_app = true;
+    CHECK(winome::ipc_dispatch_request_json(
+              "{\"cmd\":\"dev.module.stop\",\"name\":\"standalone-mod\"}",
+              dummy_ipc, &settings_u2)
+              .find("\"ok\":true") != std::string::npos);
+    CHECK(winome::ipc_dispatch_request_json(
               "{\"cmd\":\"dev.module.list\"}", dummy_ipc, &low_u2)
               .find("\"ok\":true") != std::string::npos);
     CHECK(winome::ipc_dispatch_request_json(

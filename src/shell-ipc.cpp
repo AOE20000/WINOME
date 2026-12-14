@@ -1523,6 +1523,15 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
     }
     return json_error(err.empty() ? "dev module execution failed" : err);
   }
+  if (req.cmd == "dev.module.stop") {
+    if (!caller_can_admin_settings)
+      return json_error("dev_module_denied: requires elevated client or WINOME Settings");
+    if (req.name.empty())
+      return json_error("dev.module.stop requires module id in name");
+    std::string err;
+    const bool ok = dev_modules_stop(req.name, "", &err);
+    return ok ? "{\"ok\":true}" : json_error(err);
+  }
   if (req.cmd == "dev.module.enable" || req.cmd == "dev.module.disable") {
     if (!caller_can_admin_settings)
       return json_error("dev_module_denied: requires elevated client or WINOME Settings");

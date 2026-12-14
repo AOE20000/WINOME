@@ -1251,6 +1251,7 @@ static void
 on_vd_changed_for_plugins (int count, int active, void *)
 {
   winome::plugin_host_emit_desktop_changed (count, active);
+  winome::overview_validate_wallpaper_async ();
 }
 
 static gint64 g_startup_gtk_run_t0_us = 0;

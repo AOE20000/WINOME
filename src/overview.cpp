@@ -11727,7 +11727,7 @@ collect_wallpaper_probe_targets (std::vector<AsyncMonitorProbeSpec> *out_specs)
       // Avoid blocking COM RPCs on the UI thread when cached desktops exist
       // on any view (e.g., while Overview is closing) or in Independent mode.
       for (const auto &up : g_views) {
-        if (up && !up->m_desktops.empty ()) {
+        if (up && up->is_open () && !up->m_desktops.empty ()) {
           global_desktops = up->m_desktops;
           global_active = std::max (up->m_desktop_active, 0);
           return;
@@ -11745,7 +11745,7 @@ collect_wallpaper_probe_targets (std::vector<AsyncMonitorProbeSpec> *out_specs)
 
   auto fill_spec_desktops = [&] (HMONITOR mon, const OverviewView *view,
                                  AsyncMonitorProbeSpec *spec) {
-    if (view != nullptr && !view->m_desktops.empty ()) {
+    if (view != nullptr && view->is_open () && !view->m_desktops.empty ()) {
       spec->guids.reserve (view->m_desktops.size ());
       for (const auto &d : view->m_desktops)
         spec->guids.push_back (d.id);

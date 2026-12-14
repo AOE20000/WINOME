@@ -1548,7 +1548,14 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
             standalone ? "utilities-terminal-symbolic"
                        : "application-x-addon-symbolic"));
 
-    // Ownership badge.
+    // Ownership & active status badges.
+    if (entry.active) {
+      GtkWidget* act_badge = gtk_label_new(st->ctx->tr("Active", "已生效"));
+      gtk_widget_add_css_class(act_badge, "caption");
+      gtk_widget_add_css_class(act_badge, "success");
+      gtk_widget_set_valign(act_badge, GTK_ALIGN_CENTER);
+      adw_expander_row_add_suffix(ADW_EXPANDER_ROW(exp), act_badge);
+    }
     GtkWidget* badge = gtk_label_new(
         standalone ? st->ctx->tr("Standalone", "独立")
                    : st->ctx->tr("Extension", "扩展附带"));
@@ -1557,13 +1564,45 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
     gtk_widget_set_valign(badge, GTK_ALIGN_CENTER);
     adw_expander_row_add_suffix(ADW_EXPANDER_ROW(exp), badge);
 
+    // Stop / clear button when currently active.
+    if (entry.active) {
+      GtkWidget* stop_btn =
+          gtk_button_new_from_icon_name("media-playback-stop-symbolic");
+      gtk_widget_add_css_class(stop_btn, "flat");
+      gtk_widget_set_valign(stop_btn, GTK_ALIGN_CENTER);
+      gtk_widget_set_tooltip_text(
+          stop_btn, st->ctx->tr("Stop & Clear Effects", "停止并清理效果"));
+      gtk_widget_set_sensitive(stop_btn, snap.via_ipc);
+      auto* stop_ctx = new ActionCtx{st, "stop", entry.spec.id, ""};
+      g_signal_connect_data(
+          stop_btn, "clicked",
+          G_CALLBACK(+[](GtkButton*, gpointer ud) {
+            auto* c = static_cast<ActionCtx*>(ud);
+            if (!c) return;
+            bool via_ipc = false;
+            std::string err;
+            const bool ok =
+                request_dev_module_action("stop", c->plugin_id, &via_ipc, &err);
+            if (c->st->ctx->show_toast) {
+              c->st->ctx->show_toast(
+                  ok ? c->st->ctx->tr("DEV module stopped & cleared",
+                                      "已停止并清理 DEV 模块效果")
+                     : err);
+            }
+            rebuild_dev_modules_list(c->st);
+          }),
+          stop_ctx, [](gpointer p, GClosure*) { delete static_cast<ActionCtx*>(p); },
+          static_cast<GConnectFlags>(0));
+      adw_expander_row_add_suffix(ADW_EXPANDER_ROW(exp), stop_btn);
+    }
+
     // Run button (always runnable manually by the user whenever Developer Mode & module are enabled).
     GtkWidget* run_btn =
         gtk_button_new_from_icon_name("media-playback-start-symbolic");
     gtk_widget_add_css_class(run_btn, "flat");
     gtk_widget_set_valign(run_btn, GTK_ALIGN_CENTER);
     gtk_widget_set_tooltip_text(
-        run_btn, st->ctx->tr("Run Now", "手动运行"));
+        run_btn, st->ctx->tr("Run Now", "手动执行"));
     gtk_widget_set_sensitive(
         run_btn, snap.via_ipc && snap.developer_mode && entry.spec.enabled);
     auto* rctx = new ActionCtx{st, "run", entry.spec.id, ""};
@@ -1578,7 +1617,7 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
               request_dev_module_action("run", c->plugin_id, &via_ipc, &err);
           if (c->st->ctx->show_toast) {
             c->st->ctx->show_toast(
-                ok ? c->st->ctx->tr("DEV module executed", "DEV 模块已运行")
+                ok ? c->st->ctx->tr("DEV module executed", "已执行 DEV 模块")
                    : err);
           }
           rebuild_dev_modules_list(c->st);
