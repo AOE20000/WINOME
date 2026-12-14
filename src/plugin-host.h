@@ -8,6 +8,8 @@
 #include "dev-channel.h"
 #include "plugin-ui-schema.h"
 
+#include <windows.h>
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -177,5 +179,16 @@ void plugin_host_emit_context_action(const std::string& plugin_id,
 
 std::vector<std::string> plugin_host_get_recent_logs(
     const std::string& plugin_id);
+
+// Kernel-backed Win32 Job Object fence check: returns true if @hproc / @pid
+// belongs to ANY active plugin or any child/grandchild process spawned by a
+// plugin (e.g. a plugin attempting to spawn winome-ctl.exe).
+bool plugin_host_is_process_in_any_plugin_job(HANDLE hproc,
+                                              DWORD pid,
+                                              std::string* out_plugin_id = nullptr);
+
+// Appends a host-generated diagnostic/security line to a plugin's recent log ring.
+void plugin_host_append_recent_log(const std::string& plugin_id,
+                                   const std::string& line);
 
 }  // namespace winome

@@ -96,6 +96,13 @@ struct PluginListSnapshot {
 // falling back to scanning %LOCALAPPDATA%\WINOME\plugins\*\manifest.json when offline.
 bool query_plugins_list(const WinomeConfig& cfg, PluginListSnapshot* out);
 
+// Queries live log lines for a single plugin from running winome.exe via
+// `logs.tail` (tag="plugin:<plugin_id>"), merging fresh `plugin.list` state.
+bool query_plugin_live_logs(const std::string& plugin_id,
+                            std::vector<std::string>* out_lines,
+                            std::string* out_last_error = nullptr,
+                            bool* out_via_ipc = nullptr);
+
 // Sends plugin lifecycle control ops (`enable`, `disable`, `start`, `stop`,
 // `restart`, `reset`, `reload`) via IPC (with offline config fallback for
 // `enable`/`disable`).

@@ -867,6 +867,13 @@ bool query_plugins_list(const WinomeConfig& cfg, PluginListSnapshot* out) {
     const std::string raw = read_small_file_utf8(pdir + L"\\manifest.json");
     if (raw.empty())
       continue;
+    // Skip standalone DEV module folders living in the unified plugins/ root.
+    if (raw.find("\"winome.dev-module\"") != std::string::npos &&
+        raw.find("\"exec\"") == std::string::npos) {
+      continue;
+    }
+    if (raw.find("\"exec\"") == std::string::npos)
+      continue;
     size_t pos = 0;
     PluginListEntry item;
     if (!parse_plugin_entry_obj(raw, &pos, &item))
@@ -895,6 +902,108 @@ bool query_plugins_list(const WinomeConfig& cfg, PluginListSnapshot* out) {
               return a.id < b.id;
             });
   return true;
+}
+
+bool query_plugin_live_logs(const std::string& plugin_id,
+                            std::vector<std::string>* out_lines,
+                            std::string* out_last_error,
+                            bool* out_via_ipc) {
+  if (out_lines) out_lines->clear();
+  if (out_last_error) out_last_error->clear();
+  if (out_via_ipc) *out_via_ipc = false;
+  if (plugin_id.empty())
+    return false;
+
+  bool connected = false;
+  std::vector<std::string> ring_lines;
+  {
+    std::string req = "{\"cmd\":\"logs.tail\",\"tag\":";
+    append_json_escaped(std::string("plugin:") + plugin_id, &req);
+    req += ",\"count\":200}";
+    std::string resp;
+    std::string res_obj;
+    if (shell_ipc_query(req, &resp, 1800) &&
+        extract_result_object(resp, &res_obj)) {
+      connected = true;
+      size_t pos = res_obj.find("\"entries\"");
+      if (pos != std::string::npos) {
+        pos = res_obj.find('[', pos);
+        if (pos != std::string::npos) {
+          ++pos;
+          while (pos < res_obj.size()) {
+            skip_ws_sc(res_obj, &pos);
+            if (pos >= res_obj.size() || res_obj[pos] == ']')
+              break;
+            if (res_obj[pos] == ',') {
+              ++pos;
+              continue;
+            }
+            if (res_obj[pos] != '{')
+              break;
+            ++pos;
+            std::string entry_text;
+            while (pos < res_obj.size()) {
+              skip_ws_sc(res_obj, &pos);
+              if (pos >= res_obj.size())
+                break;
+              if (res_obj[pos] == '}') {
+                ++pos;
+                break;
+              }
+              if (res_obj[pos] == ',') {
+                ++pos;
+                continue;
+              }
+              std::string k;
+              if (!parse_json_str_sc(res_obj, &pos, &k))
+                break;
+              skip_ws_sc(res_obj, &pos);
+              if (pos >= res_obj.size() || res_obj[pos] != ':')
+                break;
+              ++pos;
+              if (k == "text") {
+                parse_json_str_sc(res_obj, &pos, &entry_text);
+              } else {
+                if (!skip_json_val_sc(res_obj, &pos))
+                  break;
+              }
+            }
+            if (!entry_text.empty())
+              ring_lines.push_back(std::move(entry_text));
+          }
+        }
+      }
+    }
+  }
+
+  // Also fetch live plugin.list for latest last_error and recent_logs fallback.
+  std::vector<std::string> recent_lines;
+  {
+    std::string resp;
+    std::string res_obj;
+    PluginListSnapshot snap;
+    if (shell_ipc_query("{\"cmd\":\"plugin.list\"}", &resp, 1800) &&
+        extract_result_object(resp, &res_obj) &&
+        parse_plugin_list_result(res_obj, &snap)) {
+      connected = true;
+      for (const auto& p : snap.plugins) {
+        if (p.id == plugin_id) {
+          if (out_last_error) *out_last_error = p.last_error;
+          recent_lines = p.recent_logs;
+          break;
+        }
+      }
+    }
+  }
+
+  if (out_via_ipc) *out_via_ipc = connected;
+  if (out_lines) {
+    if (!ring_lines.empty())
+      *out_lines = std::move(ring_lines);
+    else
+      *out_lines = std::move(recent_lines);
+  }
+  return connected;
 }
 
 bool request_plugin_action(WinomeConfig* cfg,
@@ -1061,6 +1170,18 @@ bool query_dev_modules_list(const WinomeConfig& cfg, DevModulesSnapshot* out) {
                   p4 += 13;
                   parse_json_str_sc(item_json, &p4, &entry.last_error);
                 }
+                size_t p5 = item_json.find("\"bundled_in_plugin\":");
+                if (p5 != std::string::npos) {
+                  p5 += 20;
+                  parse_json_bool_sc(item_json, &p5,
+                                     &entry.spec.bundled_in_plugin);
+                }
+                size_t p6 = item_json.find("\"source_path\":");
+                if (p6 != std::string::npos) {
+                  p6 += 14;
+                  parse_json_str_sc(item_json, &p6,
+                                    &entry.spec.source_path_utf8);
+                }
                 out->modules.push_back(std::move(entry));
               }
             }
@@ -1074,7 +1195,7 @@ bool query_dev_modules_list(const WinomeConfig& cfg, DevModulesSnapshot* out) {
     }
   }
 
-  // Offline fallback: scan %LOCALAPPDATA%\WINOME\dev-modules\*.json directly.
+  // Offline fallback: scan unified %LOCALAPPDATA%\WINOME\plugins\ directory.
   for (auto& spec : winome::dev_modules_scan_disk()) {
     DevModuleListEntry e;
     e.spec = std::move(spec);
@@ -1144,8 +1265,19 @@ bool request_dev_module_action(const std::string& op,
   }
 
   // Offline disk fallback for enable / disable / delete.
-  if (op == "delete" && !module_id.empty())
-    return winome::dev_module_delete_from_disk(module_id, out_err);
+  if (op == "delete" && !module_id.empty()) {
+    std::string src_path;
+    bool standalone = true;
+    for (const auto& spec : winome::dev_modules_scan_disk()) {
+      if (spec.id == module_id) {
+        src_path = spec.source_path_utf8;
+        standalone = spec.owner_plugin.empty() && !spec.bundled_in_plugin;
+        break;
+      }
+    }
+    return winome::dev_module_delete_from_disk(module_id, out_err, {},
+                                               src_path, standalone);
+  }
   if ((op == "enable" || op == "disable") && !module_id.empty()) {
     for (auto spec : winome::dev_modules_scan_disk()) {
       if (spec.id == module_id) {

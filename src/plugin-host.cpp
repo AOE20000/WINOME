@@ -1500,12 +1500,16 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
   }
 
   if (rate_limited) {
-    debug_append_log(log_tag.c_str(), "rate limit exceeded (>30 msg/s), message dropped");
+    const std::string w = "[host] rate limit exceeded (>30 msg/s), message dropped";
+    debug_append_log(log_tag.c_str(), w);
+    plugin_host_append_recent_log(run->plugin_id, w);
     send_error_to_run(run, "rate_limited", msg.type);
     return;
   }
   if (cap_denied) {
-    debug_append_log(log_tag.c_str(), "capability denied for op: " + denied_op);
+    const std::string w = "[host] capability denied for op: " + denied_op;
+    debug_append_log(log_tag.c_str(), w);
+    plugin_host_append_recent_log(run->plugin_id, w);
     send_error_to_run(run, "capability_denied", denied_op);
   }
   if (do_tb_upsert) schedule_topbar_upsert(tb_upsert);
@@ -1637,12 +1641,17 @@ void read_pipe_lines(HANDLE pipe, bool is_stderr,
       if (c == '\n') {
         if (overflow) {
           debug_append_log(tag.c_str(), "oversized stream line truncated");
+          plugin_host_append_recent_log(run->plugin_id,
+                                        "[host] oversized stream line truncated");
           overflow = false;
         } else if (!buf.empty()) {
-          if (is_stderr)
-            debug_append_log(tag.c_str(), "[stderr] " + sanitize_utf8(buf));
-          else
+          if (is_stderr) {
+            const std::string line_s = "[stderr] " + sanitize_utf8(buf);
+            debug_append_log(tag.c_str(), line_s);
+            plugin_host_append_recent_log(run->plugin_id, line_s);
+          } else {
             handle_plugin_line(run, buf);
+          }
         }
         buf.clear();
       } else if (!overflow) {
@@ -1655,10 +1664,13 @@ void read_pipe_lines(HANDLE pipe, bool is_stderr,
   }
 
   if (!overflow && !buf.empty()) {
-    if (is_stderr)
-      debug_append_log(tag.c_str(), "[stderr] " + sanitize_utf8(buf));
-    else
+    if (is_stderr) {
+      const std::string line_s = "[stderr] " + sanitize_utf8(buf);
+      debug_append_log(tag.c_str(), line_s);
+      plugin_host_append_recent_log(run->plugin_id, line_s);
+    } else {
       handle_plugin_line(run, buf);
+    }
   }
 }
 
@@ -1889,6 +1901,9 @@ bool launch_plugin_locked(PluginRecord* rec, std::string* out_err) {
   rec->generation += 1;
   rec->pid = pi.dwProcessId;
   rec->deelevated = launched_deelevated;
+  append_recent_plugin_log_locked(
+      rec, "[host] started pid=" + std::to_string(pi.dwProcessId) +
+               " sandbox=" + (launched_deelevated ? "Medium-IL" : "Inherited"));
   rec->state = PluginState::Starting;
   rec->rate_limiter.reset();
   rec->last_error.clear();
@@ -2335,6 +2350,12 @@ void plugin_scan_directory(const std::wstring& root_dir,
       continue;
 
     const std::string raw = read_file_utf8(mpath);
+    // Standalone DEV module folders inside the unified plugins/ root use
+    // "kind": "winome.dev-module" (no "exec") and are owned by dev-modules.
+    if (raw.find("\"winome.dev-module\"") != std::string::npos &&
+        raw.find("\"exec\"") == std::string::npos) {
+      continue;
+    }
     PluginManifest m;
     std::string err;
     if (!parse_plugin_manifest(raw, pdir, &m, &err)) {
@@ -2499,6 +2520,7 @@ bool plugin_host_reload(std::string* out_err) {
   }
 
   schedule_plugins_changed();
+  dev_modules_reload(nullptr);
   return true;
 }
 
@@ -3056,6 +3078,53 @@ std::vector<std::string> plugin_host_get_recent_logs(
     }
   }
   return {};
+}
+
+void plugin_host_append_recent_log(const std::string& plugin_id,
+                                   const std::string& line) {
+  if (plugin_id.empty() || line.empty())
+    return;
+  std::lock_guard<std::mutex> lock(g_mu);
+  for (auto& p : g_plugins) {
+    if (p.manifest.id == plugin_id) {
+      append_recent_plugin_log_locked(&p, line);
+      break;
+    }
+  }
+}
+
+bool plugin_host_is_process_in_any_plugin_job(HANDLE hproc,
+                                              DWORD pid,
+                                              std::string* out_plugin_id) {
+  std::vector<std::pair<std::string, std::shared_ptr<PluginRun>>> runs;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run)
+        runs.emplace_back(p.manifest.id, p.current_run);
+      else if (pid != 0 && p.pid == pid) {
+        if (out_plugin_id) *out_plugin_id = p.manifest.id;
+        return true;
+      }
+    }
+  }
+  for (const auto& kv : runs) {
+    if (pid != 0 && kv.second->pid == pid) {
+      if (out_plugin_id) *out_plugin_id = kv.first;
+      return true;
+    }
+    if (hproc != nullptr) {
+      std::lock_guard<std::mutex> jlock(kv.second->job_mutex);
+      if (kv.second->hJob != nullptr) {
+        BOOL in_job = FALSE;
+        if (IsProcessInJob(hproc, kv.second->hJob, &in_job) && in_job) {
+          if (out_plugin_id) *out_plugin_id = kv.first;
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace winome

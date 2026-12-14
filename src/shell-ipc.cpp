@@ -10,6 +10,7 @@
 #include "debug-runtime.h"
 #include "dev-modules.h"
 #include "perf-metrics.h"
+#include "plugin-host.h"
 #include "run-dialog.h"
 #include "systray.h"
 #include "winome-version.h"
@@ -828,6 +829,16 @@ IpcClientTrust query_pipe_client_trust(HANDLE pipe) {
   if (hproc == nullptr)
     return trust;
 
+  // Kernel-backed Win32 Job Object fence: catches any plugin AND any child /
+  // grandchild process spawned by a plugin (including winome-ctl.exe).
+  if (plugin_host_is_process_in_any_plugin_job(hproc, pid, &trust.plugin_id)) {
+    trust.is_plugin_process = true;
+    trust.same_or_higher_il = false;
+    trust.is_trusted_settings_app = false;
+    CloseHandle(hproc);
+    return trust;
+  }
+
   trust.client_il = query_process_integrity_level(hproc);
   trust.same_or_higher_il =
       (trust.client_il != 0 && trust.client_il >= trust.server_il);
@@ -1211,15 +1222,33 @@ bool ipc_is_privileged_config_key(const std::string& key) {
 std::string ipc_dispatch_request_json(const std::string& req_json,
                                       const IpcCallbacks& cbs,
                                       const IpcClientTrust* trust) {
+  const bool caller_is_plugin =
+      (trust != nullptr && trust->is_plugin_process);
   const bool caller_same_or_higher_il =
-      (trust == nullptr) ? true : trust->same_or_higher_il;
+      caller_is_plugin ? false
+                       : ((trust == nullptr) ? true : trust->same_or_higher_il);
   const bool caller_can_admin_settings =
-      caller_same_or_higher_il ||
-      (trust != nullptr && trust->is_trusted_settings_app);
+      !caller_is_plugin &&
+      (caller_same_or_higher_il ||
+       (trust != nullptr && trust->is_trusted_settings_app));
 
   ParsedRequest req;
   if (!parse_flat_request(req_json, &req) || req.cmd.empty())
     return json_error("invalid JSON request or missing cmd");
+
+  // Kernel Job-Object fence: plugins and their spawned children (e.g. winome-ctl)
+  // MUST NEVER bypass plugin-host ACLs via WINOME_Shell_IPC!
+  if (caller_is_plugin && req.cmd != "ping" && req.cmd != "status") {
+    const std::string warn =
+        "[security] blocked direct ctl IPC bypass (cmd=" + req.cmd +
+        "); plugins must use stdio protocol";
+    if (!trust->plugin_id.empty()) {
+      debug_append_log(("plugin:" + trust->plugin_id).c_str(), warn);
+      plugin_host_append_recent_log(trust->plugin_id, warn);
+    }
+    return json_error(
+        "plugin_ipc_bypass_denied: plugins and child processes must use stdio protocol");
+  }
 
   if (debug_get_flags().ipc_trace && req.cmd != "logs.tail")
     debug_append_log("ipc", std::string("[ipc] cmd=") + req.cmd);
@@ -1241,6 +1270,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
            debug_logs_to_json(entries) + "}";
   }
   if (req.cmd == "logs.clear") {
+    if (!caller_same_or_higher_il)
+      return json_error("privileged_dev_denied: requires same or higher integrity level");
     debug_clear_logs();
     return "{\"ok\":true}";
   }
@@ -1249,6 +1280,10 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
            debug_flags_to_json(debug_get_flags()) + "}";
   }
   if (req.cmd == "debug.flags.set") {
+    if (!get_config().developer_mode)
+      return json_error("debug.flags.set requires developer_mode=true");
+    if (!caller_same_or_higher_il)
+      return json_error("privileged_dev_denied: requires same or higher integrity level");
     if (req.name.empty() || !req.has_value)
       return json_error("debug.flags.set requires name and value");
     const bool b =
@@ -1259,6 +1294,10 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
            debug_flags_to_json(debug_get_flags()) + "}";
   }
   if (req.cmd == "subsystem.trip" || req.cmd == "subsystem.recover") {
+    if (!caller_same_or_higher_il)
+      return json_error("privileged_dev_denied: requires same or higher integrity level");
+    if (req.cmd == "subsystem.trip" && !get_config().developer_mode)
+      return json_error("subsystem.trip requires developer_mode=true");
     SubsystemId id{};
     if (!find_subsystem_by_name(req.name, &id))
       return json_error("unknown subsystem name");
@@ -1305,6 +1344,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
            worker_supervisor_list_json() + "}";
   }
   if (req.cmd == "worker.restart") {
+    if (!caller_can_admin_settings)
+      return json_error("privileged_admin_denied: requires elevated client or WINOME Settings");
     if (req.name.empty())
       return json_error("worker.restart requires domain in name");
     const bool ok = worker_supervisor_restart(req.name, "ipc");
@@ -1312,6 +1353,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
               : json_error("unknown or inactive worker domain: " + req.name);
   }
   if (req.cmd == "worker.reset") {
+    if (!caller_can_admin_settings)
+      return json_error("privileged_admin_denied: requires elevated client or WINOME Settings");
     if (req.name.empty())
       return json_error("worker.reset requires domain in name");
     const bool ok = worker_supervisor_reset(req.name);
@@ -1332,6 +1375,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
               : json_error("failed to inject fault on worker: " + req.name);
   }
   if (req.cmd == "theme.reload") {
+    if (!caller_can_admin_settings)
+      return json_error("privileged_admin_denied: requires elevated client or WINOME Settings");
     const bool ok = cbs.theme_reload ? cbs.theme_reload() : false;
     return ok ? "{\"ok\":true}" : json_error("theme reload unavailable");
   }
@@ -1341,11 +1386,15 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
     return cbs.diagnostics_export_json();
   }
   if (req.cmd == "looking_glass.open") {
+    if (!caller_can_admin_settings)
+      return json_error("privileged_admin_denied: requires elevated client or WINOME Settings");
     const bool ok = cbs.looking_glass_open ? cbs.looking_glass_open() : false;
     return ok ? "{\"ok\":true}"
               : json_error("enable developer_mode in Settings first");
   }
   if (req.cmd == "looking_glass.close") {
+    if (!caller_can_admin_settings)
+      return json_error("privileged_admin_denied: requires elevated client or WINOME Settings");
     const bool ok = cbs.looking_glass_close ? cbs.looking_glass_close() : false;
     return ok ? "{\"ok\":true}" : "{\"ok\":true}";
   }
@@ -1538,6 +1587,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
     return ok ? "{\"ok\":true}" : json_error("invalid config key or value");
   }
   if (req.cmd == "config.reload") {
+    if (!caller_can_admin_settings)
+      return json_error("privileged_admin_denied: requires elevated client or WINOME Settings");
     if (cbs.config_reload)
       cbs.config_reload();
     else
@@ -2047,6 +2098,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
                                   req.summary_only);
   }
   if (req.cmd == "quit") {
+    if (!caller_can_admin_settings)
+      return json_error("privileged_admin_denied: requires elevated client or WINOME Settings");
     if (cbs.quit)
       cbs.quit();
     return "{\"ok\":true}";

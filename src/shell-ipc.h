@@ -71,6 +71,8 @@ struct IpcClientTrust {
   DWORD server_il = 0;
   bool same_or_higher_il = true;       // client_il >= server_il
   bool is_trusted_settings_app = false;  // exact sibling winome-settings.exe
+  bool is_plugin_process = false;      // kernel Job-Object match: plugin or its child/grandchild
+  std::string plugin_id;               // matched plugin id when is_plugin_process == true
 };
 
 // Pure helper: returns true for security-sensitive config keys that must not

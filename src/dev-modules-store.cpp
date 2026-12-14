@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 WINOME contributors
 //
-// Zero-GTK disk store & JSON codec for decoupled WINOME DEV control modules
-// (%LOCALAPPDATA%\WINOME\dev-modules\*.json). Linked by winome.exe,
-// winome-settings.exe, and winome-tests.exe.
+// Zero-GTK unified disk store & JSON codec for WINOME DEV control modules under
+// %LOCALAPPDATA%\WINOME\plugins\.
+//   - Standalone module folder: plugins/<module_id>/module.json (or manifest.json with kind="winome.dev-module")
+//   - Plugin-bundled modules:   plugins/<plugin_id>/modules/*.json, dev-modules/*.json,
+//                               or declared in manifest.json "dev_modules" array.
+// Linked by winome.exe, winome-settings.exe, and winome-tests.exe.
 
 #include "dev-modules.h"
 
@@ -14,11 +17,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
 namespace winome {
 namespace {
+
+namespace fs = std::filesystem;
 
 void append_json_escaped_dm(const std::string& s, std::string* out) {
   out->push_back('"');
@@ -261,6 +267,115 @@ std::string read_file_dm(const std::wstring& path) {
   return out;
 }
 
+bool is_safe_relative_subpath(const std::string& rel) {
+  if (rel.empty() || rel.size() > 200)
+    return false;
+  if (rel[0] == '/' || rel[0] == '\\' || rel.find(':') != std::string::npos ||
+      rel.find("..") != std::string::npos || rel.find('\0') != std::string::npos) {
+    return false;
+  }
+  return true;
+}
+
+struct ManifestHeaderInfo {
+  std::string kind;
+  std::string id;
+  std::string exec;
+  std::vector<std::string> dev_modules;
+};
+
+bool probe_manifest_header(const std::string& raw, ManifestHeaderInfo* out) {
+  *out = ManifestHeaderInfo{};
+  size_t pos = 0;
+  if (raw.size() >= 3 && static_cast<unsigned char>(raw[0]) == 0xEF &&
+      static_cast<unsigned char>(raw[1]) == 0xBB &&
+      static_cast<unsigned char>(raw[2]) == 0xBF) {
+    pos = 3;
+  }
+  skip_ws_dm(raw, &pos);
+  if (pos >= raw.size() || raw[pos] != '{')
+    return false;
+  ++pos;
+  while (pos < raw.size()) {
+    skip_ws_dm(raw, &pos);
+    if (pos >= raw.size() || raw[pos] == '}')
+      return true;
+    if (raw[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    std::string key;
+    if (!parse_json_str_dm(raw, &pos, &key))
+      return false;
+    skip_ws_dm(raw, &pos);
+    if (pos >= raw.size() || raw[pos] != ':')
+      return false;
+    ++pos;
+    if (key == "kind") {
+      if (!parse_json_str_dm(raw, &pos, &out->kind)) return false;
+    } else if (key == "id") {
+      if (!parse_json_str_dm(raw, &pos, &out->id)) return false;
+    } else if (key == "exec") {
+      if (!parse_json_str_dm(raw, &pos, &out->exec)) return false;
+    } else if (key == "dev_modules") {
+      if (!parse_json_str_array_dm(raw, &pos, &out->dev_modules)) return false;
+    } else {
+      if (!skip_json_val_dm(raw, &pos)) return false;
+    }
+  }
+  return true;
+}
+
+void push_unique_module(std::vector<DevModuleSpec>* list, DevModuleSpec mod) {
+  for (const auto& ex : *list) {
+    if (ex.id == mod.id)
+      return;
+  }
+  list->push_back(std::move(mod));
+}
+
+void scan_module_json_files_in_dir(const std::wstring& dir,
+                                   const std::string& forced_owner,
+                                   bool bundled_in_plugin,
+                                   std::vector<DevModuleSpec>* out,
+                                   std::vector<std::string>* out_errors) {
+  WIN32_FIND_DATAW fd{};
+  HANDLE hFind = FindFirstFileW((dir + L"\\*.json").c_str(), &fd);
+  if (hFind == INVALID_HANDLE_VALUE)
+    return;
+  do {
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+      continue;
+    const std::wstring full = dir + L"\\" + fd.cFileName;
+    const std::string raw = read_file_dm(full);
+    if (raw.empty())
+      continue;
+    DevModuleSpec mod;
+    std::string err;
+    if (!parse_dev_module_json(raw, &mod, &err)) {
+      if (out_errors)
+        out_errors->push_back(wide_to_utf8_dm(full) + ": " + err);
+      continue;
+    }
+    mod.owner_plugin = forced_owner;
+    mod.bundled_in_plugin = bundled_in_plugin;
+    mod.source_path_utf8 = wide_to_utf8_dm(full);
+    push_unique_module(out, std::move(mod));
+  } while (FindNextFileW(hFind, &fd));
+  FindClose(hFind);
+}
+
+bool is_path_strictly_inside(const fs::path& root, const fs::path& target) {
+  std::error_code ec;
+  const std::wstring rw = fs::weakly_canonical(root, ec).wstring();
+  const std::wstring tw = fs::weakly_canonical(target, ec).wstring();
+  if (rw.empty() || tw.size() <= rw.size())
+    return false;
+  if (tw.compare(0, rw.size(), rw) != 0)
+    return false;
+  return tw[rw.size()] == L'\\' || tw[rw.size()] == L'/';
+}
+
 }  // namespace
 
 bool is_safe_dev_module_id(const std::string& id) {
@@ -282,14 +397,18 @@ bool is_valid_dev_module_trigger(const std::string& trigger) {
 }
 
 std::wstring dev_modules_directory() {
+  // Unified extensions root: %LOCALAPPDATA%\WINOME\plugins (honors test overrides).
   wchar_t ov[MAX_PATH] = {};
-  const DWORD n = GetEnvironmentVariableW(L"WINOME_DEV_MODULES_DIR", ov, MAX_PATH);
+  DWORD n = GetEnvironmentVariableW(L"WINOME_DEV_MODULES_DIR", ov, MAX_PATH);
+  if (n > 0 && n < MAX_PATH)
+    return std::wstring(ov, n);
+  n = GetEnvironmentVariableW(L"WINOME_PLUGINS_DIR", ov, MAX_PATH);
   if (n > 0 && n < MAX_PATH)
     return std::wstring(ov, n);
   const std::wstring base = app_data_dir();
   if (base.empty())
     return {};
-  return base + L"\\dev-modules";
+  return base + L"\\plugins";
 }
 
 std::string serialize_dev_module_json(const DevModuleSpec& mod, bool pretty) {
@@ -298,6 +417,8 @@ std::string serialize_dev_module_json(const DevModuleSpec& mod, bool pretty) {
   const char* sp = pretty ? " " : "";
   std::string out = "{";
   out += nl;
+  out += ind; out += "\"kind\":"; out += sp;
+  out += "\"winome.dev-module\","; out += nl;
   out += ind; out += "\"id\":"; out += sp;
   append_json_escaped_dm(mod.id, &out); out += ","; out += nl;
   out += ind; out += "\"name\":"; out += sp;
@@ -340,7 +461,6 @@ bool parse_dev_module_json(const std::string& json,
     return false;
   *out = DevModuleSpec{};
   size_t pos = 0;
-  // Strip UTF-8 BOM if present.
   if (json.size() >= 3 &&
       static_cast<unsigned char>(json[0]) == 0xEF &&
       static_cast<unsigned char>(json[1]) == 0xBB &&
@@ -353,6 +473,7 @@ bool parse_dev_module_json(const std::string& json,
     return false;
   }
   ++pos;
+  std::string kind;
   while (pos < json.size()) {
     skip_ws_dm(json, &pos);
     if (pos >= json.size()) {
@@ -379,7 +500,9 @@ bool parse_dev_module_json(const std::string& json,
     }
     ++pos;
 
-    if (key == "id") {
+    if (key == "kind") {
+      if (!parse_json_str_dm(json, &pos, &kind)) return false;
+    } else if (key == "id") {
       if (!parse_json_str_dm(json, &pos, &out->id)) return false;
     } else if (key == "name") {
       if (!parse_json_str_dm(json, &pos, &out->name)) return false;
@@ -434,6 +557,10 @@ bool parse_dev_module_json(const std::string& json,
     }
   }
 
+  if (!kind.empty() && kind != "winome.dev-module") {
+    if (out_err) *out_err = "unexpected kind for dev module: " + kind;
+    return false;
+  }
   if (!is_safe_dev_module_id(out->id)) {
     if (out_err) *out_err = "missing or invalid dev module id";
     return false;
@@ -462,35 +589,121 @@ std::vector<DevModuleSpec> dev_modules_scan_disk(
     return out;
   CreateDirectoryW(dir.c_str(), nullptr);
 
+  // 1. Scan every subfolder under the unified plugins/ directory:
+  //    - Standalone DEV module folders: <dir>/<id>/module.json OR <dir>/<id>/manifest.json (kind="winome.dev-module")
+  //    - Plugin folders: <dir>/<plugin_id>/manifest.json (kind="winome.plugin" or has "exec")
+  //        * declared "dev_modules": [...] relative paths
+  //        * <dir>/<plugin_id>/modules/*.json
+  //        * <dir>/<plugin_id>/dev-modules/*.json
+  //        * <dir>/<plugin_id>/module.json (single bundled module)
   WIN32_FIND_DATAW fd{};
-  HANDLE hFind = FindFirstFileW((dir + L"\\*.json").c_str(), &fd);
-  if (hFind == INVALID_HANDLE_VALUE)
-    return out;
-  do {
-    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
-      continue;
-    const std::wstring full = dir + L"\\" + fd.cFileName;
-    const std::string raw = read_file_dm(full);
-    if (raw.empty())
-      continue;
-    DevModuleSpec mod;
-    std::string err;
-    if (!parse_dev_module_json(raw, &mod, &err)) {
-      if (out_errors)
-        out_errors->push_back(wide_to_utf8_dm(fd.cFileName) + ": " + err);
-      continue;
-    }
-    bool dup = false;
-    for (const auto& ex : out) {
-      if (ex.id == mod.id) {
-        dup = true;
-        break;
+  HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+  if (hFind != INVALID_HANDLE_VALUE) {
+    do {
+      if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+        continue;
+      const std::wstring entry = fd.cFileName;
+      if (entry == L"." || entry == L".." || (!entry.empty() && entry[0] == L'.'))
+        continue;
+      const std::wstring folder = dir + L"\\" + entry;
+      const std::wstring manifest_path = folder + L"\\manifest.json";
+      const std::wstring module_path = folder + L"\\module.json";
+
+      const bool has_manifest =
+          GetFileAttributesW(manifest_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+      const bool has_module =
+          GetFileAttributesW(module_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+
+      bool is_plugin_folder = false;
+      ManifestHeaderInfo mhdr;
+      if (has_manifest) {
+        const std::string mraw = read_file_dm(manifest_path);
+        if (probe_manifest_header(mraw, &mhdr)) {
+          if (mhdr.kind == "winome.dev-module") {
+            // Standalone DEV module folder using unified manifest.json!
+            DevModuleSpec mod;
+            std::string err;
+            if (parse_dev_module_json(mraw, &mod, &err)) {
+              mod.owner_plugin.clear();
+              mod.bundled_in_plugin = false;
+              mod.source_path_utf8 = wide_to_utf8_dm(manifest_path);
+              push_unique_module(&out, std::move(mod));
+            } else if (out_errors) {
+              out_errors->push_back(wide_to_utf8_dm(manifest_path) + ": " + err);
+            }
+            continue;
+          }
+          if (!mhdr.exec.empty() || mhdr.kind == "winome.plugin") {
+            is_plugin_folder = true;
+          }
+        }
       }
-    }
-    if (!dup)
-      out.push_back(std::move(mod));
-  } while (FindNextFileW(hFind, &fd));
-  FindClose(hFind);
+
+      if (is_plugin_folder && is_safe_dev_module_id(mhdr.id)) {
+        // Scan explicit manifest "dev_modules" declarations.
+        for (const auto& rel : mhdr.dev_modules) {
+          if (!is_safe_relative_subpath(rel)) {
+            if (out_errors)
+              out_errors->push_back(mhdr.id + ": unsafe dev_modules path " + rel);
+            continue;
+          }
+          std::wstring rel_w = utf8_to_wide_dm(rel);
+          for (wchar_t& wc : rel_w) {
+            if (wc == L'/') wc = L'\\';
+          }
+          const std::wstring full = folder + L"\\" + rel_w;
+          const std::string raw = read_file_dm(full);
+          if (raw.empty())
+            continue;
+          DevModuleSpec mod;
+          std::string err;
+          if (parse_dev_module_json(raw, &mod, &err)) {
+            mod.owner_plugin = mhdr.id;
+            mod.bundled_in_plugin = true;
+            mod.source_path_utf8 = wide_to_utf8_dm(full);
+            push_unique_module(&out, std::move(mod));
+          } else if (out_errors) {
+            out_errors->push_back(wide_to_utf8_dm(full) + ": " + err);
+          }
+        }
+
+        // Scan convention subdirectories inside the plugin folder.
+        scan_module_json_files_in_dir(
+            folder + L"\\modules", mhdr.id, true, &out, out_errors);
+        scan_module_json_files_in_dir(
+            folder + L"\\dev-modules", mhdr.id, true, &out, out_errors);
+
+        if (has_module) {
+          const std::string raw = read_file_dm(module_path);
+          DevModuleSpec mod;
+          std::string err;
+          if (!raw.empty() && parse_dev_module_json(raw, &mod, &err)) {
+            mod.owner_plugin = mhdr.id;
+            mod.bundled_in_plugin = true;
+            mod.source_path_utf8 = wide_to_utf8_dm(module_path);
+            push_unique_module(&out, std::move(mod));
+          }
+        }
+      } else if (has_module) {
+        // Standalone DEV module folder: plugins/<id>/module.json!
+        const std::string raw = read_file_dm(module_path);
+        DevModuleSpec mod;
+        std::string err;
+        if (!raw.empty() && parse_dev_module_json(raw, &mod, &err)) {
+          mod.owner_plugin.clear();
+          mod.bundled_in_plugin = false;
+          mod.source_path_utf8 = wide_to_utf8_dm(module_path);
+          push_unique_module(&out, std::move(mod));
+        } else if (out_errors && !raw.empty()) {
+          out_errors->push_back(wide_to_utf8_dm(module_path) + ": " + err);
+        }
+      }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+  }
+
+  // 2. Also tolerate legacy flat *.json directly in root_dir (or legacy dev-modules/ folder).
+  scan_module_json_files_in_dir(dir, "", false, &out, out_errors);
 
   std::sort(out.begin(), out.end(),
             [](const DevModuleSpec& a, const DevModuleSpec& b) {
@@ -516,9 +729,30 @@ bool dev_module_save_to_disk(const DevModuleSpec& mod,
     return false;
   }
   CreateDirectoryW(dir.c_str(), nullptr);
-  const std::wstring target = dir + L"\\" + utf8_to_wide_dm(mod.id) + L".json";
-  const std::wstring tmp = target + L".tmp";
 
+  std::wstring target;
+  if (!mod.source_path_utf8.empty()) {
+    const std::wstring cand = utf8_to_wide_dm(mod.source_path_utf8);
+    if (is_path_strictly_inside(fs::path(dir), fs::path(cand)))
+      target = cand;
+  }
+  if (target.empty()) {
+    if (mod.owner_plugin.empty()) {
+      // Standalone DEV module gets its own dedicated folder: plugins/<id>/module.json
+      const std::wstring mod_folder = dir + L"\\" + utf8_to_wide_dm(mod.id);
+      CreateDirectoryW(mod_folder.c_str(), nullptr);
+      target = mod_folder + L"\\module.json";
+    } else {
+      // Plugin-bound module lives strictly inside its owner plugin's folder!
+      const std::wstring p_folder = dir + L"\\" + utf8_to_wide_dm(mod.owner_plugin);
+      const std::wstring m_folder = p_folder + L"\\modules";
+      CreateDirectoryW(p_folder.c_str(), nullptr);
+      CreateDirectoryW(m_folder.c_str(), nullptr);
+      target = m_folder + L"\\" + utf8_to_wide_dm(mod.id) + L".json";
+    }
+  }
+
+  const std::wstring tmp = target + L".tmp";
   const std::string payload = serialize_dev_module_json(mod, true);
   HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
                          FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -546,19 +780,44 @@ bool dev_module_save_to_disk(const DevModuleSpec& mod,
 
 bool dev_module_delete_from_disk(const std::string& module_id,
                                  std::string* out_err,
-                                 const std::wstring& root_dir) {
+                                 const std::wstring& root_dir,
+                                 const std::string& source_path_utf8,
+                                 bool standalone_folder) {
   if (!is_safe_dev_module_id(module_id)) {
     if (out_err) *out_err = "invalid dev module id";
     return false;
   }
   const std::wstring dir = root_dir.empty() ? dev_modules_directory() : root_dir;
-  const std::wstring target =
-      dir + L"\\" + utf8_to_wide_dm(module_id) + L".json";
-  if (GetFileAttributesW(target.c_str()) == INVALID_FILE_ATTRIBUTES)
-    return true;
-  if (!DeleteFileW(target.c_str())) {
-    if (out_err) *out_err = "failed deleting dev module file";
-    return false;
+  const fs::path root_p(dir);
+
+  if (!source_path_utf8.empty()) {
+    const fs::path src_p = fs::path(utf8_to_wide_dm(source_path_utf8));
+    if (is_path_strictly_inside(root_p, src_p)) {
+      std::error_code ec;
+      if (standalone_folder) {
+        const fs::path parent = src_p.parent_path();
+        if (parent != root_p && is_path_strictly_inside(root_p, parent)) {
+          fs::remove_all(parent, ec);
+          return !ec;
+        }
+      }
+      fs::remove(src_p, ec);
+      return !ec;
+    }
+  }
+
+  // Fallback by convention paths inside unified plugins/ root.
+  const fs::path standalone_dir = root_p / utf8_to_wide_dm(module_id);
+  std::error_code ec;
+  if (standalone_folder && fs::is_directory(standalone_dir, ec) &&
+      (fs::exists(standalone_dir / L"module.json", ec) ||
+       fs::exists(standalone_dir / L"manifest.json", ec))) {
+    fs::remove_all(standalone_dir, ec);
+    return !ec;
+  }
+  const std::wstring flat = dir + L"\\" + utf8_to_wide_dm(module_id) + L".json";
+  if (GetFileAttributesW(flat.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    DeleteFileW(flat.c_str());
   }
   return true;
 }

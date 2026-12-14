@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 WINOME contributors
 //
-// Decoupled disk-persisted DEV control modules (%LOCALAPPDATA%\WINOME\dev-modules\*.json).
-// A DEV module is a saved sequence of DEV channel control commands on disk:
-//   - Standalone modules (owner_plugin == "") exist and run independently of any plugin.
-//   - Plugin-created modules automatically bind owner_plugin = "<plugin_id>" so
-//     their active effects/style layers are cleaned up when that plugin stops/disables.
-// All execution strictly requires config.developer_mode == true && !is_safe_mode().
+// Unified Extensions & Decoupled Disk DEV Control Modules (%LOCALAPPDATA%\WINOME\plugins\).
+// Every plugin and every standalone DEV module has its own dedicated folder under plugins/:
+//   - Plugin folder:           plugins/<plugin_id>/manifest.json  ("kind": "winome.plugin" or legacy with "exec")
+//       * Plugin-bound modules: plugins/<plugin_id>/modules/*.json (or declared in manifest.json "dev_modules")
+//         Automatically stamped owner_plugin = "<plugin_id>" and torn down when that plugin stops/disables.
+//   - Standalone module folder: plugins/<module_id>/module.json   ("kind": "winome.dev-module", owner_plugin = "")
+//       * Exists, imports, and runs independently of any plugin.
+// All modules discovered on disk are visible in Settings; disabled or unregistered modules cannot run.
 
 #pragma once
 
@@ -25,6 +27,8 @@ struct DevModuleSpec {
   std::string owner_plugin;  // "" = standalone decoupled module; non-empty = bound to plugin
   std::string trigger = "manual";  // manual | startup | overview_open | wallpaper_changed | desktop_changed
   bool enabled = true;
+  bool bundled_in_plugin = false;
+  std::string source_path_utf8;  // exact file path on disk (runtime metadata, not serialized)
   std::vector<std::string> commands;
   std::vector<std::string> cleanup_commands;
 };
@@ -58,7 +62,9 @@ bool dev_module_save_to_disk(const DevModuleSpec& mod,
 
 bool dev_module_delete_from_disk(const std::string& module_id,
                                  std::string* out_err = nullptr,
-                                 const std::wstring& root_dir = {});
+                                 const std::wstring& root_dir = {},
+                                 const std::string& source_path_utf8 = {},
+                                 bool standalone_folder = true);
 
 // --- Runtime Engine (in winome.exe & winome-tests.exe) ---
 

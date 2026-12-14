@@ -253,14 +253,20 @@ bool extract_zip_safely(const fs::path& zip_path,
   return true;
 }
 
-// Copies a local extension directory (containing manifest.json) into
-// <plugins_root>/<id> and returns the installed extension ID.
+// Copies a local extension or standalone DEV module directory (containing
+// manifest.json or module.json) into <plugins_root>/<id> and returns its ID.
 bool install_extension_from_folder(const fs::path& src_dir,
                                    const fs::path& plugins_root,
                                    std::string* out_id,
+                                   bool* out_is_dev_module,
                                    std::string* out_err) {
+  if (out_is_dev_module) *out_is_dev_module = false;
+  auto has_descriptor = [](const fs::path& dir) {
+    return fs::exists(dir / "manifest.json") || fs::exists(dir / "module.json");
+  };
+
   fs::path manifest_dir = src_dir;
-  if (!fs::exists(manifest_dir / "manifest.json")) {
+  if (!has_descriptor(manifest_dir)) {
     // Allow single-subfolder wrapper (common in zipped GitHub releases).
     std::error_code ec;
     int subdirs = 0;
@@ -271,20 +277,30 @@ bool install_extension_from_folder(const fs::path& src_dir,
         only_sub = entry.path();
       }
     }
-    if (subdirs == 1 && fs::exists(only_sub / "manifest.json"))
+    if (subdirs == 1 && has_descriptor(only_sub))
       manifest_dir = only_sub;
   }
 
-  const fs::path mf_path = manifest_dir / "manifest.json";
-  if (!fs::exists(mf_path)) {
-    if (out_err) *out_err = "manifest.json not found in selected folder";
+  const bool has_manifest = fs::exists(manifest_dir / "manifest.json");
+  const bool has_module = fs::exists(manifest_dir / "module.json");
+  if (!has_manifest && !has_module) {
+    if (out_err) *out_err = "manifest.json or module.json not found in selected folder";
     return false;
   }
-  const std::string id = extract_manifest_id(read_file_str(mf_path));
+  const fs::path desc_path =
+      has_manifest ? (manifest_dir / "manifest.json")
+                   : (manifest_dir / "module.json");
+  const std::string raw = read_file_str(desc_path);
+  const std::string id = extract_manifest_id(raw);
   if (!is_safe_ext_id(id)) {
-    if (out_err) *out_err = "invalid or missing plugin id in manifest.json";
+    if (out_err) *out_err = "invalid or missing id in manifest.json / module.json";
     return false;
   }
+  const bool is_standalone_mod =
+      (!has_manifest && has_module) ||
+      (raw.find("\"winome.dev-module\"") != std::string::npos &&
+       raw.find("\"exec\"") == std::string::npos);
+  if (out_is_dev_module) *out_is_dev_module = is_standalone_mod;
 
   std::error_code ec;
   fs::create_directories(plugins_root, ec);
@@ -510,21 +526,132 @@ void show_plugin_prefs_window(ExtensionsPanelState* st,
   gtk_window_present(GTK_WINDOW(win));
 }
 
+struct LiveLogsDialogState {
+  SettingsContext* ctx = nullptr;
+  std::string plugin_id;
+  std::string fallback_error;
+  GtkWidget* text_view = nullptr;
+  GtkWidget* status_lbl = nullptr;
+};
+
+void refresh_plugin_logs_dialog(LiveLogsDialogState* ls) {
+  if (ls == nullptr || ls->text_view == nullptr)
+    return;
+  std::vector<std::string> lines;
+  std::string last_err;
+  bool via_ipc = false;
+  query_plugin_live_logs(ls->plugin_id, &lines, &last_err, &via_ipc);
+  if (last_err.empty())
+    last_err = ls->fallback_error;
+
+  std::string text;
+  if (lines.empty()) {
+    text = via_ipc
+               ? ls->ctx->tr("No log entries recorded for this extension yet.",
+                             "此扩展尚无运行日志记录。")
+               : ls->ctx->tr("WINOME Shell is offline — cannot fetch live logs.",
+                             "WINOME Shell 当前离线，无法获取实时日志。");
+  } else {
+    for (const auto& line : lines) {
+      text += line;
+      text.push_back('\n');
+    }
+  }
+  if (!last_err.empty()) {
+    text += "\n[last_error] " + last_err + "\n";
+  }
+  GtkTextBuffer* buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ls->text_view));
+  gtk_text_buffer_set_text(buf, text.c_str(), -1);
+
+  GtkTextIter end_it;
+  gtk_text_buffer_get_end_iter(buf, &end_it);
+  GtkTextMark* end_mark = gtk_text_buffer_get_insert(buf);
+  gtk_text_buffer_place_cursor(buf, &end_it);
+  gtk_text_view_scroll_to_mark(GTK_TEXT_VIEW(ls->text_view), end_mark,
+                               0.0, FALSE, 0.0, 1.0);
+
+  if (ls->status_lbl != nullptr) {
+    char sb[128];
+    if (via_ipc) {
+      std::snprintf(sb, sizeof(sb),
+                    ls->ctx->tr("%zu live log line(s)", "实时日志：%zu 行"),
+                    lines.size());
+    } else {
+      std::snprintf(sb, sizeof(sb), "%s",
+                    ls->ctx->tr("Offline", "离线"));
+    }
+    gtk_label_set_text(GTK_LABEL(ls->status_lbl), sb);
+  }
+}
+
+void on_logs_refresh_clicked(GtkButton*, gpointer ud) {
+  refresh_plugin_logs_dialog(static_cast<LiveLogsDialogState*>(ud));
+}
+
+void on_logs_copy_clicked(GtkButton*, gpointer ud) {
+  auto* ls = static_cast<LiveLogsDialogState*>(ud);
+  if (ls == nullptr || ls->text_view == nullptr)
+    return;
+  GtkTextBuffer* buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(ls->text_view));
+  GtkTextIter s0, s1;
+  gtk_text_buffer_get_bounds(buf, &s0, &s1);
+  char* txt = gtk_text_buffer_get_text(buf, &s0, &s1, FALSE);
+  if (txt != nullptr) {
+    GdkDisplay* disp = gtk_widget_get_display(ls->text_view);
+    if (disp != nullptr) {
+      GdkClipboard* cb = gdk_display_get_clipboard(disp);
+      if (cb != nullptr)
+        gdk_clipboard_set_text(cb, txt);
+    }
+    g_free(txt);
+    if (ls->ctx && ls->ctx->show_toast)
+      ls->ctx->show_toast(ls->ctx->tr("Logs copied", "已复制日志"));
+  }
+}
+
 void show_plugin_logs_dialog(ExtensionsPanelState* st,
                              const PluginListEntry& entry) {
   GtkWidget* win = adw_window_new();
   const std::string title =
       entry.name + " — " + st->ctx->tr("Logs", "日志");
   gtk_window_set_title(GTK_WINDOW(win), title.c_str());
-  gtk_window_set_default_size(GTK_WINDOW(win), 560, 380);
+  gtk_window_set_default_size(GTK_WINDOW(win), 620, 420);
   if (st->page != nullptr) {
     GtkRoot* root = gtk_widget_get_root(st->page);
     if (root != nullptr && GTK_IS_WINDOW(root))
       gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(root));
   }
 
+  auto* ls = new LiveLogsDialogState{};
+  ls->ctx = st->ctx;
+  ls->plugin_id = entry.id;
+  ls->fallback_error = entry.last_error;
+  g_object_set_data_full(
+      G_OBJECT(win), "winome-live-logs", ls,
+      [](gpointer p) { delete static_cast<LiveLogsDialogState*>(p); });
+
   GtkWidget* tv = adw_toolbar_view_new();
-  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(tv), adw_header_bar_new());
+  GtkWidget* hb = adw_header_bar_new();
+
+  GtkWidget* refresh_btn =
+      gtk_button_new_from_icon_name("view-refresh-symbolic");
+  gtk_widget_set_tooltip_text(refresh_btn,
+                              st->ctx->tr("Refresh Live Logs", "刷新实时日志"));
+  g_signal_connect(refresh_btn, "clicked",
+                   G_CALLBACK(on_logs_refresh_clicked), ls);
+  adw_header_bar_pack_start(ADW_HEADER_BAR(hb), refresh_btn);
+
+  GtkWidget* copy_btn = gtk_button_new_from_icon_name("edit-copy-symbolic");
+  gtk_widget_set_tooltip_text(copy_btn, st->ctx->tr("Copy Logs", "复制日志"));
+  g_signal_connect(copy_btn, "clicked", G_CALLBACK(on_logs_copy_clicked), ls);
+  adw_header_bar_pack_start(ADW_HEADER_BAR(hb), copy_btn);
+
+  ls->status_lbl = gtk_label_new("");
+  gtk_widget_add_css_class(ls->status_lbl, "caption");
+  gtk_widget_add_css_class(ls->status_lbl, "dim-label");
+  adw_header_bar_pack_end(ADW_HEADER_BAR(hb), ls->status_lbl);
+
+  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(tv), hb);
 
   GtkWidget* scroll = gtk_scrolled_window_new();
   gtk_widget_set_margin_top(scroll, 12);
@@ -536,22 +663,9 @@ void show_plugin_logs_dialog(ExtensionsPanelState* st,
   gtk_text_view_set_editable(GTK_TEXT_VIEW(view), FALSE);
   gtk_text_view_set_monospace(GTK_TEXT_VIEW(view), TRUE);
   gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(view), GTK_WRAP_WORD_CHAR);
+  ls->text_view = view;
 
-  std::string text;
-  if (entry.recent_logs.empty()) {
-    text = st->ctx->tr("No log entries recorded for this extension yet.",
-                       "此扩展尚无运行日志记录。");
-  } else {
-    for (const auto& line : entry.recent_logs) {
-      text += line;
-      text.push_back('\n');
-    }
-  }
-  if (!entry.last_error.empty()) {
-    text += "\n[last_error] " + entry.last_error + "\n";
-  }
-  GtkTextBuffer* buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(view));
-  gtk_text_buffer_set_text(buf, text.c_str(), -1);
+  refresh_plugin_logs_dialog(ls);
 
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
   adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(tv), scroll);
@@ -589,12 +703,14 @@ void perform_uninstall_confirmed(ExtensionsPanelState* st,
     }
   }
   request_plugin_action(&st->ctx->config, "reload", "", &via_ipc, &err);
+  request_dev_module_action("reload", "", &via_ipc, &err);
   if (st->ctx->show_toast) {
     st->ctx->show_toast(
         std::string(st->ctx->tr("Removed extension: ", "已卸载扩展：")) +
         plugin_id);
   }
   rebuild_extensions_list(st);
+  rebuild_dev_modules_list(st);
 }
 
 void prompt_uninstall_extension(ExtensionsPanelState* st,
@@ -1008,9 +1124,10 @@ void on_import_folder_ready(GObject* src, GAsyncResult* res, gpointer ud) {
   g_free(raw_path);
 
   std::string installed_id;
+  bool is_dev_mod = false;
   std::string err;
   if (!install_extension_from_folder(picked, fs::u8path(st->plugins_dir_utf8),
-                                     &installed_id, &err)) {
+                                     &installed_id, &is_dev_mod, &err)) {
     if (st->ctx->show_toast) {
       st->ctx->show_toast(
           std::string(st->ctx->tr("Import failed: ", "导入失败：")) + err);
@@ -1019,12 +1136,17 @@ void on_import_folder_ready(GObject* src, GAsyncResult* res, gpointer ud) {
   }
   bool via_ipc = false;
   request_plugin_action(&st->ctx->config, "reload", "", &via_ipc, &err);
+  request_dev_module_action("reload", "", &via_ipc, &err);
   if (st->ctx->show_toast) {
-    st->ctx->show_toast(
-        std::string(st->ctx->tr("Installed extension: ", "已安装扩展：")) +
-        installed_id);
+    const char* prefix =
+        is_dev_mod
+            ? st->ctx->tr("Installed standalone DEV module: ",
+                          "已安装独立 DEV 控制模块：")
+            : st->ctx->tr("Installed extension: ", "已安装扩展：");
+    st->ctx->show_toast(std::string(prefix) + installed_id);
   }
   rebuild_extensions_list(st);
+  rebuild_dev_modules_list(st);
 }
 
 void on_import_zip_ready(GObject* src, GAsyncResult* res, gpointer ud) {
@@ -1053,10 +1175,12 @@ void on_import_zip_ready(GObject* src, GAsyncResult* res, gpointer ud) {
 
   std::string err;
   std::string installed_id;
+  bool is_dev_mod = false;
   bool ok = extract_zip_safely(zip_path, staging, &err);
   if (ok) {
     ok = install_extension_from_folder(
-        staging, fs::u8path(st->plugins_dir_utf8), &installed_id, &err);
+        staging, fs::u8path(st->plugins_dir_utf8), &installed_id, &is_dev_mod,
+        &err);
   }
   std::error_code ec;
   fs::remove_all(staging, ec);
@@ -1071,12 +1195,17 @@ void on_import_zip_ready(GObject* src, GAsyncResult* res, gpointer ud) {
   }
   bool via_ipc = false;
   request_plugin_action(&st->ctx->config, "reload", "", &via_ipc, &err);
+  request_dev_module_action("reload", "", &via_ipc, &err);
   if (st->ctx->show_toast) {
-    st->ctx->show_toast(
-        std::string(st->ctx->tr("Installed extension: ", "已安装扩展：")) +
-        installed_id);
+    const char* prefix =
+        is_dev_mod
+            ? st->ctx->tr("Installed standalone DEV module: ",
+                          "已安装独立 DEV 控制模块：")
+            : st->ctx->tr("Installed extension: ", "已安装扩展：");
+    st->ctx->show_toast(std::string(prefix) + installed_id);
   }
   rebuild_extensions_list(st);
+  rebuild_dev_modules_list(st);
 }
 
 }  // namespace
@@ -1119,11 +1248,15 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
         bool via_ipc = false;
         std::string err;
         request_plugin_action(&s->ctx->config, "reload", "", &via_ipc, &err);
+        request_dev_module_action("reload", "", &via_ipc, &err);
         rebuild_extensions_list(s);
+        rebuild_dev_modules_list(s);
         if (s->ctx->show_toast) {
           s->ctx->show_toast(
-              via_ipc ? s->ctx->tr("Extensions reloaded", "已重载扩展")
-                      : s->ctx->tr("Rescanned local extensions", "已重新扫描本地扩展"));
+              via_ipc ? s->ctx->tr("Extensions & DEV modules reloaded",
+                                   "已重载扩展与外置 DEV 模块")
+                      : s->ctx->tr("Rescanned local plugins folder",
+                                   "已重新扫描本地插件与模块目录"));
         }
       }),
       st);
@@ -1138,8 +1271,8 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
       ctx->tr("Install or Browse Extensions", "安装或浏览本地扩展"));
   adw_action_row_set_subtitle(
       ADW_ACTION_ROW(import_row),
-      ctx->tr("Import an unpacked plugin folder or .zip package containing manifest.json",
-              "导入包含 manifest.json 的本地扩展文件夹或 .zip 压缩包"));
+      ctx->tr("Import an unpacked folder or .zip containing manifest.json (plugin) or module.json (standalone DEV module)",
+              "导入包含 manifest.json（插件）或 module.json（独立 DEV 模块）的本地文件夹或 .zip 压缩包"));
 
   GtkWidget* import_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   gtk_widget_set_valign(import_box, GTK_ALIGN_CENTER);
@@ -1229,10 +1362,10 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
       ctx->tr("External DEV Control Modules (Disk)", "外置 DEV 控制模块（磁盘）"));
   adw_preferences_group_set_description(
       ADW_PREFERENCES_GROUP(st->modules_group),
-      ctx->tr("Saved DEV command sequences stored under dev-modules/*.json. "
-              "Plugin-created modules bind automatically to their plugin; "
-              "standalone modules run independently whenever Developer Mode is ON.",
-              "保存在磁盘 dev-modules/*.json 中的 DEV 控制命令集合。由插件创建的模块会自动绑定并随插件启停清理；独立外置模块无需插件即可独立运行（受开发者模式开关控制）。"));
+      ctx->tr("Unified under plugins/: standalone modules live in plugins/<id>/module.json; "
+              "plugin-bundled modules live in plugins/<plugin_id>/modules/*.json and bind automatically. "
+              "Disabled or unregistered modules can never execute.",
+              "统一收纳在 plugins/ 目录下：独立模块位于 plugins/<id>/module.json，插件内置模块位于 plugins/<plugin_id>/modules/*.json 并自动绑定。未登记或已禁用的模块绝对无法执行。"));
 
   GtkWidget* mod_hdr_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
   GtkWidget* new_mod_btn =
@@ -1246,7 +1379,7 @@ GtkWidget* create_extensions_panel(SettingsContext* ctx) {
       gtk_button_new_from_icon_name("folder-open-symbolic");
   gtk_widget_add_css_class(mod_dir_btn, "flat");
   gtk_widget_set_tooltip_text(
-      mod_dir_btn, ctx->tr("Open dev-modules Folder", "打开 dev-modules 目录"));
+      mod_dir_btn, ctx->tr("Open Unified Plugins Folder", "打开统一插件与模块目录"));
   g_signal_connect(
       mod_dir_btn, "clicked",
       G_CALLBACK(+[](GtkButton*, gpointer ud) {
@@ -1289,8 +1422,8 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
         ADW_PREFERENCES_ROW(empty),
         st->ctx->tr("No External DEV Modules Found", "尚无外置 DEV 控制模块"));
     const std::string hint =
-        std::string(st->ctx->tr("Click 'New Standalone…' or save JSON files in: ",
-                                "点击右上角「新建独立模块…」，或将 JSON 放入目录：")) +
+        std::string(st->ctx->tr("Click 'New Standalone…', import a module folder/.zip, or inspect: ",
+                                "点击右上角「新建独立模块…」、导入模块文件夹/.zip，或查看统一目录：")) +
         snap.modules_dir_utf8;
     adw_action_row_set_subtitle(ADW_ACTION_ROW(empty), hint.c_str());
     adw_action_row_add_prefix(
@@ -1308,11 +1441,15 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
                                   entry.spec.name.c_str());
 
     const bool standalone = entry.spec.owner_plugin.empty();
-    std::string sub = standalone
-                          ? std::string(st->ctx->tr("Standalone", "独立运行"))
-                          : (std::string(st->ctx->tr("Bound to plugin: ",
-                                                     "绑定插件：")) +
-                             entry.spec.owner_plugin);
+    std::string sub =
+        standalone
+            ? std::string(st->ctx->tr("Standalone", "独立运行"))
+            : (std::string(entry.spec.bundled_in_plugin
+                               ? st->ctx->tr("Bundled in plugin: ",
+                                             "内置于插件：")
+                               : st->ctx->tr("Bound to plugin: ",
+                                             "绑定插件：")) +
+               entry.spec.owner_plugin);
     sub += " · " + entry.spec.trigger;
     if (!entry.spec.description.empty())
       sub += " · " + entry.spec.description;
@@ -1327,8 +1464,10 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
 
     // Ownership badge.
     GtkWidget* badge = gtk_label_new(
-        standalone ? st->ctx->tr("Standalone", "独立")
-                   : st->ctx->tr("Bound", "绑定"));
+        standalone
+            ? st->ctx->tr("Standalone", "独立")
+            : (entry.spec.bundled_in_plugin ? st->ctx->tr("Bundled", "内置")
+                                            : st->ctx->tr("Bound", "绑定")));
     gtk_widget_add_css_class(badge, "caption");
     gtk_widget_add_css_class(badge, standalone ? "accent" : "dim-label");
     gtk_widget_set_valign(badge, GTK_ALIGN_CENTER);
@@ -1399,8 +1538,10 @@ void rebuild_dev_modules_list(ExtensionsPanelState* st) {
         entry.spec.commands.size(), entry.spec.cleanup_commands.size(),
         static_cast<unsigned long long>(entry.run_count));
     adw_preferences_row_set_title(ADW_PREFERENCES_ROW(det), det_title);
-    const std::string preview =
+    std::string preview =
         join_csv(entry.spec.commands, st->ctx->tr("(empty)", "（空）"));
+    if (!entry.spec.source_path_utf8.empty())
+      preview += "\n" + entry.spec.source_path_utf8;
     adw_action_row_set_subtitle(ADW_ACTION_ROW(det), preview.c_str());
 
     GtkWidget* del_btn = gtk_button_new_from_icon_name("user-trash-symbolic");

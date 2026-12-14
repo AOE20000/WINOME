@@ -755,6 +755,7 @@ bool update_config(const WinomeConfig& cfg) {
 }
 
 bool reload_config() {
+  const bool was_loaded = g_loaded;
   g_loaded = true;
   std::wstring path = config_file_path();
   std::string content;
@@ -763,6 +764,25 @@ bool reload_config() {
   WinomeConfig parsed;
   if (!parse_config(content, &parsed))
     return false;
+  // Runtime privilege latch: prevent an unprivileged disk edit + config.reload
+  // side-door from silently escalating developer_mode, adding dev_allowed_plugins,
+  // or disabling de-elevation while WINOME is running.
+  if (was_loaded) {
+    if (!g_config.developer_mode && parsed.developer_mode)
+      parsed.developer_mode = false;
+    if (g_config.deelevate_launched_apps && !parsed.deelevate_launched_apps)
+      parsed.deelevate_launched_apps = true;
+    // Only keep dev_allowed_plugins that were already granted in-memory.
+    std::vector<std::string> latched_dev;
+    for (const auto& id : parsed.dev_allowed_plugins) {
+      if (std::find(g_config.dev_allowed_plugins.begin(),
+                    g_config.dev_allowed_plugins.end(), id) !=
+          g_config.dev_allowed_plugins.end()) {
+        latched_dev.push_back(id);
+      }
+    }
+    parsed.dev_allowed_plugins = std::move(latched_dev);
+  }
   g_config = std::move(parsed);
   g_config_generation.fetch_add(1, std::memory_order_acq_rel);
   notify_listeners();

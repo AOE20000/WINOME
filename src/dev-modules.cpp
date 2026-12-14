@@ -211,6 +211,10 @@ std::string dev_modules_list_json() {
     append_json_str_rt(m.spec.owner_plugin, &out);
     out += ",\"standalone\":";
     out += (m.spec.owner_plugin.empty() ? "true" : "false");
+    out += ",\"bundled_in_plugin\":";
+    out += (m.spec.bundled_in_plugin ? "true" : "false");
+    out += ",\"source_path\":";
+    append_json_str_rt(m.spec.source_path_utf8, &out);
     out += ",\"trigger\":";
     append_json_str_rt(m.spec.trigger, &out);
     out += ",\"enabled\":";
@@ -317,6 +321,11 @@ bool dev_modules_run(const std::string& module_id,
   if (!enforced_owner_plugin.empty() &&
       spec.owner_plugin != enforced_owner_plugin) {
     if (out_err) *out_err = "module is not bound to calling plugin";
+    return false;
+  }
+  // Security invariant: disabled modules MUST NEVER run (even if invoked by their owner plugin).
+  if (!spec.enabled) {
+    if (out_err) *out_err = "dev module is disabled by user";
     return false;
   }
   if (!spec.owner_plugin.empty() &&
@@ -433,7 +442,9 @@ bool dev_modules_delete(const std::string& module_id,
   }
   if (found)
     cleanup_module_effects(spec, cb);
-  return dev_module_delete_from_disk(module_id, out_err);
+  return dev_module_delete_from_disk(
+      module_id, out_err, {}, spec.source_path_utf8,
+      spec.owner_plugin.empty() && !spec.bundled_in_plugin);
 }
 
 void dev_modules_fire_trigger(const std::string& trigger) {
