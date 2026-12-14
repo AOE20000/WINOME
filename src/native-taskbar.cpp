@@ -76,6 +76,16 @@ bool is_taskbar_cloaked(HWND hwnd) {
          cloaked != FALSE;
 }
 
+bool cloak_visible_taskbar_if_needed(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd))
+    return false;
+  if (!is_taskbar_cloaked(hwnd)) {
+    BOOL cloak = TRUE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+  }
+  return true;
+}
+
 bool ensure_primary_autohide_state(HWND hwnd) {
   if (!is_primary_taskbar_hwnd(hwnd))
     return false;
@@ -270,6 +280,27 @@ void NativeTaskbar::rehide_now(HWND specific_hwnd, bool count_rapid) {
     return;
   if (GetTickCount64() < suspend_until_tick_.load(std::memory_order_acquire) ||
       is_tray_overflow_open()) {
+    // Do not call SW_HIDE / ABM_SETSTATE while a tray overflow flyout or app
+    // context menu is active, but keep Shell_TrayWnd DWM-cloaked so Explorer
+    // never flashes the native taskbar alongside a tray right-click menu.
+    if (specific_hwnd != nullptr) {
+      if (cloak_visible_taskbar_if_needed(specific_hwnd) &&
+          is_primary_taskbar_hwnd(specific_hwnd)) {
+        primary_cloaked_.store(true, std::memory_order_release);
+      }
+    } else {
+      HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+      if (cloak_visible_taskbar_if_needed(primary))
+        primary_cloaked_.store(true, std::memory_order_release);
+      if (GetSystemMetrics(SM_CMONITORS) > 1) {
+        HWND sec = nullptr;
+        while ((sec = FindWindowExW(nullptr, sec, kSecondaryTaskbarClass,
+                                    nullptr)) != nullptr) {
+          if (GetWindowTextLengthW(sec) == 0)
+            cloak_visible_taskbar_if_needed(sec);
+        }
+      }
+    }
     return;
   }
   const bool cloak_fallback =
@@ -300,6 +331,12 @@ void NativeTaskbar::on_uncloaked(HWND hwnd) {
   }
   if (GetTickCount64() < suspend_until_tick_.load(std::memory_order_acquire) ||
       is_tray_overflow_open()) {
+    // Explorer often uncloaks Shell_TrayWnd when Win+B or UIA ShowContextMenu
+    // interacts with a tray icon. Re-cloak immediately without touching focus
+    // or SW_HIDE so the tray context menu stays open while the taskbar stays
+    // invisible.
+    if (cloak_visible_taskbar_if_needed(hwnd) && is_primary_taskbar_hwnd(hwnd))
+      primary_cloaked_.store(true, std::memory_order_release);
     return;
   }
   if (!IsWindowVisible(hwnd) || is_taskbar_cloaked(hwnd))
@@ -422,7 +459,25 @@ void NativeTaskbar::keeper_loop() {
         now < suspend_until_tick_.load(std::memory_order_acquire) ||
         is_tray_overflow_open();
     const int burst_left = burst_passes_pending_.load(std::memory_order_acquire);
-    if (!suspended) {
+    bool suspended_with_visible_tray = false;
+    if (suspended) {
+      // Even while keeper SW_HIDE is paused for a tray overflow flyout or
+      // right-click context menu, keep any visible Shell_TrayWnd DWM-cloaked so
+      // the native taskbar never renders alongside the menu.
+      HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+      if (cloak_visible_taskbar_if_needed(primary)) {
+        primary_cloaked_.store(true, std::memory_order_release);
+        suspended_with_visible_tray = true;
+      }
+      if (GetSystemMetrics(SM_CMONITORS) > 1) {
+        HWND sec = nullptr;
+        while ((sec = FindWindowExW(nullptr, sec, kSecondaryTaskbarClass,
+                                    nullptr)) != nullptr) {
+          if (GetWindowTextLengthW(sec) == 0)
+            cloak_visible_taskbar_if_needed(sec);
+        }
+      }
+    } else {
       const bool cloak_fallback =
           cloak_fallback_active_.load(std::memory_order_acquire);
       if (first_pass || (burst_left > 0 && !cloak_fallback)) {
@@ -449,11 +504,22 @@ void NativeTaskbar::keeper_loop() {
           }
         }
       }
-      if (primary_cloaked_.exchange(false, std::memory_order_acq_rel))
-        set_primary_cloaked(false);
+      if (primary_cloaked_.load(std::memory_order_acquire)) {
+        HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+        // Wait briefly for Explorer to finish SW_HIDE before uncloaking so
+        // Shell_TrayWnd never flashes onscreen for a frame.
+        for (int w = 0; w < 8 && primary != nullptr && IsWindowVisible(primary);
+             ++w) {
+          Sleep(10);
+        }
+        if (primary == nullptr || !IsWindowVisible(primary)) {
+          primary_cloaked_.store(false, std::memory_order_release);
+          set_primary_cloaked(false);
+        }
+      }
     }
     first_pass = false;
-    DWORD wait_ms = kRehideIntervalMs;
+    DWORD wait_ms = suspended_with_visible_tray ? 150u : kRehideIntervalMs;
     if (burst_left > 0) {
       wait_ms = 60u;
       int cur = burst_left;

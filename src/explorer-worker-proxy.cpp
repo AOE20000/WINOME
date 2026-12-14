@@ -911,8 +911,10 @@ void systray_activate_item(uint64_t id,
                            surf == TraySurface::ClassicOverflow ||
                            surf == TraySurface::Unknown);
   }
-  if (may_show_shell_tray)
+  if (may_show_shell_tray) {
+    NativeTaskbar::set_primary_cloaked(true);
     NativeTaskbar::suspend_keeper_ms(2500);
+  }
 
   char buf[160];
   std::snprintf(buf, sizeof(buf),
@@ -923,8 +925,10 @@ void systray_activate_item(uint64_t id,
 }
 
 void systray_toggle_native_overflow() {
-  if (!NativeTaskbar::is_tray_overflow_open())
+  if (!NativeTaskbar::is_tray_overflow_open()) {
+    NativeTaskbar::set_primary_cloaked(true);
     NativeTaskbar::suspend_keeper_ms(2500);
+  }
   (void)ecache().client.send_async("systray.toggle_overflow", "{}");
 }
 

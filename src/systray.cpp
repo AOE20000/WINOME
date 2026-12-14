@@ -892,6 +892,21 @@ bool send_shift_f10_shortcut() {
   return SendInput(4, keys, sizeof(INPUT)) == 4;
 }
 
+bool is_shell_tray_hwnd(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return false;
+  wchar_t cls[64] = {};
+  return GetClassNameW(hwnd, cls, 64) > 0 &&
+         wcscmp(cls, L"Shell_TrayWnd") == 0;
+}
+
+void cloak_hwnd_now(HWND hwnd) {
+  if (hwnd != nullptr && IsWindow(hwnd)) {
+    BOOL val = TRUE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &val, sizeof(val));
+  }
+}
+
 bool trigger_uia_element(IUIAutomationElement* el,
                          HWND root_hwnd,
                          bool right_click) {
@@ -900,7 +915,12 @@ bool trigger_uia_element(IUIAutomationElement* el,
 
   if (right_click) {
     const auto t0 = std::chrono::steady_clock::now();
-    if (root_hwnd != nullptr && IsWindowVisible(root_hwnd))
+    const bool is_shell_tray = is_shell_tray_hwnd(root_hwnd);
+    AllowSetForegroundWindow(ASFW_ANY);
+    // Avoid calling SetForegroundWindow(Shell_TrayWnd) before ShowContextMenu(),
+    // because activating Shell_TrayWnd prompts Explorer to uncloak and visibly
+    // display the native taskbar alongside the app's context menu.
+    if (!is_shell_tray && root_hwnd != nullptr && IsWindowVisible(root_hwnd))
       SetForegroundWindow(root_hwnd);
 
     // Primary Win11 XAML UIA context menu path: IUIAutomationElement3::ShowContextMenu().
@@ -910,6 +930,8 @@ bool trigger_uia_element(IUIAutomationElement* el,
     if (SUCCEEDED(qi_hr) && el3 != nullptr) {
       HRESULT sc_hr = el3->ShowContextMenu();
       el3->Release();
+      if (is_shell_tray)
+        cloak_hwnd_now(root_hwnd);
       g_print("[systray] UIA ShowContextMenu hr=0x%08lx elapsed=%.1fms\n",
               static_cast<unsigned long>(sc_hr), qpc_ms_since(t0));
       if (SUCCEEDED(sc_hr))
@@ -917,9 +939,17 @@ bool trigger_uia_element(IUIAutomationElement* el,
     }
 
     // Fallback 1: Focus element cleanly and send Shift+F10.
+    if (is_shell_tray && root_hwnd != nullptr && IsWindowVisible(root_hwnd)) {
+      SetForegroundWindow(root_hwnd);
+      cloak_hwnd_now(root_hwnd);
+    }
     if (SUCCEEDED(el->SetFocus())) {
+      if (is_shell_tray)
+        cloak_hwnd_now(root_hwnd);
       Sleep(20);
       if (send_shift_f10_shortcut()) {
+        if (is_shell_tray)
+          cloak_hwnd_now(root_hwnd);
         g_print("[systray] UIA SetFocus+Shift+F10 elapsed=%.1fms\n",
                 qpc_ms_since(t0));
         return true;
@@ -933,10 +963,15 @@ bool trigger_uia_element(IUIAutomationElement* el,
         rc.right > rc.left && rc.bottom > rc.top) {
       const int cx = (rc.left + rc.right) / 2;
       const int cy = (rc.top + rc.bottom) / 2;
-      if (root_hwnd != nullptr && IsWindowVisible(root_hwnd))
+      if (root_hwnd != nullptr && IsWindowVisible(root_hwnd)) {
         SetForegroundWindow(root_hwnd);
+        if (is_shell_tray)
+          cloak_hwnd_now(root_hwnd);
+      }
       Sleep(20);
       const bool clicked = send_physical_mouse_click(cx, cy, true);
+      if (is_shell_tray)
+        cloak_hwnd_now(root_hwnd);
       g_print("[systray] physical right-click (%d,%d) dispatched=%d elapsed=%.1fms\n",
               cx, cy, clicked ? 1 : 0, qpc_ms_since(t0));
       return clicked;
@@ -1136,6 +1171,7 @@ bool ensure_shell_tray_accessible_cloaked(HWND shell_tray,
     // event before ShowWindowAsync emits EVENT_OBJECT_SHOW to win-event-hook.
     Sleep(15);
     ShowWindowAsync(shell_tray, SW_SHOWNOACTIVATE);
+    cloak_hwnd_now(shell_tray);
   }
 
   // If Explorer parked Shell_TrayWnd off-screen (e.g. ABS_AUTOHIDE bottom strip
@@ -1152,14 +1188,17 @@ bool ensure_shell_tray_accessible_cloaked(HWND shell_tray,
       SetWindowPos(shell_tray, HWND_TOPMOST, mi.rcMonitor.left,
                    mi.rcMonitor.bottom - bar_h, bar_w, bar_h,
                    SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      cloak_hwnd_now(shell_tray);
       if (st != nullptr)
         st->moved_onscreen = true;
     }
   }
   const DWORD wait_ms =
       (st != nullptr && (st->was_hidden || st->moved_onscreen)) ? settle_ms : 0;
-  if (wait_ms > 0)
+  if (wait_ms > 0) {
     Sleep(wait_ms);
+    cloak_hwnd_now(shell_tray);
+  }
   return true;
 }
 
@@ -1260,6 +1299,7 @@ bool toggle_native_overflow_impl(IUIAutomation* uia,
   if (xaml_overflow != nullptr) {
     constexpr ULONG_PTR kWinomeSyntheticExtra = 0x574E4F31u;  // 'WNO1'
     NativeTaskbar::suspend_keeper_ms(4000);
+    NativeTaskbar::set_primary_cloaked(true);
     INPUT winb[4]{};
     winb[0].type = INPUT_KEYBOARD;
     winb[0].ki.wVk = VK_LWIN;
@@ -1278,6 +1318,7 @@ bool toggle_native_overflow_impl(IUIAutomation* uia,
     winb[3].ki.dwExtraInfo = kWinomeSyntheticExtra;
     SendInput(4, winb, sizeof(INPUT));
     Sleep(55);
+    cloak_hwnd_now(shell_tray);
 
     INPUT enter[2]{};
     enter[0].type = INPUT_KEYBOARD;
@@ -1288,9 +1329,11 @@ bool toggle_native_overflow_impl(IUIAutomation* uia,
     enter[1].ki.dwFlags = KEYEVENTF_KEYUP;
     enter[1].ki.dwExtraInfo = kWinomeSyntheticExtra;
     SendInput(2, enter, sizeof(INPUT));
+    cloak_hwnd_now(shell_tray);
 
     for (int wait_step = 0; wait_step < 10; ++wait_step) {
       Sleep(25);
+      cloak_hwnd_now(shell_tray);
       if (NativeTaskbar::is_tray_overflow_open()) {
         opened = true;
         break;
@@ -1302,6 +1345,7 @@ bool toggle_native_overflow_impl(IUIAutomation* uia,
         if (IsWindowVisible(xo))
           SetForegroundWindow(xo);
       }
+      cloak_hwnd_now(shell_tray);
       return true;
     }
   }
@@ -1480,8 +1524,9 @@ void activate_uia_item_impl(IUIAutomation* uia, const PendingUiaAction& act) {
           NativeTaskbar::suspend_keeper_ms(0);
         }
       } else {
-        // Right-click succeeded: allow brief window for the app's context menu
-        // while NativeTaskbar::is_tray_overflow_open() holds keeper if #32768 opens.
+        // Right-click succeeded: keep Shell_TrayWnd DWM-cloaked while the app's
+        // context menu is open so the native taskbar never appears underneath it.
+        NativeTaskbar::set_primary_cloaked(true);
         NativeTaskbar::suspend_keeper_ms(1500);
       }
 
@@ -1528,8 +1573,11 @@ void activate_uia_item_impl(IUIAutomation* uia, const PendingUiaAction& act) {
           if (!act.right_click) {
             restore_shell_tray_if_hidden(shell_tray, st);
           } else {
-            // Allow brief window for Explorer/app to dispatch context menu, while
-            // NativeTaskbar::is_tray_overflow_open() holds keeper if #32768 opens.
+            // Keep Shell_TrayWnd DWM-cloaked while the app's context menu is
+            // open so the native taskbar never appears alongside the menu;
+            // NativeTaskbar::keeper_loop() will SW_HIDE + uncloak once closed.
+            cloak_hwnd_now(shell_tray);
+            NativeTaskbar::set_primary_cloaked(true);
             NativeTaskbar::suspend_keeper_ms(1500);
           }
         } else {
