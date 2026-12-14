@@ -367,6 +367,7 @@ std::wstring resolve_exec_path(const std::wstring& plugin_dir,
 struct ParsedPluginMsg {
   std::string type;
   std::string slot;
+  std::string item_id;
   std::string icon;
   std::string text;
   std::string label;
@@ -377,6 +378,9 @@ struct ParsedPluginMsg {
   std::string message;
   std::string level;
   std::string app_name;
+  std::string keywords;
+  std::string app_filter;
+  int priority = 0;
   bool active = false;
   bool has_active = false;
 };
@@ -419,6 +423,8 @@ bool parse_plugin_message(const std::string& line, ParsedPluginMsg* out) {
       if (!assign_str(&out->type)) return false;
     } else if (key == "slot") {
       if (!assign_str(&out->slot)) return false;
+    } else if (key == "item_id" || key == "id" || key == "action_id") {
+      if (!assign_str(&out->item_id)) return false;
     } else if (key == "icon") {
       if (!assign_str(&out->icon)) return false;
     } else if (key == "text") {
@@ -439,6 +445,14 @@ bool parse_plugin_message(const std::string& line, ParsedPluginMsg* out) {
       if (!assign_str(&out->level)) return false;
     } else if (key == "app_name") {
       if (!assign_str(&out->app_name)) return false;
+    } else if (key == "keywords") {
+      if (!assign_str(&out->keywords)) return false;
+    } else if (key == "app_filter") {
+      if (!assign_str(&out->app_filter)) return false;
+    } else if (key == "priority") {
+      int pr = 0;
+      if (!parse_json_int(line, &pos, &pr)) return false;
+      out->priority = pr;
     } else if (key == "active") {
       bool b = false;
       if (!parse_json_bool(line, &pos, &b)) return false;
@@ -569,7 +583,28 @@ struct PluginRecord {
   std::string last_error;
   std::vector<std::string> owned_topbar_keys;
   std::vector<std::string> owned_quicktoggle_keys;
+  std::vector<PluginUiSlotSpec> owned_ui_slots;
+  std::vector<PluginSearchItemSpec> owned_search_items;
+  std::vector<PluginContextActionSpec> owned_context_actions;
+  std::deque<std::string> recent_logs;
 };
+
+constexpr size_t kMaxRecentPluginLogs = 40;
+
+void append_recent_plugin_log_locked(PluginRecord* rec, const std::string& msg) {
+  if (rec == nullptr || msg.empty())
+    return;
+  if (rec->recent_logs.size() >= kMaxRecentPluginLogs)
+    rec->recent_logs.pop_front();
+  rec->recent_logs.push_back(msg);
+}
+
+bool plugin_allows_slot_locked(const PluginManifest& m, const std::string& slot) {
+  if (plugin_has_capability(m, "ui.slots"))
+    return true;
+  const std::string req = required_capability_for_slot(slot);
+  return plugin_has_capability(m, req.c_str());
+}
 
 std::mutex g_mu;
 std::vector<PluginRecord> g_plugins;
@@ -752,6 +787,42 @@ void schedule_notify(const std::string& title,
       pay);
 }
 
+void schedule_ui_slots_changed() {
+  const uint64_t epoch = g_epoch.load();
+  if (g_cbs.ui_slots_changed == nullptr)
+    return;
+  g_idle_add(
+      +[](gpointer p) -> gboolean {
+        const auto ep = reinterpret_cast<uintptr_t>(p);
+        if (ep == static_cast<uintptr_t>(g_epoch.load()) &&
+            !g_shutting_down && g_cbs.ui_slots_changed != nullptr) {
+          g_cbs.ui_slots_changed();
+        }
+        return G_SOURCE_REMOVE;
+      },
+      reinterpret_cast<gpointer>(static_cast<uintptr_t>(epoch)));
+}
+
+void schedule_dialog_show(const PluginDialogSpec& spec) {
+  if (g_cbs.dialog_show == nullptr)
+    return;
+  struct Payload {
+    uint64_t epoch;
+    PluginDialogSpec spec;
+  };
+  auto* pay = new Payload{g_epoch.load(), spec};
+  g_idle_add(
+      +[](gpointer p) -> gboolean {
+        std::unique_ptr<Payload> d(static_cast<Payload*>(p));
+        if (d->epoch == g_epoch.load() && !g_shutting_down &&
+            g_cbs.dialog_show != nullptr) {
+          g_cbs.dialog_show(d->spec);
+        }
+        return G_SOURCE_REMOVE;
+      },
+      pay);
+}
+
 void emit_clear_slots_async(const std::string& plugin_id,
                             const std::vector<std::string>& tb_keys,
                             const std::vector<std::string>& qs_keys) {
@@ -759,6 +830,7 @@ void emit_clear_slots_async(const std::string& plugin_id,
     schedule_topbar_remove(plugin_id, k);
   for (const auto& k : qs_keys)
     schedule_quicktoggle_remove(plugin_id, k);
+  schedule_ui_slots_changed();
 }
 
 void send_hello_to_run(const std::shared_ptr<PluginRun>& run,
@@ -827,6 +899,9 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
   std::string notify_body;
   std::string notify_app;
   bool do_notify = false;
+  bool ui_slots_dirty = false;
+  PluginDialogSpec dialog_spec {};
+  bool do_dialog = false;
 
   {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -856,8 +931,184 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
         // Last message timestamp updated above.
       } else if (msg.type == "log") {
         const std::string txt = msg.message.empty() ? msg.text : msg.message;
-        debug_append_log(log_tag.c_str(),
-                         (msg.level.empty() ? "" : "[" + msg.level + "] ") + txt);
+        const std::string formatted =
+            (msg.level.empty() ? "" : "[" + msg.level + "] ") + txt;
+        append_recent_plugin_log_locked(rec, formatted);
+        debug_append_log(log_tag.c_str(), formatted);
+      } else if (msg.type == "ui.slot.upsert") {
+        PluginUiSlotSpec slot_spec;
+        std::string parse_err;
+        if (!parse_plugin_ui_slot_json(line, &slot_spec, &parse_err) ||
+            !is_valid_plugin_slot(slot_spec.slot)) {
+          rec->last_error = "invalid ui.slot.upsert: " +
+                            (parse_err.empty() ? slot_spec.slot : parse_err);
+          append_recent_plugin_log_locked(rec, rec->last_error);
+        } else if (!plugin_allows_slot_locked(rec->manifest, slot_spec.slot)) {
+          cap_denied = true;
+          denied_op = msg.type + ":" + slot_spec.slot;
+          rec->last_error = "capability denied: " +
+                            required_capability_for_slot(slot_spec.slot);
+        } else {
+          if (rec->state == PluginState::Starting) {
+            rec->state = PluginState::Running;
+            state_changed = true;
+          }
+          slot_spec.plugin_id = rec->manifest.id;
+          slot_spec.key = make_plugin_ui_slot_key(
+              rec->manifest.id, slot_spec.slot, slot_spec.item_id);
+          bool replaced = false;
+          for (auto& existing : rec->owned_ui_slots) {
+            if (existing.key == slot_spec.key) {
+              existing = std::move(slot_spec);
+              replaced = true;
+              break;
+            }
+          }
+          if (!replaced)
+            rec->owned_ui_slots.push_back(std::move(slot_spec));
+          ui_slots_dirty = true;
+        }
+      } else if (msg.type == "ui.slot.remove") {
+        if (msg.slot.empty() || !is_valid_plugin_slot(msg.slot)) {
+          rec->last_error = "invalid ui.slot.remove slot";
+        } else if (!plugin_allows_slot_locked(rec->manifest, msg.slot)) {
+          cap_denied = true;
+          denied_op = msg.type + ":" + msg.slot;
+        } else {
+          const size_t before = rec->owned_ui_slots.size();
+          if (msg.item_id.empty()) {
+            rec->owned_ui_slots.erase(
+                std::remove_if(rec->owned_ui_slots.begin(),
+                               rec->owned_ui_slots.end(),
+                               [&](const PluginUiSlotSpec& s) {
+                                 return s.slot == msg.slot;
+                               }),
+                rec->owned_ui_slots.end());
+          } else {
+            const std::string key = make_plugin_ui_slot_key(
+                rec->manifest.id, msg.slot, msg.item_id);
+            rec->owned_ui_slots.erase(
+                std::remove_if(rec->owned_ui_slots.begin(),
+                               rec->owned_ui_slots.end(),
+                               [&](const PluginUiSlotSpec& s) {
+                                 return s.key == key;
+                               }),
+                rec->owned_ui_slots.end());
+          }
+          if (rec->owned_ui_slots.size() != before)
+            ui_slots_dirty = true;
+        }
+      } else if (msg.type == "ui.dialog.show") {
+        if (!plugin_has_capability(rec->manifest, "ui.slots") &&
+            !plugin_has_capability(rec->manifest, "ui.dialog")) {
+          cap_denied = true;
+          denied_op = msg.type;
+          rec->last_error = "capability denied: ui.dialog";
+        } else if (parse_plugin_dialog_json(line, &dialog_spec)) {
+          dialog_spec.plugin_id = rec->manifest.id;
+          do_dialog = true;
+        }
+      } else if (msg.type == "search.upsert") {
+        if (!plugin_allows_slot_locked(rec->manifest, "overview.search")) {
+          cap_denied = true;
+          denied_op = msg.type;
+          rec->last_error = "capability denied: search";
+        } else if (!msg.item_id.empty() && !msg.title.empty()) {
+          if (rec->state == PluginState::Starting) {
+            rec->state = PluginState::Running;
+            state_changed = true;
+          }
+          PluginSearchItemSpec item;
+          item.plugin_id = rec->manifest.id;
+          item.item_id = msg.item_id;
+          item.title = msg.title;
+          item.subtitle = msg.subtitle;
+          item.icon = msg.icon.empty() ? "application-x-addon-symbolic" : msg.icon;
+          item.keywords = msg.keywords;
+          item.priority = msg.priority;
+          bool replaced = false;
+          for (auto& ex : rec->owned_search_items) {
+            if (ex.item_id == item.item_id) {
+              ex = std::move(item);
+              replaced = true;
+              break;
+            }
+          }
+          if (!replaced && rec->owned_search_items.size() < 64)
+            rec->owned_search_items.push_back(std::move(item));
+          ui_slots_dirty = true;
+        }
+      } else if (msg.type == "search.remove") {
+        if (!plugin_allows_slot_locked(rec->manifest, "overview.search")) {
+          cap_denied = true;
+          denied_op = msg.type;
+        } else {
+          rec->owned_search_items.erase(
+              std::remove_if(rec->owned_search_items.begin(),
+                             rec->owned_search_items.end(),
+                             [&](const PluginSearchItemSpec& it) {
+                               return it.item_id == msg.item_id;
+                             }),
+              rec->owned_search_items.end());
+          ui_slots_dirty = true;
+        }
+      } else if (msg.type == "search.clear") {
+        if (!plugin_allows_slot_locked(rec->manifest, "overview.search")) {
+          cap_denied = true;
+          denied_op = msg.type;
+        } else {
+          rec->owned_search_items.clear();
+          ui_slots_dirty = true;
+        }
+      } else if (msg.type == "context_menu.upsert") {
+        const std::string slot = msg.slot.empty() ? "dash.context_menu" : msg.slot;
+        if (slot != "dash.context_menu" && slot != "app_grid.context_menu") {
+          rec->last_error = "invalid context_menu slot: " + slot;
+        } else if (!plugin_allows_slot_locked(rec->manifest, slot)) {
+          cap_denied = true;
+          denied_op = msg.type + ":" + slot;
+          rec->last_error = "capability denied: context_menu";
+        } else if (!msg.item_id.empty() && !msg.title.empty()) {
+          if (rec->state == PluginState::Starting) {
+            rec->state = PluginState::Running;
+            state_changed = true;
+          }
+          PluginContextActionSpec act;
+          act.plugin_id = rec->manifest.id;
+          act.slot = slot;
+          act.action_id = msg.item_id;
+          act.title = msg.title;
+          act.icon = msg.icon;
+          act.app_filter = msg.app_filter;
+          bool replaced = false;
+          for (auto& ex : rec->owned_context_actions) {
+            if (ex.slot == act.slot && ex.action_id == act.action_id) {
+              ex = std::move(act);
+              replaced = true;
+              break;
+            }
+          }
+          if (!replaced && rec->owned_context_actions.size() < 32)
+            rec->owned_context_actions.push_back(std::move(act));
+          ui_slots_dirty = true;
+        }
+      } else if (msg.type == "context_menu.remove") {
+        const std::string slot = msg.slot.empty() ? "dash.context_menu" : msg.slot;
+        if (!plugin_allows_slot_locked(rec->manifest, slot)) {
+          cap_denied = true;
+          denied_op = msg.type + ":" + slot;
+        } else {
+          rec->owned_context_actions.erase(
+              std::remove_if(rec->owned_context_actions.begin(),
+                             rec->owned_context_actions.end(),
+                             [&](const PluginContextActionSpec& a) {
+                               return a.slot == slot &&
+                                      (msg.item_id.empty() ||
+                                       a.action_id == msg.item_id);
+                             }),
+              rec->owned_context_actions.end());
+          ui_slots_dirty = true;
+        }
       } else if (msg.type == "topbar.upsert") {
         if (!plugin_has_capability(rec->manifest, "topbar")) {
           cap_denied = true;
@@ -946,6 +1197,8 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
   if (do_qs_upsert) schedule_quicktoggle_upsert(qs_upsert);
   if (do_qs_remove) schedule_quicktoggle_remove(run->plugin_id, qs_remove_key);
   if (do_notify) schedule_notify(notify_title, notify_body, notify_app);
+  if (do_dialog) schedule_dialog_show(dialog_spec);
+  if (ui_slots_dirty) schedule_ui_slots_changed();
   if (state_changed) schedule_plugins_changed();
 }
 
@@ -1250,6 +1503,9 @@ void on_run_unexpected_exit(const std::string& plugin_id,
     rec->pid = 0;
     tb_clear.swap(rec->owned_topbar_keys);
     qs_clear.swap(rec->owned_quicktoggle_keys);
+    rec->owned_ui_slots.clear();
+    rec->owned_search_items.clear();
+    rec->owned_context_actions.clear();
 
     if (rec->state == PluginState::Disabled) {
       schedule_plugins_changed();
@@ -1472,6 +1728,21 @@ bool parse_plugin_manifest(const std::string& json_text,
         if (out_err) *out_err = "invalid version string";
         return false;
       }
+    } else if (key == "description") {
+      if (!parse_json_str(json_text, &pos, &out->description)) {
+        if (out_err) *out_err = "invalid description string";
+        return false;
+      }
+    } else if (key == "author") {
+      if (!parse_json_str(json_text, &pos, &out->author)) {
+        if (out_err) *out_err = "invalid author string";
+        return false;
+      }
+    } else if (key == "homepage" || key == "url") {
+      if (!parse_json_str(json_text, &pos, &out->homepage)) {
+        if (out_err) *out_err = "invalid homepage string";
+        return false;
+      }
     } else if (key == "exec") {
       if (!parse_json_str(json_text, &pos, &out->exec)) {
         if (out_err) *out_err = "invalid exec string";
@@ -1627,6 +1898,9 @@ void plugin_host_shutdown() {
         qs_clear.emplace_back(rec.manifest.id, k);
       rec.owned_topbar_keys.clear();
       rec.owned_quicktoggle_keys.clear();
+      rec.owned_ui_slots.clear();
+      rec.owned_search_items.clear();
+      rec.owned_context_actions.clear();
     }
     g_plugins.clear();
     g_initialized = false;
@@ -1689,6 +1963,7 @@ bool plugin_host_reload(std::string* out_err) {
     schedule_topbar_remove(kv.first, kv.second);
   for (const auto& kv : old_qs)
     schedule_quicktoggle_remove(kv.first, kv.second);
+  schedule_ui_slots_changed();
 
   {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -1767,6 +2042,9 @@ bool plugin_host_action(const std::string& op,
       rec->state = PluginState::Stopped;
       tb_clear.swap(rec->owned_topbar_keys);
       qs_clear.swap(rec->owned_quicktoggle_keys);
+      rec->owned_ui_slots.clear();
+      rec->owned_search_items.clear();
+      rec->owned_context_actions.clear();
     } else if (op == "disable") {
       set_disabled_in_config(plugin_id, true);
       rec->generation += 1;
@@ -1776,6 +2054,9 @@ bool plugin_host_action(const std::string& op,
       rec->state = PluginState::Disabled;
       tb_clear.swap(rec->owned_topbar_keys);
       qs_clear.swap(rec->owned_quicktoggle_keys);
+      rec->owned_ui_slots.clear();
+      rec->owned_search_items.clear();
+      rec->owned_context_actions.clear();
     } else if (op == "enable") {
       set_disabled_in_config(plugin_id, false);
       rec->crash_tracker.reset();
@@ -1790,6 +2071,9 @@ bool plugin_host_action(const std::string& op,
         rec->current_run.reset();
         tb_clear.swap(rec->owned_topbar_keys);
         qs_clear.swap(rec->owned_quicktoggle_keys);
+        rec->owned_ui_slots.clear();
+        rec->owned_search_items.clear();
+        rec->owned_context_actions.clear();
         need_start = true;
       }
     } else if (op == "start" || op == "restart" || op == "reset") {
@@ -1816,6 +2100,9 @@ bool plugin_host_action(const std::string& op,
       rec->pid = 0;
       tb_clear.swap(rec->owned_topbar_keys);
       qs_clear.swap(rec->owned_quicktoggle_keys);
+      rec->owned_ui_slots.clear();
+      rec->owned_search_items.clear();
+      rec->owned_context_actions.clear();
       need_start = true;
     } else {
       if (out_err) *out_err = "unsupported plugin op: " + op;
@@ -1866,6 +2153,14 @@ std::string plugin_host_list_json() {
     append_json_escaped(p.manifest.name, &out);
     out += ",\"version\":";
     append_json_escaped(p.manifest.version, &out);
+    out += ",\"description\":";
+    append_json_escaped(p.manifest.description, &out);
+    out += ",\"author\":";
+    append_json_escaped(p.manifest.author, &out);
+    out += ",\"homepage\":";
+    append_json_escaped(p.manifest.homepage, &out);
+    out += ",\"dir\":";
+    append_json_escaped(utf8_from_wide(p.manifest.dir), &out);
     out += ",\"state\":";
     append_json_escaped(plugin_state_name(p.state), &out);
     out += ",\"enabled\":";
@@ -1881,6 +2176,26 @@ std::string plugin_host_list_json() {
     for (size_t j = 0; j < p.manifest.capabilities.size(); ++j) {
       if (j > 0) out.push_back(',');
       append_json_escaped(p.manifest.capabilities[j], &out);
+    }
+    out += "],\"mounted_slots\":[";
+    std::vector<std::string> slot_names;
+    auto push_unique_slot = [&](const std::string& sn) {
+      if (std::find(slot_names.begin(), slot_names.end(), sn) == slot_names.end())
+        slot_names.push_back(sn);
+    };
+    if (!p.owned_topbar_keys.empty()) push_unique_slot("topbar.right");
+    if (!p.owned_quicktoggle_keys.empty()) push_unique_slot("quick_settings.toggles");
+    for (const auto& s : p.owned_ui_slots) push_unique_slot(s.slot);
+    if (!p.owned_search_items.empty()) push_unique_slot("overview.search");
+    for (const auto& a : p.owned_context_actions) push_unique_slot(a.slot);
+    for (size_t j = 0; j < slot_names.size(); ++j) {
+      if (j > 0) out.push_back(',');
+      append_json_escaped(slot_names[j], &out);
+    }
+    out += "],\"recent_logs\":[";
+    for (size_t j = 0; j < p.recent_logs.size(); ++j) {
+      if (j > 0) out.push_back(',');
+      append_json_escaped(p.recent_logs[j], &out);
     }
     out += "]}";
   }
@@ -1946,6 +2261,175 @@ void plugin_host_emit_desktop_changed(int count, int active) {
       std::to_string(count) + ",\"active\":" + std::to_string(active) + "}";
   for (auto& run : targets)
     run->write_line(msg);
+}
+
+std::vector<PluginUiSlotSpec> plugin_host_snapshot_ui_slots(
+    const std::string& slot_filter) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  std::vector<PluginUiSlotSpec> out;
+  for (const auto& p : g_plugins) {
+    if (p.state != PluginState::Running && p.state != PluginState::Starting)
+      continue;
+    for (const auto& s : p.owned_ui_slots) {
+      if (!slot_filter.empty() && s.slot != slot_filter)
+        continue;
+      out.push_back(s);
+    }
+  }
+  std::sort(out.begin(), out.end(),
+            [](const PluginUiSlotSpec& a, const PluginUiSlotSpec& b) {
+              if (a.slot != b.slot) return a.slot < b.slot;
+              if (a.order != b.order) return a.order < b.order;
+              return a.key < b.key;
+            });
+  return out;
+}
+
+std::string plugin_host_ui_slots_json(const std::string& slot_filter) {
+  return serialize_plugin_ui_slots_list_json(
+      plugin_host_snapshot_ui_slots(slot_filter));
+}
+
+bool plugin_host_emit_ui_event(const std::string& plugin_id,
+                               const std::string& slot,
+                               const std::string& widget_id,
+                               const std::string& event_type,
+                               const std::string& value_json) {
+  std::shared_ptr<PluginRun> run;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.manifest.id == plugin_id) {
+        run = p.current_run;
+        break;
+      }
+    }
+  }
+  if (!run)
+    return false;
+  std::string msg = "{\"type\":\"event\",\"event\":\"ui.event\",\"slot\":";
+  append_json_escaped(slot, &msg);
+  msg += ",\"widget_id\":";
+  append_json_escaped(widget_id, &msg);
+  msg += ",\"action\":";
+  append_json_escaped(event_type, &msg);
+  msg += ",\"value\":";
+  msg += (value_json.empty() ? "null" : value_json);
+  msg.push_back('}');
+  return run->write_line(msg);
+}
+
+std::vector<PluginSearchItemSpec> plugin_host_snapshot_search_items() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  std::vector<PluginSearchItemSpec> out;
+  for (const auto& p : g_plugins) {
+    if (p.state != PluginState::Running && p.state != PluginState::Starting)
+      continue;
+    for (const auto& item : p.owned_search_items)
+      out.push_back(item);
+  }
+  std::sort(out.begin(), out.end(),
+            [](const PluginSearchItemSpec& a, const PluginSearchItemSpec& b) {
+              if (a.priority != b.priority) return a.priority > b.priority;
+              return a.title < b.title;
+            });
+  return out;
+}
+
+void plugin_host_emit_search_activate(const std::string& plugin_id,
+                                      const std::string& item_id) {
+  std::shared_ptr<PluginRun> run;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.manifest.id == plugin_id) {
+        run = p.current_run;
+        break;
+      }
+    }
+  }
+  if (!run)
+    return;
+  std::string msg = "{\"type\":\"event\",\"event\":\"search.activate\",\"item_id\":";
+  append_json_escaped(item_id, &msg);
+  msg.push_back('}');
+  run->write_line(msg);
+}
+
+std::vector<PluginContextActionSpec> plugin_host_get_context_actions(
+    const std::string& slot,
+    const std::string& app_id,
+    const std::string& app_name) {
+  auto lower_copy = [](const std::string& s) {
+    std::string r = s;
+    for (char& c : r)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return r;
+  };
+  const std::string id_l = lower_copy(app_id);
+  const std::string name_l = lower_copy(app_name);
+
+  std::lock_guard<std::mutex> lock(g_mu);
+  std::vector<PluginContextActionSpec> out;
+  for (const auto& p : g_plugins) {
+    if (p.state != PluginState::Running && p.state != PluginState::Starting)
+      continue;
+    for (const auto& act : p.owned_context_actions) {
+      if (act.slot != slot)
+        continue;
+      if (!act.app_filter.empty()) {
+        const std::string f = lower_copy(act.app_filter);
+        if (id_l.find(f) == std::string::npos &&
+            name_l.find(f) == std::string::npos) {
+          continue;
+        }
+      }
+      out.push_back(act);
+    }
+  }
+  return out;
+}
+
+void plugin_host_emit_context_action(const std::string& plugin_id,
+                                     const std::string& slot,
+                                     const std::string& action_id,
+                                     const std::string& app_id,
+                                     const std::string& app_name) {
+  std::shared_ptr<PluginRun> run;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.manifest.id == plugin_id) {
+        run = p.current_run;
+        break;
+      }
+    }
+  }
+  if (!run)
+    return;
+  std::string msg =
+      "{\"type\":\"event\",\"event\":\"context_menu.activate\",\"slot\":";
+  append_json_escaped(slot, &msg);
+  msg += ",\"action_id\":";
+  append_json_escaped(action_id, &msg);
+  msg += ",\"app_id\":";
+  append_json_escaped(app_id, &msg);
+  msg += ",\"app_name\":";
+  append_json_escaped(app_name, &msg);
+  msg.push_back('}');
+  run->write_line(msg);
+}
+
+std::vector<std::string> plugin_host_get_recent_logs(
+    const std::string& plugin_id) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  for (const auto& p : g_plugins) {
+    if (p.manifest.id == plugin_id) {
+      return std::vector<std::string>(p.recent_logs.begin(),
+                                      p.recent_logs.end());
+    }
+  }
+  return {};
 }
 
 }  // namespace winome

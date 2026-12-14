@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "plugin-ui-schema.h"
+
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -23,6 +25,9 @@ struct PluginManifest {
   std::string id;
   std::string name;
   std::string version = "0.0.0";
+  std::string description;
+  std::string author;
+  std::string homepage;
   std::string exec;
   std::vector<std::string> args;
   std::vector<std::string> capabilities;
@@ -61,6 +66,8 @@ struct PluginHostCallbacks {
                  const std::string& body,
                  const std::string& app_name) = nullptr;
   void (*plugins_changed)() = nullptr;
+  void (*ui_slots_changed)() = nullptr;
+  void (*dialog_show)(const PluginDialogSpec& spec) = nullptr;
 };
 
 // Rate limiter bounding incoming messages per monotonic time window.
@@ -125,5 +132,32 @@ void plugin_host_emit_quicktoggle(const std::string& plugin_id,
                                   const std::string& slot,
                                   bool active);
 void plugin_host_emit_desktop_changed(int count, int active);
+
+// Universal declarative UI slots, search providers, and context menus (P5-3/P5-4).
+std::vector<PluginUiSlotSpec> plugin_host_snapshot_ui_slots(
+    const std::string& slot_filter = {});
+std::string plugin_host_ui_slots_json(const std::string& slot_filter = {});
+bool plugin_host_emit_ui_event(const std::string& plugin_id,
+                               const std::string& slot,
+                               const std::string& widget_id,
+                               const std::string& event_type,
+                               const std::string& value_json);
+
+std::vector<PluginSearchItemSpec> plugin_host_snapshot_search_items();
+void plugin_host_emit_search_activate(const std::string& plugin_id,
+                                      const std::string& item_id);
+
+std::vector<PluginContextActionSpec> plugin_host_get_context_actions(
+    const std::string& slot,
+    const std::string& app_id,
+    const std::string& app_name);
+void plugin_host_emit_context_action(const std::string& plugin_id,
+                                     const std::string& slot,
+                                     const std::string& action_id,
+                                     const std::string& app_id,
+                                     const std::string& app_name);
+
+std::vector<std::string> plugin_host_get_recent_logs(
+    const std::string& plugin_id);
 
 }  // namespace winome

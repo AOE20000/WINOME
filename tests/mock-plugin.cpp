@@ -19,6 +19,55 @@ int main(int argc, char** argv) {
     return 42;
   }
 
+  if (mode == "slots") {
+    std::printf("{\"type\":\"ready\"}\n");
+    std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"slots demo booted\"}\n");
+    std::printf(
+        "{\"type\":\"ui.slot.upsert\",\"slot\":\"quick_settings.footer\","
+        "\"item_id\":\"card1\",\"order\":1,\"title\":\"Demo Card\","
+        "\"widgets\":[{\"id\":\"sw1\",\"type\":\"switch_row\",\"title\":\"Boost\","
+        "\"subtitle\":\"Extra power\",\"icon\":\"weather-storm-symbolic\",\"value_bool\":true},"
+        "{\"id\":\"sl1\",\"type\":\"slider_row\",\"title\":\"Intensity\","
+        "\"value_num\":50,\"min_val\":0,\"max_val\":100,\"step\":5}]}\n");
+    std::printf(
+        "{\"type\":\"ui.slot.upsert\",\"slot\":\"settings.group:desktop\","
+        "\"item_id\":\"ext_grp\",\"title\":\"Demo Extension\","
+        "\"widgets\":[{\"id\":\"cb1\",\"type\":\"combo_row\",\"title\":\"Preset\","
+        "\"options\":[\"Low\",\"Balanced\",\"High\"],\"selected_index\":1}]}\n");
+    std::printf(
+        "{\"type\":\"ui.slot.upsert\",\"slot\":\"settings.prefs\","
+        "\"item_id\":\"prefs\",\"title\":\"Preferences\","
+        "\"widgets\":[{\"id\":\"ent1\",\"type\":\"entry_row\",\"title\":\"API Key\","
+        "\"value_str\":\"abc\"}]}\n");
+    std::printf(
+        "{\"type\":\"search.upsert\",\"item_id\":\"s1\",\"title\":\"Demo Quick Action\","
+        "\"subtitle\":\"Provided by slots plugin\",\"icon\":\"starred-symbolic\","
+        "\"keywords\":\"demo boost action\",\"priority\":10}\n");
+    std::printf(
+        "{\"type\":\"context_menu.upsert\",\"slot\":\"dash.context_menu\","
+        "\"item_id\":\"ctx1\",\"title\":\"Inspect App\",\"icon\":\"edit-find-symbolic\","
+        "\"app_filter\":\"code\"}\n");
+    char buf[4096];
+    while (std::fgets(buf, sizeof(buf), stdin) != nullptr) {
+      const std::string line(buf);
+      if (line.find("\"shutdown\"") != std::string::npos)
+        return 0;
+      if (line.find("\"ui.event\"") != std::string::npos &&
+          line.find("\"sw1\"") != std::string::npos) {
+        std::printf(
+            "{\"type\":\"ui.slot.upsert\",\"slot\":\"quick_settings.footer\","
+            "\"item_id\":\"card1\",\"order\":1,\"title\":\"Demo Card\","
+            "\"widgets\":[{\"id\":\"sw1\",\"type\":\"switch_row\",\"title\":\"Boost\","
+            "\"subtitle\":\"Updated\",\"value_bool\":false}]}\n");
+      } else if (line.find("\"search.activate\"") != std::string::npos) {
+        std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"search activated\"}\n");
+      } else if (line.find("\"context_menu.activate\"") != std::string::npos) {
+        std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"context activated\"}\n");
+      }
+    }
+    return 0;
+  }
+
   std::printf("{\"type\":\"ready\"}\n");
   std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"mock booted\"}\n");
   std::fprintf(stderr, "mock stderr hello\n");

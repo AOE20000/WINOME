@@ -7849,6 +7849,245 @@ int main() {
     winome::update_config(saved_cfg);
   }
 
+  // --- P5-3 & P5-4: Declarative Plugin UI Kit & Universal Extension Slots ---
+  {
+    // 1. Canonical slot validation & capability resolution.
+    CHECK(winome::is_valid_plugin_slot("topbar.left"));
+    CHECK(winome::is_valid_plugin_slot("topbar.center"));
+    CHECK(winome::is_valid_plugin_slot("topbar.right"));
+    CHECK(winome::is_valid_plugin_slot("quick_settings.header"));
+    CHECK(winome::is_valid_plugin_slot("quick_settings.toggles"));
+    CHECK(winome::is_valid_plugin_slot("quick_settings.sliders"));
+    CHECK(winome::is_valid_plugin_slot("quick_settings.footer"));
+    CHECK(winome::is_valid_plugin_slot("calendar.sidebar"));
+    CHECK(winome::is_valid_plugin_slot("calendar.notifications_header"));
+    CHECK(winome::is_valid_plugin_slot("overview.search"));
+    CHECK(winome::is_valid_plugin_slot("dash.context_menu"));
+    CHECK(winome::is_valid_plugin_slot("app_grid.context_menu"));
+    CHECK(winome::is_valid_plugin_slot("tray.popover_header"));
+    CHECK(winome::is_valid_plugin_slot("tray.popover_footer"));
+    CHECK(winome::is_valid_plugin_slot("settings.panel"));
+    CHECK(winome::is_valid_plugin_slot("settings.prefs"));
+    CHECK(winome::is_valid_plugin_slot("settings.group:desktop"));
+    CHECK(winome::is_valid_plugin_slot("settings.group:universal-access"));
+    CHECK(!winome::is_valid_plugin_slot("settings.group:"));
+    CHECK(!winome::is_valid_plugin_slot("settings.group:../bad"));
+    CHECK(!winome::is_valid_plugin_slot("unknown.slot"));
+    CHECK(winome::required_capability_for_slot("topbar.left") == "topbar");
+    CHECK(winome::required_capability_for_slot("settings.group:appearance") == "settings");
+
+    // 2. Declarative widget tree round-trip serialization & depth guard.
+    winome::PluginUiSlotSpec slot;
+    slot.plugin_id = "demo";
+    slot.slot = "settings.group:desktop";
+    slot.item_id = "main";
+    slot.key = winome::make_plugin_ui_slot_key("demo", slot.slot, slot.item_id);
+    slot.title = "Demo Group";
+    slot.order = 2;
+
+    winome::PluginWidgetSpec grp;
+    grp.id = "g1";
+    grp.type = winome::PluginWidgetType::PreferencesGroup;
+    grp.title = "Options";
+    grp.subtitle = "Configure demo plugin";
+
+    winome::PluginWidgetSpec sw;
+    sw.id = "sw1";
+    sw.type = winome::PluginWidgetType::SwitchRow;
+    sw.title = "Enable Boost";
+    sw.value_bool = true;
+    grp.children.push_back(sw);
+
+    winome::PluginWidgetSpec cb;
+    cb.id = "cb1";
+    cb.type = winome::PluginWidgetType::ComboRow;
+    cb.title = "Profile";
+    cb.options = {"Eco", "Balanced", "Turbo"};
+    cb.selected_index = 2;
+    grp.children.push_back(cb);
+
+    winome::PluginWidgetSpec sl;
+    sl.id = "sl1";
+    sl.type = winome::PluginWidgetType::SliderRow;
+    sl.title = "Opacity";
+    sl.value_num = 75.0;
+    sl.min_val = 10.0;
+    sl.max_val = 100.0;
+    sl.step = 5.0;
+    grp.children.push_back(sl);
+
+    slot.widgets.push_back(grp);
+    const std::string list_json =
+        winome::serialize_plugin_ui_slots_list_json({slot});
+    std::vector<winome::PluginUiSlotSpec> decoded;
+    std::string perr;
+    CHECK(winome::parse_plugin_ui_slots_list_json(list_json, &decoded, &perr));
+    CHECK(decoded.size() == 1);
+    CHECK(decoded[0].slot == "settings.group:desktop");
+    CHECK(decoded[0].widgets.size() == 1);
+    CHECK(decoded[0].widgets[0].children.size() == 3);
+    CHECK(decoded[0].widgets[0].children[0].value_bool == true);
+    CHECK(decoded[0].widgets[0].children[1].selected_index == 2);
+    CHECK(decoded[0].widgets[0].children[2].value_num == 75.0);
+
+    // Depth guard (> 6 nested groups must fail safely).
+    std::string deep = "{\"id\":\"d0\",\"type\":\"preferences_group\",\"children\":[";
+    for (int i = 1; i <= 8; ++i)
+      deep += "{\"id\":\"d" + std::to_string(i) + "\",\"type\":\"preferences_group\",\"children\":[";
+    deep += "{\"id\":\"leaf\",\"type\":\"label\",\"text\":\"x\"}";
+    for (int i = 0; i <= 8; ++i)
+      deep += "]}";
+    winome::PluginWidgetSpec deep_out;
+    CHECK(!winome::parse_plugin_widget_json(deep, &deep_out));
+
+    // 3. IPC plugin.ui_slots & plugin.ui_event trust gating.
+    winome::IpcCallbacks slot_ipc{};
+    slot_ipc.plugin_ui_slots_json = +[](const std::string& filter) -> std::string {
+      return "{\"slots\":[{\"key\":\"demo:" + filter + "\",\"slot\":\"" + filter +
+             "\",\"widgets\":[]}]}";
+    };
+    static bool s_ui_ev_ok = false;
+    s_ui_ev_ok = false;
+    slot_ipc.plugin_ui_event = +[](const std::string& pid, const std::string& s,
+                                   const std::string& wid, const std::string& ev,
+                                   const std::string& val) -> bool {
+      s_ui_ev_ok = (pid == "demo" && s == "settings.prefs" && wid == "sw1" &&
+                    ev == "toggle" && val == "true");
+      return s_ui_ev_ok;
+    };
+    winome::IpcClientTrust low_u{};
+    low_u.same_or_higher_il = false;
+    low_u.is_trusted_settings_app = false;
+    winome::IpcClientTrust trusted_s{};
+    trusted_s.same_or_higher_il = false;
+    trusted_s.is_trusted_settings_app = true;
+
+    CHECK(winome::ipc_dispatch_request_json(
+              "{\"cmd\":\"plugin.ui_slots\",\"slot\":\"settings.prefs\"}",
+              slot_ipc, &low_u)
+              .find("\"ok\":true") != std::string::npos);
+    CHECK(winome::ipc_dispatch_request_json(
+              "{\"cmd\":\"plugin.ui_event\",\"name\":\"demo\","
+              "\"slot\":\"settings.prefs\",\"widget_id\":\"sw1\","
+              "\"action\":\"toggle\",\"value_json\":\"true\"}",
+              slot_ipc, &low_u)
+              .find("plugin_action_denied") != std::string::npos);
+    CHECK(!s_ui_ev_ok);
+    CHECK(winome::ipc_dispatch_request_json(
+              "{\"cmd\":\"plugin.ui_event\",\"name\":\"demo\","
+              "\"slot\":\"settings.prefs\",\"widget_id\":\"sw1\","
+              "\"action\":\"toggle\",\"value_json\":\"true\"}",
+              slot_ipc, &trusted_s)
+              .find("\"ok\":true") != std::string::npos);
+    CHECK(s_ui_ev_ok);
+
+    // 4. End-to-end live child plugin in "slots" mode.
+    wchar_t mod_buf[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, mod_buf, MAX_PATH);
+    std::wstring exe_dir(mod_buf);
+    size_t slash = exe_dir.find_last_of(L"\\/");
+    exe_dir = (slash == std::wstring::npos) ? L"." : exe_dir.substr(0, slash);
+    const std::wstring mock_exe = exe_dir + L"\\winome-mock-plugin.exe";
+    int u8_len = WideCharToMultiByte(CP_UTF8, 0, mock_exe.c_str(), -1,
+                                     nullptr, 0, nullptr, nullptr);
+    std::string mock_utf8(static_cast<size_t>(std::max(0, u8_len - 1)), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, mock_exe.c_str(), -1, &mock_utf8[0], u8_len,
+                        nullptr, nullptr);
+    std::string mock_json_path;
+    for (char c : mock_utf8) {
+      if (c == '\\') mock_json_path += "\\\\";
+      else mock_json_path.push_back(c);
+    }
+
+    wchar_t tmp[MAX_PATH] = {};
+    GetTempPathW(MAX_PATH, tmp);
+    const std::wstring pdir =
+        std::wstring(tmp) + L"winome_slots_test_" +
+        std::to_wstring(GetCurrentProcessId());
+    const std::wstring sdir = pdir + L"\\slotsdemo";
+    CreateDirectoryW(pdir.c_str(), nullptr);
+    CreateDirectoryW(sdir.c_str(), nullptr);
+    const std::wstring mpath = sdir + L"\\manifest.json";
+    {
+      const std::string mf =
+          "{\"id\":\"slotsdemo\",\"name\":\"Slots Demo\",\"version\":\"2.0.0\","
+          "\"description\":\"Universal slot test\",\"author\":\"WINOME\","
+          "\"exec\":\"" + mock_json_path + "\",\"args\":[\"slots\"],"
+          "\"capabilities\":[\"ui.slots\"],\"max_memory_mb\":64,\"enabled\":true}";
+      HANDLE f = CreateFileW(mpath.c_str(), GENERIC_WRITE, 0, nullptr,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (f != INVALID_HANDLE_VALUE) {
+        DWORD wr = 0;
+        WriteFile(f, mf.data(), static_cast<DWORD>(mf.size()), &wr, nullptr);
+        CloseHandle(f);
+      }
+    }
+    SetEnvironmentVariableW(L"WINOME_PLUGINS_DIR", pdir.c_str());
+
+    static int s_slots_changed_calls = 0;
+    s_slots_changed_calls = 0;
+    winome::PluginHostCallbacks scbs{};
+    scbs.ui_slots_changed = +[]() { ++s_slots_changed_calls; };
+    winome::plugin_host_init(scbs);
+
+    auto pump_slots = [](auto pred, int max_ms) -> bool {
+      const ULONGLONG t0 = GetTickCount64();
+      while (!pred()) {
+        while (g_main_context_pending(nullptr))
+          g_main_context_iteration(nullptr, FALSE);
+        if (pred())
+          return true;
+        if (GetTickCount64() - t0 >= static_cast<ULONGLONG>(max_ms))
+          return false;
+        Sleep(15);
+      }
+      return true;
+    };
+
+    CHECK(pump_slots([&]() {
+      return winome::plugin_host_snapshot_ui_slots().size() >= 3 &&
+             !winome::plugin_host_snapshot_search_items().empty() &&
+             !winome::plugin_host_get_context_actions("dash.context_menu",
+                                                      "vscode", "VS Code")
+                  .empty();
+    }, 3000));
+    CHECK(s_slots_changed_calls > 0);
+    // Filter check: app_filter="code" must NOT match "notepad".
+    CHECK(winome::plugin_host_get_context_actions("dash.context_menu",
+                                                  "notepad", "Notepad")
+              .empty());
+    // Emit UI event and confirm plugin updates slot widget live.
+    CHECK(winome::plugin_host_emit_ui_event(
+        "slotsdemo", "quick_settings.footer", "sw1", "toggle", "false"));
+    CHECK(pump_slots([&]() {
+      const auto qs_slots =
+          winome::plugin_host_snapshot_ui_slots("quick_settings.footer");
+      return !qs_slots.empty() && !qs_slots[0].widgets.empty() &&
+             qs_slots[0].widgets[0].subtitle == "Updated";
+    }, 2500));
+
+    // Verify enriched plugin_host_list_json includes description & mounted_slots.
+    const std::string lj = winome::plugin_host_list_json();
+    CHECK(lj.find("\"description\":\"Universal slot test\"") != std::string::npos);
+    CHECK(lj.find("\"mounted_slots\":[") != std::string::npos);
+    CHECK(lj.find("\"quick_settings.footer\"") != std::string::npos);
+
+    // Stopping plugin clears all owned slots, search items, and context actions.
+    std::string stop_err;
+    CHECK(winome::plugin_host_action("stop", "slotsdemo", &stop_err));
+    CHECK(winome::plugin_host_snapshot_ui_slots().empty());
+    CHECK(winome::plugin_host_snapshot_search_items().empty());
+    CHECK(winome::plugin_host_get_context_actions("dash.context_menu",
+                                                  "vscode", "VS Code")
+              .empty());
+
+    winome::plugin_host_shutdown();
+    SetEnvironmentVariableW(L"WINOME_PLUGINS_DIR", nullptr);
+    DeleteFileW(mpath.c_str());
+    RemoveDirectoryW(sdir.c_str());
+    RemoveDirectoryW(pdir.c_str());
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

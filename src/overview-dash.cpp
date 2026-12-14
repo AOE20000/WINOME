@@ -21,6 +21,7 @@
 #include "notifications.h"
 #include "overview-secondary.h"
 #include "overview-trigger.h"
+#include "plugin-host.h"
 #include "st-engine.h"
 #include "system-status.h"
 #include "virtual-desktop.h"
@@ -793,7 +794,7 @@ deferred_notify_changed (gpointer user_data)
 }
 
 GtkWidget *
-make_dash_menu_btn (const char *text, GCallback cb, DashMenuCtx *ctx)
+make_dash_menu_btn (const char *text, GCallback cb, gpointer ctx)
 {
   GtkWidget *btn = gtk_button_new_with_label (text);
   gtk_widget_set_name (btn, "winome-dash-ctx-item");
@@ -1124,6 +1125,42 @@ show_dash_context_menu (WinomeDash *self, int index)
         GTK_BOX (box),
         make_dash_menu_btn (tr ("Open File Location", "打开文件所在位置"),
                             G_CALLBACK (on_dash_menu_location), ctx));
+  }
+
+  // Section 3.5 (P5-4): Plugin-registered dash.context_menu actions.
+  {
+    const auto p_actions =
+        plugin_host_get_context_actions ("dash.context_menu", app.id, app.name);
+    if (!p_actions.empty ()) {
+      gtk_box_append (GTK_BOX (box), make_dash_sep ());
+      struct DashPluginActCtx {
+        WinomeDash *self;
+        std::string plugin_id;
+        std::string action_id;
+        std::string app_id;
+        std::string app_name;
+      };
+      for (const auto &act : p_actions) {
+        auto *pctx = new DashPluginActCtx{
+            self, act.plugin_id, act.action_id, app.id, app.name};
+        GtkWidget *pbtn = make_dash_menu_btn (
+            act.title.c_str (),
+            G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+              auto *p = static_cast<DashPluginActCtx *> (ud);
+              if (p == nullptr)
+                return;
+              overview_dash_close_menu (GTK_WIDGET (p->self));
+              plugin_host_emit_context_action (
+                  p->plugin_id, "dash.context_menu", p->action_id, p->app_id,
+                  p->app_name);
+            }),
+            pctx);
+        g_object_set_data_full (
+            G_OBJECT (pbtn), "winome-dash-plugin-act", pctx,
+            [] (gpointer p) { delete static_cast<DashPluginActCtx *> (p); });
+        gtk_box_append (GTK_BOX (box), pbtn);
+      }
+    }
   }
 
   // Section 4: Quit (close all windows) when running.

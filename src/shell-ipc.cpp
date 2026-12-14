@@ -157,7 +157,10 @@ struct ParsedRequest {
   std::string body;
   std::string app;
   std::string name;
+  std::string slot;
+  std::string widget_id;
   std::string value;
+  std::string value_json;
   std::string tag;
   std::string action;
   std::string steps;
@@ -357,6 +360,12 @@ bool parse_flat_request(const std::string& json, ParsedRequest* out) {
       ok = parse_json_str(json, &pos, &out->app);
     } else if (key == "name") {
       ok = parse_json_str(json, &pos, &out->name);
+    } else if (key == "slot") {
+      ok = parse_json_str(json, &pos, &out->slot);
+    } else if (key == "widget_id") {
+      ok = parse_json_str(json, &pos, &out->widget_id);
+    } else if (key == "value_json") {
+      ok = parse_json_str(json, &pos, &out->value_json);
     } else if (key == "tag") {
       ok = parse_json_str(json, &pos, &out->tag);
     } else if (key == "action") {
@@ -1369,6 +1378,36 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
     const std::string body =
         cbs.plugin_list_json ? cbs.plugin_list_json() : "{\"plugins\":[]}";
     return std::string("{\"ok\":true,\"result\":") + body + "}";
+  }
+  if (req.cmd == "plugin.ui_slots") {
+    const std::string body =
+        cbs.plugin_ui_slots_json ? cbs.plugin_ui_slots_json(req.slot)
+                                 : "{\"slots\":[]}";
+    return std::string("{\"ok\":true,\"result\":") + body + "}";
+  }
+  if (req.cmd == "plugin.ui_event") {
+    if (!caller_can_admin_settings) {
+      return json_error(
+          "plugin_action_denied: requires elevated client or WINOME Settings");
+    }
+    if (req.name.empty() || req.slot.empty() || req.widget_id.empty()) {
+      return json_error(
+          "plugin.ui_event requires name, slot, and widget_id");
+    }
+    const std::string ev = req.action.empty() ? "click" : req.action;
+    std::string val_json = req.value_json;
+    if (val_json.empty()) {
+      if (req.has_value) {
+        append_json_escaped(req.value, &val_json);
+      } else {
+        val_json = "null";
+      }
+    }
+    const bool ok =
+        cbs.plugin_ui_event
+            ? cbs.plugin_ui_event(req.name, req.slot, req.widget_id, ev, val_json)
+            : false;
+    return ok ? "{\"ok\":true}" : json_error("plugin ui_event delivery failed");
   }
   if (req.cmd == "plugin.start" || req.cmd == "plugin.stop" ||
       req.cmd == "plugin.restart" || req.cmd == "plugin.enable" ||

@@ -6,6 +6,8 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "notifications.h"
+#include "plugin-host.h"
+#include "plugin-ui-gtk.h"
 #include "shell-panel.h"
 #include "st-engine.h"
 #include "system-status.h"
@@ -15,6 +17,7 @@
 
 #include <time.h>
 #include <string.h>
+#include <algorithm>
 #include <ctime>
 #include <string>
 #include <vector>
@@ -142,6 +145,8 @@ typedef struct {
   GtkWidget *message_view;
   GtkWidget *placeholder;
   GtkWidget *clear_btn;
+  GtkWidget *notif_header_slots_box;
+  GtkWidget *sidebar_slots_box;
   uint64_t last_notif_gen;
   int64_t last_age_minute;
   bool messages_dirty;
@@ -971,10 +976,36 @@ on_calendar_notifications_changed (void *user_data)
   rebuild_message_list (data, false);
 }
 
+static std::vector<GtkWidget *> g_calendar_instances;
+
+static void
+sync_calendar_declarative_slots (
+    CalendarData *data,
+    const std::vector<winome::PluginUiSlotSpec> &all_slots)
+{
+  if (data == nullptr)
+    return;
+  auto emit_cb = [] (const std::string &pid, const std::string &slot,
+                     const std::string &wid, const std::string &ev,
+                     const std::string &val_json) {
+    winome::plugin_host_emit_ui_event (pid, slot, wid, ev, val_json);
+  };
+  winome::rebuild_plugin_slot_box_gtk (
+      data->notif_header_slots_box, "calendar.notifications_header", all_slots,
+      winome::PluginUiSurface::PopoverCard, emit_cb);
+  winome::rebuild_plugin_slot_box_gtk (
+      data->sidebar_slots_box, "calendar.sidebar", all_slots,
+      winome::PluginUiSurface::PopoverCard, emit_cb);
+}
+
 static void
 on_calendar_destroy (GtkWidget *cal, gpointer G_GNUC_UNUSED user_data)
 {
   winome::notifications_remove_listener (on_calendar_notifications_changed, cal);
+  g_calendar_instances.erase (
+      std::remove (g_calendar_instances.begin (), g_calendar_instances.end (),
+                   cal),
+      g_calendar_instances.end ());
 }
 
 static void
@@ -1136,6 +1167,10 @@ winome_calendar_new (void)
   GtkWidget *msg_list = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class (msg_list, "message-list");
   gtk_widget_set_valign (msg_list, GTK_ALIGN_FILL);
+
+  data->notif_header_slots_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_visible (data->notif_header_slots_box, FALSE);
+  gtk_box_append (GTK_BOX (msg_list), data->notif_header_slots_box);
 
   GtkWidget *msg_view = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
   gtk_widget_add_css_class (msg_view, "message-view");
@@ -1313,20 +1348,39 @@ winome_calendar_new (void)
   gtk_button_set_child (GTK_BUTTON (clocks_btn), clocks_grid);
   gtk_box_append (GTK_BOX (displays_box), clocks_btn);
 
+  data->sidebar_slots_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_visible (data->sidebar_slots_box, FALSE);
+  gtk_box_append (GTK_BOX (displays_box), data->sidebar_slots_box);
+
   gtk_box_append (GTK_BOX (cal_col), displays_scroll);
   gtk_box_append (GTK_BOX (root), cal_col);
 
   // Attach the CalendarData to the root widget so its lifetime matches.
   g_object_set_data_full (G_OBJECT (root), "calendar-data", data, g_free);
+  g_calendar_instances.push_back (root);
   winome::notifications_add_listener (on_calendar_notifications_changed, root);
   g_signal_connect (root, "destroy", G_CALLBACK (on_calendar_destroy), NULL);
 
   rebuild_message_list (data, true);
+  sync_calendar_declarative_slots (data, winome::plugin_host_snapshot_ui_slots ());
   update_today_button_reactive (data);
   update_events_heading (data);
   winome_calendar_refresh (root);
 
   return root;
+}
+
+void
+winome_calendar_refresh_ui_slots (void)
+{
+  const auto all_slots = winome::plugin_host_snapshot_ui_slots ();
+  for (GtkWidget *cal : g_calendar_instances) {
+    if (cal == nullptr)
+      continue;
+    CalendarData *data = static_cast<CalendarData *> (
+        g_object_get_data (G_OBJECT (cal), "calendar-data"));
+    sync_calendar_declarative_slots (data, all_slots);
+  }
 }
 
 void

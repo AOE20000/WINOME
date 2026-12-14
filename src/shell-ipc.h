@@ -42,6 +42,12 @@ struct IpcCallbacks {
   DWORD (*watchdog_pid)() = nullptr;
   bool (*run_exec)(const std::string& cmdline, std::string* out_err) = nullptr;
   std::string (*plugin_list_json)() = nullptr;
+  std::string (*plugin_ui_slots_json)(const std::string& slot_filter) = nullptr;
+  bool (*plugin_ui_event)(const std::string& plugin_id,
+                          const std::string& slot,
+                          const std::string& widget_id,
+                          const std::string& event_type,
+                          const std::string& value_json) = nullptr;
   bool (*plugin_action)(const std::string& op,
                         const std::string& id,
                         std::string* out_err) = nullptr;

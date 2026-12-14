@@ -27,6 +27,8 @@
 #include "workspace-manager.h"
 #include "shell-panel.h"
 #include "background-apps.h"
+#include "plugin-host.h"
+#include "plugin-ui-gtk.h"
 #include "systray.h"
 
 #include <gdk/win32/gdkwin32.h>
@@ -4658,6 +4660,12 @@ winome_quick_settings_new (void)
     winome_quick_settings_grid_attach (grid, row, 2);
   }
 
+  // --- Declarative Plugin Slot: quick_settings.header ---
+  GtkWidget *qs_slot_header = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_visible (qs_slot_header, FALSE);
+  winome_quick_settings_grid_attach (grid, qs_slot_header, 2);
+  g_object_set_data (G_OBJECT (root), "qs-slot-header", qs_slot_header);
+
   // --- Row 1: volume slider, full width (with output device menu arrow) ---
   {
     GtkWidget *volume_menu_btn = NULL;
@@ -4685,6 +4693,12 @@ winome_quick_settings_new (void)
     gtk_widget_set_visible (brightness_row, FALSE);
     winome_quick_settings_grid_attach (grid, row, 2);
   }
+
+  // --- Declarative Plugin Slot: quick_settings.sliders ---
+  GtkWidget *qs_slot_sliders = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_visible (qs_slot_sliders, FALSE);
+  winome_quick_settings_grid_attach (grid, qs_slot_sliders, 2);
+  g_object_set_data (G_OBJECT (root), "qs-slot-sliders", qs_slot_sliders);
 
   // --- Row 3+: toggles grid (2 columns) ---
   {
@@ -4819,6 +4833,17 @@ winome_quick_settings_new (void)
   g_object_set_data (G_OBJECT (root), "dnd-toggle", dnd);
   GtkWidget *bg_apps = make_background_apps_toggle (root);
   winome_quick_settings_grid_attach (grid, bg_apps, 2);
+
+  // --- Declarative Plugin Slots: quick_settings.toggles & footer ---
+  GtkWidget *qs_slot_toggles = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_visible (qs_slot_toggles, FALSE);
+  winome_quick_settings_grid_attach (grid, qs_slot_toggles, 2);
+  g_object_set_data (G_OBJECT (root), "qs-slot-toggles", qs_slot_toggles);
+
+  GtkWidget *qs_slot_footer = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_visible (qs_slot_footer, FALSE);
+  gtk_box_append (GTK_BOX (root), qs_slot_footer);
+  g_object_set_data (G_OBJECT (root), "qs-slot-footer", qs_slot_footer);
 
   g_object_set_data (G_OBJECT (root), "wsmode-toggle", wsmode);
   g_object_set_data (G_OBJECT (root), "airplane-toggle", airplane);
@@ -5050,6 +5075,36 @@ winome_quick_settings_refresh_all (void)
 }
 
 static void
+sync_quick_settings_declarative_slots (
+    GtkWidget *root,
+    const std::vector<winome::PluginUiSlotSpec> &all_slots)
+{
+  if (root == nullptr)
+    return;
+  auto emit_cb = [] (const std::string &pid, const std::string &slot,
+                     const std::string &wid, const std::string &ev,
+                     const std::string &val_json) {
+    winome::plugin_host_emit_ui_event (pid, slot, wid, ev, val_json);
+  };
+  winome::rebuild_plugin_slot_box_gtk (
+      GTK_WIDGET (g_object_get_data (G_OBJECT (root), "qs-slot-header")),
+      "quick_settings.header", all_slots, winome::PluginUiSurface::PopoverCard,
+      emit_cb);
+  winome::rebuild_plugin_slot_box_gtk (
+      GTK_WIDGET (g_object_get_data (G_OBJECT (root), "qs-slot-sliders")),
+      "quick_settings.sliders", all_slots, winome::PluginUiSurface::PopoverCard,
+      emit_cb);
+  winome::rebuild_plugin_slot_box_gtk (
+      GTK_WIDGET (g_object_get_data (G_OBJECT (root), "qs-slot-toggles")),
+      "quick_settings.toggles", all_slots, winome::PluginUiSurface::PopoverCard,
+      emit_cb);
+  winome::rebuild_plugin_slot_box_gtk (
+      GTK_WIDGET (g_object_get_data (G_OBJECT (root), "qs-slot-footer")),
+      "quick_settings.footer", all_slots, winome::PluginUiSurface::PopoverCard,
+      emit_cb);
+}
+
+static void
 qs_register_and_sync_plugins (GtkWidget *root)
 {
   static bool s_brightness_cb_registered = false;
@@ -5061,6 +5116,16 @@ qs_register_and_sync_plugins (GtkWidget *root)
   winome::background_apps_add_listener (on_qs_background_apps_changed, root);
   g_signal_connect (root, "destroy", G_CALLBACK (on_qs_root_destroy), NULL);
   sync_quick_settings_plugins (root);
+  sync_quick_settings_declarative_slots (
+      root, winome::plugin_host_snapshot_ui_slots ());
+}
+
+void
+winome_quick_settings_refresh_ui_slots (void)
+{
+  const auto all_slots = winome::plugin_host_snapshot_ui_slots ();
+  for (GtkWidget *qs : g_qs_root_instances)
+    sync_quick_settings_declarative_slots (qs, all_slots);
 }
 
 void

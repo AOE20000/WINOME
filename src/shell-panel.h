@@ -283,6 +283,7 @@ void winome_shell_panel_plugin_upsert (const char *key,
                                        const char *text,
                                        const char *tooltip);
 void winome_shell_panel_plugin_remove (const char *key);
+void winome_shell_panel_refresh_ui_slots (void);
 
 // Request an asynchronous GTK redraw on all realized shell panels (e.g. after
 // fullscreen unhide or session unlock so DComp swapchains present fresh frames).

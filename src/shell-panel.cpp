@@ -27,6 +27,8 @@
 #include "workspace-manager.h"
 #include "wifi-networks.h"
 #include "quick-settings.h"
+#include "plugin-host.h"
+#include "plugin-ui-gtk.h"
 #include "notifications.h"
 #include "osd-window.h"
 #include "run-dialog.h"
@@ -2813,7 +2815,12 @@ typedef struct PanelStatus {
   GtkWidget *tray_pinned_box;
   GtkWidget *tray_inline_box;
   GtkWidget *plugin_box;
+  GtkWidget *plugin_left_box;
+  GtkWidget *plugin_center_box;
+  GtkWidget *plugin_right_slots_box;
   GtkWidget *tray_menu;
+  GtkWidget *tray_header_slots_box;
+  GtkWidget *tray_footer_slots_box;
   GtkWidget *tray_count_badge;
   GtkWidget *tray_grid_scroll;
   GtkWidget *tray_grid;
@@ -3633,6 +3640,10 @@ create_tray_button (PanelStatus *st)
   gtk_box_append (GTK_BOX (header), overflow_btn);
   gtk_box_append (GTK_BOX (st->tray_menu), header);
 
+  st->tray_header_slots_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_visible (st->tray_header_slots_box, FALSE);
+  gtk_box_append (GTK_BOX (st->tray_menu), st->tray_header_slots_box);
+
   // Empty state (centered GNOME muted icon + label + native tray shortcut).
   st->tray_empty_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
   gtk_widget_add_css_class (st->tray_empty_box, "tray-empty-box");
@@ -3685,6 +3696,10 @@ create_tray_button (PanelStatus *st)
   gtk_widget_add_css_class (st->tray_hint_label, "tray-menu-hint");
   gtk_widget_set_halign (st->tray_hint_label, GTK_ALIGN_CENTER);
   gtk_box_append (GTK_BOX (st->tray_menu), st->tray_hint_label);
+
+  st->tray_footer_slots_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_visible (st->tray_footer_slots_box, FALSE);
+  gtk_box_append (GTK_BOX (st->tray_menu), st->tray_footer_slots_box);
 
   GtkWidget *pop_win = make_panel_popover (button, st->tray_menu, FALSE);
   g_signal_connect (pop_win, "map", G_CALLBACK (on_tray_popover_map), st);
@@ -4451,6 +4466,48 @@ winome_shell_panel_plugin_remove (const char *key)
 }
 
 static void
+rebuild_declarative_panel_slots_for_status (
+    PanelStatus *st,
+    const std::vector<winome::PluginUiSlotSpec> &all_slots)
+{
+  if (st == nullptr || st->destroyed)
+    return;
+  auto emit_cb = [] (const std::string &pid, const std::string &slot,
+                     const std::string &wid, const std::string &ev,
+                     const std::string &val_json) {
+    winome::plugin_host_emit_ui_event (pid, slot, wid, ev, val_json);
+  };
+  winome::rebuild_plugin_slot_box_gtk (
+      st->plugin_left_box, "topbar.left", all_slots,
+      winome::PluginUiSurface::PanelCompact, emit_cb);
+  winome::rebuild_plugin_slot_box_gtk (
+      st->plugin_center_box, "topbar.center", all_slots,
+      winome::PluginUiSurface::PanelCompact, emit_cb);
+  winome::rebuild_plugin_slot_box_gtk (
+      st->plugin_right_slots_box, "topbar.right", all_slots,
+      winome::PluginUiSurface::PanelCompact, emit_cb);
+  winome::rebuild_plugin_slot_box_gtk (
+      st->tray_header_slots_box, "tray.popover_header", all_slots,
+      winome::PluginUiSurface::PopoverCard, emit_cb);
+  winome::rebuild_plugin_slot_box_gtk (
+      st->tray_footer_slots_box, "tray.popover_footer", all_slots,
+      winome::PluginUiSurface::PopoverCard, emit_cb);
+}
+
+void
+winome_shell_panel_refresh_ui_slots (void)
+{
+  const auto all_slots = winome::plugin_host_snapshot_ui_slots ();
+  for (GtkWidget *panel : g_registered_panels) {
+    if (panel == nullptr)
+      continue;
+    PanelStatus *st = static_cast<PanelStatus *> (
+        g_object_get_data (G_OBJECT (panel), "panel-status"));
+    rebuild_declarative_panel_slots_for_status (st, all_slots);
+  }
+}
+
+static void
 on_panel_destroy (GtkWidget *panel, gpointer user_data G_GNUC_UNUSED)
 {
   clear_panel_unhide_sync (panel, false);
@@ -5060,6 +5117,12 @@ build_shell_panel (bool primary)
   track_panel_widget (&status->activities_indicators, activities_indicators);
   g_object_set_data (G_OBJECT (panel), "activities-button", activities_btn);
   gtk_box_append (GTK_BOX (left_box), activities_btn);
+  {
+    GtkWidget *left_slots = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_visible (left_slots, FALSE);
+    gtk_box_append (GTK_BOX (left_box), left_slots);
+    track_panel_widget (&status->plugin_left_box, left_slots);
+  }
   sync_activities_dots (status);
   winome::ws::add_change_listener (on_panel_desktop_changed, status);
   // Every monitor's top bar is fully interactive: Activities + DateMenu +
@@ -5067,6 +5130,17 @@ build_shell_panel (bool primary)
   // clicked panel's monitor.
   gtk_box_append (GTK_BOX (center_box), create_clock_button (status, true));
   {
+    GtkWidget *center_slots = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_visible (center_slots, FALSE);
+    gtk_box_append (GTK_BOX (center_box), center_slots);
+    track_panel_widget (&status->plugin_center_box, center_slots);
+  }
+  {
+    GtkWidget *right_slots = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
+    gtk_widget_set_visible (right_slots, FALSE);
+    gtk_box_append (GTK_BOX (right_box), right_slots);
+    track_panel_widget (&status->plugin_right_slots_box, right_slots);
+
     GtkWidget *plugin_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
     gtk_widget_set_name (plugin_box, "panelPlugins");
     gtk_widget_set_visible (plugin_box, FALSE);
@@ -5082,6 +5156,9 @@ build_shell_panel (bool primary)
     gtk_box_append (GTK_BOX (right_box), create_tray_button (status));
     gtk_box_append (GTK_BOX (right_box), create_quick_settings (status));
   }
+
+  rebuild_declarative_panel_slots_for_status (
+      status, winome::plugin_host_snapshot_ui_slots ());
 
   winome_panel_layout_set (layout, left_box, center_box, right_box);
 

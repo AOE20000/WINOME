@@ -79,3 +79,5 @@ void winome_quick_settings_plugin_upsert (const char *key,
                                           const char *subtitle,
                                           gboolean active);
 void winome_quick_settings_plugin_remove (const char *key);
+void winome_quick_settings_refresh_ui_slots (void);
+void winome_calendar_refresh_ui_slots (void);

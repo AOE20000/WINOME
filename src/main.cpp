@@ -40,6 +40,7 @@
 #include "overview.h"
 #include "perf-metrics.h"
 #include "plugin-host.h"
+#include "plugin-ui-gtk.h"
 #include "quick-settings.h"
 #include "run-dialog.h"
 #include "shell-ipc.h"
@@ -1454,6 +1455,8 @@ on_activate (GtkApplication      *app,
     }
   };
   g_main_ipc_cbs.plugin_list_json = winome::plugin_host_list_json;
+  g_main_ipc_cbs.plugin_ui_slots_json = winome::plugin_host_ui_slots_json;
+  g_main_ipc_cbs.plugin_ui_event = winome::plugin_host_emit_ui_event;
   g_main_ipc_cbs.plugin_action = winome::plugin_host_action;
   g_main_ipc_cbs.watchdog_pid = +[] () -> DWORD {
     return g_watchdog_pid.load (std::memory_order_relaxed);
@@ -1922,6 +1925,20 @@ on_activate (GtkApplication      *app,
     winome::notify_shell (title, body, app_name);
   };
   plugin_cbs.plugins_changed = winome::refresh_looking_glass_plugins;
+  plugin_cbs.ui_slots_changed = +[] () {
+    winome_shell_panel_refresh_ui_slots ();
+    winome_quick_settings_refresh_ui_slots ();
+    winome_calendar_refresh_ui_slots ();
+  };
+  plugin_cbs.dialog_show = +[] (const winome::PluginDialogSpec &spec) {
+    winome::show_plugin_dialog_gtk (
+        spec,
+        [] (const std::string &pid, const std::string &slot,
+            const std::string &wid, const std::string &ev,
+            const std::string &val_json) {
+          winome::plugin_host_emit_ui_event (pid, slot, wid, ev, val_json);
+        });
+  };
 
   winome::ipc_server_start (g_main_ipc_cbs);
   winome::perf_record_phase_ms (

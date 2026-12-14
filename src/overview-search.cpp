@@ -11,6 +11,7 @@
 #include "end-session-dialog.h"
 #include "i18n.h"
 #include "monitor-manager.h"
+#include "plugin-host.h"
 #include "system-status.h"
 
 #include <shlobj.h>
@@ -695,6 +696,7 @@ enum class SearchItemKind {
   Calculator,
   File,
   Setting,
+  PluginResult,
   UrlOrCommand,
 };
 
@@ -706,6 +708,7 @@ struct SearchItem {
   HWND window_hwnd = nullptr;
   int window_desktop = -1;
   std::string payload;
+  std::string plugin_id;
   std::wstring wide_path;
 };
 
@@ -947,6 +950,11 @@ activate_item (WinomeSearchView *self, int idx, bool new_instance)
         close_ov ("search-win-settings", true);
         shell_open_utf8 (item.payload, target_mon);
       }
+      break;
+    }
+    case SearchItemKind::PluginResult: {
+      close_ov ("search-plugin-result", true);
+      plugin_host_emit_search_activate (item.plugin_id, item.payload);
       break;
     }
     case SearchItemKind::UrlOrCommand: {
@@ -1576,6 +1584,9 @@ rebuild_sync_providers (WinomeSearchView *self)
       {"emblem-system-symbolic", "WINOME Settings", "WINOME 设置",
        "Appearance, Top Bar & Overview", "外观、顶栏与概览设置",
        "winome settings preferences config 设置 偏好 配置", "winome:settings:"},
+      {"application-x-addon-symbolic", "Extensions", "扩展管理",
+       "WINOME Settings · Manage Plugins & Slots", "WINOME 设置 · 管理插件与扩展槽",
+       "extensions plugins addons 扩展 插件", "winome:settings:extensions"},
       {"preferences-desktop-appearance-symbolic", "Appearance", "外观设置",
        "WINOME Settings · Theme & Font", "WINOME 设置 · 主题与字体",
        "winome appearance theme dark light font 外观 主题 深色 浅色 字体",
@@ -1682,6 +1693,47 @@ rebuild_sync_providers (WinomeSearchView *self)
       self->items.push_back (std::move (item));
     }
     gtk_box_append (GTK_BOX (self->content), sec);
+  }
+
+  // 5.5. Plugin Search Providers (overview.search slot, P5-4).
+  {
+    const auto plugin_items = plugin_host_snapshot_search_items ();
+    std::vector<const PluginSearchItemSpec *> matched_plugins;
+    for (const auto &pi : plugin_items) {
+      const std::string hay = utf8_lower_local (
+          pi.title + " " + pi.subtitle + " " + pi.keywords + " " + pi.plugin_id);
+      if (match_all_search_terms (hay, self->terms))
+        matched_plugins.push_back (&pi);
+    }
+    if (!matched_plugins.empty ()) {
+      const size_t shown =
+          std::min<size_t> (matched_plugins.size (), kMaxListResults);
+      const int more = static_cast<int> (matched_plugins.size () - shown);
+      GtkWidget *list_box = nullptr;
+      GtkWidget *sec = make_provider_section_card (
+          self, "application-x-addon-symbolic",
+          winome::tr ("Extensions", "扩展"), more, "winome:settings:extensions",
+          &list_box);
+      for (size_t i = 0; i < shown; ++i) {
+        const PluginSearchItemSpec *pi = matched_plugins[i];
+        int item_idx = static_cast<int> (self->items.size ());
+        GtkWidget *row = make_list_row_button (
+            self, nullptr,
+            pi->icon.empty () ? "application-x-addon-symbolic"
+                              : pi->icon.c_str (),
+            pi->title,
+            pi->subtitle.empty () ? pi->plugin_id : pi->subtitle, item_idx);
+        gtk_box_append (GTK_BOX (list_box), row);
+
+        SearchItem item;
+        item.kind = SearchItemKind::PluginResult;
+        item.button = row;
+        item.plugin_id = pi->plugin_id;
+        item.payload = pi->item_id;
+        self->items.push_back (std::move (item));
+      }
+      gtk_box_append (GTK_BOX (self->content), sec);
+    }
   }
 
   // 6. Direct URL / Command ("> ...") / Web Search Provider.

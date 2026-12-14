@@ -19,6 +19,7 @@
 #include "monitor-manager.h"
 #include "notifications.h"
 #include "overview-secondary.h"
+#include "plugin-host.h"
 #include "st-engine.h"
 
 #include <gdk/win32/gdkwin32.h>
@@ -1075,6 +1076,42 @@ show_tile_context_menu (GtkWidget *tile, WinomeAppGrid *self,
         GTK_BOX (box),
         make_menu_button (tr ("Open File Location", "打开文件所在位置"),
                           G_CALLBACK (on_tile_action_location), ctx));
+  }
+
+  // Plugin-registered app_grid.context_menu actions (P5-4).
+  {
+    const auto p_actions = plugin_host_get_context_actions (
+        "app_grid.context_menu", entry.id, entry.name);
+    if (!p_actions.empty ()) {
+      gtk_box_append (GTK_BOX (box), make_menu_separator ());
+      struct GridPluginActCtx {
+        WinomeAppGrid *self;
+        std::string plugin_id;
+        std::string action_id;
+        std::string app_id;
+        std::string app_name;
+      };
+      for (const auto &act : p_actions) {
+        auto *pctx = new GridPluginActCtx{
+            self, act.plugin_id, act.action_id, entry.id, entry.name};
+        GtkWidget *pbtn = make_menu_button (
+            act.title.c_str (),
+            G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+              auto *p = static_cast<GridPluginActCtx *> (ud);
+              if (p == nullptr)
+                return;
+              app_grid_close_menu (GTK_WIDGET (p->self));
+              plugin_host_emit_context_action (
+                  p->plugin_id, "app_grid.context_menu", p->action_id,
+                  p->app_id, p->app_name);
+            }),
+            pctx);
+        g_object_set_data_full (
+            G_OBJECT (pbtn), "winome-grid-plugin-act", pctx,
+            [] (gpointer p) { delete static_cast<GridPluginActCtx *> (p); });
+        gtk_box_append (GTK_BOX (box), pbtn);
+      }
+    }
   }
 
   if (is_running) {

@@ -41,6 +41,8 @@ winome_sources = files(
   'dev-channel.cpp',
   'looking-glass.cpp',
   'plugin-host.cpp',
+  'plugin-ui-schema.cpp',
+  'plugin-ui-gtk.cpp',
   'run-dialog.cpp',
   'calendar.cpp',
   'st-engine.cpp',
