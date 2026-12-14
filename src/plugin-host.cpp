@@ -1099,11 +1099,13 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
   bool do_dev_mod_save = false;
   DevModuleSpec dev_mod_spec {};
   bool do_dev_mod_run = false;
+  bool do_dev_mod_stop = false;
   bool do_dev_mod_delete = false;
   std::string dev_mod_id;
   bool do_query_context = false;
   std::string query_req_id;
   std::string query_data_dir;
+  bool query_dev_allowed = false;
 
   {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -1377,6 +1379,9 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
           do_query_context = true;
           query_req_id = msg.req_id;
           query_data_dir = utf8_from_wide(plugin_data_directory(rec->manifest.id));
+          query_dev_allowed =
+              is_dev_allowed_in_config(rec->manifest.id) &&
+              plugin_declares_dev_capability(rec->manifest);
         } else {
           rec->last_error = "unknown query topic: " + msg.topic;
         }
@@ -1471,6 +1476,17 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
           do_dev_mod_run = !dev_mod_id.empty();
           dev_req_id = msg.req_id;
         }
+      } else if (msg.type == "dev.module.stop") {
+        if (!get_config().developer_mode || is_safe_mode() ||
+            !is_dev_allowed_in_config(rec->manifest.id) ||
+            !plugin_declares_dev_capability(rec->manifest)) {
+          cap_denied = true;
+          denied_op = msg.type;
+        } else {
+          dev_mod_id = !msg.module_id.empty() ? msg.module_id : msg.item_id;
+          do_dev_mod_stop = !dev_mod_id.empty();
+          dev_req_id = msg.req_id;
+        }
       } else if (msg.type == "dev.module.delete") {
         if (!get_config().developer_mode || is_safe_mode() ||
             !is_dev_allowed_in_config(rec->manifest.id) ||
@@ -1537,6 +1553,8 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
     append_json_escaped(cfg.language, &reply);
     reply += ",\"data_dir\":";
     append_json_escaped(query_data_dir, &reply);
+    reply += ",\"dev_allowed\":";
+    reply += (query_dev_allowed ? "true" : "false");
     reply += "}}";
     run->write_line(reply);
   }
@@ -1601,6 +1619,20 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
       reply += ",\"response\":";
       reply += mres;
     } else if (!merr.empty()) {
+      reply += ",\"error\":";
+      append_json_escaped(merr, &reply);
+    }
+    reply.push_back('}');
+    run->write_line(reply);
+  }
+  if (do_dev_mod_stop) {
+    std::string merr;
+    const bool ok = dev_modules_stop(dev_mod_id, run->plugin_id, &merr);
+    std::string reply = "{\"type\":\"dev.result\",\"req_id\":";
+    append_json_escaped(dev_req_id, &reply);
+    reply += ",\"op\":\"dev.module.stop\",\"ok\":";
+    reply += (ok ? "true" : "false");
+    if (!ok && !merr.empty()) {
       reply += ",\"error\":";
       append_json_escaped(merr, &reply);
     }

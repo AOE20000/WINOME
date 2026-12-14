@@ -89,6 +89,12 @@ bool dev_modules_run(const std::string& module_id,
                      std::string* out_result_json = nullptr,
                      std::string* out_err = nullptr);
 
+// Stops / cleans up a module's live effects (removes its "module:<id>:" CSS layers
+// and runs cleanup_commands) without deleting the disk file or altering enabled.
+bool dev_modules_stop(const std::string& module_id,
+                      const std::string& enforced_owner_plugin = {},
+                      std::string* out_err = nullptr);
+
 // Enables or disables a module on disk (disabling runs cleanup_commands & clears
 // its "module:<id>:" CSS layers).
 bool dev_modules_set_enabled(const std::string& module_id,

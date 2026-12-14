@@ -253,20 +253,24 @@ bool dev_modules_save_and_reload(const DevModuleSpec& spec_in,
   if (spec.name.empty())
     spec.name = spec.id;
 
-  // Enforce automatic binding when created by a plugin, and prevent plugins
-  // from overwriting standalone modules or modules owned by another plugin.
+  // Enforce automatic binding when created by a plugin, prevent plugins from
+  // overwriting standalone/other-plugin modules, and never let a plugin re-enable
+  // a module that the user explicitly disabled in Settings.
   if (!enforced_owner_plugin.empty()) {
     std::lock_guard<std::mutex> lk(g_dm_mu);
     for (const auto& existing : g_modules) {
-      if (existing.spec.id == spec.id &&
-          existing.spec.owner_plugin != enforced_owner_plugin) {
-        if (out_err) {
-          *out_err = "module id already owned by " +
-                     (existing.spec.owner_plugin.empty()
-                          ? std::string("standalone")
-                          : existing.spec.owner_plugin);
+      if (existing.spec.id == spec.id) {
+        if (existing.spec.owner_plugin != enforced_owner_plugin) {
+          if (out_err) {
+            *out_err = "module id already owned by " +
+                       (existing.spec.owner_plugin.empty()
+                            ? std::string("standalone")
+                            : existing.spec.owner_plugin);
+          }
+          return false;
         }
-        return false;
+        if (!existing.spec.enabled)
+          spec.enabled = false;
       }
     }
     spec.owner_plugin = enforced_owner_plugin;
@@ -378,6 +382,37 @@ bool dev_modules_run(const std::string& module_id,
   if (!ok && out_err)
     *out_err = "dev module execution failed";
   return ok;
+}
+
+bool dev_modules_stop(const std::string& module_id,
+                      const std::string& enforced_owner_plugin,
+                      std::string* out_err) {
+  DevModuleSpec spec;
+  DevShellOpCallback cb;
+  {
+    std::lock_guard<std::mutex> lk(g_dm_mu);
+    cb = g_shell_cb;
+    bool found = false;
+    for (auto& m : g_modules) {
+      if (m.spec.id == module_id) {
+        if (!enforced_owner_plugin.empty() &&
+            m.spec.owner_plugin != enforced_owner_plugin) {
+          if (out_err) *out_err = "module not owned by calling plugin";
+          return false;
+        }
+        m.status.active = false;
+        spec = m.spec;
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      if (out_err) *out_err = "unknown dev module: " + module_id;
+      return false;
+    }
+  }
+  cleanup_module_effects(spec, cb);
+  return true;
 }
 
 bool dev_modules_set_enabled(const std::string& module_id,

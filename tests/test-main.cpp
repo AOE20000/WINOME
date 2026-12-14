@@ -8250,13 +8250,30 @@ int main() {
     CHECK(dml1.find("\"owner_plugin\":\"devdemo\"") != std::string::npos);
     CHECK(dml1.find("\"bundled_in_plugin\":true") != std::string::npos);
 
-    // Security invariant: disabled module MUST NEVER execute (even by its owner plugin)!
+    // Security invariant: disabled module MUST NEVER execute (even by its owner plugin),
+    // and the owner plugin MUST NOT be able to re-enable it via dev_modules_save_and_reload!
     CHECK(winome::dev_modules_set_enabled("bundled-mod", false, "", &merr));
+    {
+      winome::DevModuleSpec reenable_attempt;
+      reenable_attempt.id = "bundled-mod";
+      reenable_attempt.name = "Bundled Blur";
+      reenable_attempt.owner_plugin = "devdemo";
+      reenable_attempt.trigger = "manual";
+      reenable_attempt.enabled = true;
+      reenable_attempt.commands = {"gtk.css layer=b css=\"#x{opacity:0.5;}\""};
+      CHECK(winome::dev_modules_save_and_reload(reenable_attempt, "devdemo", &merr));
+    }
     std::string run_res;
     CHECK(!winome::dev_modules_run("bundled-mod", "devdemo", &run_res, &merr));
     CHECK(merr.find("disabled") != std::string::npos);
 
-    // Execute standalone module with ZERO plugins loaded!
+    // Execute standalone module with ZERO plugins loaded, then stop cleanly without deleting!
+    CHECK(winome::dev_modules_run("standalone-mod", "", &run_res, &merr));
+    CHECK(winome::dev_style_list_json().find("\"module:standalone-mod:bg\"") !=
+          std::string::npos);
+    CHECK(winome::dev_modules_stop("standalone-mod", "", &merr));
+    CHECK(winome::dev_style_list_json().find("\"module:standalone-mod:bg\"") ==
+          std::string::npos);
     CHECK(winome::dev_modules_run("standalone-mod", "", &run_res, &merr));
     CHECK(winome::dev_style_list_json().find("\"module:standalone-mod:bg\"") !=
           std::string::npos);
