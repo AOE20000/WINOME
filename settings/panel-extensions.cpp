@@ -418,16 +418,10 @@ const char* friendly_trigger_label(SettingsContext* ctx, const std::string& trig
 
 void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
   auto* s = static_cast<ExtensionsPanelState*>(ud);
-  GtkWidget* win = adw_window_new();
-  gtk_window_set_title(
-      GTK_WINDOW(win),
-      s->ctx->tr("New DEV Module", "新建 DEV 模块"));
-  gtk_window_set_default_size(GTK_WINDOW(win), 520, 480);
-  if (s->page != nullptr) {
-    GtkRoot* root = gtk_widget_get_root(s->page);
-    if (root && GTK_IS_WINDOW(root))
-      gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(root));
-  }
+  AdwDialog* dlg = adw_dialog_new();
+  adw_dialog_set_title(dlg, s->ctx->tr("New DEV Module", "新建 DEV 模块"));
+  adw_dialog_set_content_width(dlg, 520);
+  adw_dialog_set_content_height(dlg, 500);
   GtkWidget* tv = adw_toolbar_view_new();
   GtkWidget* hb = adw_header_bar_new();
   GtkWidget* save_btn = gtk_button_new_with_label(s->ctx->tr("Save", "保存"));
@@ -488,14 +482,14 @@ void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
 
   struct NewModCtx {
     ExtensionsPanelState* st;
-    GtkWidget* win;
+    AdwDialog* dlg;
     GtkWidget* id_entry;
     GtkWidget* name_entry;
     GtkWidget* trig_dd;
     GtkWidget* cmd_view;
     GtkWidget* cln_view;
   };
-  auto* nctx = new NewModCtx{s, win, id_entry, name_entry, trig_dd,
+  auto* nctx = new NewModCtx{s, dlg, id_entry, name_entry, trig_dd,
                              cmd_view, cln_view};
   auto on_save = +[](GtkButton*, gpointer ud2) {
     auto* c = static_cast<NewModCtx*>(ud2);
@@ -546,7 +540,7 @@ void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
       c->st->ctx->show_toast(
           c->st->ctx->tr("DEV module saved", "已保存 DEV 模块"));
     }
-    gtk_window_close(GTK_WINDOW(c->win));
+    adw_dialog_close(c->dlg);
     rebuild_dev_modules_list(c->st);
   };
   g_signal_connect_data(
@@ -555,27 +549,38 @@ void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
       static_cast<GConnectFlags>(0));
 
   adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(tv), box);
-  adw_window_set_content(ADW_WINDOW(win), tv);
-  gtk_window_present(GTK_WINDOW(win));
+  adw_dialog_set_child(dlg, tv);
+  adw_dialog_present(dlg, s->page);
 }
 
 void show_plugin_prefs_window(ExtensionsPanelState* st,
                               const PluginListEntry& entry,
-                              const std::vector<PluginUiSlotSpec>& prefs_slots) {
-  GtkWidget* win = adw_window_new();
+                              const std::vector<PluginUiSlotSpec>& fallback_slots) {
+  // Fetch live slot state so sliders/switches always reflect latest values.
+  std::vector<PluginUiSlotSpec> live_all;
+  std::vector<PluginUiSlotSpec> effective_slots;
+  if (query_plugin_ui_slots(&live_all)) {
+    for (const auto& s : live_all) {
+      if (s.plugin_id == entry.id &&
+          (s.slot == "settings.prefs" || s.slot == "settings.panel") &&
+          !s.widgets.empty()) {
+        effective_slots.push_back(s);
+      }
+    }
+  }
+  if (effective_slots.empty())
+    effective_slots = fallback_slots;
+
+  // Use native AdwPreferencesDialog (in-window sheet) rather than a secondary
+  // Win32 top-level AdwWindow so closing it never triggers GTK4/Win32 owned
+  // HWND activation/Z-order loss or hides the main Settings window.
+  AdwDialog* dlg = adw_preferences_dialog_new();
   const std::string title =
       entry.name + " — " + st->ctx->tr("Preferences", "偏好设置");
-  gtk_window_set_title(GTK_WINDOW(win), title.c_str());
-  gtk_window_set_default_size(GTK_WINDOW(win), 520, 440);
-  if (st->page != nullptr) {
-    GtkRoot* root = gtk_widget_get_root(st->page);
-    if (root != nullptr && GTK_IS_WINDOW(root))
-      gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(root));
-  }
-
-  GtkWidget* tv = adw_toolbar_view_new();
-  GtkWidget* hb = adw_header_bar_new();
-  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(tv), hb);
+  adw_dialog_set_title(dlg, title.c_str());
+  adw_dialog_set_content_width(dlg, 540);
+  adw_dialog_set_content_height(dlg, 460);
+  adw_preferences_dialog_set_search_enabled(ADW_PREFERENCES_DIALOG(dlg), FALSE);
 
   GtkWidget* pref_page = adw_preferences_page_new();
   auto emit_cb = [ctx = st->ctx](const std::string& pid,
@@ -588,13 +593,13 @@ void show_plugin_prefs_window(ExtensionsPanelState* st,
       ctx->show_toast(ctx->tr("Extension is not running", "扩展当前未运行"));
     }
   };
-  for (const auto& s : prefs_slots) {
+  for (const auto& s : effective_slots) {
     append_plugin_slot_to_preferences_page(
         ADW_PREFERENCES_PAGE(pref_page), s, emit_cb);
   }
-  adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(tv), pref_page);
-  adw_window_set_content(ADW_WINDOW(win), tv);
-  gtk_window_present(GTK_WINDOW(win));
+  adw_preferences_dialog_add(ADW_PREFERENCES_DIALOG(dlg),
+                             ADW_PREFERENCES_PAGE(pref_page));
+  adw_dialog_present(dlg, st->page);
 }
 
 struct LiveLogsDialogState {
@@ -682,23 +687,19 @@ void on_logs_copy_clicked(GtkButton*, gpointer ud) {
 
 void show_plugin_logs_dialog(ExtensionsPanelState* st,
                              const PluginListEntry& entry) {
-  GtkWidget* win = adw_window_new();
+  AdwDialog* dlg = adw_dialog_new();
   const std::string title =
       entry.name + " — " + st->ctx->tr("Logs", "日志");
-  gtk_window_set_title(GTK_WINDOW(win), title.c_str());
-  gtk_window_set_default_size(GTK_WINDOW(win), 620, 420);
-  if (st->page != nullptr) {
-    GtkRoot* root = gtk_widget_get_root(st->page);
-    if (root != nullptr && GTK_IS_WINDOW(root))
-      gtk_window_set_transient_for(GTK_WINDOW(win), GTK_WINDOW(root));
-  }
+  adw_dialog_set_title(dlg, title.c_str());
+  adw_dialog_set_content_width(dlg, 640);
+  adw_dialog_set_content_height(dlg, 440);
 
   auto* ls = new LiveLogsDialogState{};
   ls->ctx = st->ctx;
   ls->plugin_id = entry.id;
   ls->fallback_error = entry.last_error;
   g_object_set_data_full(
-      G_OBJECT(win), "winome-live-logs", ls,
+      G_OBJECT(dlg), "winome-live-logs", ls,
       [](gpointer p) { delete static_cast<LiveLogsDialogState*>(p); });
 
   GtkWidget* tv = adw_toolbar_view_new();
@@ -740,8 +741,8 @@ void show_plugin_logs_dialog(ExtensionsPanelState* st,
 
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), view);
   adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(tv), scroll);
-  adw_window_set_content(ADW_WINDOW(win), tv);
-  gtk_window_present(GTK_WINDOW(win));
+  adw_dialog_set_child(dlg, tv);
+  adw_dialog_present(dlg, st->page);
 }
 
 void rebuild_extensions_list(ExtensionsPanelState* st);
