@@ -7,7 +7,7 @@
 ## 总体路线图
 
 <!-- excerpt:start -->
-WINOME 按四个阶段推进：**阶段一**完成 GNOME Shell 桌面外壳与可复用的独立后台服务；**阶段二**完成事件驱动改造、高刷新率适配与低功耗测试基线；**阶段三与阶段四**将在同一套后台服务之上，以独立进程形式开发 GNOME 风格文件管理器与系统设置中心。
+WINOME 按四个阶段推进：**阶段一**（GNOME Shell 桌面外壳、共享后台服务与沙盒插件生态）与**阶段二**（三域隔离、事件驱动与性能优化基线）主体已完成；**阶段四**（独立进程 Medium-IL 原生 GNOME 设置中心 `winome-settings.exe`，16 个原生面板与扩展管理器）已提前并入并率先落地；**阶段三**（独立 GNOME 文件管理器）已完成调研归档，将在下一阶段推进。
 <!-- excerpt:end -->
 
 ```mermaid
@@ -24,7 +24,7 @@ flowchart LR
 | **第一阶段** | 复刻 GNOME Shell 外观并嫁接 Windows 原生桌面能力 | `gnome-shell/`、`Cantarell/` | 原生 Win32 + WinRT 桥接，零注入 | `winome.exe` + `winome-worker.exe`（`GPL-2.0-only`） |
 | **第二阶段** | 多域进程外隔离、消除轮询与启动/渲染冗余，建立多进程复用性能基线 | 性能与渲染基线对照 [architecture.md](architecture.md) | 零 GTK 三域 Worker + 纯事件驱动、隔离 fontmap、离线壁纸转换与 LTO | 沿用并巩固 `winome.exe` + `winome-worker.exe`（`GPL-2.0-only`） |
 | **第三阶段** | 移植 GNOME Files 体验并彻底避开 Explorer/Shell 卡顿链 | `nautilus/` | `NtQueryDirectoryFile` + 异步 `ReadDirectoryChangesW` + `xdgmime` + Go VFS 借鉴 | 建议独立进程 + IPC（可选 `GPL-3.0-or-later`） |
-| **第四阶段** | 移植 GNOME Settings UI 并对接开源 Windows 系统后端 | `gnome-control-center/`（`51.beta`） | 复用 WINOME 现有原生模块 + 按面板对照/调用开源 Windows 项目 | 独立进程或兼容模块集成（规避 `GPL-3.0`/`AGPL-3.0` 直接链接） |
+| **第四阶段** | 独立进程原生 GNOME 设置中心（已落地 16 个原生面板，持续深化） | `gnome-control-center/`（`51.beta`） | 复用 `libwinome-service-client` + `WINOME_Shell_IPC` + 原生 Win32/COM | 独立 Medium-IL `winome-settings.exe`（GTK4 + `libadwaita 1.10`，`GPL-2.0-only` 洁净室实现） |
 
 ---
 
@@ -39,13 +39,13 @@ flowchart LR
 
 **已补齐的延伸能力（v0.3 – 当前）**：
 - **会话确认与外观统一**：60 秒倒计时会话确认弹窗（[end-session-dialog.cpp](../src/end-session-dialog.cpp)）与零注入 DWM 第三方窗口暗色标题栏/圆角/可选强调色边框（[window-theming.cpp](../src/window-theming.cpp)）均已落地；
-- **日常交互与设备控制**：零注入 `Win+←/→/↑/↓` 原生贴靠透传与 Win11 Snap Assist 放行（[overview-trigger.cpp](../src/overview-trigger.cpp)、[win-event-hook.cpp](../src/win-event-hook.cpp)）；对齐 GNOME Shell 40+ 的默认启动进入概览（`start_in_overview` 配置 + `--no-overview` 参数）、按屏 Z-order 未聚焦/先启动全屏自动隐藏、既有最大化窗口定向无感重排以及退出/看门狗残留顶栏工作区自检清除（[fullscreen-watcher.cpp](../src/fullscreen-watcher.cpp)、[main.cpp](../src/main.cpp)）；快捷面板内置音频输出设备切换（WASAPI + `IPolicyConfig`）与已配对蓝牙设备一键直连/断开（`KSPROPSETID_BtAudio` / `IOCTL_BTH_DISCONNECT_DEVICE` / `BluetoothSetServiceState`）；
-- **进程外扩展协议**：基于子进程 stdio + JSON 的轻量插件宿主机（[plugin-host.cpp](../src/plugin-host.cpp)，Job Object 隔离、能力白名单、`30 msg/s` 限流与 60s/3 次崩溃熔断）已覆盖 TopBar 与 Quick Settings 槽位并内置示例插件；
-- **后端域隔离与跨进程复用**：原 `src/` 中的系统/资源管理器/媒体原生后端已迁入零 GTK 三域 `winome-worker.exe`；`winome-worker.exe` 已支持**宿主托管共享**（`--service-pipe \\.\pipe\WINOME_Service_<domain>`，支持多客户端并发 RPC、事件 Pub/Sub 扇出与越权操作隔离）与**独立 `--serve` 模式**（脱离 `--parent-pid` 独立运行、单实例互斥与空闲自动退出），并导出零 GTK 静态客户端库 `libwinome-service-client`（[worker-service-client.h](../src/worker-service-client.h)）及 `winome-ctl service` 直连子命令，供第三、四阶段独立进程直接复用。
+- **日常交互与设备控制**：零注入 `Win+←/→/↑/↓` 原生贴靠透传与 Win11 Snap Assist 放行（[overview-trigger.cpp](../src/overview-trigger.cpp)、[win-event-hook.cpp](../src/win-event-hook.cpp)）；对齐 GNOME Shell 40+ 的默认启动进入概览（`start_in_overview` + `--no-overview`）、按屏 Z-order 全屏自动隐藏与游戏静默模式（`game_quiet_mode`）、既有最大化窗口定向无感重排与退出残留顶栏工作区自检清除；快捷面板内置音频输出切换、已配对蓝牙一键直连/断开、Wi-Fi WPA3/BSS 详情、顶栏输入法切换器、主题化 `Win+X` 菜单、Jump List 快捷任务、应用未读角标、PWA 识别、托盘图标固定与隐藏态 `Shell_TrayWnd` 零闪现右键菜单；`Alt+F2` 运行弹窗支持静默目标预检内联报错与 `Ctrl+Enter` 终端置顶；启动第三方应用默认降权至 Medium IL（`deelevate_launched_apps`）；虚拟桌面 COM 熔断时自动回退至 Pure WINOME 软件多工作区引擎；精准触控板/触屏滑动手势（`touch_gestures_enabled`）已接入基础框架；
+- **沙盒化插件生态、通用扩展槽位与解耦 DEV 模块**：基于 Medium-IL 子进程 + Win32 Job Object（含内核级 `IsProcessInJob` IPC 围栏）+ stdio JSON 的插件宿主机（[plugin-host.cpp](../src/plugin-host.cpp)、[dev-modules.cpp](../src/dev-modules.cpp)）统一管理 `%LOCALAPPDATA%\WINOME\plugins\` 下的插件与磁盘 DEV 模块，提供声明式 GNOME/Adwaita 组件库与全壳通用扩展槽位（顶栏、控制中心头/网格/底、日历、概览搜索、右键菜单、扩展偏好设置页）、11 类标准只读宿主事件总线及按扩展独立授权的 DEV Broker / 命名样式层；
+- **后端域隔离与跨进程复用**：原 `src/` 中的系统/资源管理器/媒体原生后端已迁入零 GTK 三域 `winome-worker.exe`；`winome-worker.exe` 已支持**宿主托管共享**（`--service-pipe \\.\pipe\WINOME_Service_<domain>`，支持多客户端并发 RPC、事件 Pub/Sub 扇出与越权操作隔离）与**独立 `--serve` 模式**（脱离 `--parent-pid` 独立运行、单实例互斥与空闲自动退出），并导出零 GTK 静态客户端库 `libwinome-service-client`（[worker-service-client.h](../src/worker-service-client.h)）及 `winome-ctl service` 直连子命令，已由第四阶段 `winome-settings.exe` 实战复用。
 
-**第一阶段剩余重点（视觉与手势交互收敛）**：
+**第一阶段剩余重点（视觉与触控手势深化）**：
 1. **视觉与交互打磨**：持续对照 `upstream/gnome-shell/` 收敛 TopBar、Quick Settings、DateMenu/SMTC 与 Activities Overview 的细节一致性与多屏边缘体验。
-2. **GNOME 40+ 多指触控板与触屏手势适配**：补齐 Windows 精准触控板（Precision Touchpad，基于 Raw Input `RIDEV_INPUTSINK` + `HID_USAGE_PAGE_DIGITIZER`/`HID_USAGE_DIGITIZER_TOUCH_PAD` 与遵循 Plan 2B 防火墙隔离的 `hid.dll` 解析）及触屏（`WM_POINTER*`）手势体系，覆盖三指上/下滑（桌面 ↔ Activities 概览 ↔ 应用网格 1:1 跟手进度）、三指左右滑（全局与概览内连续跟手切工作区）、触屏边缘滑动（下拉通知中心/上滑概览/侧边切工作区）及概览/应用网格水平轻扫，并妥善处理与 Windows 原生三指手势（任务视图/显示桌面）的冲突提示或避让策略。
+2. **多指触控板与触屏手势进阶**：在现有触控手势基础上持续完善 Windows Precision Touchpad 1:1 跟手过渡进度及与 Windows 原生三指手势的冲突避让策略。
 
 ---
 
@@ -81,12 +81,13 @@ flowchart LR
 
 ---
 
-## 第四阶段：移植 GNOME 设置 UI（`gnome-control-center`）与开源后端矩阵
+## 第四阶段：独立 GNOME 设置中心（`winome-settings.exe`）与开源后端矩阵
 
-### 4.1 UI 起步基础
-- 仓库 [upstream/gnome-control-center/](../upstream/gnome-control-center/) 已预置上游 **`51.beta`** 源码，协议为 **`GPL-2.0-or-later`**（`meson.build` 声明 `GPL2+`），基于 **GTK4 + libadwaita**。
-- 其面板清单（[shell/cc-panel-loader.c](../upstream/gnome-control-center/shell/cc-panel-loader.c) 及 `panels/` 目录）包含 `22` 个功能面板模块：`applications`、`background`、`bluetooth`、`color`、`display`、`keyboard`、`mouse`、`multitasking`、`network`（含 `wifi`）、`notifications`、`online-accounts`、`power`、`printers`、`privacy`、`search`、`sharing`、`sound`、`system`（含 `about`/`datetime`/`region`/`users` 子页）、`universal-access`、`wacom`、`wellbeing`、`wwan`。
-- `WINOME` 目前仅有轻量设置窗体（[src/settings-window.cpp](../src/settings-window.cpp)），第四阶段将其演进为完整的 GNOME Settings 风格独立应用或分面板模块，替换 Linux 专属后端（D-Bus / NetworkManager / UPower / CUPS / BlueZ）。
+### 4.1 现状与已落地基础（v0.5.0-Beta – 当前）
+- **已落地独立应用 `winome-settings.exe`**（[settings/](../settings/)）：采用 **方案 A（`GPL-2.0-only` 洁净室重构）**，基于 **GTK4 + `libadwaita 1.10`**（`LGPL-2.1-or-later`）与 `AdwNavigationSplitView` + 响应式 `AdwBreakpoint` + 可搜索侧边栏构建，以普通用户权限（Medium IL）独立运行，复用 `libwinome-fonts`、`libwinome-i18n` 与 `libwinome-service-client` 并与 `WINOME_Shell_IPC` 双向实时同步（离线自动读写 `config.json`）。
+- **已交付 16 个原生面板**：`wifi`（Wi-Fi 与网络）、`bluetooth`（蓝牙）、`appearance`（外观与主题/字体/强调色）、`multitasking`（多任务与桌面）、`notifications`（通知）、`extensions`（扩展与 DEV 模块管理器，含文件夹/ZIP 导入、原生 `AdwPreferencesDialog` 扩展设置与实时日志查看器）、`display`（显示器）、`sound`（声音）、`power`（电源）、`keyboard`（键盘与快捷键）、`mouse`（鼠标与触控板）、`apps`（应用）、`privacy`（隐私与安全）、`datetime`（日期与时间，含可选自动时间同步开关）、`region`（区域与语言）、`system`（系统诊断、一键导出排障包与关于）。
+- **合规与质量门禁**：CI 与 `meson test` 内置 `settings-license-guard`（确保全部源码保持 `GPL-2.0-only`）、`settings-smoke`（`--self-test` 全量实例化全部面板校验）与 `winome-settings.exe` 禁用 DLL 隔离检查；`src/settings-window.cpp` 已收敛为统一路由器（优先以 `CreateProcessWithTokenW` 无 SmartScreen 弹窗拉起并激活单实例 `winome-settings.exe`）。
+- **后续深化方向**：对照 [upstream/gnome-control-center/](../upstream/gnome-control-center/)（`51.beta`，`GPL-2.0-or-later`）持续丰富各硬件/系统面板的高级原位读写能力（如 CCD 多屏排列、Per-App 混音、蓝牙原生配对与打印机管理），其余受 Win11 强保护的高风险项优雅跳转 `ms-settings:*`。
 
 ### 4.2 开源 Windows 后端项目调研与映射矩阵
 
@@ -124,7 +125,7 @@ flowchart LR
    - **桌面外壳本体（`winome.exe`）保持管理员权限（辅以 `--no-elevate` 降级模式与计划任务静默自启）**：受 Windows UIPI 限制，Medium IL 进程在焦点落到管理员窗口时会被截断 `WH_KEYBOARD_LL`/`WH_MOUSE_LL`（导致 `Win` 键、热角与菜单外点击失灵），且无法向高权限窗口发送 `WM_CLOSE`/`SetWindowPos`；而 `uiAccess="true"` 强依赖商业受信任签名与 `Program Files` 安装，不适用于开源便携 zip。
    - **阶段三/四伴侣进程（`winome-files.exe`、`winome-settings.exe`）与 `winome-ctl.exe` 统一采用普通权限 UI（Medium IL）+ 按需短生命周期 UAC Helper**：既保障浏览器/聊天软件/编辑器间的 OLE 跨软件文件拖拽不被 UIPI 拦截、杜绝双击打开文件继承管理员令牌的安全风险，又覆盖 95% 日常读写与 `S:(ML;;NW;;;ME)` 共享管道复用；仅在写入受保护系统目录或修改系统级策略/驱动时短暂拉起 UAC Helper（或 `IFileOperation` 确认）。
 2. **跨进程字体复用与外部量化基准**：隔离字体与缓存方案已抽离为独立静态库 **`libwinome-fonts`**（[fonts/winome-fonts.h](../fonts/winome-fonts.h) / [fonts/winome-fonts.cpp](../fonts/winome-fonts.cpp) + 独立 `winome-fonts-resources` GResource，支持 `FontProfile::System`（默认 Windows 原生 `Microsoft YaHei UI` + `Segoe UI` + 10 个精选 CJK/Symbol/Emoji/Consolas，零内置字体释放）与 `FontProfile::Adwaita`（内置官方 GNOME 48+ `Adwaita Sans` 51.0 可变字体，SIL OFL-1.1）双档位及免重启实时切换、跨进程原子字体释放与中文用户名纯 ASCII 共享缓存目录回退，由 `winome.exe`、独立零壳耦合探针 `winome-font-probe.exe` 及未来第三、四阶段独立 GTK4/libadwaita 进程直接链接 `winome_fonts_dep` 复用）；[src/perf-metrics.h](../src/perf-metrics.h) 已落地冷启动分阶段计时与按显示器刷新率自适应标定的帧耗时统计，[tools/bench-idle-wakeups.ps1](../tools/bench-idle-wakeups.ps1) + [tools/winome-idle-wakeup.wprp](../tools/winome-idle-wakeup.wprp) 已落地 ETW/WPR 与免提权性能计数器空闲唤醒率外部基准，渲染也已固化为双分支 DirectComposition + `GSK_RENDERER=cairo`；剩余在接入 120Hz+ 真机屏幕后补充实测基线。
-3. **`libadwaita` + Win32 最小 PoC 验证**：大规模移植 `nautilus` 与 `gnome-control-center` UI 前，先用最小示例验证 UCRT64 `libadwaita`（`1.9.3-1`）在 Windows 下的 CSD 圆角阴影/Snap Layout 吸附、中文输入法（IME）重命名/搜索候选框兼容性，以及跨软件拖拽（OLE `IDropSource`/`IDropTarget` ↔ GTK4 `GdkDrag`/`GdkDrop`）。
+3. **`libadwaita` + Win32 验证结论（已完成）**：已在 `winome-settings.exe` 中完成 UCRT64 `libadwaita 1.10` 实战落地，解决了 Win32 CSD 最大化窗口拖拽还原的光标锚定偏移、原生 `AdwPreferencesDialog` / `AdwDialog` 嵌套弹层关闭不丢失主窗焦点、`--accent-bg-color` 动态跟随 Windows 强调色以及 `package.sh` 共用运行库打包。后续阶段三文件管理器可直接复用同一套 `libadwaita` Win32 壳层经验。
 4. **WinRT / 未文档化 COM 技术栈抉择**：评估是继续在 MinGW UCRT64 的 [src/winrt-bridge.cpp](../src/winrt-bridge.cpp) 中手写 `combase.dll` + vtable 槽位桥接（在完整蓝牙配对、CCD 多屏、WASAPI Per-App 路由下维护成本急剧上升），还是允许用 Rust（`windows-rs`）或 MSVC 编译极薄的纯 C-ABI 后端 DLL 供 GTK4 前端调用。
 5. **设置“接管 vs 跳转”清单与破坏性操作沙盒**：针对受 Win11 强保护/高风险项（如 `UserChoice` 默认应用 Hash、系统更新、BitLocker 等）划定“原生读写接管”与“优雅跳转 `ms-settings:*`”边界表；在 [tests/](../tests/) 扩充隔离目录树测试沙盒，对自写并发 `CopyFile2`、重解析点/OneDrive 占位符与 `$Recycle.Bin` 二进制写入做回归校验。
 

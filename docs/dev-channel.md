@@ -7,23 +7,26 @@ WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、
 ## 1. 前置条件与接入入口
 
 <!-- excerpt:start -->
-在 `Settings -> Behavior` 开启 **Developer Mode** 后，即可通过命令行工具 `winome-ctl.exe` 或 Looking Glass 控制台（`Alt+F2` 输入 `lg`），调用 36 项界面与系统调试指令（`dev.*`）、自动化测试（`test.*`）以及后台服务直连命令（`service`）。
+在设置（`多任务与桌面`）开启 **Developer Mode** 后，即可通过 `winome-ctl.exe`、Looking Glass 控制台（`Alt+F2` 输入 `lg`）或独立/插件绑定的磁盘 DEV 模块，调用 36 项界面与系统调试原语（`dev.*`）、命名样式层（`gtk.css layer=...`）、自动化测试（`test.*`）以及后台服务直连命令（`service`）。
 <!-- excerpt:end -->
 
-### 1.1 启用开发者模式
+### 1.1 启用开发者模式与安全门控
 
-- `dev.*` 与 `test.*` 均受配置项 `developer_mode` 门控；当 `developer_mode` 为 `false` 时，调用将直接返回 `{"ok":false,"error":"developer_mode is disabled"}`。
+- `dev.*`、`dev.module.*` 与 `test.*` 均受配置项 `developer_mode` 门控；当 `developer_mode` 为 `false` 时，调用将直接返回 `{"ok":false,"error":"developer_mode is disabled"}`。
+- **IPC 跨 IL 权限与插件 Job 围栏**：所有管理与写操作指令（`run.exec`、`config.set`、`config.reload`、`dev.*`、`dev.module.*`、`plugin.*`、`logs.clear`、`subsystem.trip`、`quit`）均强制校验调用方完整性级别或可信 `winome-settings.exe` 身份；同时通过内核 `IsProcessInJob` 拒绝任何插件沙盒内子进程绕过 stdio 宿主机直连 Named Pipe（返回 `plugin_ipc_bypass_denied`），且 `reload_config()` 在运行期锁存特权字段，防止磁盘篡改 `config.json` 自行开启 `developer_mode` 或授权 `dev_allowed_plugins`。
 - 开启方式：
-  - UI：`Settings -> Behavior` 中开启 **Developer Mode**；
-  - CLI：`winome-ctl.exe config set developer_mode true`（也可运行 `winome-ctl.exe dev op shell.config action=set key=developer_mode value=true`）。
+  - UI：在独立设置应用 **多任务与桌面（Multitasking）** 中开启 **开发者模式（Developer Mode）**；
+  - CLI（提权终端）：`winome-ctl.exe config set developer_mode true`。
 
-### 1.2 三种接入方式
+### 1.2 四种接入方式
 
-1. **非提权 CLI（`dist/WINOME-portable/winome-ctl.exe` 或 `build/ctl/winome-ctl.exe`）**
-   - `winome-ctl.exe` 不含 UAC 提权清单、无 GTK4 依赖；宿主服务端通过 `ipc_build_user_pipe_sddl()` 构造 `D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;<USER_SID>)S:(ML;;NW;;;ME)`，允许同用户 Medium-IL 进程直连命名管道 `\\.\pipe\WINOME_Shell_IPC`。
+1. **CLI（`dist/WINOME-portable/winome-ctl.exe` 或 `build/bin/winome-ctl.exe`）**
+   - `winome-ctl.exe` 不含 UAC 提权清单、无 GTK4 依赖；普通用户权限可免提权执行只读查询（`ping`/`status`/`inspect`/`logs`/`config get`/`service`），管理/修改/DEV 写指令需在与宿主同级权限终端或由可信 `winome-settings.exe` 发起。
 2. **Looking Glass Command 页**
    - 开启开发者模式后通过 `Alt+F2` 输入 `lg` 或运行 `winome-ctl.exe lg` 打开 Looking Glass，在 Command 页可直接输入 `dev.help`、`dev.op ...`、`dev.batch ...`、`test.trigger ...` 等指令。
-3. **原始 JSON 透传**
+3. **磁盘 DEV 模块（独立或插件附带）**
+   - 统一存放于 `%LOCALAPPDATA%\WINOME\plugins\`：独立模块位于 `<id>/module.json`，插件附带模块位于 `<plugin-id>/modules/<mod-id>.json`。支持 `commands` + `cleanup_commands`、独立命名样式层（`gtk.css layer=<name>`）及触发器（`manual` / `startup` / `overview_open` / `wallpaper_changed` / `theme_changed` / `fullscreen_changed` / `session_unlock` / `power_changed`），可在 **设置 → 扩展** 一键启用、手动执行（`dev.module.run`）或停止并清理效果（`dev.module.stop`）。
+4. **原始 JSON 透传**
    - 使用 `winome-ctl.exe cmd '{"cmd":"..."}'` 直接向 IPC 服务投递 JSON 请求。
 
 ---
@@ -136,7 +139,7 @@ winome-ctl.exe dev batch --file script.ops [--logs] [--stop-on-error] [--summary
 |---|---|---|
 | `gtk.windows` | 无 | 列出全部 GTK 顶层窗口：除 `index`/`visible`/`mapped`/`sensitive`/`opacity`/`w`/`h`/`scale`/`hwnd`/`renderer`/`name`/`title` 外，同步附带 Win32/DWM 字段 `win32_visible`、`cloaked`、`topmost`、`minimized`、`on_screen`、`exstyle`、`win32_rect` |
 | `gtk.tree` | `[window=0\|<name>\|0x<hwnd>]` `[max_depth=8]` `[measure=false]` | 导出控件树（`max_depth` 1..20，单次节点预算 400）。包含 `opacity`/`sensitive`；窗口根节点附带 `hwnd` 与 Win32/DWM 可见性；传入 `measure=true` 时对各节点调用 `gtk_widget_measure` 输出 `min_w`/`nat_w`/`min_h`/`nat_h` |
-| `gtk.css` | `[action=replace\|append\|list\|clear]` `[css=<rules>]` `[clear=true]` | 有状态内存级调试样式表（`GTK_STYLE_PROVIDER_PRIORITY_USER`）：`replace` 整表替换、`append` 增量追加、`list` 查看当前生效内容与字节数、`clear`（或旧参数 `clear=true`）移除并清空 |
+| `gtk.css` | `[action=replace\|append\|list\|clear]` `[layer=<name>]` `[css=<rules>]` `[clear=true]` | 有状态内存级调试样式表（`GTK_STYLE_PROVIDER_PRIORITY_USER`），支持命名独立层 `layer=<name>`（供插件与 DEV 模块互不污染地注入与清空）：`replace` 整层替换、`append` 增量追加、`list` 查看当前生效层与字节数、`clear` 移除并清空 |
 | `gtk.click` | `[window=0]` `[name=.. class=.. text=..]` `[fallback=mouse]` | 对 `GtkButton` 触发 `"clicked"` 信号，其它控件尝试 `gtk_widget_activate`。失败时返回明确 `reason`（`widget_not_visible` / `widget_not_sensitive` / `widget_not_activatable_use_fallback_mouse`）；对于靠 `GtkGestureClick` 响应的自定义控件（如 `WinomeActivitiesBtn`），传入 `fallback=mouse` 将在主线程算出客户区中心物理坐标并在主线程外通过 `SendInput` 执行物理点击 |
 | `gtk.prop` | `[window=0]` `[name=.. class=.. text=..]` `prop=<name>` `[value=..]` | 支持读写：`visible`、`opacity`、`sensitive`、`text`（兼容 `GtkEditable` 与 `GtkLabel`）、`classes`（写入支持 `+类名` 添加 / `-类名` 移除）；支持只读查询：`min_size`/`measure`（`min_w`/`nat_w`/`min_h`/`nat_h`/`w`/`h`）、`bounds`、`css_name`、`margins`（含 `margin_top`/`bottom`/`start`/`end` 别名） |
 | `gtk.node_at` | `x=<px> y=<px>` `[window=0]` `[screen=false]` | 调用 `gtk_widget_pick()` 返回命中点最内层叶节点 `target`（含 `min/nat` 测量）及从根窗到叶节点的完整 CSS 祖先链 `chain`。默认采用窗口逻辑坐标；若直接取自屏幕截屏坐标，传 `screen=true` 自动完成 `ScreenToClient` 与缩放换算 |

@@ -7,10 +7,11 @@ WINOME 在 Windows 下使用 MSYS2（UCRT64 工具链 + GTK4）进行开发与�
 | 工具 | 参考版本（随 MSYS2 UCRT64 滚动跟踪） | UCRT64 路径 |
 |------|----------|-------------|
 | GTK4 | 4.22.4 / 4.24.2+（无需锁版，双分支均支持 DComp） | `<MSYS2_ROOT>\ucrt64` |
+| libadwaita | 1.10.0+（供独立 `winome-settings.exe` 使用） | `<MSYS2_ROOT>\ucrt64` |
 | GCC | 16.2.0 | `<MSYS2_ROOT>\ucrt64\bin\gcc.exe` |
-| Meson | 1.12.0 | `<MSYS2_ROOT>\ucrt64\bin\meson.exe` |
+| Meson | 1.12.1 | `<MSYS2_ROOT>\ucrt64\bin\meson.exe` |
 | Ninja | 1.13.2 | `<MSYS2_ROOT>\ucrt64\bin\ninja.exe` |
-| pkg-config | 3.0.5 | `<MSYS2_ROOT>\ucrt64\bin\pkg-config.exe` |
+| pkg-config | 3.0.11 | `<MSYS2_ROOT>\ucrt64\bin\pkg-config.exe` |
 | sassc | 3.6.2 | `<MSYS2_ROOT>\ucrt64\bin\sassc.exe` |
 
 ### 推荐环境变量
@@ -22,11 +23,11 @@ WINOME 在 Windows 下使用 MSYS2（UCRT64 工具链 + GTK4）进行开发与�
 ### 依赖包安装
 
 ```bash
-pacman -S mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-pkgconf \
-          mingw-w64-ucrt-x86_64-meson mingw-w64-ucrt-x86_64-ninja \
-          mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-libepoxy \
-          mingw-w64-ucrt-x86_64-librsvg mingw-w64-ucrt-x86_64-sqlite3 \
-          mingw-w64-ucrt-x86_64-adwaita-icon-theme \
+pacman -S mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-libadwaita \
+          mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-meson \
+          mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcc \
+          mingw-w64-ucrt-x86_64-libepoxy mingw-w64-ucrt-x86_64-librsvg \
+          mingw-w64-ucrt-x86_64-sqlite3 mingw-w64-ucrt-x86_64-adwaita-icon-theme \
           mingw-w64-ucrt-x86_64-make
 ```
 
@@ -52,20 +53,22 @@ C:\msys64\usr\bin\bash.exe -lc 'export PATH=/ucrt64/bin:$PATH && ...'
 
 ```bash
 ./build.sh                  # 交互式菜单（支持按 v 设置版本号）
-./build.sh release          # 生产：release + LTO + NDEBUG -> build-release/
+./build.sh release          # 生产：release + LTO + NDEBUG -> build-release/bin/
 ./build.sh release --no-package # 跳过便携包目录同步（CI 单独打包时使用）
-./build.sh release -v 0.4.5 # 手动指定版本号（也可通过环境变量 WINOME_VERSION=0.4.5）
-./build.sh test             # 测试：debugoptimized         -> build/
-./build.sh debug            # 调试：-O0 -g                 -> build-debug/
+./build.sh release -v 0.5.0 # 手动指定版本号（也可通过环境变量 WINOME_VERSION=0.5.0）
+./build.sh test             # 测试：debugoptimized         -> build/bin/（若运行中为时间戳版本，自动优雅关闭、重编并热重启）
+./build.sh debug            # 调试：-O0 -g                 -> build-debug/bin/
 ./build.sh run              # 运行最近构建的 winome.exe
 ./build.sh clean            # 清理全部构建目录
 ```
+
+> **统一运行产物目录与自动热替换**：所有运行时可执行文件（`winome.exe`、`winome-worker.exe`、`winome-settings.exe`、`winome-ctl.exe`）统一输出到 `build*/bin/`（与便携包同级结构一致，确保壳层直启同目录 `winome-settings.exe` 与 `winome-worker.exe`）。本地执行 `./build.sh` 时，[tools/dev-hotswap.py](../tools/dev-hotswap.py) 会自动检测运行中的时间戳版本 `winome.exe`，在构建前优雅停止释放文件锁，构建完成后自动经 Explorer 交接重启新版本。
 
 **版本号同步机制**：
 - **本地默认（无固定版本号）**：未指定 `-v` / `--version` 或 `WINOME_VERSION` 时，由 `tools/resolve-version.py` 自动生成当前时间戳（`YYYYMMDD-HHMMSS`），因此本地每次构建都会得到新的构建号。
 - **手动指定**：通过 `./build.sh <方案> -v <version>`、`./package.sh --version <version>` 或 `meson setup -Dwinome_version=<version>` 传入，允许任意语义化/自定义版本（可选前导 `v` 自动剥离，例如 `v0.4.0` → `0.4.0`）。
 - **GitHub 自动注入**：`.github/workflows/ci.yml` 在分支/PR 构建时解析一次时间戳写入 `WINOME_VERSION`，测试与发布两套构建共用同一版本；`v*` 标签触发 `.github/workflows/release.yml` 时，工作流会 checkout 该标签、剥离 `v` 前缀并把标签版本注入 `WINOME_VERSION`；`workflow_dispatch` 也可手动传入 `tag`。
-- **全链路同步位置**：`winome-version.h`、`winome.exe` 与 `winome-ctl.exe` 的 Win32 PE `VERSIONINFO` 资源（FileVersion/ProductVersion 数值与字符串）、`winome.exe --version` / `winome-ctl.exe --version`、IPC `ping` / `status` JSON、`Settings -> About`、排障压缩包 `system-info.txt` 以及便携包 `VERSION.txt` / `README.txt`。
+- **全链路同步位置**：`winome-version.h`、`winome.exe` / `winome-worker.exe` / `winome-settings.exe` / `winome-ctl.exe` 的 Win32 PE `VERSIONINFO` 资源、`--version` CLI 输出、IPC `ping` / `status` JSON、`Settings -> System -> About`、排障压缩包 `system-info.txt` 以及便携包 `VERSION.txt` / `README.txt`。
 - **自动校验**：`package.sh`（`./build.sh release` 的打包步骤）在生成 zip 前会自动调用 `tools/check-version-sync.sh <version>`，逐项比对头文件、两个 EXE 的 PE 资源、两个 CLI 输出与便携包元数据；CI 的两个 workflow 在打包后也执行同一脚本，任意位置不一致即失败。也可手动运行：
   ```bash
   bash tools/check-version-sync.sh 0.4.0
@@ -97,7 +100,7 @@ C:\msys64\usr\bin\bash.exe -lc 'export PATH=/ucrt64/bin:$PATH && ...'
 ### 单元测试、样式检查与便携打包
 
 ```bash
-# 运行单元测试（winome:unit-tests）与 CSS 转换测试（winome:css-converter）
+# 运行全部 7 项测试（version-resolver / font-lib-standalone / dev-hotswap / settings-license-guard / settings-smoke / css-converter / unit-tests）
 meson test -C build --print-errorlogs
 meson test -C build-release --print-errorlogs
 
@@ -122,7 +125,7 @@ powershell -ExecutionPolicy Bypass -File tools\bench-idle-wakeups.ps1 -DurationS
 powershell -ExecutionPolicy Bypass -File tools\bench-idle-wakeups.ps1 -Mode etw -ProfileDetail Verbose -KeepEtl
 ```
 
-`package.sh` 会自动收集 `winome.exe`、GLib 辅助程序（`gdbus.exe`、`gspawn-win64-helper*.exe`）、`ldd` 递归闭包分析出的 `/ucrt64/bin/*.dll`、`gdk-pixbuf` loaders（含 `pixbufloader_svg.dll`）与 `loaders.cache`、`gschemas.compiled`、`Adwaita` symbolic/scalable 图标、`etc/fonts/`、许可声明与 `restore-taskbar.bat` 急救脚本，输出到 `dist/WINOME-portable/` 与 `dist/WINOME-win64-portable.zip`。
+`package.sh` 会自动收集 `winome.exe`、`winome-worker.exe`、`winome-settings.exe`、`winome-ctl.exe`、GLib 辅助程序（`gdbus.exe`、`gspawn-win64-helper*.exe`）、`ldd` 递归闭包分析出的 `/ucrt64/bin/*.dll`（含 `libadwaita-1-0.dll`）、`gdk-pixbuf` loaders（含 `pixbufloader_svg.dll`）与 `loaders.cache`、`gschemas.compiled`、`Adwaita` symbolic/scalable 图标、`etc/fonts/`、许可声明与 `restore-taskbar.bat` 急救脚本，输出到 `dist/WINOME-portable/` 与 `dist/WINOME-win64-portable.zip`。
 
 自动化流水线配置见 [.github/workflows/ci.yml](../.github/workflows/ci.yml) 与 [.github/workflows/release.yml](../.github/workflows/release.yml)，两者共享同一个可复用工作流 [.github/workflows/_build-win64.yml](../.github/workflows/_build-win64.yml)，在 `windows-latest` + `msys2/setup-msys2@v2`（`UCRT64`、`update: true` 滚动跟踪，不锁 GTK 旧版并在 Step Summary 输出实际解析的工具链版本）上依次执行 `test` 构建、单元测试、样式类检查、`release --no-package` 构建、双向 Plan 2B DLL 导入防火墙、校验和生成与发布版打包验证；`release.yml` 仅在独立的 `publish-release` 任务中声明 `contents: write` 权限并发布 GitHub Release。
 
@@ -136,7 +139,7 @@ export TMP='C:\tmp_winome' TEMP='C:\tmp_winome' TMPDIR='C:\tmp_winome'
 mkdir -p /c/tmp_winome
 meson setup build
 ninja -C build
-./build/src/winome.exe   # 需管理员权限运行
+./build/bin/winome.exe   # 需管理员权限运行
 ```
 
 > Meson 1.12 下若执行 `meson setup --reconfigure`，必须在仓库根目录传相对 builddir（如 `build`）；传绝对路径可能将 builddir 误判为 sourcedir 而失败。

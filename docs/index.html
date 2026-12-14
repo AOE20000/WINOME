@@ -5,14 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="google-site-verification" content="KDNwbrnQGs_3TjjicvcNecAX2chNAJ1Zy_TVIzu6aOY" />
   <title>WINOME — 运行在 Windows 上的原生 GNOME Shell 桌面环境</title>
-  <meta name="description" content="WINOME 是运行在 Windows 10/11 上的独立 GNOME 桌面环境：基于 GTK4 构建并采用前后台进程隔离，提供活动概览、三种多屏工作区模式、音频输出切换、已配对蓝牙连接、通知中心与快速设置。不注入系统进程，退出或崩溃自动还原原生任务栏。">
-  <meta name="keywords" content="WINOME, GNOME, GNOME Shell, Windows 桌面环境, 多屏工作区, 活动概览, GTK4, 开源">
+  <meta name="description" content="WINOME 是运行在 Windows 10/11 上的独立 GNOME 桌面环境：基于 GTK4 与 libadwaita 构建并采用前后台进程隔离，提供活动概览、三种多屏工作区与纯软回退、16 面板原生设置中心、沙盒插件与 DEV 模块生态、通知中心与快速设置。不注入系统进程，退出或崩溃自动还原原生任务栏。">
+  <meta name="keywords" content="WINOME, GNOME, GNOME Shell, Windows 桌面环境, 多屏工作区, 活动概览, GTK4, libadwaita, 开源">
   <meta name="theme-color" content="#0b0e14">
   <link rel="canonical" href="https://aoe20000.github.io/WINOME/">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://aoe20000.github.io/WINOME/">
   <meta property="og:title" content="WINOME — 运行在 Windows 上的原生 GNOME Shell 桌面环境">
-  <meta property="og:description" content="独立运行在 Windows 上的 GNOME 桌面环境：活动概览、三种多屏工作区模式、通知中心、音频输出切换与蓝牙连接，不注入系统进程，退出自动还原。">
+  <meta property="og:description" content="独立运行在 Windows 上的 GNOME 桌面环境：活动概览、三种多屏工作区与纯软回退、独立原生设置中心（16 面板）、沙盒插件生态、通知中心与快速设置，不注入系统进程，退出自动还原。">
   <meta property="og:image" content="https://aoe20000.github.io/WINOME/最新状态.png">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" type="image/svg+xml" href="./favicon.svg">
@@ -61,7 +61,7 @@
         </span>
         <span>WINOME</span>
         <!-- Static fallback; .github/workflows/pages.yml injects the release tag at deploy time. -->
-        <span class="brand-tag" id="brandVersionTag">v0.4.7</span>
+        <span class="brand-tag" id="brandVersionTag">v0.5.0-Beta</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary">
@@ -126,9 +126,9 @@
             <span data-i18n="hero_badge">独立桌面环境 · 不是主题皮肤 · Windows 10 / 11</span>
           </div>
           <h1 class="hero-title" id="heroTitle" data-i18n="hero_title">把 <span class="accent-text">GNOME 桌面</span>，原样搬到 Windows。</h1>
-          <p class="lead" data-i18n="hero_sub">不是换皮工具，也不是虚拟机。它基于 GTK4 构建，直接调用 Windows 原生系统接口，提供活动概览、每屏独立工作区、音频与蓝牙控制、通知中心和系统托盘。</p>
+          <p class="lead" data-i18n="hero_sub">不是换皮工具，也不是虚拟机。它基于 GTK4 与 libadwaita 构建，直接调用 Windows 原生系统接口，提供活动概览、每屏独立工作区、16 面板独立原生设置中心、沙盒插件生态、通知中心与系统托盘。</p>
 
-          <p class="trust-bar" data-i18n="trust_bar"><span>不注入系统进程</span> <span>后台进程隔离</span> <span>退出自动还原任务栏</span> <span>解压即用</span></p>
+          <p class="trust-bar" data-i18n="trust_bar"><span>不注入系统进程</span> <span>普通权限启动子应用</span> <span>前后台进程隔离</span> <span>退出自动还原任务栏</span></p>
 
           <div class="cta-row">
             <a class="btn-primary js-download-link" href="https://github.com/AOE20000/WINOME/releases" target="_blank" rel="noopener">
@@ -196,8 +196,8 @@
             <div class="feature-item">
               <span class="feature-num">03</span>
               <div>
-                <h3 data-i18n="ov_f3_t">同步开始菜单的应用网格</h3>
-                <p data-i18n="ov_f3_d">单向读取开始菜单固定项与自建文件夹，完整支持分页网格、拖拽排序建文件夹与居中弹层；右键可固定到 Dash 或以管理员启动。</p>
+                <h3 data-i18n="ov_f3_t">同步开始菜单的应用网格与 Jump List</h3>
+                <p data-i18n="ov_f3_d">单向读取开始菜单固定项与自建文件夹，完整支持分页网格、拖拽排序建文件夹、应用未读角标与右键 Jump List 快捷任务；启动应用默认自动降权至普通用户权限运行。</p>
               </div>
             </div>
             <div class="feature-item">
@@ -271,8 +271,8 @@
             <div class="feature-item">
               <span class="feature-num">03</span>
               <div>
-                <h3 data-i18n="ws_f3_t">跨屏拖拽与原生桌面兼容</h3>
-                <p data-i18n="ws_f3_d">支持左右、上下及负坐标多屏间跨屏拖拽窗口；<code>Win+Ctrl</code> 原生桌面快捷键照常可用，概览内可用药丸直接新建或删除桌面。</p>
+                <h3 data-i18n="ws_f3_t">跨屏拖拽、纯软回退与触控手势</h3>
+                <p data-i18n="ws_f3_d">支持全向跨屏拖拽窗口与精准触控板/触屏手势；即使系统虚拟桌面 COM 不可用或熔断，也会自动回退到纯 WINOME 软件多工作区引擎而非降级为单桌面。</p>
               </div>
             </div>
           </div>
@@ -328,22 +328,22 @@
             <div class="feature-item">
               <span class="feature-num">04</span>
               <div>
-                <h3 data-i18n="sys_f4_t">系统托盘与后台应用折叠栏</h3>
-                <p data-i18n="sys_f4_d">同时接管传统托盘、Win11 新版托盘与溢出区图标（右键呼出原应用菜单），并在面板底部统一列出无窗口后台程序，可选合并托盘应用。</p>
+                <h3 data-i18n="sys_f4_t">无闪现系统托盘与后台应用折叠栏</h3>
+                <p data-i18n="sys_f4_d">支持托盘图标置顶固定与后台应用合并；右键托盘图标直接走隐藏态原生菜单，不再同时弹出 Windows 任务栏。</p>
               </div>
             </div>
             <div class="feature-item">
               <span class="feature-num">05</span>
               <div>
-                <h3 data-i18n="sys_f5_t">快速设置与展开面板</h3>
-                <p data-i18n="sys_f5_d">复刻 GNOME 风格的双列快捷按钮与展开面板：支持三档电源模式、笔记本与外接显示器亮度调节、Wi-Fi 列表与加密连接、勿扰、夜间与飞行模式。</p>
+                <h3 data-i18n="sys_f5_t">快速设置、输入法切换与主题化 Win+X</h3>
+                <p data-i18n="sys_f5_d">双列快捷面板涵盖三档电源、屏幕亮度、Wi-Fi WPA3/密码连接、勿扰/夜间/飞行与游戏静默模式；顶栏内置 GNOME 输入法切换器与主题化 <code>Win+X</code> 快捷菜单。</p>
               </div>
             </div>
             <div class="feature-item">
               <span class="feature-num">06</span>
               <div>
-                <h3 data-i18n="sys_f6_t">明暗分开切，不碰壁纸</h3>
-                <p data-i18n="sys_f6_d">应用与系统明暗各自独立切换，支持跟随 Windows 强调色，只修改主题色设置，不会覆盖主题包或幻灯片壁纸。</p>
+                <h3 data-i18n="sys_f6_t">明暗分开切与自适应 Windows 强调色</h3>
+                <p data-i18n="sys_f6_d">应用与系统明暗各自独立切换，绝不覆盖幻灯片壁纸；开启跟随 Windows 强调色时自动适配深/浅底面对比度，并同步覆盖顶栏控制中心与独立设置窗口。</p>
               </div>
             </div>
           </div>
@@ -386,8 +386,8 @@
             <div class="feature-item">
               <span class="feature-num">01</span>
               <div>
-                <h3 data-i18n="sf_1_t">前后台进程隔离，不注入系统</h3>
-                <p data-i18n="sf_1_d">将系统接口、托盘与虚拟桌面、应用索引与动态壁纸拆分为独立后台进程运行，配备内存上限与心跳检测，单个模块异常时自动重启，不向 <code>explorer.exe</code> 注入代码。</p>
+                <h3 data-i18n="sf_1_t">三进程隔离、应用降权与零注入</h3>
+                <p data-i18n="sf_1_d">外壳、独立设置中心（Medium IL）与三域零 GTK 后台进程严格隔离，并经 Explorer 自动降权启动子应用；插件受内核 Job Object IPC 围栏限制，全程不向 <code>explorer.exe</code> 注入代码。</p>
               </div>
             </div>
             <div class="feature-item">
@@ -475,7 +475,7 @@
               <h3 class="map-group-title" data-i18n="map_g1">桌面与概览</h3>
               <div class="map-cards">
                 <button type="button" class="map-card" data-open-doc="architecture.md">
-                  <strong data-i18n="map_c01_t">Dash 收藏持久化</strong><span data-i18n="map_c01_d">常用应用固定到 Dash，支持右键菜单与重启保留。</span>
+                  <strong data-i18n="map_c01_t">Dash 收藏、角标与 Jump List</strong><span data-i18n="map_c01_d">支持固定应用、未读角标、PWA 识别与右键 Jump List 快捷任务。</span>
                 </button>
                 <button type="button" class="map-card" data-open-doc="architecture.md">
                   <strong data-i18n="map_c02_t">统一置顶 OSD</strong><span data-i18n="map_c02_d">整合工作区切换指示与音量/亮度边界反馈。</span>
@@ -501,7 +501,7 @@
                   <strong data-i18n="map_c07_t">全向跨屏拖拽</strong><span data-i18n="map_c07_d">拖到另一屏的概览、药丸或桌面即可归位。</span>
                 </button>
                 <button type="button" class="map-card" data-open-doc="architecture.md">
-                  <strong data-i18n="map_c08_t">桌面药丸管理</strong><span data-i18n="map_c08_d">在概览顶部直接新建或中键关闭虚拟桌面。</span>
+                  <strong data-i18n="map_c08_t">桌面药丸与纯软多工作区</strong><span data-i18n="map_c08_d">顶部药丸管理桌面，系统 COM 异常时无缝回退纯软多工作区引擎。</span>
                 </button>
                 <button type="button" class="map-card" data-open-doc="architecture.md">
                   <strong data-i18n="map_c09_t">高刷多屏与缩放适配</strong><span data-i18n="map_c09_d">显示器热插拔自动重排，自适应不同刷新率与 DPI。</span>
@@ -521,10 +521,10 @@
                   <strong data-i18n="map_c12_t">Wi-Fi 与蓝牙连接</strong><span data-i18n="map_c12_d">Wi-Fi 密码窗连接；已配对蓝牙设备一键连接或断开。</span>
                 </button>
                 <button type="button" class="map-card" data-open-doc="architecture.md">
-                  <strong data-i18n="map_c13_t">勿扰、夜间与飞行</strong><span data-i18n="map_c13_d">快捷开关状态与 Windows 系统设置实时联动。</span>
+                  <strong data-i18n="map_c13_t">勿扰、夜间、飞行与游戏静默</strong><span data-i18n="map_c13_d">快捷开关与系统实时联动，全屏游戏自动进入静默防打扰模式。</span>
                 </button>
                 <button type="button" class="map-card" data-open-doc="architecture.md">
-                  <strong data-i18n="map_c14_t">明暗与强调色跟随</strong><span data-i18n="map_c14_d">应用与系统明暗独立切换，可选统一第三方窗口标题栏与圆角。</span>
+                  <strong data-i18n="map_c14_t">自适应强调色、输入法与 Win+X</strong><span data-i18n="map_c14_d">自适应深浅强调色、顶栏输入法切换器与主题化 Win+X 快捷菜单。</span>
                 </button>
               </div>
             </div>
@@ -541,7 +541,7 @@
                   <strong data-i18n="map_c17_t">通知深链与联动清除</strong><span data-i18n="map_c17_d">点通知直达源应用，清除条目同步更新系统中心。</span>
                 </button>
                 <button type="button" class="map-card" data-open-doc="architecture.md">
-                  <strong data-i18n="map_c18_t">托盘原生右键菜单</strong><span data-i18n="map_c18_d">右键托盘图标直接呼出应用自己的菜单。</span>
+                  <strong data-i18n="map_c18_t">无闪现托盘右键与图标固定</strong><span data-i18n="map_c18_d">隐藏态直呼应用原生右键菜单不弹出任务栏，支持固定常用托盘图标。</span>
                 </button>
                 <button type="button" class="map-card" data-open-doc="architecture.md">
                   <strong data-i18n="map_c19_t">后台应用折叠栏</strong><span data-i18n="map_c19_d">集中管理无可见窗口的常驻程序，支持合并托盘。</span>
@@ -552,7 +552,7 @@
               <h3 class="map-group-title" data-i18n="map_g5">隔离与可靠</h3>
               <div class="map-cards">
                 <button type="button" class="map-card" data-open-doc="architecture.md">
-                  <strong data-i18n="map_c20_t">进程隔离与看门狗</strong><span data-i18n="map_c20_d">后台模块异常自动恢复，退出或强杀都会还原原生任务栏。</span>
+                  <strong data-i18n="map_c20_t">进程隔离、子应用降权与看门狗</strong><span data-i18n="map_c20_d">后台异常自动自愈、子应用默认 Medium IL 启动、退出必然还原任务栏。</span>
                 </button>
                 <button type="button" class="map-card" data-open-doc="architecture.md">
                   <strong data-i18n="map_c21_t">崩溃恢复与会话确认</strong><span data-i18n="map_c21_d">独立崩溃恢复窗口 + 60 秒关机/重启确认弹窗。</span>
@@ -568,8 +568,8 @@
             <div class="map-group">
               <h3 class="map-group-title" data-i18n="map_g6">设置与便携</h3>
               <div class="map-cards">
-                <button type="button" class="map-card" data-open-doc="theme-and-ui.md">
-                  <strong data-i18n="map_c24_t">原生 GTK4 设置窗</strong><span data-i18n="map_c24_d">涵盖外观、行为、诊断与关于四页，实时查看遥测。</span>
+                <button type="button" class="map-card" data-open-doc="long-term-plan.md">
+                  <strong data-i18n="map_c24_t">独立原生 GNOME 设置（16 面板）</strong><span data-i18n="map_c24_d">独立 Medium-IL libadwaita 应用，覆盖硬件、扩展管理与诊断导出。</span>
                 </button>
                 <button type="button" class="map-card" data-open-doc="architecture.md">
                   <strong data-i18n="map_c25_t">配置修改热重载</strong><span data-i18n="map_c25_d">编辑 <code>config.json</code> 即时生效，无需重启桌面。</span>
@@ -599,43 +599,43 @@
             <span class="eyebrow-line"></span>
             <span data-i18n="ext_eyebrow">06 · EXTENSIBILITY &amp; DEVELOPERS</span>
           </div>
-          <h2 class="sec-title" id="extTitle" data-i18n="ext_title">插件扩展、共享服务与开发者工具</h2>
-          <p class="lead" data-i18n="ext_lead">插件在独立子进程中运行，按权限白名单授权并在频繁崩溃时自动停用；后台服务支持跨进程复用。开启开发者模式后，可使用内建控制台与命令行工具进行检查和自动化测试。</p>
+          <h2 class="sec-title" id="extTitle" data-i18n="ext_title">沙盒扩展生态、DEV 模块与开发者工具</h2>
+          <p class="lead" data-i18n="ext_lead">扩展运行在 Medium-IL + Win32 Job Object 沙盒中（内核级 IPC 防越权围栏），可向全壳通用槽位挂载原生 GNOME/Adwaita 控件并订阅 11 类只读宿主事件；开启开发者模式后还可编排独立磁盘 DEV 模块与调用调试通道。</p>
 
           <div class="feature-stream feature-grid-2">
             <div class="feature-item">
               <span class="feature-num">01</span>
               <div>
-                <h3 data-i18n="ext_f1_t">WINOME 自有插件格式（非 GNOME 扩展）</h3>
-                <p data-i18n="ext_f1_d">采用 <code>manifest.json</code> 与进程外 stdio JSON 协议，支持任意语言编写；<strong>不支持</strong>直接加载原版 GNOME Shell 扩展。</p>
+                <h3 data-i18n="ext_f1_t">通用扩展槽位与原生 Adwaita 组件库</h3>
+                <p data-i18n="ext_f1_d">采用跨语言 <code>manifest.json</code> + stdio JSON 协议（<strong>不兼容</strong>原版 Linux GNOME 扩展），支持在顶栏、控制中心、日历、概览搜索、右键菜单与扩展设置页声明式挂载开关、滑块、下拉、进度条与按钮等组件。</p>
               </div>
             </div>
             <div class="feature-item">
               <span class="feature-num">02</span>
               <div>
-                <h3 data-i18n="ext_f2_t">能力白名单、限流与熔断</h3>
-                <p data-i18n="ext_f2_d">仅开放 <code>topbar</code>、<code>quicksettings</code>、<code>notify</code>、<code>desktop.read</code> 四类能力；默认限流 <code>30 msg/s</code>，60 秒内崩溃 3 次自动停用。</p>
+                <h3 data-i18n="ext_f2_t">Medium-IL 沙盒、11 类事件与解耦 DEV 模块</h3>
+                <p data-i18n="ext_f2_d">统一管理 <code>plugins/</code> 目录（支持设置页一键导入文件夹/ZIP 与查看实时日志），内置 11 类只读宿主事件（壁纸、屏幕、主题、全屏、锁屏、电源、网络、媒体等）及按扩展独立授权的磁盘 DEV 模块与命名样式层。</p>
               </div>
             </div>
             <div class="feature-item">
               <span class="feature-num">03</span>
               <div>
                 <h3 data-i18n="ext_f3_t">可复用的跨进程后台服务</h3>
-                <p data-i18n="ext_f3_d"><code>winome-worker.exe</code> 支持独立运行（<code>--serve</code>）并通过每用户命名管道向其他进程提供状态查询与事件订阅，附带无 GUI 依赖客户端库与 <code>winome-ctl service</code> 命令。</p>
+                <p data-i18n="ext_f3_d"><code>winome-worker.exe</code> 支持独立运行（<code>--serve</code>）并通过每用户命名管道向 <code>winome-settings.exe</code> 等其他进程共享状态查询与事件订阅，附带无 GUI 客户端库与 <code>winome-ctl service</code>。</p>
               </div>
             </div>
             <div class="feature-item">
               <span class="feature-num">04</span>
               <div>
                 <h3 data-i18n="ext_f4_t">5 页 Looking Glass 控制台</h3>
-                <p data-i18n="ext_f4_d">提供命令、日志、控件检查器、窗口层级与插件管理 5 个页面，支持 <code>user-debug.css</code> 热重载，不占用全局热键。</p>
+                <p data-i18n="ext_f4_d">提供命令、日志、控件检查器、窗口层级与插件管理 5 个页面，支持命名样式层与 <code>user-debug.css</code> 热重载，不占用全局热键。</p>
               </div>
             </div>
             <div class="feature-item">
               <span class="feature-num">05</span>
               <div>
                 <h3 data-i18n="ext_f5_t">命令行调试与空闲功耗测试</h3>
-                <p data-i18n="ext_f5_d">非提权工具 <code>winome-ctl</code> 提供 36 项界面与系统调试指令及自动化测试；仓库附带 <code>tools/bench-idle-wakeups.ps1</code> 脚本，用于量化静置时的 CPU 唤醒率。</p>
+                <p data-i18n="ext_f5_d">工具 <code>winome-ctl</code> 提供 36 项界面与系统调试原语、自动化测试及 IPC 跨权限门控；仓库附带 <code>tools/bench-idle-wakeups.ps1</code> 量化静置 CPU 唤醒率。</p>
               </div>
             </div>
           </div>
@@ -660,7 +660,7 @@
             </div>
           </div>
 
-          <p class="note-body" data-i18n="ext_build_note">准备 MSYS2（UCRT64 + GTK4）后，在仓库根目录运行 <code>./build.sh release</code> 编译约 4.8MB 核心，<code>./package.sh</code> 直接产出便携包；以下技术文档均实时读取自仓库 <code>docs/</code> 目录。</p>
+          <p class="note-body" data-i18n="ext_build_note">准备 MSYS2（UCRT64 + GTK4 + libadwaita）后，在仓库根目录运行 <code>./build.sh release</code> 统一构建至 <code>build-release/bin/</code>，<code>./package.sh</code> 直接产出便携包；以下技术文档均实时读取自仓库 <code>docs/</code> 目录。</p>
 
           <div class="doc-link-grid" aria-label="Core Documentation Index">
             <button type="button" class="doc-mini-link" data-open-doc="architecture.md">
@@ -706,7 +706,7 @@
               <tbody>
                 <tr><th data-i18n="req_os_l">操作系统</th><td data-i18n="req_os_v">Windows 10 / Windows 11（64 位）</td></tr>
                 <tr><th data-i18n="req_perm_l">运行权限</th><td data-i18n="req_perm_v">需要管理员权限：隐藏原生任务栏、管理提权窗口与完整虚拟桌面</td></tr>
-                <tr><th data-i18n="req_vd_l">多桌面边界</th><td data-i18n="req_vd_v">Win11 22621 / 24H2+ 支持完整虚拟桌面；更早版本降级为单工作区</td></tr>
+                <tr><th data-i18n="req_vd_l">多桌面边界</th><td data-i18n="req_vd_v">Win11 22621 / 24H2+ 优先调用原生虚拟桌面；更早版本或 COM 异常时自动回退至纯 WINOME 软件多工作区引擎</td></tr>
                 <tr><th data-i18n="req_size_l">体积</th><td data-i18n="req_size_v">便携 zip 约 25–26MB，解压后约 73MB（核心约 4.8MB）</td></tr>
                 <tr><th data-i18n="req_install_l">安装与自启</th><td data-i18n="req_install_v">便携免安装，默认无开机自启</td></tr>
                 <tr><th data-i18n="req_av_l">安全提示</th><td data-i18n="req_av_v">首次运行可能被 SmartScreen 或杀软拦截，核对 GitHub Release 来源与校验值后选“仍要运行”</td></tr>
@@ -743,7 +743,7 @@
               <div class="kbd-item"><span data-i18n="k5">带当前窗口切至相邻工作区</span><kbd>Win + Shift + PgUp / PgDn</kbd></div>
               <div class="kbd-item"><span data-i18n="k6">任意屏幕左上角触发概览</span><kbd data-i18n="k6k">↖ 左上角热角</kbd></div>
               <div class="kbd-item"><span data-i18n="k7">原生窗口贴靠与切换（系统原生处理）</span><kbd>Win + ←/→/↑/↓ · Alt+Tab</kbd></div>
-              <div class="kbd-item"><span data-i18n="k8">打开运行弹窗 / 逐层退出概览</span><kbd>Alt + F2 · Esc</kbd></div>
+              <div class="kbd-item"><span data-i18n="k8">打开运行弹窗（含 Ctrl+Enter 终端）/ 主题化 Win+X 菜单</span><kbd>Alt + F2 · Win + X</kbd></div>
             </div>
           </div>
 
@@ -764,7 +764,7 @@ winome.exe --safe-mode</pre>
             </details>
             <details>
               <summary data-i18n="q2">为什么需要管理员权限？不提权会怎样？</summary>
-              <p data-i18n="a2">隐藏原生任务栏、切换工作区时管理已提权窗口，以及调用完整虚拟桌面接口都需要管理员权限。若未提权且系统接口受阻，虚拟桌面会在 8 秒超时后降级为单工作区。</p>
+              <p data-i18n="a2">隐藏原生任务栏、切换工作区时管理已提权窗口，以及调用完整虚拟桌面接口都需要管理员权限（启动第三方应用时会自动降权回普通权限）。若未提权或系统 COM 受阻，多工作区会自动无缝回退至纯 WINOME 软件多工作区引擎。</p>
             </details>
             <details>
               <summary data-i18n="q3">会收集个人数据或要求登录账号吗？</summary>
@@ -776,7 +776,7 @@ winome.exe --safe-mode</pre>
             </details>
             <details>
               <summary data-i18n="q5">支持哪些 Windows 版本？</summary>
-              <p data-i18n="a5">支持 64 位 Windows 10 与 Windows 11。完整虚拟桌面创建、删除与切换需 Windows 11 22621 或 24H2 及以上版本；更早版本仍可运行，会自动降级为单工作区。</p>
+              <p data-i18n="a5">支持 64 位 Windows 10 与 Windows 11。Windows 11 22621 / 24H2+ 优先直调原生虚拟桌面接口；更早版本或接口受阻时会自动启用纯 WINOME 软件多工作区引擎，仍可流畅使用多工作区。</p>
             </details>
             <details>
               <summary data-i18n="q6">在副屏选择「仅主屏」模式会发生什么？</summary>
@@ -784,7 +784,7 @@ winome.exe --safe-mode</pre>
             </details>
             <details>
               <summary data-i18n="q7">支持直接安装 GNOME Shell 扩展吗？</summary>
-              <p data-i18n="a7">不支持。WINOME 使用自有的进程外插件格式（manifest.json + stdio JSON），运行在独立的隔离子进程中，与 Linux 上的 GNOME Shell 扩展不通用。</p>
+              <p data-i18n="a7">不支持。WINOME 使用自有的进程外插件格式（manifest.json + stdio JSON，运行在 Medium-IL Job Object 沙盒中），可通过「设置 → 扩展」一键导入文件夹或 ZIP，并支持通用 UI 槽位、11 类宿主事件与可选 DEV 模块。</p>
             </details>
             <details>
               <summary data-i18n="q8">首次运行被 SmartScreen 或杀软拦截怎么办？</summary>
@@ -792,7 +792,7 @@ winome.exe --safe-mode</pre>
             </details>
             <details>
               <summary data-i18n="q9">后台占用高吗？玩全屏游戏会不会误触？</summary>
-              <p data-i18n="a9">系统状态采用事件触发更新而非定时轮询，后台任务运行在低占用独立进程中，全屏时会自动暂停热角监听，桌面静置时 CPU 占用接近 0%。某块屏进入全屏游戏或视频时，该屏顶栏与热角会自动隐藏。</p>
+              <p data-i18n="a9">系统状态采用事件触发更新而非定时轮询，后台任务运行在低占用独立进程中，桌面静置时 CPU 占用接近 0%。进入全屏游戏时，该屏顶栏与热角会自动隐藏，并同步启用游戏静默模式与 MPO 静默守护，避免弹窗或后台重绘干扰游戏。</p>
             </details>
             <details>
               <summary data-i18n="q10">怎么彻底卸载？会自动开机自启吗？</summary>
@@ -835,31 +835,31 @@ winome.exe --safe-mode</pre>
           <div class="roadmap-list">
             <article class="road-stage">
               <div class="road-stage-head">
-                <h3 data-i18n="road_s1_t">阶段一 · 桌面外壳与共享后台服务</h3>
+                <h3 data-i18n="road_s1_t">阶段一 · 桌面外壳、共享后台服务与扩展生态</h3>
                 <span class="status-badge is-partial" data-i18n="road_s1_status">主体完成 · 细节打磨</span>
               </div>
-              <p data-i18n="road_s1_d">外壳、概览、三种多屏工作区模式、通知托盘、音频输出切换、已配对蓝牙连接、原生 Win+方向键贴靠保留、插件宿主与可复用的跨进程后台服务均已交付；持续打磨视觉与交互细节。</p>
+              <p data-i18n="road_s1_d">外壳、概览、三种多屏工作区与纯软回退、通知托盘、音频/蓝牙/Wi-Fi、输入法与 Win+X、Medium-IL 应用降权、沙盒化通用扩展槽位/11 类事件/DEV 模块及跨进程后台服务均已交付；持续打磨视觉与触控手势细节。</p>
             </article>
             <article class="road-stage">
               <div class="road-stage-head">
                 <h3 data-i18n="road_s2_t">阶段二 · 性能优化与功耗测试</h3>
                 <span class="status-badge is-partial" data-i18n="road_s2_status">主体完成 · 持续调优</span>
               </div>
-              <p data-i18n="road_s2_d">前后台进程隔离、事件驱动改造、60–360Hz 高刷屏幕适配与空闲唤醒率测试脚本均已落地；后续补充高刷显示器实机压测与编译优化。</p>
+              <p data-i18n="road_s2_d">三域进程隔离、事件驱动改造、60–360Hz 高刷适配、Optimus/MPO 静默守护与空闲唤醒率测试脚本均已落地；后续补充高刷显示器实机压测与编译优化。</p>
             </article>
             <article class="road-stage">
               <div class="road-stage-head">
                 <h3 data-i18n="road_s3_t">阶段三 · GNOME 文件管理器（Files / Nautilus）</h3>
                 <span class="status-badge is-research" data-i18n="road_s3_status">调研归档 · 待启动</span>
               </div>
-              <p data-i18n="road_s3_d">计划以独立进程实现基于 GTK4 与 libadwaita、减少目录浏览卡顿的文件管理器。目前已完成技术调研归档，工程尚未启动。</p>
+              <p data-i18n="road_s3_d">计划复用已在设置中心验证成熟的 GTK4 + libadwaita Win32 方案，以独立进程实现避免 Explorer 卡顿的原生文件管理器。目前已完成技术调研归档，工程尚未启动。</p>
             </article>
             <article class="road-stage">
               <div class="road-stage-head">
-                <h3 data-i18n="road_s4_t">阶段四 · GNOME 设置中心（22 面板）</h3>
-                <span class="status-badge is-research" data-i18n="road_s4_status">调研归档 · 待启动</span>
+                <h3 data-i18n="road_s4_t">阶段四 · 独立原生 GNOME 设置中心（16 面板）</h3>
+                <span class="status-badge is-partial" data-i18n="road_s4_status">主体落地 · 持续深化</span>
               </div>
-              <p data-i18n="road_s4_d">复用已落地的后台服务，逐步将上游 gnome-control-center 面板对接至原生 Windows 接口。目前仅完成方案与后端调研，工程尚未启动。</p>
+              <p data-i18n="road_s4_d">独立 Medium-IL 应用 <code>winome-settings.exe</code>（GTK4 + libadwaita 1.10）已交付全部 16 个原生面板（含扩展与 DEV 模块管理器、一键排障包导出、自适应强调色同步与 IPC 实时联动），持续深化高级硬件读写能力。</p>
             </article>
           </div>
 
