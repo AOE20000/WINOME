@@ -893,11 +893,11 @@ void systray_activate_item(uint64_t id,
                            bool right_click,
                            int screen_x,
                            int screen_y) {
-  // Synchronously pre-suspend NativeTaskbar in-process before the explorer
-  // worker touches Shell_TrayWnd (overflow or right-click paths), preventing
-  // win-event-hook from racing the async pipe suspend and tripping CloakOnly.
-  bool may_show_shell_tray = right_click;
-  if (!may_show_shell_tray) {
+  // Shell_TrayWnd items (both left-click and right-click) use the hidden UIA
+  // fast path without showing Shell_TrayWnd; only pre-suspend NativeTaskbar
+  // when opening the native overflow flyout.
+  bool may_show_shell_tray = false;
+  {
     auto& c = ecache();
     std::lock_guard<std::mutex> lk(c.mu);
     TraySurface surf = TraySurface::Unknown;
@@ -912,7 +912,6 @@ void systray_activate_item(uint64_t id,
                            surf == TraySurface::Unknown);
   }
   if (may_show_shell_tray) {
-    NativeTaskbar::set_primary_cloaked(true);
     NativeTaskbar::suspend_keeper_ms(2500);
   }
 

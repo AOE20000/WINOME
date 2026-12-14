@@ -86,6 +86,18 @@ bool cloak_visible_taskbar_if_needed(HWND hwnd) {
   return true;
 }
 
+bool is_overflow_flyout_window_open() {
+  if (HWND w = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr)) {
+    if (IsWindowVisible(w) != FALSE)
+      return true;
+  }
+  if (HWND w = FindWindowW(L"NotifyIconOverflowWindow", nullptr)) {
+    if (IsWindowVisible(w) != FALSE)
+      return true;
+  }
+  return false;
+}
+
 bool ensure_primary_autohide_state(HWND hwnd) {
   if (!is_primary_taskbar_hwnd(hwnd))
     return false;
@@ -278,28 +290,23 @@ void NativeTaskbar::request_rehide_async(HWND specific_hwnd, bool burst,
 void NativeTaskbar::rehide_now(HWND specific_hwnd, bool count_rapid) {
   if (!hidden_.load(std::memory_order_acquire))
     return;
-  if (GetTickCount64() < suspend_until_tick_.load(std::memory_order_acquire) ||
-      is_tray_overflow_open()) {
-    // Do not call SW_HIDE / ABM_SETSTATE while a tray overflow flyout or app
-    // context menu is active, but keep Shell_TrayWnd DWM-cloaked so Explorer
-    // never flashes the native taskbar alongside a tray right-click menu.
+  const bool explicit_suspend =
+      GetTickCount64() < suspend_until_tick_.load(std::memory_order_acquire);
+  if (explicit_suspend || is_overflow_flyout_window_open()) {
+    return;
+  }
+  if (is_tray_overflow_open()) {
+    // Only a third-party app's right-click context menu (#32768 / custom popup)
+    // is open, NOT the Windows tray overflow flyout. Immediately SW_HIDE
+    // Shell_TrayWnd (without touching ABM_SETSTATE or foreground) so the
+    // native taskbar never lingers alongside the app's context menu.
     if (specific_hwnd != nullptr) {
-      if (cloak_visible_taskbar_if_needed(specific_hwnd) &&
-          is_primary_taskbar_hwnd(specific_hwnd)) {
-        primary_cloaked_.store(true, std::memory_order_release);
-      }
+      if (IsWindow(specific_hwnd) && IsWindowVisible(specific_hwnd))
+        ShowWindowAsync(specific_hwnd, SW_HIDE);
     } else {
       HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
-      if (cloak_visible_taskbar_if_needed(primary))
-        primary_cloaked_.store(true, std::memory_order_release);
-      if (GetSystemMetrics(SM_CMONITORS) > 1) {
-        HWND sec = nullptr;
-        while ((sec = FindWindowExW(nullptr, sec, kSecondaryTaskbarClass,
-                                    nullptr)) != nullptr) {
-          if (GetWindowTextLengthW(sec) == 0)
-            cloak_visible_taskbar_if_needed(sec);
-        }
-      }
+      if (primary != nullptr && IsWindowVisible(primary))
+        ShowWindowAsync(primary, SW_HIDE);
     }
     return;
   }
@@ -455,26 +462,30 @@ void NativeTaskbar::keeper_loop() {
   const DWORD handle_count = (rehide_event_ != nullptr) ? 2u : 1u;
   for (;;) {
     const uint64_t now = GetTickCount64();
-    const bool suspended =
-        now < suspend_until_tick_.load(std::memory_order_acquire) ||
-        is_tray_overflow_open();
+    const bool explicit_suspend =
+        now < suspend_until_tick_.load(std::memory_order_acquire);
+    const bool overflow_flyout = is_overflow_flyout_window_open();
+    const bool app_menu_only = !overflow_flyout && is_tray_overflow_open();
+    const bool suspended = explicit_suspend || overflow_flyout;
     const int burst_left = burst_passes_pending_.load(std::memory_order_acquire);
     bool suspended_with_visible_tray = false;
     if (suspended) {
-      // Even while keeper SW_HIDE is paused for a tray overflow flyout or
-      // right-click context menu, keep any visible Shell_TrayWnd DWM-cloaked so
-      // the native taskbar never renders alongside the menu.
       HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
-      if (cloak_visible_taskbar_if_needed(primary)) {
-        primary_cloaked_.store(true, std::memory_order_release);
+      if (primary != nullptr && IsWindowVisible(primary))
         suspended_with_visible_tray = true;
-      }
+    } else if (app_menu_only) {
+      // An app's tray context menu is open (not the Windows overflow flyout):
+      // hide any stray visible taskbar via non-disruptive SW_HIDE without
+      // calling ABM_SETSTATE or disturbing menu focus.
+      HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+      if (primary != nullptr && IsWindowVisible(primary))
+        ShowWindowAsync(primary, SW_HIDE);
       if (GetSystemMetrics(SM_CMONITORS) > 1) {
         HWND sec = nullptr;
         while ((sec = FindWindowExW(nullptr, sec, kSecondaryTaskbarClass,
                                     nullptr)) != nullptr) {
-          if (GetWindowTextLengthW(sec) == 0)
-            cloak_visible_taskbar_if_needed(sec);
+          if (GetWindowTextLengthW(sec) == 0 && IsWindowVisible(sec))
+            ShowWindowAsync(sec, SW_HIDE);
         }
       }
     } else {
