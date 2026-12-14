@@ -10,6 +10,7 @@
 #include "native-taskbar.h"
 #include "overview-trigger.h"
 #include "overview.h"
+#include "plugin-host.h"
 #include "shell-panel.h"
 
 #include <windows.h>
@@ -55,6 +56,99 @@ struct CachedPidName {
   int64_t checked_us = 0;
 };
 std::unordered_map<DWORD, CachedPidName> g_pid_name_cache;
+
+std::string fw_wide_to_utf8(const std::wstring& w) {
+  if (w.empty())
+    return {};
+  const int need = WideCharToMultiByte(
+      CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr,
+      nullptr);
+  if (need <= 0)
+    return {};
+  std::string out(static_cast<size_t>(need), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                      out.data(), need, nullptr, nullptr);
+  return out;
+}
+
+std::string resolve_process_basename_utf8(DWORD pid) {
+  if (pid == 0)
+    return {};
+  const gint64 now_us = g_get_monotonic_time();
+  auto it = g_pid_name_cache.find(pid);
+  if (it != g_pid_name_cache.end() &&
+      (now_us - it->second.checked_us) < 10LL * 1000 * 1000) {
+    return fw_wide_to_utf8(it->second.base);
+  }
+  std::wstring base;
+  HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (proc != nullptr) {
+    wchar_t path[MAX_PATH * 2] = {};
+    DWORD len = MAX_PATH * 2;
+    if (QueryFullProcessImageNameW(proc, 0, path, &len) != 0) {
+      std::wstring full(path, len);
+      const size_t sep = full.find_last_of(L'\\');
+      base = (sep != std::wstring::npos) ? full.substr(sep + 1) : full;
+    }
+    CloseHandle(proc);
+  }
+  if (g_pid_name_cache.size() >= 128)
+    g_pid_name_cache.clear();
+  g_pid_name_cache[pid] = CachedPidName{base, now_us};
+  return fw_wide_to_utf8(base);
+}
+
+guint g_fg_plugin_emit_timer = 0;
+HWND g_last_emitted_fg_hwnd = nullptr;
+std::string g_last_emitted_fg_title;
+bool g_last_emitted_fg_max = false;
+
+gboolean fg_plugin_emit_cb(gpointer G_GNUC_UNUSED) {
+  g_fg_plugin_emit_timer = 0;
+  if (!plugin_host_has_window_read_subscribers())
+    return G_SOURCE_REMOVE;
+  HWND fg = GetForegroundWindow();
+  if (fg == nullptr || !IsWindow(fg))
+    return G_SOURCE_REMOVE;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(fg, &pid);
+  if (pid == 0 || pid == GetCurrentProcessId())
+    return G_SOURCE_REMOVE;
+  wchar_t cls[128] = {};
+  const int cls_len = GetClassNameW(fg, cls, 128);
+  wchar_t title_w[256] = {};
+  const int title_len = GetWindowTextW(fg, title_w, 256);
+  const std::string class_u8 =
+      (cls_len > 0) ? fw_wide_to_utf8(std::wstring(cls, cls_len)) : std::string();
+  const std::string title_u8 =
+      (title_len > 0) ? fw_wide_to_utf8(std::wstring(title_w, title_len)) : std::string();
+  const bool maximized = IsZoomed(fg) != FALSE;
+  if (fg == g_last_emitted_fg_hwnd && title_u8 == g_last_emitted_fg_title &&
+      maximized == g_last_emitted_fg_max) {
+    return G_SOURCE_REMOVE;
+  }
+  g_last_emitted_fg_hwnd = fg;
+  g_last_emitted_fg_title = title_u8;
+  g_last_emitted_fg_max = maximized;
+  const std::string proc_u8 = resolve_process_basename_utf8(pid);
+  plugin_host_emit_foreground_changed(
+      reinterpret_cast<uintptr_t>(fg), static_cast<uint32_t>(pid), proc_u8,
+      class_u8, title_u8, maximized);
+  return G_SOURCE_REMOVE;
+}
+
+void schedule_fg_plugin_emit() {
+  if (!plugin_host_has_window_read_subscribers())
+    return;
+  if (g_fg_plugin_emit_timer != 0)
+    g_source_remove(g_fg_plugin_emit_timer);
+  g_fg_plugin_emit_timer = g_timeout_add(80, fg_plugin_emit_cb, nullptr);
+}
+
+bool g_has_emitted_fs_state = false;
+bool g_last_emitted_fs_active = false;
+bool g_last_emitted_fs_quiet = false;
+std::string g_last_emitted_fs_proc;
 
 bool belongs_to_process_pid(DWORD pid, const wchar_t* name) {
   if (pid == 0)
@@ -1229,6 +1323,8 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
   if (!primary_panel_hidden_or_hiding() && !is_overview_blocking_workarea()) {
     reassert_primary_workarea_and_styles();
   }
+  if (event == EVENT_SYSTEM_FOREGROUND)
+    schedule_fg_plugin_emit();
 }
 
 gboolean maintenance_tick(gpointer G_GNUC_UNUSED user_data) {
@@ -1427,6 +1523,37 @@ void evaluate_fullscreen_state_impl(bool immediate_hide) {
 
   if (any_shown)
     winome::overview_restack();
+
+  // Broadcast deduplicated fullscreen.changed event to subscribed plugins & DEV modules.
+  const bool fs_active_now = !g_session_locked && any_panel_currently_hidden();
+  const bool fs_quiet_now = fullscreen_watcher_is_game_quiet_active();
+  std::string fs_proc_now;
+  if (fs_active_now) {
+    HWND fs_hwnd = nullptr;
+    for (const auto& entry : g_panels) {
+      if (entry.hidden && entry.tracked_fs_hwnd != nullptr &&
+          IsWindow(entry.tracked_fs_hwnd)) {
+        fs_hwnd = entry.tracked_fs_hwnd;
+        break;
+      }
+    }
+    if (fs_hwnd != nullptr) {
+      DWORD fpid = 0;
+      GetWindowThreadProcessId(fs_hwnd, &fpid);
+      fs_proc_now = resolve_process_basename_utf8(fpid);
+    }
+  }
+  const bool fs_diff = !g_has_emitted_fs_state ||
+                       fs_active_now != g_last_emitted_fs_active ||
+                       fs_quiet_now != g_last_emitted_fs_quiet ||
+                       fs_proc_now != g_last_emitted_fs_proc;
+  const bool had_fs_baseline = g_has_emitted_fs_state;
+  g_has_emitted_fs_state = true;
+  g_last_emitted_fs_active = fs_active_now;
+  g_last_emitted_fs_quiet = fs_quiet_now;
+  g_last_emitted_fs_proc = fs_proc_now;
+  if (had_fs_baseline && fs_diff)
+    plugin_host_emit_fullscreen_changed(fs_active_now, fs_quiet_now, fs_proc_now);
 }
 
 }  // namespace
@@ -1692,6 +1819,7 @@ void stop_fullscreen_watcher(void) {
   cancel_show_desktop_rechecks();
   cancel_panel_redraw_followup();
   g_pid_name_cache.clear();
+  safe_remove_source(&g_fg_plugin_emit_timer);
   safe_remove_source(&g_tick_source);
   if (g_fg_hook != nullptr) {
     UnhookWinEvent(g_fg_hook);

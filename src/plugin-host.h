@@ -152,6 +152,35 @@ void plugin_host_emit_monitors_changed(int count,
                                        int primary_w,
                                        int primary_h,
                                        int panel_height);
+void plugin_host_emit_theme_changed(const std::string& mode,
+                                    bool follow_accent,
+                                    uint32_t accent_rgb);
+void plugin_host_emit_fullscreen_changed(bool active,
+                                         bool game_quiet,
+                                         const std::string& process_name);
+void plugin_host_emit_session_lock_changed(bool locked);
+bool plugin_host_has_window_read_subscribers();
+void plugin_host_emit_foreground_changed(uintptr_t hwnd,
+                                         uint32_t pid,
+                                         const std::string& process_name,
+                                         const std::string& class_name,
+                                         const std::string& title,
+                                         bool maximized);
+void plugin_host_emit_power_changed(bool has_battery,
+                                    int percent,
+                                    bool charging,
+                                    const std::string& power_mode);
+void plugin_host_emit_network_changed(bool connected,
+                                      bool wifi_enabled,
+                                      bool wifi_connected,
+                                      const std::string& name,
+                                      int signal);
+void plugin_host_emit_media_changed(bool active,
+                                    bool playing,
+                                    const std::string& title,
+                                    const std::string& artist,
+                                    const std::string& album,
+                                    const std::string& app_id);
 
 // Universal declarative UI slots, search providers, and context menus (P5-3/P5-4).
 std::vector<PluginUiSlotSpec> plugin_host_snapshot_ui_slots(

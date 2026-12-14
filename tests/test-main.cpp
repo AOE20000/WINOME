@@ -8351,16 +8351,44 @@ int main() {
     CHECK(GetFileAttributesW((dmods_dir + L"\\bound-blur.json").c_str()) !=
           INVALID_FILE_ATTRIBUTES);
 
-    // Emit readonly overview.changed event and verify plugin receives it.
+    // Emit readonly shell.events and verify devdemo receives shell events
+    // while privacy-gated window.read & system.events stay isolated!
+    CHECK(!winome::plugin_host_has_window_read_subscribers());
     winome::plugin_host_emit_overview_changed("window_picker");
+    winome::plugin_host_emit_theme_changed("light", true, 0x3584e4);
+    winome::plugin_host_emit_fullscreen_changed(true, true, "game.exe");
+    winome::plugin_host_emit_session_lock_changed(true);
+    winome::plugin_host_emit_foreground_changed(0x1234, 999, "secret.exe", "Cls", "Private Doc", false);
+    winome::plugin_host_emit_power_changed(true, 85, true, "balanced");
+    winome::plugin_host_emit_network_changed(true, true, true, "HomeWiFi", 90);
+    winome::plugin_host_emit_media_changed(true, true, "Song", "Artist", "Album", "app");
     CHECK(pump_dev([&]() {
       const auto logs = winome::plugin_host_get_recent_logs("devdemo");
+      bool got_ov = false, got_th = false, got_fs = false, got_sl = false;
       for (const auto& l : logs) {
-        if (l.find("saw overview.changed") != std::string::npos)
-          return true;
+        if (l.find("saw overview.changed") != std::string::npos) got_ov = true;
+        if (l.find("saw theme.changed") != std::string::npos) got_th = true;
+        if (l.find("saw fullscreen.changed") != std::string::npos) got_fs = true;
+        if (l.find("saw session.lock") != std::string::npos) got_sl = true;
       }
-      return false;
-    }, 2000));
+      return got_ov && got_th && got_fs && got_sl;
+    }, 2500));
+    {
+      // devdemo ONLY declared ["dev:gtk.*","shell.events"], NOT window.read / system.events:
+      // verify foreground/power/network/media were NOT leaked to devdemo!
+      const auto logs = winome::plugin_host_get_recent_logs("devdemo");
+      for (const auto& l : logs) {
+        CHECK(l.find("saw foreground.changed") == std::string::npos);
+        CHECK(l.find("saw power.changed") == std::string::npos);
+        CHECK(l.find("saw network.changed") == std::string::npos);
+        CHECK(l.find("saw media.changed") == std::string::npos);
+      }
+    }
+    // Verify extended DEV module triggers validate cleanly.
+    CHECK(winome::is_valid_dev_module_trigger("theme_changed"));
+    CHECK(winome::is_valid_dev_module_trigger("fullscreen_changed"));
+    CHECK(winome::is_valid_dev_module_trigger("session_unlock"));
+    CHECK(winome::is_valid_dev_module_trigger("power_changed"));
 
     // Revoking DEV access cleans up plugin's styles + bound module's styles,
     // while keeping standalone-mod completely untouched!

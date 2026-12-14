@@ -10,6 +10,7 @@
 #include "i18n.h"
 #include "osd-window.h"
 #include "perf-metrics.h"
+#include "plugin-host.h"
 #include "power-modes.h"
 #include "system-status.h"
 #include "wifi-networks.h"
@@ -262,6 +263,17 @@ void apply_status_event(const std::string& data) {
   bool vol_osd_muted = false;
   bool show_bright_osd = false;
   double bright_osd_level = 0.5;
+  bool emit_power = false;
+  bool p_has_bat = false;
+  int p_pct = 0;
+  bool p_charging = false;
+  std::string p_mode_str = "balanced";
+  bool emit_net = false;
+  bool n_conn = false;
+  bool n_wifi_en = false;
+  bool n_wifi_conn = false;
+  std::string n_name;
+  int n_signal = 0;
   {
     std::lock_guard<std::mutex> lk(c.mu);
     const bool first = !c.has_status;
@@ -275,6 +287,14 @@ void apply_status_event(const std::string& data) {
     const double prev_bright = c.bright;
     const bool prev_wifi_conn = c.wifi.connected != FALSE;
     const bool prev_wifi_en = c.wifi.enabled != FALSE;
+    const std::string prev_wifi_ssid(c.wifi.ssid);
+    const int prev_wifi_sig = c.wifi.signal_quality;
+    const bool prev_net_conn = c.net_conn;
+    const std::string prev_net_name = c.net_name;
+    const bool prev_bat_present = c.bat.present;
+    const bool prev_bat_charging = c.bat.charging;
+    const int prev_bat_pct = c.bat.percentage;
+    const WinomePowerMode prev_power_mode = c.power_mode;
 
     bool b = false;
     int64_t iv = 0;
@@ -371,6 +391,36 @@ void apply_status_event(const std::string& data) {
       show_bright_osd = true;
       bright_osd_level = c.bright;
     }
+
+    if (!first &&
+        (c.bat.present != prev_bat_present ||
+         c.bat.charging != prev_bat_charging ||
+         c.bat.percentage != prev_bat_pct ||
+         c.power_mode != prev_power_mode)) {
+      emit_power = true;
+      p_has_bat = c.bat.present;
+      p_pct = c.bat.percentage;
+      p_charging = c.bat.charging;
+      if (c.power_mode == WINOME_POWER_SAVER) p_mode_str = "saver";
+      else if (c.power_mode == WINOME_POWER_PERFORMANCE) p_mode_str = "performance";
+      else p_mode_str = "balanced";
+    }
+
+    const bool cur_wifi_conn = c.wifi.connected != FALSE;
+    const bool cur_wifi_en = c.wifi.enabled != FALSE;
+    const std::string cur_wifi_ssid(c.wifi.ssid);
+    if (!first &&
+        (c.net_conn != prev_net_conn || c.net_name != prev_net_name ||
+         cur_wifi_conn != prev_wifi_conn || cur_wifi_en != prev_wifi_en ||
+         cur_wifi_ssid != prev_wifi_ssid ||
+         std::abs(c.wifi.signal_quality - prev_wifi_sig) >= 10)) {
+      emit_net = true;
+      n_conn = c.net_conn || cur_wifi_conn;
+      n_wifi_en = cur_wifi_en;
+      n_wifi_conn = cur_wifi_conn;
+      n_name = !cur_wifi_ssid.empty() ? cur_wifi_ssid : c.net_name;
+      n_signal = c.wifi.signal_quality;
+    }
   }
   if (fire_vol) queue_volume_listeners();
   if (fire_wifi) queue_wifi_listeners();
@@ -379,6 +429,10 @@ void apply_status_event(const std::string& data) {
     winome::osd_show_volume_async(vol_osd_level, vol_osd_muted);
   if (show_bright_osd)
     winome::osd_show_brightness_async(bright_osd_level);
+  if (emit_power)
+    winome::plugin_host_emit_power_changed(p_has_bat, p_pct, p_charging, p_mode_str);
+  if (emit_net)
+    winome::plugin_host_emit_network_changed(n_conn, n_wifi_en, n_wifi_conn, n_name, n_signal);
 }
 
 void apply_notifications_event(const std::string& data) {
@@ -445,12 +499,32 @@ void apply_notifications_event(const std::string& data) {
     }
   }
 
-  auto& c = cache();
-  std::lock_guard<std::mutex> lk(c.mu);
-  c.media = std::move(media);
-  c.got_notifs = got_notifs;
-  c.toast_allowed = toast_allowed;
-  c.notifs = std::move(parsed);
+  bool emit_media = false;
+  winome::WinomeMediaInfo media_copy{};
+  {
+    auto& c = cache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    static bool s_media_seen_once = false;
+    const bool diff =
+        s_media_seen_once &&
+        (media.active != c.media.active || media.playing != c.media.playing ||
+         media.title != c.media.title || media.artist != c.media.artist ||
+         media.album != c.media.album || media.app_id != c.media.app_id);
+    s_media_seen_once = true;
+    c.media = std::move(media);
+    if (diff) {
+      emit_media = true;
+      media_copy = c.media;
+    }
+    c.got_notifs = got_notifs;
+    c.toast_allowed = toast_allowed;
+    c.notifs = std::move(parsed);
+  }
+  if (emit_media) {
+    winome::plugin_host_emit_media_changed(
+        media_copy.active, media_copy.playing, media_copy.title,
+        media_copy.artist, media_copy.album, media_copy.app_id);
+  }
 }
 
 void apply_capability_event(const std::string& data) {

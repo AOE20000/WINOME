@@ -93,6 +93,20 @@ int main(int argc, char** argv) {
             "{\"type\":\"dev.module.run\",\"req_id\":\"m2\",\"module_id\":\"bound-blur\"}\n");
       } else if (line.find("\"overview.changed\"") != std::string::npos) {
         std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"saw overview.changed\"}\n");
+      } else if (line.find("\"theme.changed\"") != std::string::npos) {
+        std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"saw theme.changed\"}\n");
+      } else if (line.find("\"fullscreen.changed\"") != std::string::npos) {
+        std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"saw fullscreen.changed\"}\n");
+      } else if (line.find("\"session.lock\"") != std::string::npos) {
+        std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"saw session.lock\"}\n");
+      } else if (line.find("\"foreground.changed\"") != std::string::npos) {
+        std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"saw foreground.changed\"}\n");
+      } else if (line.find("\"power.changed\"") != std::string::npos) {
+        std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"saw power.changed\"}\n");
+      } else if (line.find("\"network.changed\"") != std::string::npos) {
+        std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"saw network.changed\"}\n");
+      } else if (line.find("\"media.changed\"") != std::string::npos) {
+        std::printf("{\"type\":\"log\",\"level\":\"info\",\"message\":\"saw media.changed\"}\n");
       }
     }
     return 0;

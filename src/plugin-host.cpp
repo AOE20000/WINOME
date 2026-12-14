@@ -2943,6 +2943,230 @@ void plugin_host_emit_monitors_changed(int count,
     run->write_line(msg);
 }
 
+void plugin_host_emit_theme_changed(const std::string& mode,
+                                    bool follow_accent,
+                                    uint32_t accent_rgb) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run &&
+          (plugin_has_capability(p.manifest, "shell.events") ||
+           plugin_has_capability(p.manifest, "theme.read"))) {
+        targets.push_back(p.current_run);
+      }
+    }
+  }
+  if (!targets.empty()) {
+    char hex_buf[16] = {};
+    if (follow_accent) {
+      std::snprintf(hex_buf, sizeof(hex_buf), "#%06x",
+                    static_cast<unsigned>(accent_rgb & 0xFFFFFFu));
+    }
+    std::string msg = "{\"type\":\"event\",\"event\":\"theme.changed\",\"mode\":";
+    append_json_escaped(mode, &msg);
+    msg += ",\"follow_accent\":";
+    msg += (follow_accent ? "true" : "false");
+    msg += ",\"accent\":";
+    append_json_escaped(hex_buf, &msg);
+    msg.push_back('}');
+    for (auto& run : targets)
+      run->write_line(msg);
+  }
+  dev_modules_fire_trigger("theme_changed");
+}
+
+void plugin_host_emit_fullscreen_changed(bool active,
+                                         bool game_quiet,
+                                         const std::string& process_name) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run &&
+          (plugin_has_capability(p.manifest, "shell.events") ||
+           plugin_has_capability(p.manifest, "fullscreen.read"))) {
+        targets.push_back(p.current_run);
+      }
+    }
+  }
+  if (!targets.empty()) {
+    std::string msg = "{\"type\":\"event\",\"event\":\"fullscreen.changed\",\"active\":";
+    msg += (active ? "true" : "false");
+    msg += ",\"game_quiet\":";
+    msg += (game_quiet ? "true" : "false");
+    msg += ",\"process_name\":";
+    append_json_escaped(process_name, &msg);
+    msg.push_back('}');
+    for (auto& run : targets)
+      run->write_line(msg);
+  }
+  dev_modules_fire_trigger("fullscreen_changed");
+}
+
+void plugin_host_emit_session_lock_changed(bool locked) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run &&
+          (plugin_has_capability(p.manifest, "shell.events") ||
+           plugin_has_capability(p.manifest, "session.read"))) {
+        targets.push_back(p.current_run);
+      }
+    }
+  }
+  if (!targets.empty()) {
+    const std::string msg =
+        std::string("{\"type\":\"event\",\"event\":\"session.lock\",\"locked\":") +
+        (locked ? "true}" : "false}");
+    for (auto& run : targets)
+      run->write_line(msg);
+  }
+  if (!locked)
+    dev_modules_fire_trigger("session_unlock");
+}
+
+bool plugin_host_has_window_read_subscribers() {
+  std::lock_guard<std::mutex> lock(g_mu);
+  for (const auto& p : g_plugins) {
+    if (p.current_run && plugin_has_capability(p.manifest, "window.read"))
+      return true;
+  }
+  return false;
+}
+
+void plugin_host_emit_foreground_changed(uintptr_t hwnd,
+                                         uint32_t pid,
+                                         const std::string& process_name,
+                                         const std::string& class_name,
+                                         const std::string& title,
+                                         bool maximized) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run && plugin_has_capability(p.manifest, "window.read"))
+        targets.push_back(p.current_run);
+    }
+  }
+  if (targets.empty())
+    return;
+  char hwnd_buf[32];
+  std::snprintf(hwnd_buf, sizeof(hwnd_buf), "0x%llX",
+                static_cast<unsigned long long>(hwnd));
+  std::string msg = "{\"type\":\"event\",\"event\":\"foreground.changed\",\"hwnd\":";
+  append_json_escaped(hwnd_buf, &msg);
+  msg += ",\"pid\":" + std::to_string(pid);
+  msg += ",\"process_name\":";
+  append_json_escaped(process_name, &msg);
+  msg += ",\"class_name\":";
+  append_json_escaped(class_name, &msg);
+  msg += ",\"title\":";
+  append_json_escaped(title, &msg);
+  msg += ",\"maximized\":";
+  msg += (maximized ? "true}" : "false}");
+  for (auto& run : targets)
+    run->write_line(msg);
+}
+
+void plugin_host_emit_power_changed(bool has_battery,
+                                    int percent,
+                                    bool charging,
+                                    const std::string& power_mode) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run &&
+          (plugin_has_capability(p.manifest, "system.events") ||
+           plugin_has_capability(p.manifest, "power.read"))) {
+        targets.push_back(p.current_run);
+      }
+    }
+  }
+  if (!targets.empty()) {
+    std::string msg = "{\"type\":\"event\",\"event\":\"power.changed\",\"has_battery\":";
+    msg += (has_battery ? "true" : "false");
+    msg += ",\"percent\":" + std::to_string(percent);
+    msg += ",\"charging\":";
+    msg += (charging ? "true" : "false");
+    msg += ",\"power_mode\":";
+    append_json_escaped(power_mode, &msg);
+    msg.push_back('}');
+    for (auto& run : targets)
+      run->write_line(msg);
+  }
+  dev_modules_fire_trigger("power_changed");
+}
+
+void plugin_host_emit_network_changed(bool connected,
+                                      bool wifi_enabled,
+                                      bool wifi_connected,
+                                      const std::string& name,
+                                      int signal) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run &&
+          (plugin_has_capability(p.manifest, "system.events") ||
+           plugin_has_capability(p.manifest, "network.read"))) {
+        targets.push_back(p.current_run);
+      }
+    }
+  }
+  if (targets.empty())
+    return;
+  std::string msg = "{\"type\":\"event\",\"event\":\"network.changed\",\"connected\":";
+  msg += (connected ? "true" : "false");
+  msg += ",\"wifi_enabled\":";
+  msg += (wifi_enabled ? "true" : "false");
+  msg += ",\"wifi_connected\":";
+  msg += (wifi_connected ? "true" : "false");
+  msg += ",\"name\":";
+  append_json_escaped(name, &msg);
+  msg += ",\"signal\":" + std::to_string(signal) + "}";
+  for (auto& run : targets)
+    run->write_line(msg);
+}
+
+void plugin_host_emit_media_changed(bool active,
+                                    bool playing,
+                                    const std::string& title,
+                                    const std::string& artist,
+                                    const std::string& album,
+                                    const std::string& app_id) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.current_run &&
+          (plugin_has_capability(p.manifest, "system.events") ||
+           plugin_has_capability(p.manifest, "media.read"))) {
+        targets.push_back(p.current_run);
+      }
+    }
+  }
+  if (targets.empty())
+    return;
+  std::string msg = "{\"type\":\"event\",\"event\":\"media.changed\",\"active\":";
+  msg += (active ? "true" : "false");
+  msg += ",\"playing\":";
+  msg += (playing ? "true" : "false");
+  msg += ",\"title\":";
+  append_json_escaped(title, &msg);
+  msg += ",\"artist\":";
+  append_json_escaped(artist, &msg);
+  msg += ",\"album\":";
+  append_json_escaped(album, &msg);
+  msg += ",\"app_id\":";
+  append_json_escaped(app_id, &msg);
+  msg.push_back('}');
+  for (auto& run : targets)
+    run->write_line(msg);
+}
+
 std::vector<PluginUiSlotSpec> plugin_host_snapshot_ui_slots(
     const std::string& slot_filter) {
   std::lock_guard<std::mutex> lock(g_mu);

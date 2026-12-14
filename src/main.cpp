@@ -798,6 +798,7 @@ position_panel (GtkWidget *panel)
   mm_cbs.on_session_lock_changed = [] (bool locked) {
     winome::set_session_locked (locked);
     winome::win_event_hook_set_session_locked (locked);
+    winome::plugin_host_emit_session_lock_changed (locked);
     if (!locked)
       winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
   };

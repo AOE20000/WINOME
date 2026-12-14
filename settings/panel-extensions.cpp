@@ -404,11 +404,15 @@ std::string friendly_slot_label(SettingsContext* ctx, const std::string& slot) {
 }
 
 const char* friendly_trigger_label(SettingsContext* ctx, const std::string& trig) {
-  if (trig == "manual")            return ctx->tr("Manual", "手动触发");
-  if (trig == "startup")           return ctx->tr("On Startup", "启动时");
-  if (trig == "overview_open")     return ctx->tr("On Overview", "打开概览时");
-  if (trig == "wallpaper_changed") return ctx->tr("On Wallpaper Change", "切换壁纸时");
-  if (trig == "desktop_changed")   return ctx->tr("On Workspace Switch", "切换工作区时");
+  if (trig == "manual")             return ctx->tr("Manual", "手动触发");
+  if (trig == "startup")            return ctx->tr("On Startup", "启动时");
+  if (trig == "overview_open")      return ctx->tr("On Overview", "打开概览时");
+  if (trig == "wallpaper_changed")  return ctx->tr("On Wallpaper Change", "切换壁纸时");
+  if (trig == "desktop_changed")    return ctx->tr("On Workspace Switch", "切换工作区时");
+  if (trig == "theme_changed")      return ctx->tr("On Theme Change", "切换主题时");
+  if (trig == "fullscreen_changed") return ctx->tr("On Fullscreen Change", "全屏状态变化时");
+  if (trig == "session_unlock")     return ctx->tr("On Unlock", "解锁屏幕时");
+  if (trig == "power_changed")      return ctx->tr("On Power Change", "电源状态变化时");
   return trig.c_str();
 }
 
@@ -451,7 +455,8 @@ void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
 
   static const char* kTriggers[] = {
       "manual", "startup", "overview_open", "wallpaper_changed",
-      "desktop_changed", nullptr};
+      "desktop_changed", "theme_changed", "fullscreen_changed",
+      "session_unlock", "power_changed", nullptr};
   GtkWidget* trig_dd = gtk_drop_down_new_from_strings(kTriggers);
   gtk_box_append(GTK_BOX(box), trig_dd);
 
@@ -520,10 +525,12 @@ void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
     spec.id = gtk_editable_get_text(GTK_EDITABLE(c->id_entry));
     spec.name = gtk_editable_get_text(GTK_EDITABLE(c->name_entry));
     spec.owner_plugin.clear();  // Explicitly standalone decoupled module.
-    static const char* kT[] = {"manual", "startup", "overview_open",
-                               "wallpaper_changed", "desktop_changed"};
+    static const char* kT[] = {
+        "manual", "startup", "overview_open", "wallpaper_changed",
+        "desktop_changed", "theme_changed", "fullscreen_changed",
+        "session_unlock", "power_changed"};
     const guint tidx = gtk_drop_down_get_selected(GTK_DROP_DOWN(c->trig_dd));
-    spec.trigger = (tidx < 5) ? kT[tidx] : "manual";
+    spec.trigger = (tidx < 9) ? kT[tidx] : "manual";
     spec.enabled = true;
     spec.commands = read_lines(c->cmd_view);
     spec.cleanup_commands = read_lines(c->cln_view);

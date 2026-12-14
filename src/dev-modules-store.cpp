@@ -393,7 +393,9 @@ bool is_safe_dev_module_id(const std::string& id) {
 bool is_valid_dev_module_trigger(const std::string& trigger) {
   return trigger == "manual" || trigger == "startup" ||
          trigger == "overview_open" || trigger == "wallpaper_changed" ||
-         trigger == "desktop_changed";
+         trigger == "desktop_changed" || trigger == "theme_changed" ||
+         trigger == "fullscreen_changed" || trigger == "session_unlock" ||
+         trigger == "power_changed";
 }
 
 std::wstring dev_modules_directory() {

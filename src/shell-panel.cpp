@@ -4016,6 +4016,7 @@ winome_shell_sync_dynamic_theme (void)
   if (!changed)
     return false;
 
+  const bool was_synced = s_synced_once;
   s_synced_once = true;
   s_last_css = css;
   s_last_accent_active = next_accent_active;
@@ -4024,6 +4025,10 @@ winome_shell_sync_dynamic_theme (void)
   if (g_dynamic_theme_provider != nullptr)
     gtk_css_provider_load_from_string (g_dynamic_theme_provider, css.c_str ());
   winome_quick_settings_invalidate_theme_cache ();
+  if (was_synced) {
+    winome::plugin_host_emit_theme_changed (use_light ? "light" : "dark",
+                                            next_accent_active, accent_rgb);
+  }
   return true;
 }
 
