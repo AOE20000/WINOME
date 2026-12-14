@@ -7670,6 +7670,155 @@ int main() {
     CHECK(!winome::shell_execute_deelevated(L""));
   }
 
+  // Phase 5 (P5-1): IPC run.exec, privileged config.set & cross-IL security hardening.
+  {
+    const winome::WinomeConfig saved_cfg = winome::get_config();
+    static bool s_run_exec_invoked = false;
+    static std::string s_run_exec_arg;
+    static bool s_plugin_invoked = false;
+    static bool s_cfg_invoked = false;
+    s_run_exec_invoked = false;
+    s_run_exec_arg.clear();
+    s_plugin_invoked = false;
+    s_cfg_invoked = false;
+
+    winome::IpcCallbacks sec_cbs{};
+    sec_cbs.run_exec = +[](const std::string& cmd, std::string*) -> bool {
+      s_run_exec_invoked = true;
+      s_run_exec_arg = cmd;
+      return true;
+    };
+    sec_cbs.plugin_action = +[](const std::string&, const std::string&, std::string*) -> bool {
+      s_plugin_invoked = true;
+      return true;
+    };
+    sec_cbs.config_set = +[](const std::string&, const std::string&) -> bool {
+      s_cfg_invoked = true;
+      return true;
+    };
+
+    winome::IpcClientTrust low_untrusted{};
+    low_untrusted.client_pid = 4242;
+    low_untrusted.client_il = 0x2000;
+    low_untrusted.server_il = 0x3000;
+    low_untrusted.same_or_higher_il = false;
+    low_untrusted.is_trusted_settings_app = false;
+
+    winome::IpcClientTrust trusted_settings = low_untrusted;
+    trusted_settings.is_trusted_settings_app = true;
+
+    winome::IpcClientTrust same_il{};
+    same_il.client_pid = 4243;
+    same_il.client_il = 0x3000;
+    same_il.server_il = 0x3000;
+    same_il.same_or_higher_il = true;
+    same_il.is_trusted_settings_app = false;
+
+    CHECK(winome::ipc_is_privileged_config_key("developer_mode"));
+    CHECK(winome::ipc_is_privileged_config_key("deelevate_launched_apps"));
+    CHECK(winome::ipc_is_privileged_config_key("auto_elevate"));
+    CHECK(!winome::ipc_is_privileged_config_key("clock_show_seconds"));
+
+    // 1. developer_mode=false MUST block ALL run.exec (even internal or same-IL).
+    {
+      winome::WinomeConfig c = saved_cfg;
+      c.developer_mode = false;
+      winome::update_config(c);
+      const std::string r1 = winome::ipc_dispatch_request_json(
+          "{\"cmd\":\"run.exec\",\"name\":\"cmd.exe\"}", sec_cbs, &same_il);
+      CHECK(r1.find("\"ok\":false") != std::string::npos);
+      CHECK(r1.find("developer_mode") != std::string::npos);
+      CHECK(!s_run_exec_invoked);
+
+      const std::string r2 = winome::ipc_dispatch_request_json(
+          "{\"cmd\":\"run.exec\",\"name\":\"rt\"}", sec_cbs, &same_il);
+      CHECK(r2.find("\"ok\":false") != std::string::npos);
+      CHECK(!s_run_exec_invoked);
+    }
+
+    // 2. developer_mode=true: external commands MUST ALWAYS be forbidden via IPC;
+    //    lower-IL clients MUST be rejected even for internal commands.
+    {
+      winome::WinomeConfig c = saved_cfg;
+      c.developer_mode = true;
+      winome::update_config(c);
+
+      const std::string r_ext = winome::ipc_dispatch_request_json(
+          "{\"cmd\":\"run.exec\",\"name\":\"winome-ctl.exe status\"}", sec_cbs, &same_il);
+      CHECK(r_ext.find("run.exec_external_forbidden") != std::string::npos);
+      CHECK(!s_run_exec_invoked);
+
+      const std::string r_low = winome::ipc_dispatch_request_json(
+          "{\"cmd\":\"run.exec\",\"name\":\"rt\"}", sec_cbs, &low_untrusted);
+      CHECK(r_low.find("run.exec_il_denied") != std::string::npos);
+      CHECK(!s_run_exec_invoked);
+
+      const std::string r_ok = winome::ipc_dispatch_request_json(
+          "{\"cmd\":\"run.exec\",\"name\":\"rt\"}", sec_cbs, &same_il);
+      CHECK(r_ok.find("\"ok\":true") != std::string::npos);
+      CHECK(s_run_exec_invoked && s_run_exec_arg == "rt");
+
+      // Cross-IL dev/fault commands rejected for untrusted Medium-IL clients.
+      CHECK(winome::ipc_dispatch_request_json(
+                "{\"cmd\":\"worker.inject_crash\",\"name\":\"system\"}", sec_cbs,
+                &low_untrusted)
+                .find("privileged_dev_denied") != std::string::npos);
+      CHECK(winome::ipc_dispatch_request_json(
+                "{\"cmd\":\"dev.op\",\"op\":\"shell.ping\"}", sec_cbs,
+                &low_untrusted)
+                .find("privileged_dev_denied") != std::string::npos);
+      CHECK(winome::ipc_dispatch_request_json(
+                "{\"cmd\":\"test.trigger\",\"action\":\"overview_open\"}", sec_cbs,
+                &low_untrusted)
+                .find("privileged_dev_denied") != std::string::npos);
+    }
+
+    // 3. Privileged config keys & plugin actions: blocked for arbitrary lower-IL,
+    //    allowed for trusted sibling winome-settings.exe and same-IL clients.
+    {
+      s_cfg_invoked = false;
+      const std::string r_deny = winome::ipc_dispatch_request_json(
+          "{\"cmd\":\"config.set\",\"name\":\"developer_mode\",\"value\":true}",
+          sec_cbs, &low_untrusted);
+      CHECK(r_deny.find("privileged_config_denied") != std::string::npos);
+      CHECK(!s_cfg_invoked);
+
+      const std::string r_deny2 = winome::ipc_dispatch_request_json(
+          "{\"cmd\":\"config.set\",\"name\":\"deelevate_launched_apps\",\"value\":false}",
+          sec_cbs, &low_untrusted);
+      CHECK(r_deny2.find("privileged_config_denied") != std::string::npos);
+      CHECK(!s_cfg_invoked);
+
+      // Non-privileged UI config key still allowed for Medium-IL clients.
+      const std::string r_ui = winome::ipc_dispatch_request_json(
+          "{\"cmd\":\"config.set\",\"name\":\"clock_show_seconds\",\"value\":true}",
+          sec_cbs, &low_untrusted);
+      CHECK(r_ui.find("\"ok\":true") != std::string::npos && s_cfg_invoked);
+
+      // Trusted sibling winome-settings.exe IS permitted to toggle privileged keys
+      // and manage extensions.
+      s_cfg_invoked = false;
+      const std::string r_set = winome::ipc_dispatch_request_json(
+          "{\"cmd\":\"config.set\",\"name\":\"developer_mode\",\"value\":true}",
+          sec_cbs, &trusted_settings);
+      CHECK(r_set.find("\"ok\":true") != std::string::npos && s_cfg_invoked);
+
+      s_plugin_invoked = false;
+      CHECK(winome::ipc_dispatch_request_json(
+                "{\"cmd\":\"plugin.start\",\"name\":\"demo\"}", sec_cbs,
+                &low_untrusted)
+                .find("plugin_action_denied") != std::string::npos);
+      CHECK(!s_plugin_invoked);
+      CHECK(winome::ipc_dispatch_request_json(
+                "{\"cmd\":\"plugin.start\",\"name\":\"demo\"}", sec_cbs,
+                &trusted_settings)
+                .find("\"ok\":true") != std::string::npos);
+      CHECK(s_plugin_invoked);
+    }
+
+    winome::update_config(saved_cfg);
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

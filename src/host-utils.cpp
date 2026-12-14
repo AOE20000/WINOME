@@ -224,6 +224,7 @@ bool create_process_deelevated(const std::wstring& exe_path,
 
   HANDLE h_shell_tok = nullptr;
   bool ok = false;
+  DWORD last_err = 0;
   if (OpenProcessToken(h_shell, TOKEN_DUPLICATE, &h_shell_tok) &&
       h_shell_tok != nullptr) {
     HANDLE h_primary = nullptr;
@@ -252,12 +253,20 @@ bool create_process_deelevated(const std::wstring& exe_path,
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
         ok = true;
+      } else {
+        last_err = GetLastError();
       }
       CloseHandle(h_primary);
+    } else {
+      last_err = GetLastError();
     }
     CloseHandle(h_shell_tok);
+  } else {
+    last_err = GetLastError();
   }
   CloseHandle(h_shell);
+  if (!ok && last_err != 0)
+    SetLastError(last_err);
   return ok;
 }
 

@@ -1478,9 +1478,17 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
     const std::wstring wargs = L"/k " + utf8_to_wide(trimmed);
     if (want_deelevate) {
       const ResolvedRunTarget cmd_res = resolve_run_target_silently(L"cmd.exe");
-      if (cmd_res.found && cmd_res.is_direct_exe &&
-          create_process_deelevated(cmd_res.target, wargs, L"", SW_SHOWNORMAL)) {
-        return true;
+      if (cmd_res.found && cmd_res.is_direct_exe) {
+        if (create_process_deelevated(cmd_res.target, wargs, L"", SW_SHOWNORMAL))
+          return true;
+        // Do NOT silently fall back to an elevated High-IL cmd.exe when
+        // de-elevation was requested; report the error inline instead.
+        if (out_err != nullptr) {
+          *out_err = std::string(tr("Failed to launch terminal at standard privilege: ",
+                                    "无法以标准权限启动终端：")) +
+                     format_win32_error_utf8(GetLastError());
+        }
+        return false;
       }
     }
     SHELLEXECUTEINFOW sei{};
@@ -1533,8 +1541,18 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
                                       SW_SHOWNORMAL)) {
           return true;
         }
-        // Do NOT fall through to IShellDispatch2::ShellExecute for a .exe:
-        // Explorer lacks SEE_MASK_FLAG_NO_UI and would show a native error box.
+        const DWORD de_err = GetLastError();
+        // Only fall through to ShellExecuteExW if the target binary's own
+        // manifest explicitly requires elevation (ERROR_ELEVATION_REQUIRED).
+        // Never silently inherit winome.exe's High-IL token for normal apps.
+        if (de_err != ERROR_ELEVATION_REQUIRED) {
+          if (out_err != nullptr) {
+            *out_err = std::string(tr("Failed to launch at standard privilege: ",
+                                      "无法以标准权限启动程序：")) +
+                       format_win32_error_utf8(de_err);
+          }
+          return false;
+        }
       } else if (shell_execute_deelevated(resolved.target, effective_args, L"",
                                           SW_SHOWNORMAL)) {
         return true;

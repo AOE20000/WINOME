@@ -57,6 +57,21 @@ struct IpcCallbacks {
   void (*quit)() = nullptr;
 };
 
+// Kernel-verified caller privilege & identity attached to each Named Pipe
+// request via GetNamedPipeClientProcessId().
+struct IpcClientTrust {
+  DWORD client_pid = 0;
+  DWORD client_il = 0;                 // e.g. 0x2000 (Medium), 0x3000 (High)
+  DWORD server_il = 0;
+  bool same_or_higher_il = true;       // client_il >= server_il
+  bool is_trusted_settings_app = false;  // exact sibling winome-settings.exe
+};
+
+// Pure helper: returns true for security-sensitive config keys that must not
+// be modified by arbitrary lower-IL processes (e.g. developer_mode,
+// deelevate_launched_apps, auto_elevate).
+bool ipc_is_privileged_config_key(const std::string& key);
+
 // Pure developer-test step parser & preset expander (unit-tested independently).
 bool ipc_expand_dev_test_steps(const std::string& steps_csv,
                                const std::string& preset,
@@ -68,8 +83,10 @@ bool ipc_expand_dev_test_steps(const std::string& steps_csv,
 std::wstring ipc_build_user_pipe_sddl(const wchar_t* user_sid_str);
 
 // Pure JSON command router tested independently of Named Pipe I/O.
+// When @trust is null (in-process unit tests), caller is treated as same-IL.
 std::string ipc_dispatch_request_json(const std::string& req_json,
-                                      const IpcCallbacks& cbs);
+                                      const IpcCallbacks& cbs,
+                                      const IpcClientTrust* trust = nullptr);
 
 // Starts the Named Pipe listener thread; invokes cbs on incoming commands.
 bool ipc_server_start(const IpcCallbacks& cbs);

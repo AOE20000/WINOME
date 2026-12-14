@@ -1405,38 +1405,42 @@ on_activate (GtkApplication      *app,
   };
   g_main_ipc_cbs.run_exec = +[] (const std::string &cmdline,
                                  std::string *out_err) -> bool {
-    winome::RunDialogCallbacks rcbs {};
-    rcbs.open_looking_glass = winome::open_looking_glass;
-    rcbs.reload_theme = winome_shell_reload_theme;
-    rcbs.restart_shell = +[] () {
-      std::wstring args = L"--after-pid " + std::to_wstring (GetCurrentProcessId ());
-      if (winome::is_safe_mode ())
-        args += L" --safe-mode";
-      spawn_self_with_args (args.c_str ());
-      g_idle_add (idle_quit_app, nullptr);
-    };
-    rcbs.quit_shell = +[] () {
-      g_idle_add (idle_quit_app, nullptr);
-    };
-    rcbs.open_settings = +[] () {
-      g_idle_add (idle_open_settings, nullptr);
-    };
-    // Marshal internal commands safely via g_idle_add when invoked from IPC.
-    const auto act = winome::classify_run_internal_command (
-        cmdline, winome::get_config ().developer_mode);
-    if (act == winome::RunInternalAction::OpenLookingGlass) {
-      g_idle_add (idle_ipc_lg_open, nullptr);
-      return true;
+    if (!winome::get_config ().developer_mode) {
+      if (out_err != nullptr)
+        *out_err = "run.exec requires developer_mode=true";
+      return false;
     }
-    if (act == winome::RunInternalAction::ReloadTheme) {
-      g_idle_add (idle_ipc_theme_reload, nullptr);
-      return true;
+    // Defense-in-depth: IPC run.exec ONLY dispatches explicit internal shell
+    // commands and NEVER launches arbitrary external processes under winome.exe's
+    // token.
+    const auto act = winome::classify_run_internal_command (cmdline, true);
+    switch (act) {
+      case winome::RunInternalAction::OpenLookingGlass:
+        g_idle_add (idle_ipc_lg_open, nullptr);
+        return true;
+      case winome::RunInternalAction::ReloadTheme:
+        g_idle_add (idle_ipc_theme_reload, nullptr);
+        return true;
+      case winome::RunInternalAction::RestartShell: {
+        std::wstring args = L"--after-pid " + std::to_wstring (GetCurrentProcessId ());
+        if (winome::is_safe_mode ())
+          args += L" --safe-mode";
+        spawn_self_with_args (args.c_str ());
+        g_idle_add (idle_quit_app, nullptr);
+        return true;
+      }
+      case winome::RunInternalAction::DebugExit:
+        g_idle_add (idle_quit_app, nullptr);
+        return true;
+      case winome::RunInternalAction::OpenSettings:
+        g_idle_add (idle_open_settings, nullptr);
+        return true;
+      case winome::RunInternalAction::None:
+      default:
+        if (out_err != nullptr)
+          *out_err = "run.exec_external_forbidden: IPC run.exec only permits internal shell commands";
+        return false;
     }
-    if (act == winome::RunInternalAction::OpenSettings) {
-      g_idle_add (idle_open_settings, nullptr);
-      return true;
-    }
-    return winome::execute_run_command_string (cmdline, false, rcbs, out_err);
   };
   g_main_ipc_cbs.plugin_list_json = winome::plugin_host_list_json;
   g_main_ipc_cbs.plugin_action = winome::plugin_host_action;

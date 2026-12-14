@@ -9,6 +9,7 @@
 #include "config.h"
 #include "debug-runtime.h"
 #include "perf-metrics.h"
+#include "run-dialog.h"
 #include "systray.h"
 #include "winome-version.h"
 #include "worker-supervisor.h"
@@ -759,6 +760,81 @@ bool start_connect(HANDLE pipe, HANDLE ev, OVERLAPPED* ov, bool* out_pending) {
   return false;
 }
 
+DWORD query_process_integrity_level(HANDLE hproc) {
+  if (hproc == nullptr)
+    return 0;
+  HANDLE tok = nullptr;
+  if (!OpenProcessToken(hproc, TOKEN_QUERY, &tok) || tok == nullptr)
+    return 0;
+  DWORD len = 0;
+  GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &len);
+  DWORD il = 0;
+  if (len > 0 && len < 4096) {
+    std::vector<BYTE> buf(len);
+    if (GetTokenInformation(tok, TokenIntegrityLevel, buf.data(), len, &len)) {
+      auto* til = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(buf.data());
+      if (til->Label.Sid != nullptr && IsValidSid(til->Label.Sid)) {
+        const UCHAR count = *GetSidSubAuthorityCount(til->Label.Sid);
+        if (count > 0)
+          il = *GetSidSubAuthority(til->Label.Sid, count - 1);
+      }
+    }
+  }
+  CloseHandle(tok);
+  return il;
+}
+
+std::wstring expected_sibling_settings_exe_path() {
+  wchar_t self_buf[MAX_PATH] = {};
+  const DWORD n = GetModuleFileNameW(nullptr, self_buf, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH)
+    return {};
+  std::wstring p(self_buf, n);
+  const size_t sl = p.find_last_of(L"\\/");
+  if (sl == std::wstring::npos)
+    return {};
+  p.resize(sl);
+  p += L"\\winome-settings.exe";
+  return p;
+}
+
+IpcClientTrust query_pipe_client_trust(HANDLE pipe) {
+  IpcClientTrust trust{};
+  trust.server_il = query_process_integrity_level(GetCurrentProcess());
+  trust.same_or_higher_il = false;
+  trust.is_trusted_settings_app = false;
+
+  ULONG pid = 0;
+  if (!GetNamedPipeClientProcessId(pipe, &pid) || pid == 0)
+    return trust;
+  trust.client_pid = pid;
+  if (pid == GetCurrentProcessId()) {
+    trust.client_il = trust.server_il;
+    trust.same_or_higher_il = true;
+    return trust;
+  }
+
+  HANDLE hproc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (hproc == nullptr)
+    return trust;
+
+  trust.client_il = query_process_integrity_level(hproc);
+  trust.same_or_higher_il =
+      (trust.client_il != 0 && trust.client_il >= trust.server_il);
+
+  wchar_t img_buf[1024] = {};
+  DWORD img_len = 1024;
+  if (QueryFullProcessImageNameW(hproc, 0, img_buf, &img_len) && img_len > 0) {
+    const std::wstring expected = expected_sibling_settings_exe_path();
+    if (!expected.empty() &&
+        _wcsicmp(std::wstring(img_buf, img_len).c_str(), expected.c_str()) == 0) {
+      trust.is_trusted_settings_app = true;
+    }
+  }
+  CloseHandle(hproc);
+  return trust;
+}
+
 struct PipeSlot {
   HANDLE pipe = INVALID_HANDLE_VALUE;
   HANDLE ev = nullptr;
@@ -865,9 +941,10 @@ void server_thread_main(HANDLE stop_ev, HANDLE ready_ev) {
         std::lock_guard<std::mutex> lock(g_ipc.mu);
         cbs_copy = g_ipc.cbs;
       }
+      IpcClientTrust client_trust = query_pipe_client_trust(s.pipe);
       std::string reply;
       try {
-        reply = ipc_dispatch_request_json(req, cbs_copy);
+        reply = ipc_dispatch_request_json(req, cbs_copy, &client_trust);
       } catch (const std::exception& ex) {
         reply = json_error(std::string("ipc_exception: ") + ex.what());
       } catch (...) {
@@ -1115,8 +1192,21 @@ std::wstring ipc_build_user_pipe_sddl(const wchar_t* user_sid_str) {
   return sddl;
 }
 
+bool ipc_is_privileged_config_key(const std::string& key) {
+  return key == "developer_mode" ||
+         key == "deelevate_launched_apps" ||
+         key == "auto_elevate";
+}
+
 std::string ipc_dispatch_request_json(const std::string& req_json,
-                                      const IpcCallbacks& cbs) {
+                                      const IpcCallbacks& cbs,
+                                      const IpcClientTrust* trust) {
+  const bool caller_same_or_higher_il =
+      (trust == nullptr) ? true : trust->same_or_higher_il;
+  const bool caller_can_admin_settings =
+      caller_same_or_higher_il ||
+      (trust != nullptr && trust->is_trusted_settings_app);
+
   ParsedRequest req;
   if (!parse_flat_request(req_json, &req) || req.cmd.empty())
     return json_error("invalid JSON request or missing cmd");
@@ -1221,6 +1311,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
   if (req.cmd == "worker.inject_crash" || req.cmd == "worker.inject_hang") {
     if (!get_config().developer_mode)
       return json_error("worker fault injection requires developer_mode=true");
+    if (!caller_same_or_higher_il)
+      return json_error("privileged_dev_denied: requires same or higher integrity level");
     if (req.name.empty())
       return json_error("worker fault injection requires domain in name");
     const std::string op =
@@ -1250,8 +1342,25 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
   if (req.cmd == "run.exec") {
     if (req.name.empty())
       return json_error("run.exec requires non-empty name command");
+    if (!get_config().developer_mode)
+      return json_error("run.exec requires developer_mode=true");
+    if (!caller_same_or_higher_il)
+      return json_error("run.exec_il_denied: requires same or higher integrity level");
+    std::string trimmed = req.name;
+    while (!trimmed.empty() &&
+           std::isspace(static_cast<unsigned char>(trimmed.front()))) {
+      trimmed.erase(trimmed.begin());
+    }
+    while (!trimmed.empty() &&
+           std::isspace(static_cast<unsigned char>(trimmed.back()))) {
+      trimmed.pop_back();
+    }
+    if (classify_run_internal_command(trimmed, true) == RunInternalAction::None) {
+      return json_error(
+          "run.exec_external_forbidden: IPC run.exec only permits internal shell commands");
+    }
     std::string err;
-    const bool ok = cbs.run_exec ? cbs.run_exec(req.name, &err) : false;
+    const bool ok = cbs.run_exec ? cbs.run_exec(trimmed, &err) : false;
     if (ok)
       return "{\"ok\":true}";
     return json_error(err.empty() ? "command execution unavailable" : err);
@@ -1263,10 +1372,13 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
   }
   if (req.cmd == "plugin.start" || req.cmd == "plugin.stop" ||
       req.cmd == "plugin.restart" || req.cmd == "plugin.enable" ||
-      req.cmd == "plugin.disable" || req.cmd == "plugin.reset") {
-    if (req.name.empty())
-      return json_error("plugin command requires plugin id in name");
+      req.cmd == "plugin.disable" || req.cmd == "plugin.reset" ||
+      req.cmd == "plugin.reload") {
+    if (!caller_can_admin_settings)
+      return json_error("plugin_action_denied: requires elevated client or WINOME Settings");
     const std::string op = req.cmd.substr(7);
+    if (op != "reload" && req.name.empty())
+      return json_error("plugin command requires plugin id in name");
     std::string err;
     const bool ok =
         cbs.plugin_action ? cbs.plugin_action(op, req.name, &err) : false;
@@ -1309,6 +1421,10 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
   if (req.cmd == "config.set") {
     if (req.name.empty() || !req.has_value)
       return json_error("config.set requires name and value");
+    if (ipc_is_privileged_config_key(req.name) && !caller_can_admin_settings) {
+      return json_error(
+          "privileged_config_denied: requires elevated client or WINOME Settings");
+    }
     const bool ok = cbs.config_set ? cbs.config_set(req.name, req.value)
                                    : apply_config_kv_default(req.name, req.value);
     return ok ? "{\"ok\":true}" : json_error("invalid config key or value");
@@ -1367,6 +1483,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
       req.cmd == "test.begin" || req.cmd == "test.end") {
     if (!get_config().developer_mode)
       return json_error("developer_mode_required");
+    if (!caller_same_or_higher_il)
+      return json_error("privileged_dev_denied: requires same or higher integrity level");
 
     struct DevTestAnimSummary {
       int anim_runs = 0;
@@ -1786,6 +1904,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
   if (req.cmd == "dev.op") {
     if (!get_config().developer_mode)
       return json_error("developer_mode is disabled");
+    if (!caller_same_or_higher_il)
+      return json_error("privileged_dev_denied: requires same or higher integrity level");
     DevOpRequest dreq;
     if (!req.op.empty()) {
       dreq.op = req.op;
@@ -1804,6 +1924,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
   if (req.cmd == "dev.batch") {
     if (!get_config().developer_mode)
       return json_error("developer_mode is disabled");
+    if (!caller_same_or_higher_il)
+      return json_error("privileged_dev_denied: requires same or higher integrity level");
     std::vector<DevOpRequest> ops = req.batch_ops;
     if (ops.empty() && !req.batch_ops_shorthand.empty()) {
       std::string perr;
