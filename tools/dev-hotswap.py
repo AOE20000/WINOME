@@ -465,9 +465,12 @@ def launch_detached(exe_path: str) -> int:
 
         # Fallback when parent Job Object forbids breakaway (e.g. IDE task
         # runners): delegate launch to desktop explorer.exe so the restarted
-        # WINOME process lives outside the caller's Job Object.
+        # WINOME process lives outside the caller's Job Object, and wait for the
+        # stub explorer.exe handoff + new winome.exe process to actually appear
+        # before returning (otherwise an immediate parent Job teardown kills the
+        # stub before Explorer completes the handoff).
         try:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 ["explorer.exe", exe_path],
                 cwd=workdir,
                 stdin=subprocess.DEVNULL,
@@ -475,7 +478,16 @@ def launch_detached(exe_path: str) -> int:
                 stderr=subprocess.DEVNULL,
                 close_fds=True,
             )
-            return 0
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                pass
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                if enum_processes_by_name({"winome.exe"}):
+                    return 0
+                time.sleep(0.15)
+            # Fall through to ShellExecuteW if Explorer handoff didn't spawn it.
         except OSError:
             pass
 
