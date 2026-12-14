@@ -8,6 +8,7 @@
 
 #include "panel-registry.h"
 #include "host-utils.h"
+#include "plugin-ui-adw.h"
 #include "shell-client.h"
 #include "winome-fonts.h"
 
@@ -279,6 +280,48 @@ void SettingsWindow::build_ui(AdwApplication* app) {
   content_page_ = GTK_WIDGET(content_nav);
   adw_navigation_split_view_set_content(ADW_NAVIGATION_SPLIT_VIEW(split_view_),
                                         content_nav);
+
+  // Dynamically mount plugin-contributed top-level settings panels (`settings.panel`).
+  if (ctx_->shell_online) {
+    std::vector<PluginUiSlotSpec> panel_slots;
+    if (query_plugin_ui_slots(&panel_slots, "settings.panel")) {
+      auto emit_cb = [ctx = ctx_](const std::string& pid,
+                                  const std::string& slot,
+                                  const std::string& wid,
+                                  const std::string& ev,
+                                  const std::string& val_json) {
+        const bool ok = send_plugin_ui_event(pid, slot, wid, ev, val_json);
+        if (!ok && ctx && ctx->show_toast) {
+          ctx->show_toast(ctx->tr("Extension is not running", "扩展当前未运行"));
+        }
+      };
+      for (const auto& ps : panel_slots) {
+        if (ps.widgets.empty())
+          continue;
+        PanelDescriptor pdesc;
+        pdesc.id = "plugin-panel:" + ps.key;
+        pdesc.title_en = ps.title.empty() ? ps.plugin_id : ps.title;
+        pdesc.title_zh = pdesc.title_en;
+        pdesc.icon_name = ps.icon.empty() ? "application-x-addon-symbolic" : ps.icon;
+        pdesc.keywords = ps.plugin_id + " " + pdesc.title_en + " extension plugin";
+        pdesc.section = PanelSection::System;
+        pdesc.native_implemented = true;
+
+        GtkWidget* row = make_sidebar_row(pdesc, ctx_);
+        g_object_set_data_full(
+            G_OBJECT(row), "panel-id", g_strdup(pdesc.id.c_str()), g_free);
+        g_object_set_data_full(
+            G_OBJECT(row), "plugin-panel-title",
+            g_strdup(pdesc.title_en.c_str()), g_free);
+        gtk_list_box_append(GTK_LIST_BOX(sidebar_list_), row);
+
+        GtkWidget* page = adw_preferences_page_new();
+        append_plugin_slot_to_preferences_page(
+            ADW_PREFERENCES_PAGE(page), ps, emit_cb);
+        gtk_stack_add_named(GTK_STACK(content_stack_), page, pdesc.id.c_str());
+      }
+    }
+  }
 }
 
 void SettingsWindow::ensure_panel_loaded(const std::string& id) {
@@ -294,6 +337,37 @@ void SettingsWindow::ensure_panel_loaded(const std::string& id) {
 }
 
 bool SettingsWindow::select_panel(const std::string& panel_id) {
+  if (panel_id.rfind("plugin-panel:", 0) == 0 &&
+      gtk_stack_get_child_by_name(GTK_STACK(content_stack_),
+                                  panel_id.c_str()) != nullptr) {
+    gtk_stack_set_visible_child_name(GTK_STACK(content_stack_),
+                                     panel_id.c_str());
+    active_panel_id_ = panel_id;
+    for (GtkWidget* child = gtk_widget_get_first_child(sidebar_list_);
+         child != nullptr; child = gtk_widget_get_next_sibling(child)) {
+      if (!GTK_IS_LIST_BOX_ROW(child))
+        continue;
+      const char* rid = static_cast<const char*>(
+          g_object_get_data(G_OBJECT(child), "panel-id"));
+      if (rid != nullptr && panel_id == rid) {
+        const char* ptitle = static_cast<const char*>(
+            g_object_get_data(G_OBJECT(child), "plugin-panel-title"));
+        if (ptitle != nullptr)
+          adw_navigation_page_set_title(ADW_NAVIGATION_PAGE(content_page_),
+                                        ptitle);
+        if (gtk_list_box_get_selected_row(GTK_LIST_BOX(sidebar_list_)) !=
+            GTK_LIST_BOX_ROW(child)) {
+          gtk_list_box_select_row(GTK_LIST_BOX(sidebar_list_),
+                                  GTK_LIST_BOX_ROW(child));
+        }
+        break;
+      }
+    }
+    adw_navigation_split_view_set_show_content(
+        ADW_NAVIGATION_SPLIT_VIEW(split_view_), TRUE);
+    return true;
+  }
+
   const std::string norm = normalize_panel_id(panel_id);
   const PanelDescriptor* desc = find_panel(norm);
   if (desc == nullptr)

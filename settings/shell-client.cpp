@@ -4,6 +4,7 @@
 #include "shell-client.h"
 
 #include "diagnostics-export.h"
+#include "host-utils.h"
 
 #include <objbase.h>
 #include <windows.h>
@@ -519,6 +520,471 @@ DiagnosticsExportUiSummary request_diagnostics_bundle_export() {
   return out;
 }
 
+std::string wide_to_utf8_sc(const std::wstring& w) {
+  if (w.empty())
+    return {};
+  const int need = WideCharToMultiByte(
+      CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr,
+      nullptr);
+  if (need <= 0)
+    return {};
+  std::string out(static_cast<size_t>(need), '\0');
+  WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                      out.data(), need, nullptr, nullptr);
+  return out;
+}
+
+std::wstring default_plugins_dir_wide() {
+  wchar_t ov[MAX_PATH] = {};
+  const DWORD n = GetEnvironmentVariableW(L"WINOME_PLUGINS_DIR", ov, MAX_PATH);
+  if (n > 0 && n < MAX_PATH)
+    return std::wstring(ov, n);
+  const std::wstring base = winome::app_data_dir();
+  if (base.empty())
+    return {};
+  return base + L"\\plugins";
+}
+
+void skip_ws_sc(const std::string& s, size_t* pos) {
+  while (*pos < s.size() && std::isspace(static_cast<unsigned char>(s[*pos])))
+    ++(*pos);
+}
+
+bool parse_json_str_sc(const std::string& s, size_t* pos, std::string* out) {
+  skip_ws_sc(s, pos);
+  if (*pos >= s.size() || s[*pos] != '"')
+    return false;
+  ++(*pos);
+  std::string res;
+  while (*pos < s.size()) {
+    const char ch = s[(*pos)++];
+    if (ch == '"') {
+      *out = std::move(res);
+      return true;
+    }
+    if (ch == '\\') {
+      if (*pos >= s.size())
+        return false;
+      const char esc = s[(*pos)++];
+      switch (esc) {
+        case '"': res.push_back('"'); break;
+        case '\\': res.push_back('\\'); break;
+        case '/': res.push_back('/'); break;
+        case 'b': res.push_back('\b'); break;
+        case 'f': res.push_back('\f'); break;
+        case 'n': res.push_back('\n'); break;
+        case 'r': res.push_back('\r'); break;
+        case 't': res.push_back('\t'); break;
+        default: res.push_back(esc); break;
+      }
+    } else {
+      res.push_back(ch);
+    }
+  }
+  return false;
+}
+
+bool parse_json_bool_sc(const std::string& s, size_t* pos, bool* out) {
+  skip_ws_sc(s, pos);
+  if (s.compare(*pos, 4, "true") == 0) {
+    *pos += 4;
+    *out = true;
+    return true;
+  }
+  if (s.compare(*pos, 5, "false") == 0) {
+    *pos += 5;
+    *out = false;
+    return true;
+  }
+  return false;
+}
+
+bool parse_json_int_sc(const std::string& s, size_t* pos, int64_t* out) {
+  skip_ws_sc(s, pos);
+  const size_t start = *pos;
+  if (*pos < s.size() && (s[*pos] == '-' || s[*pos] == '+'))
+    ++(*pos);
+  const size_t d0 = *pos;
+  while (*pos < s.size() && std::isdigit(static_cast<unsigned char>(s[*pos])))
+    ++(*pos);
+  if (*pos == d0)
+    return false;
+  *out = std::strtoll(s.substr(start, *pos - start).c_str(), nullptr, 10);
+  return true;
+}
+
+bool skip_json_val_sc(const std::string& s, size_t* pos) {
+  skip_ws_sc(s, pos);
+  if (*pos >= s.size())
+    return false;
+  const char c = s[*pos];
+  if (c == '"') {
+    std::string dummy;
+    return parse_json_str_sc(s, pos, &dummy);
+  }
+  if (c == '{' || c == '[') {
+    const char open = c;
+    const char close = (c == '{') ? '}' : ']';
+    int depth = 1;
+    ++(*pos);
+    while (*pos < s.size() && depth > 0) {
+      if (s[*pos] == '"') {
+        std::string dummy;
+        if (!parse_json_str_sc(s, pos, &dummy))
+          return false;
+        continue;
+      }
+      if (s[*pos] == open) ++depth;
+      else if (s[*pos] == close) --depth;
+      ++(*pos);
+    }
+    return depth == 0;
+  }
+  while (*pos < s.size() && s[*pos] != ',' && s[*pos] != '}' &&
+         s[*pos] != ']' && !std::isspace(static_cast<unsigned char>(s[*pos]))) {
+    ++(*pos);
+  }
+  return true;
+}
+
+bool parse_json_str_array_sc(const std::string& s,
+                             size_t* pos,
+                             std::vector<std::string>* out) {
+  skip_ws_sc(s, pos);
+  if (*pos >= s.size() || s[*pos] != '[')
+    return false;
+  ++(*pos);
+  out->clear();
+  while (*pos < s.size()) {
+    skip_ws_sc(s, pos);
+    if (*pos >= s.size())
+      return false;
+    if (s[*pos] == ']') {
+      ++(*pos);
+      return true;
+    }
+    if (s[*pos] == ',') {
+      ++(*pos);
+      continue;
+    }
+    std::string val;
+    if (!parse_json_str_sc(s, pos, &val))
+      return false;
+    out->push_back(std::move(val));
+  }
+  return false;
+}
+
+bool parse_plugin_entry_obj(const std::string& s,
+                            size_t* pos,
+                            PluginListEntry* out) {
+  *out = PluginListEntry{};
+  skip_ws_sc(s, pos);
+  if (*pos >= s.size() || s[*pos] != '{')
+    return false;
+  ++(*pos);
+  while (*pos < s.size()) {
+    skip_ws_sc(s, pos);
+    if (*pos >= s.size())
+      return false;
+    if (s[*pos] == '}') {
+      ++(*pos);
+      if (out->name.empty())
+        out->name = out->id;
+      return !out->id.empty();
+    }
+    if (s[*pos] == ',') {
+      ++(*pos);
+      continue;
+    }
+    std::string key;
+    if (!parse_json_str_sc(s, pos, &key))
+      return false;
+    skip_ws_sc(s, pos);
+    if (*pos >= s.size() || s[*pos] != ':')
+      return false;
+    ++(*pos);
+    if (key == "id") {
+      if (!parse_json_str_sc(s, pos, &out->id)) return false;
+    } else if (key == "name") {
+      if (!parse_json_str_sc(s, pos, &out->name)) return false;
+    } else if (key == "version") {
+      if (!parse_json_str_sc(s, pos, &out->version)) return false;
+    } else if (key == "description") {
+      if (!parse_json_str_sc(s, pos, &out->description)) return false;
+    } else if (key == "author") {
+      if (!parse_json_str_sc(s, pos, &out->author)) return false;
+    } else if (key == "homepage" || key == "url") {
+      if (!parse_json_str_sc(s, pos, &out->homepage)) return false;
+    } else if (key == "dir") {
+      if (!parse_json_str_sc(s, pos, &out->dir_utf8)) return false;
+    } else if (key == "state") {
+      if (!parse_json_str_sc(s, pos, &out->state)) return false;
+    } else if (key == "last_error") {
+      if (!parse_json_str_sc(s, pos, &out->last_error)) return false;
+    } else if (key == "enabled") {
+      if (!parse_json_bool_sc(s, pos, &out->enabled)) return false;
+    } else if (key == "pid") {
+      int64_t v = 0;
+      if (!parse_json_int_sc(s, pos, &v)) return false;
+      out->pid = static_cast<uint32_t>(std::max<int64_t>(0, v));
+    } else if (key == "crash_count") {
+      int64_t v = 0;
+      if (!parse_json_int_sc(s, pos, &v)) return false;
+      out->crash_count = static_cast<int>(v);
+    } else if (key == "max_memory_mb") {
+      int64_t v = 64;
+      if (!parse_json_int_sc(s, pos, &v)) return false;
+      out->max_memory_mb = static_cast<int>(v);
+    } else if (key == "capabilities") {
+      if (!parse_json_str_array_sc(s, pos, &out->capabilities)) return false;
+    } else if (key == "mounted_slots") {
+      if (!parse_json_str_array_sc(s, pos, &out->mounted_slots)) return false;
+    } else if (key == "recent_logs") {
+      if (!parse_json_str_array_sc(s, pos, &out->recent_logs)) return false;
+    } else {
+      if (!skip_json_val_sc(s, pos)) return false;
+    }
+  }
+  return false;
+}
+
+bool parse_plugin_list_result(const std::string& obj, PluginListSnapshot* out) {
+  size_t pos = 0;
+  skip_ws_sc(obj, &pos);
+  if (pos >= obj.size() || obj[pos] != '{')
+    return false;
+  ++pos;
+  while (pos < obj.size()) {
+    skip_ws_sc(obj, &pos);
+    if (pos >= obj.size())
+      break;
+    if (obj[pos] == '}')
+      return true;
+    if (obj[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    std::string key;
+    if (!parse_json_str_sc(obj, &pos, &key))
+      return false;
+    skip_ws_sc(obj, &pos);
+    if (pos >= obj.size() || obj[pos] != ':')
+      return false;
+    ++pos;
+    if (key == "safe_mode") {
+      if (!parse_json_bool_sc(obj, &pos, &out->safe_mode)) return false;
+    } else if (key == "plugins_dir") {
+      if (!parse_json_str_sc(obj, &pos, &out->plugins_dir_utf8)) return false;
+    } else if (key == "plugins") {
+      skip_ws_sc(obj, &pos);
+      if (pos >= obj.size() || obj[pos] != '[')
+        return false;
+      ++pos;
+      while (pos < obj.size()) {
+        skip_ws_sc(obj, &pos);
+        if (pos >= obj.size())
+          return false;
+        if (obj[pos] == ']') {
+          ++pos;
+          break;
+        }
+        if (obj[pos] == ',') {
+          ++pos;
+          continue;
+        }
+        PluginListEntry entry;
+        if (!parse_plugin_entry_obj(obj, &pos, &entry))
+          return false;
+        out->plugins.push_back(std::move(entry));
+      }
+    } else {
+      if (!skip_json_val_sc(obj, &pos)) return false;
+    }
+  }
+  return true;
+}
+
+std::string read_small_file_utf8(const std::wstring& path) {
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE)
+    return {};
+  LARGE_INTEGER sz{};
+  std::string out;
+  if (GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 524288) {
+    out.resize(static_cast<size_t>(sz.QuadPart));
+    DWORD got = 0;
+    if (ReadFile(f, out.data(), static_cast<DWORD>(out.size()), &got, nullptr))
+      out.resize(got);
+    else
+      out.clear();
+  }
+  CloseHandle(f);
+  return out;
+}
+
+bool query_plugins_list(const WinomeConfig& cfg, PluginListSnapshot* out) {
+  if (out == nullptr)
+    return false;
+  *out = PluginListSnapshot{};
+
+  std::string resp;
+  std::string res_obj;
+  if (shell_ipc_query("{\"cmd\":\"plugin.list\"}", &resp, 1800) &&
+      extract_result_object(resp, &res_obj) &&
+      parse_plugin_list_result(res_obj, out)) {
+    out->via_ipc = true;
+    if (out->plugins_dir_utf8.empty())
+      out->plugins_dir_utf8 = wide_to_utf8_sc(default_plugins_dir_wide());
+    return true;
+  }
+
+  // Offline fallback: scan %LOCALAPPDATA%\WINOME\plugins\*\manifest.json.
+  const std::wstring root = default_plugins_dir_wide();
+  out->plugins_dir_utf8 = wide_to_utf8_sc(root);
+  if (root.empty())
+    return false;
+  CreateDirectoryW(root.c_str(), nullptr);
+
+  WIN32_FIND_DATAW fd{};
+  HANDLE hFind = FindFirstFileW((root + L"\\*").c_str(), &fd);
+  if (hFind == INVALID_HANDLE_VALUE)
+    return true;
+  do {
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+      continue;
+    const std::wstring entry_name = fd.cFileName;
+    if (entry_name == L"." || entry_name == L"..")
+      continue;
+    const std::wstring pdir = root + L"\\" + entry_name;
+    const std::string raw = read_small_file_utf8(pdir + L"\\manifest.json");
+    if (raw.empty())
+      continue;
+    size_t pos = 0;
+    PluginListEntry item;
+    if (!parse_plugin_entry_obj(raw, &pos, &item))
+      continue;
+    item.dir_utf8 = wide_to_utf8_sc(pdir);
+    const bool cfg_disabled =
+        std::find(cfg.disabled_plugins.begin(), cfg.disabled_plugins.end(),
+                  item.id) != cfg.disabled_plugins.end();
+    item.enabled = item.enabled && !cfg_disabled;
+    item.state = item.enabled ? "Offline" : "Disabled";
+    out->plugins.push_back(std::move(item));
+  } while (FindNextFileW(hFind, &fd));
+  FindClose(hFind);
+  std::sort(out->plugins.begin(), out->plugins.end(),
+            [](const PluginListEntry& a, const PluginListEntry& b) {
+              return a.id < b.id;
+            });
+  return true;
+}
+
+bool request_plugin_action(WinomeConfig* cfg,
+                           const std::string& op,
+                           const std::string& plugin_id,
+                           bool* out_via_ipc,
+                           std::string* out_err) {
+  if (out_via_ipc) *out_via_ipc = false;
+  if (out_err) out_err->clear();
+
+  std::string req = "{\"cmd\":\"plugin." + op + "\"";
+  if (!plugin_id.empty()) {
+    req += ",\"name\":";
+    append_json_escaped(plugin_id, &req);
+  }
+  req.push_back('}');
+
+  std::string resp;
+  if (shell_ipc_query(req, &resp, 3000)) {
+    if (out_via_ipc) *out_via_ipc = true;
+    if (resp.find("\"ok\":true") != std::string::npos) {
+      if (cfg != nullptr && (op == "enable" || op == "disable")) {
+        auto it = std::find(cfg->disabled_plugins.begin(),
+                            cfg->disabled_plugins.end(), plugin_id);
+        if (op == "disable" && it == cfg->disabled_plugins.end())
+          cfg->disabled_plugins.push_back(plugin_id);
+        else if (op == "enable" && it != cfg->disabled_plugins.end())
+          cfg->disabled_plugins.erase(it);
+      }
+      return true;
+    }
+    if (out_err) {
+      const size_t kpos = resp.find("\"error\":");
+      if (kpos != std::string::npos) {
+        size_t p = kpos + 8;
+        std::string extracted;
+        if (parse_json_str_sc(resp, &p, &extracted))
+          *out_err = std::move(extracted);
+      }
+      if (out_err->empty())
+        *out_err = resp;
+    }
+    return false;
+  }
+
+  // Offline fallback for enable / disable by updating config.json directly.
+  if (cfg != nullptr && !plugin_id.empty() &&
+      (op == "enable" || op == "disable")) {
+    auto it = std::find(cfg->disabled_plugins.begin(),
+                        cfg->disabled_plugins.end(), plugin_id);
+    if (op == "disable") {
+      if (it == cfg->disabled_plugins.end())
+        cfg->disabled_plugins.push_back(plugin_id);
+    } else if (it != cfg->disabled_plugins.end()) {
+      cfg->disabled_plugins.erase(it);
+    }
+    winome::update_config(*cfg);
+    return true;
+  }
+
+  if (out_err)
+    *out_err = "WINOME Shell is offline";
+  return false;
+}
+
+bool query_plugin_ui_slots(std::vector<PluginUiSlotSpec>* out,
+                           const std::string& slot_filter) {
+  if (out == nullptr)
+    return false;
+  out->clear();
+  std::string req = "{\"cmd\":\"plugin.ui_slots\"";
+  if (!slot_filter.empty()) {
+    req += ",\"slot\":";
+    append_json_escaped(slot_filter, &req);
+  }
+  req.push_back('}');
+  std::string resp;
+  std::string res_obj;
+  if (!shell_ipc_query(req, &resp, 1500) ||
+      !extract_result_object(resp, &res_obj)) {
+    return false;
+  }
+  return winome::parse_plugin_ui_slots_list_json(res_obj, out);
+}
+
+bool send_plugin_ui_event(const std::string& plugin_id,
+                          const std::string& slot,
+                          const std::string& widget_id,
+                          const std::string& event_type,
+                          const std::string& value_json) {
+  std::string req = "{\"cmd\":\"plugin.ui_event\",\"name\":";
+  append_json_escaped(plugin_id, &req);
+  req += ",\"slot\":";
+  append_json_escaped(slot, &req);
+  req += ",\"widget_id\":";
+  append_json_escaped(widget_id, &req);
+  req += ",\"action\":";
+  append_json_escaped(event_type, &req);
+  req += ",\"value_json\":";
+  append_json_escaped(value_json.empty() ? "null" : value_json, &req);
+  req.push_back('}');
+  std::string resp;
+  return shell_ipc_query(req, &resp, 1500) &&
+         resp.find("\"ok\":true") != std::string::npos;
+}
+
 std::string normalize_panel_id(const std::string& raw) {
   std::string s;
   s.reserve(raw.size());
@@ -557,6 +1023,8 @@ std::string normalize_panel_id(const std::string& raw) {
     return "applications";
   if (s == "easeofaccess" || s == "accessibility")
     return "universal-access";
+  if (s == "extension" || s == "plugins" || s == "plugin" || s == "addons")
+    return "extensions";
   return s;
 }
 

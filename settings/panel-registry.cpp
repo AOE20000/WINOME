@@ -7,8 +7,10 @@
 #include "panel-registry.h"
 
 #include "host-utils.h"
+#include "panel-extensions.h"
 #include "panels-extended.h"
 #include "panels-hardware.h"
+#include "plugin-ui-adw.h"
 #include "shell-client.h"
 #include "winome-fonts.h"
 #include "winome-version.h"
@@ -1083,6 +1085,10 @@ const std::vector<PanelDescriptor>& registered_panels() {
        "notifications dnd banner toast badges 通知 免打扰 角标",
        "ms-settings:notifications", PanelSection::Personalization, true,
        &create_notifications_panel},
+      {"extensions", "Extensions", "扩展",
+       "application-x-addon-symbolic",
+       "extensions plugins addons slots 扩展 插件 扩展槽",
+       "", PanelSection::Personalization, true, &create_extensions_panel},
 
       // Hardware
       {"display", "Displays", "显示器",
@@ -1147,9 +1153,30 @@ const PanelDescriptor* find_panel(const std::string& id) {
 
 GtkWidget* create_panel_widget(const PanelDescriptor& desc,
                                SettingsContext* ctx) {
-  if (desc.create_widget != nullptr)
-    return desc.create_widget(ctx);
-  return create_bridge_panel(desc, ctx);
+  GtkWidget* widget = (desc.create_widget != nullptr)
+                          ? desc.create_widget(ctx)
+                          : create_bridge_panel(desc, ctx);
+  if (widget != nullptr && ADW_IS_PREFERENCES_PAGE(widget) && ctx != nullptr &&
+      ctx->shell_online) {
+    std::vector<PluginUiSlotSpec> slots;
+    if (query_plugin_ui_slots(&slots) && !slots.empty()) {
+      auto emit_cb = [ctx](const std::string& pid, const std::string& slot,
+                           const std::string& wid, const std::string& ev,
+                           const std::string& val_json) {
+        const bool ok = send_plugin_ui_event(pid, slot, wid, ev, val_json);
+        if (!ok && ctx->show_toast) {
+          ctx->show_toast(ctx->tr("Extension is not running", "扩展当前未运行"));
+        }
+      };
+      append_plugin_groups_for_panel(ADW_PREFERENCES_PAGE(widget), desc.id,
+                                     slots, emit_cb);
+      if (desc.id == "multitasking") {
+        append_plugin_groups_for_panel(ADW_PREFERENCES_PAGE(widget), "desktop",
+                                       slots, emit_cb);
+      }
+    }
+  }
+  return widget;
 }
 
 }  // namespace winome::settings

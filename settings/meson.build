@@ -40,6 +40,8 @@ winome_settings_deps = [
 winome_settings_sources = files(
   'main.cpp',
   'shell-client.cpp',
+  'plugin-ui-adw.cpp',
+  'panel-extensions.cpp',
   'panel-registry.cpp',
   'panels-hardware.cpp',
   'panels-extended.cpp',
@@ -47,6 +49,7 @@ winome_settings_sources = files(
   '../src/config.cpp',
   '../src/diagnostics-export.cpp',
   '../src/host-utils.cpp',
+  '../src/plugin-ui-schema.cpp',
 )
 winome_settings_inc = include_directories('.')
 winome_settings_src_inc = include_directories('../src')

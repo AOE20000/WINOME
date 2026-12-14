@@ -9,9 +9,11 @@
 #pragma once
 
 #include "config.h"
+#include "plugin-ui-schema.h"
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace winome::settings {
 
@@ -59,6 +61,56 @@ bool query_shell_status(std::string* out_status_json);
 // Shell IPC when online, or direct in-process offline fallback when offline)
 // and reveals the archive in Explorer.
 DiagnosticsExportUiSummary request_diagnostics_bundle_export();
+
+struct PluginListEntry {
+  std::string id;
+  std::string name;
+  std::string version;
+  std::string description;
+  std::string author;
+  std::string homepage;
+  std::string dir_utf8;
+  std::string state;  // Running / Starting / Stopped / Tripped / Disabled / Offline
+  bool enabled = true;
+  uint32_t pid = 0;
+  int crash_count = 0;
+  int max_memory_mb = 64;
+  std::string last_error;
+  std::vector<std::string> capabilities;
+  std::vector<std::string> mounted_slots;
+  std::vector<std::string> recent_logs;
+};
+
+struct PluginListSnapshot {
+  bool via_ipc = false;
+  bool safe_mode = false;
+  std::string plugins_dir_utf8;
+  std::vector<PluginListEntry> plugins;
+};
+
+// Queries live installed extensions from running winome.exe (`plugin.list`),
+// falling back to scanning %LOCALAPPDATA%\WINOME\plugins\*\manifest.json when offline.
+bool query_plugins_list(const WinomeConfig& cfg, PluginListSnapshot* out);
+
+// Sends plugin lifecycle control ops (`enable`, `disable`, `start`, `stop`,
+// `restart`, `reset`, `reload`) via IPC (with offline config fallback for
+// `enable`/`disable`).
+bool request_plugin_action(WinomeConfig* cfg,
+                           const std::string& op,
+                           const std::string& plugin_id,
+                           bool* out_via_ipc = nullptr,
+                           std::string* out_err = nullptr);
+
+// Queries live declarative UI slots registered by running plugins (`plugin.ui_slots`).
+bool query_plugin_ui_slots(std::vector<PluginUiSlotSpec>* out,
+                           const std::string& slot_filter = {});
+
+// Dispatches a declarative UI widget event back to a running plugin (`plugin.ui_event`).
+bool send_plugin_ui_event(const std::string& plugin_id,
+                          const std::string& slot,
+                          const std::string& widget_id,
+                          const std::string& event_type,
+                          const std::string& value_json);
 
 // Resolves a normalized panel ID from legacy or alias names
 // (e.g. "behavior" -> "multitasking", "about"/"diagnostics" -> "system").

@@ -77,6 +77,10 @@ inline SettingsPanelRoute resolve_settings_panel_route(const char* target) {
       key == "easeofaccess") {
     return {true, "universal-access", "ms-settings:easeofaccess"};
   }
+  if (key == "extensions" || key == "extension" || key == "plugins" ||
+      key == "plugin" || key == "addons") {
+    return {true, "extensions", ""};
+  }
   return {true, "appearance", "ms-settings:"};
 }
 
