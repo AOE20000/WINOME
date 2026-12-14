@@ -45,11 +45,15 @@ struct RuntimeState {
   MultiMonitorWorkspaceMode active_mode = MultiMonitorWorkspaceMode::Span;
   std::atomic<MultiMonitorWorkspaceMode> active_mode_atomic{
       MultiMonitorWorkspaceMode::Span};
+  WorkspaceBackend active_backend = WorkspaceBackend::NativeCom;
+  std::atomic<WorkspaceBackend> active_backend_atomic{
+      WorkspaceBackend::NativeCom};
   int monitor_count = 1;
   HMONITOR last_primary_monitor = nullptr;
   IndependentWorkspaceModel model;
   std::vector<vd::DesktopInfo> cached_native_desktops;
   bool parking_desktop_ready = false;
+  std::unordered_set<HWND> software_hidden_hwnds;
   std::unordered_set<HWND> auto_pinned_secondary;
   std::vector<ListenerEntry> listeners;
   guint primary_only_sync_timer = 0;
@@ -74,6 +78,7 @@ uintptr_t hwnd_key(HWND h) {
 
 bool is_manageable_user_window(HWND hwnd,
                                bool use_blacklist,
+                               bool allow_software_hidden,
                                DWORD* out_cloaked = nullptr,
                                RECT* out_rect = nullptr) {
   if (hwnd == nullptr || !IsWindow(hwnd))
@@ -82,7 +87,7 @@ bool is_manageable_user_window(HWND hwnd,
   GetWindowThreadProcessId(hwnd, &pid);
   if (pid == 0 || pid == GetCurrentProcessId())
     return false;
-  if (!IsWindowVisible(hwnd))
+  if (!IsWindowVisible(hwnd) && !allow_software_hidden)
     return false;
   LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
   if ((ex & WS_EX_TOOLWINDOW) != 0)
@@ -143,22 +148,26 @@ struct EnumLiveCtx {
   bool filter_untracked_shell_cloaked = false;
   HWND fg_hwnd = nullptr;
   std::unordered_set<uintptr_t> tracked_hwnds;
+  std::unordered_set<HWND> software_hidden;
   std::vector<LiveWindowSnapshot>* out = nullptr;
 };
 
 BOOL CALLBACK enum_live_windows_proc(HWND hwnd, LPARAM lp) {
   auto* ctx = reinterpret_cast<EnumLiveCtx*>(lp);
+  const bool is_sw_hidden =
+      (ctx->software_hidden.find(hwnd) != ctx->software_hidden.end());
   DWORD cloaked = 0;
   RECT rect{};
-  if (!is_manageable_user_window(hwnd, ctx->use_blacklist, &cloaked, &rect))
+  if (!is_manageable_user_window(hwnd, ctx->use_blacklist, is_sw_hidden,
+                                 &cloaked, &rect)) {
     return TRUE;
+  }
   const bool shell_cloaked = (cloaked & 0x2u /* DWM_CLOAKED_SHELL */) != 0;
+  const bool parked =
+      shell_cloaked || (is_sw_hidden && !IsWindowVisible(hwnd));
   const uintptr_t key = hwnd_key(hwnd);
-  if (shell_cloaked && ctx->filter_untracked_shell_cloaked &&
+  if (shell_cloaked && !is_sw_hidden && ctx->filter_untracked_shell_cloaked &&
       ctx->tracked_hwnds.find(key) == ctx->tracked_hwnds.end()) {
-    // Ignore untracked shell-cloaked UWP/system windows (e.g. suspended
-    // Settings/TextInputHost) so they never occupy a phantom inactive
-    // workspace and force a 3rd dynamic workspace.
     return TRUE;
   }
   HMONITOR mon = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
@@ -169,7 +178,7 @@ BOOL CALLBACK enum_live_windows_proc(HWND hwnd, LPARAM lp) {
   LiveWindowSnapshot snap{};
   snap.hwnd = key;
   snap.monitor = mon_key(mon);
-  snap.on_parking_desktop = shell_cloaked;
+  snap.on_parking_desktop = parked;
   snap.is_foreground = (hwnd == ctx->fg_hwnd);
   ctx->out->push_back(snap);
   return TRUE;
@@ -183,12 +192,123 @@ std::vector<LiveWindowSnapshot> enumerate_live_windows(
   ctx.filter_untracked_shell_cloaked = filter_untracked_shell_cloaked;
   ctx.fg_hwnd = GetForegroundWindow();
   ctx.out = &out;
-  if (filter_untracked_shell_cloaked) {
+  {
     std::lock_guard<std::mutex> lk(g_ws.mu);
-    ctx.tracked_hwnds = g_ws.model.tracked_hwnds_snapshot();
+    if (filter_untracked_shell_cloaked)
+      ctx.tracked_hwnds = g_ws.model.tracked_hwnds_snapshot();
+    ctx.software_hidden = g_ws.software_hidden_hwnds;
   }
   EnumWindows(enum_live_windows_proc, reinterpret_cast<LPARAM>(&ctx));
   return out;
+}
+
+std::wstring software_hidden_recovery_path() {
+  const std::wstring dir = app_data_dir();
+  if (dir.empty())
+    return {};
+  return dir + L"\\ws-hidden-recovery.dat";
+}
+
+void persist_software_hidden_recovery_snapshot(
+    const std::unordered_set<HWND>& hidden) {
+  const std::wstring path = software_hidden_recovery_path();
+  if (path.empty())
+    return;
+  if (hidden.empty()) {
+    DeleteFileW(path.c_str());
+    return;
+  }
+  std::vector<std::pair<uintptr_t, uint32_t>> entries;
+  entries.reserve(hidden.size());
+  for (HWND h : hidden) {
+    if (h == nullptr || !IsWindow(h))
+      continue;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (pid != 0)
+      entries.emplace_back(reinterpret_cast<uintptr_t>(h), static_cast<uint32_t>(pid));
+  }
+  if (entries.empty()) {
+    DeleteFileW(path.c_str());
+    return;
+  }
+  const std::string data = serialize_software_hidden_recovery(entries);
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
+                         CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f != INVALID_HANDLE_VALUE) {
+    DWORD written = 0;
+    WriteFile(f, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+    CloseHandle(f);
+  }
+}
+
+void restore_all_software_hidden_windows() {
+  std::vector<HWND> to_show;
+  {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    to_show.assign(g_ws.software_hidden_hwnds.begin(),
+                   g_ws.software_hidden_hwnds.end());
+    g_ws.software_hidden_hwnds.clear();
+  }
+  for (HWND h : to_show) {
+    if (h != nullptr && IsWindow(h))
+      ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+  }
+  const std::wstring path = software_hidden_recovery_path();
+  if (!path.empty())
+    DeleteFileW(path.c_str());
+}
+
+void execute_software_batch_moves(const std::vector<BatchMoveIntent>& intents) {
+  if (intents.empty())
+    return;
+  std::vector<HWND> live_top_down;
+  std::unordered_set<HWND> hidden_snapshot;
+  {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    for (const auto& m : intents) {
+      HWND h = reinterpret_cast<HWND>(m.hwnd);
+      if (h == nullptr || !IsWindow(h))
+        continue;
+      if (m.native_desktop == IndependentWorkspaceModel::kParkingDesktop) {
+        if (ShowWindowAsync(h, SW_HIDE) != FALSE)
+          g_ws.software_hidden_hwnds.insert(h);
+        else
+          g_ws.model.mark_sticky(m.hwnd);
+      } else {
+        g_ws.software_hidden_hwnds.erase(h);
+        ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+      }
+    }
+    for (auto it = g_ws.software_hidden_hwnds.begin();
+         it != g_ws.software_hidden_hwnds.end();) {
+      if (*it == nullptr || !IsWindow(*it))
+        it = g_ws.software_hidden_hwnds.erase(it);
+      else
+        ++it;
+    }
+    hidden_snapshot = g_ws.software_hidden_hwnds;
+  }
+  persist_software_hidden_recovery_snapshot(hidden_snapshot);
+
+  for (size_t i = intents.size(); i > 0; --i) {
+    const size_t idx = i - 1;
+    if (intents[idx].native_desktop != IndependentWorkspaceModel::kLiveDesktop)
+      continue;
+    HWND h = reinterpret_cast<HWND>(intents[idx].hwnd);
+    if (h == nullptr || !IsWindow(h) || IsIconic(h))
+      continue;
+    if ((GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0)
+      continue;
+    live_top_down.push_back(h);
+  }
+  HWND prev_after = HWND_TOP;
+  for (HWND h : live_top_down) {
+    SetWindowPos(h, prev_after, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                     SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    prev_after = h;
+  }
 }
 
 void schedule_post_switch_taskbar_rehide() {
@@ -225,6 +345,11 @@ void emit_change(HMONITOR mon, int count, int active) {
 void execute_batch_moves(const std::vector<BatchMoveIntent>& intents) {
   if (intents.empty())
     return;
+  if (g_ws.active_backend_atomic.load(std::memory_order_acquire) ==
+      WorkspaceBackend::PureWinomeSoftware) {
+    execute_software_batch_moves(intents);
+    return;
+  }
   std::vector<vd::WindowMoveOp> ops;
   ops.reserve(intents.size());
   for (const auto& m : intents) {
@@ -234,6 +359,19 @@ void execute_batch_moves(const std::vector<BatchMoveIntent>& intents) {
   g_ws.internal_vd_op.store(true, std::memory_order_release);
   std::vector<bool> ok = vd::move_windows_batch(ops);
   g_ws.internal_vd_op.store(false, std::memory_order_release);
+
+  if (ok.empty() && !ops.empty()) {
+    {
+      std::lock_guard<std::mutex> lk(g_ws.mu);
+      g_ws.parking_desktop_ready = false;
+      g_ws.active_backend = WorkspaceBackend::PureWinomeSoftware;
+      g_ws.active_backend_atomic.store(WorkspaceBackend::PureWinomeSoftware,
+                                       std::memory_order_release);
+    }
+    g_print("[ws] native VD COM failed mid-switch -> failover to Pure WINOME software engine\n");
+    execute_software_batch_moves(intents);
+    return;
+  }
 
   {
     std::lock_guard<std::mutex> lk(g_ws.mu);
@@ -483,38 +621,54 @@ void apply_mode_transition() {
   const MultiMonitorWorkspaceMode desired_cfg =
       parse_workspace_mode(get_config().multi_monitor_workspace_mode);
   const bool slideshow_mode = is_windows_slideshow_configured();
+  const bool vd_ok = vd::available() && !vd::is_circuit_breaker_tripped();
   MultiMonitorWorkspaceMode target = resolve_effective_workspace_mode(
-      desired_cfg, mon_count, vd::available(), slideshow_mode);
+      desired_cfg, mon_count, vd_ok, slideshow_mode);
+  WorkspaceBackend target_backend = WorkspaceBackend::NativeCom;
 
-  bool already_indep_ready = false;
+  bool already_indep_native = false;
   {
     std::lock_guard<std::mutex> lk(g_ws.mu);
-    already_indep_ready =
+    already_indep_native =
         (g_ws.active_mode == MultiMonitorWorkspaceMode::Independent &&
+         g_ws.active_backend == WorkspaceBackend::NativeCom &&
          g_ws.parking_desktop_ready);
   }
-  if (target == MultiMonitorWorkspaceMode::Independent &&
-      !already_indep_ready && !ensure_parking_desktop_ready(true)) {
-    g_print("[ws] independent mode fallback -> span (parking desktop unavailable)\n");
-    target = MultiMonitorWorkspaceMode::Span;
+  if (!vd_ok) {
+    target = MultiMonitorWorkspaceMode::Independent;
+    target_backend = WorkspaceBackend::PureWinomeSoftware;
+  } else if (target == MultiMonitorWorkspaceMode::Independent) {
+    if (!already_indep_native && !ensure_parking_desktop_ready(true)) {
+      g_print("[ws] native parking desktop unavailable -> activating Pure WINOME software engine\n");
+      target_backend = WorkspaceBackend::PureWinomeSoftware;
+    }
   }
 
   std::vector<BatchMoveIntent> restore_moves;
   std::vector<HWND> to_unpin;
+  bool need_restore_sw_hidden = false;
   bool changed = false;
   const HMONITOR cur_primary = monitor_manager_primary_monitor();
   {
     std::lock_guard<std::mutex> lk(g_ws.mu);
     g_ws.monitor_count = std::max(mon_count, 1);
     const MultiMonitorWorkspaceMode prev = g_ws.active_mode;
+    const WorkspaceBackend prev_backend = g_ws.active_backend;
     const bool primary_changed =
         (target == MultiMonitorWorkspaceMode::PrimaryOnly &&
          g_ws.last_primary_monitor != cur_primary);
     g_ws.last_primary_monitor = cur_primary;
-    if (prev != target) {
+    if (prev != target || prev_backend != target_backend) {
       changed = true;
-      if (prev == MultiMonitorWorkspaceMode::Independent) {
-        restore_moves = g_ws.model.build_restore_all_to_live_moves();
+      if (prev_backend == WorkspaceBackend::PureWinomeSoftware &&
+          target_backend != WorkspaceBackend::PureWinomeSoftware) {
+        need_restore_sw_hidden = true;
+      }
+      if (prev == MultiMonitorWorkspaceMode::Independent &&
+          (target != MultiMonitorWorkspaceMode::Independent ||
+           prev_backend != target_backend)) {
+        if (prev_backend == WorkspaceBackend::NativeCom)
+          restore_moves = g_ws.model.build_restore_all_to_live_moves();
         g_ws.model.clear();
       }
       if (prev == MultiMonitorWorkspaceMode::PrimaryOnly) {
@@ -523,6 +677,8 @@ void apply_mode_transition() {
       }
       g_ws.active_mode = target;
       g_ws.active_mode_atomic.store(target, std::memory_order_release);
+      g_ws.active_backend = target_backend;
+      g_ws.active_backend_atomic.store(target_backend, std::memory_order_release);
       if (target == MultiMonitorWorkspaceMode::Independent) {
         for (const auto& m : monitors)
           g_ws.model.ensure_monitor(mon_key(m.hmonitor));
@@ -539,6 +695,8 @@ void apply_mode_transition() {
     }
   }
 
+  if (need_restore_sw_hidden)
+    restore_all_software_hidden_windows();
   if (!restore_moves.empty())
     execute_batch_moves(restore_moves);
   for (HWND h : to_unpin)
@@ -554,8 +712,10 @@ void apply_mode_transition() {
   }
 
   if (changed) {
-    g_print("[ws] multi-monitor workspace mode -> %s (monitors=%d)\n",
-            workspace_mode_to_string(target), mon_count);
+    g_print("[ws] workspace mode -> %s backend=%s (monitors=%d vd_ok=%d)\n",
+            workspace_mode_to_string(target),
+            workspace_backend_to_string(target_backend), mon_count,
+            vd_ok ? 1 : 0);
     for (const auto& m : monitors) {
       emit_change(m.hmonitor, count_for_monitor(m.hmonitor),
                   active_for_monitor(m.hmonitor));
@@ -597,6 +757,13 @@ void on_native_vd_changed(int count, int active_index, void* data) {
   }
 
   if (mode == MultiMonitorWorkspaceMode::Independent) {
+    if (active_backend() == WorkspaceBackend::PureWinomeSoftware) {
+      if (count >= 1 && !vd::is_circuit_breaker_tripped() &&
+          !g_deferred_transition_queued.exchange(true, std::memory_order_acq_rel)) {
+        g_idle_add(deferred_mode_transition_cb, nullptr);
+      }
+      return;
+    }
     if (count < 2) {
       std::lock_guard<std::mutex> lk(g_ws.mu);
       g_ws.parking_desktop_ready = false;
@@ -686,7 +853,7 @@ void init() {
 void shutdown() {
   std::vector<BatchMoveIntent> restore_moves;
   std::vector<HWND> to_unpin;
-  bool was_indep = false;
+  bool was_indep_native = false;
   {
     std::lock_guard<std::mutex> lk(g_ws.mu);
     if (!g_ws.initialized)
@@ -695,15 +862,20 @@ void shutdown() {
     stop_primary_only_timer_locked();
     g_ws.parking_desktop_ready = false;
     g_ws.cached_native_desktops.clear();
-    was_indep = (g_ws.active_mode == MultiMonitorWorkspaceMode::Independent);
-    if (was_indep) {
+    was_indep_native =
+        (g_ws.active_mode == MultiMonitorWorkspaceMode::Independent &&
+         g_ws.active_backend == WorkspaceBackend::NativeCom);
+    if (was_indep_native) {
       restore_moves = g_ws.model.build_restore_all_to_live_moves();
-      g_ws.model.clear();
     }
+    g_ws.model.clear();
     unpin_all_auto_pinned_locked(&to_unpin);
     g_ws.active_mode = MultiMonitorWorkspaceMode::Span;
     g_ws.active_mode_atomic.store(MultiMonitorWorkspaceMode::Span,
                                   std::memory_order_release);
+    g_ws.active_backend = WorkspaceBackend::NativeCom;
+    g_ws.active_backend_atomic.store(WorkspaceBackend::NativeCom,
+                                     std::memory_order_release);
     g_ws.listeners.clear();
   }
 
@@ -711,12 +883,13 @@ void shutdown() {
   vd::remove_change_listener(on_native_vd_changed, nullptr);
   stop_move_worker_and_drain();
 
+  restore_all_software_hidden_windows();
   if (!restore_moves.empty()) {
     g_print("[ws] shutdown: restoring %zu parked windows to desktop 0\n",
             restore_moves.size());
     execute_batch_moves(restore_moves);
   }
-  if (was_indep && vd::available() && vd::current_index() != 0)
+  if (was_indep_native && vd::available() && vd::current_index() != 0)
     vd::switch_to(0);
   for (HWND h : to_unpin)
     vd::unpin_window(h);
@@ -758,18 +931,84 @@ MultiMonitorWorkspaceMode effective_mode() {
   return g_ws.active_mode_atomic.load(std::memory_order_acquire);
 }
 
+WorkspaceBackend active_backend() {
+  return g_ws.active_backend_atomic.load(std::memory_order_acquire);
+}
+
 bool is_independent_active() {
   return effective_mode() == MultiMonitorWorkspaceMode::Independent;
 }
 
+bool is_pure_winome_fallback_active() {
+  return is_independent_active() &&
+         active_backend() == WorkspaceBackend::PureWinomeSoftware;
+}
+
+bool is_software_hidden(HWND hwnd) {
+  if (hwnd == nullptr)
+    return false;
+  std::lock_guard<std::mutex> lk(g_ws.mu);
+  return g_ws.software_hidden_hwnds.find(hwnd) != g_ws.software_hidden_hwnds.end();
+}
+
+void on_vd_availability_changed() {
+  bool ready = false;
+  {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    ready = g_ws.initialized;
+  }
+  if (ready && !g_deferred_transition_queued.exchange(true, std::memory_order_acq_rel)) {
+    g_idle_add(deferred_mode_transition_cb, nullptr);
+  }
+}
+
 bool has_parked_windows() {
   std::lock_guard<std::mutex> lk(g_ws.mu);
+  if (!g_ws.software_hidden_hwnds.empty())
+    return true;
   if (g_ws.active_mode != MultiMonitorWorkspaceMode::Independent)
     return false;
   return !g_ws.model.build_restore_all_to_live_moves().empty();
 }
 
 void rescue_parked_windows_on_recovery() {
+  const std::wstring sw_path = software_hidden_recovery_path();
+  if (!sw_path.empty()) {
+    HANDLE f = CreateFileW(sw_path.c_str(), GENERIC_READ, FILE_SHARE_READ,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+      LARGE_INTEGER sz{};
+      std::string raw;
+      if (GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 262144) {
+        raw.resize(static_cast<size_t>(sz.QuadPart));
+        DWORD got = 0;
+        if (ReadFile(f, raw.data(), static_cast<DWORD>(sz.QuadPart), &got, nullptr))
+          raw.resize(got);
+        else
+          raw.clear();
+      }
+      CloseHandle(f);
+      const auto entries = parse_software_hidden_recovery(raw);
+      size_t rescued = 0;
+      for (const auto& kv : entries) {
+        HWND h = reinterpret_cast<HWND>(kv.first);
+        if (h == nullptr || !IsWindow(h))
+          continue;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(h, &pid);
+        if (pid == kv.second) {
+          ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+          ++rescued;
+        }
+      }
+      if (rescued > 0) {
+        g_print("[ws] recovery: unhid %zu software-parked windows from previous crash\n",
+                rescued);
+      }
+      DeleteFileW(sw_path.c_str());
+    }
+  }
+
   if (!vd::available())
     return;
   const int desktop_count = vd::count();
@@ -891,8 +1130,13 @@ bool switch_to(HMONITOR mon, int target_index, HWND promote_hwnd) {
   mon = resolve_monitor(mon);
 
   if (mode == MultiMonitorWorkspaceMode::Independent) {
-    if (!ensure_parking_desktop_ready())
-      return false;
+    if (!is_pure_winome_fallback_active() && !ensure_parking_desktop_ready()) {
+      std::lock_guard<std::mutex> lk(g_ws.mu);
+      g_ws.active_backend = WorkspaceBackend::PureWinomeSoftware;
+      g_ws.active_backend_atomic.store(WorkspaceBackend::PureWinomeSoftware,
+                                       std::memory_order_release);
+      g_print("[ws] switch_to: parking desktop unavailable -> Pure WINOME software engine\n");
+    }
     const auto live = enumerate_live_windows();
     std::unordered_map<uintptr_t, int> z_ranks;
     z_ranks.reserve(live.size());
@@ -1036,8 +1280,13 @@ bool move_window_to_workspace(HWND hwnd, HMONITOR mon, int target_index) {
   mon = resolve_monitor(mon != nullptr ? mon : monitor_of_window(hwnd));
 
   if (mode == MultiMonitorWorkspaceMode::Independent) {
-    if (!ensure_parking_desktop_ready())
-      return false;
+    if (!is_pure_winome_fallback_active() && !ensure_parking_desktop_ready()) {
+      std::lock_guard<std::mutex> lk(g_ws.mu);
+      g_ws.active_backend = WorkspaceBackend::PureWinomeSoftware;
+      g_ws.active_backend_atomic.store(WorkspaceBackend::PureWinomeSoftware,
+                                       std::memory_order_release);
+      g_print("[ws] move_window: parking desktop unavailable -> Pure WINOME software engine\n");
+    }
     const auto live = enumerate_live_windows();
     std::vector<BatchMoveIntent> moves;
     MonitorWorkspaceState st{};

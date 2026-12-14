@@ -945,6 +945,7 @@ idle_on_explorer_restarted (gpointer G_GNUC_UNUSED data)
   winome::NativeTaskbar::on_explorer_restarted ();
   winome::reassert_panel_workarea_now ();
   winome::vd::reset_circuit_breaker ();
+  winome::ws::on_vd_availability_changed ();
   g_timeout_add (1000, pin_shell_windows, nullptr);
   return G_SOURCE_REMOVE;
 }
@@ -1360,24 +1361,34 @@ on_activate (GtkApplication      *app,
     return true;
   };
   g_main_ipc_cbs.desktop_switch = +[] (int index) -> bool {
+    if (winome::ws::is_independent_active ())
+      return winome::ws::switch_to (nullptr, index);
     const bool ok = winome::vd::switch_to (index);
     if (ok)
       winome::vd::notify_change_hint_async ();
     return ok;
   };
   g_main_ipc_cbs.desktop_list = +[] () {
+    if (winome::ws::is_independent_active ())
+      return winome::ws::desktops_for_monitor (nullptr);
     return winome::vd::desktops ();
   };
   g_main_ipc_cbs.desktop_active = +[] () -> int {
+    if (winome::ws::is_independent_active ())
+      return winome::ws::active_for_monitor (nullptr);
     return winome::vd::current_index ();
   };
   g_main_ipc_cbs.desktop_create = +[] () -> bool {
+    if (winome::ws::is_independent_active ())
+      return winome::ws::create_workspace (nullptr);
     const bool ok = winome::vd::create_desktop ();
     if (ok)
       winome::vd::notify_change_hint_async ();
     return ok;
   };
   g_main_ipc_cbs.desktop_remove = +[] (int index) -> bool {
+    if (winome::ws::is_independent_active ())
+      return winome::ws::remove_workspace (nullptr, index);
     const bool ok = winome::vd::remove_desktop (index);
     if (ok)
       winome::vd::notify_change_hint_async ();

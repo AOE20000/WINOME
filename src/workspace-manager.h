@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -36,6 +37,16 @@ enum class MultiMonitorWorkspaceMode {
   PrimaryOnly,
   Span,
 };
+
+enum class WorkspaceBackend {
+  NativeCom,
+  PureWinomeSoftware,
+};
+
+inline const char* workspace_backend_to_string(WorkspaceBackend b) {
+  return (b == WorkspaceBackend::PureWinomeSoftware) ? "pure_winome_software"
+                                                     : "native_com";
+}
 
 inline MultiMonitorWorkspaceMode parse_workspace_mode(const std::string& s) {
   if (s == "primary_only")
@@ -449,9 +460,11 @@ void shutdown();
 void on_monitors_changed();
 
 // Effective active mode:
-// - Independent (software workspaces staying on native Desktop 0 and parking
-//   inactive windows on Desktop 1) works on BOTH single- and multi-monitor
-//   setups so workspace switching never invokes Windows 11's SwitchDesktop.
+// - When Windows native VD COM is unavailable or tripped (P5-2), ALWAYS promote
+//   to Independent mode backed by WINOME's pure Win32 software virtual desktop
+//   engine instead of disabling virtual desktops.
+// - Independent works on BOTH single- and multi-monitor setups so workspace
+//   switching never invokes Windows 11's SwitchDesktop.
 // - On single-monitor setups, when Windows Desktop Slideshow (BackgroundType=2)
 //   is configured, Span/PrimaryOnly automatically promote to Independent so
 //   Explorer never reverts Slideshow to a stale static wallpaper.
@@ -461,7 +474,7 @@ inline MultiMonitorWorkspaceMode resolve_effective_workspace_mode(
     bool vd_available,
     bool windows_slideshow_configured) {
   if (!vd_available)
-    return MultiMonitorWorkspaceMode::Span;
+    return MultiMonitorWorkspaceMode::Independent;
   if (configured == MultiMonitorWorkspaceMode::Independent)
     return MultiMonitorWorkspaceMode::Independent;
   if (monitor_count <= 1) {
@@ -472,8 +485,59 @@ inline MultiMonitorWorkspaceMode resolve_effective_workspace_mode(
   return configured;
 }
 
+inline WorkspaceBackend resolve_effective_workspace_backend(
+    bool vd_available,
+    bool parking_desktop_ready) {
+  return (vd_available && parking_desktop_ready)
+             ? WorkspaceBackend::NativeCom
+             : WorkspaceBackend::PureWinomeSoftware;
+}
+
+// Pure crash-recovery helpers for software-hidden workspace windows
+// (persists hex HWND + decimal PID pairs so recovery never unhides a recycled
+// HWND belonging to a different process).
+inline std::string serialize_software_hidden_recovery(
+    const std::vector<std::pair<uintptr_t, uint32_t>>& entries) {
+  std::string out;
+  char buf[64];
+  for (const auto& kv : entries) {
+    if (kv.first == 0 || kv.second == 0)
+      continue;
+    std::snprintf(buf, sizeof(buf), "%llx %u\n",
+                  static_cast<unsigned long long>(kv.first),
+                  static_cast<unsigned>(kv.second));
+    out += buf;
+  }
+  return out;
+}
+
+inline std::vector<std::pair<uintptr_t, uint32_t>>
+parse_software_hidden_recovery(const std::string& raw) {
+  std::vector<std::pair<uintptr_t, uint32_t>> out;
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    size_t nl = raw.find('\n', pos);
+    const size_t end = (nl == std::string::npos) ? raw.size() : nl;
+    const std::string line = raw.substr(pos, end - pos);
+    unsigned long long h = 0;
+    unsigned pid = 0;
+    if (std::sscanf(line.c_str(), "%llx %u", &h, &pid) == 2 &&
+        h != 0 && pid != 0) {
+      out.emplace_back(static_cast<uintptr_t>(h), static_cast<uint32_t>(pid));
+    }
+    if (nl == std::string::npos)
+      break;
+    pos = nl + 1;
+  }
+  return out;
+}
+
 MultiMonitorWorkspaceMode effective_mode();
+WorkspaceBackend active_backend();
 bool is_independent_active();
+bool is_pure_winome_fallback_active();
+bool is_software_hidden(HWND hwnd);
+void on_vd_availability_changed();
 
 // Re-evaluates workspace mode after Windows wallpaper/slideshow settings change
 // (e.g., enabling Slideshow on a single-monitor setup promotes to Independent).

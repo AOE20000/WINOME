@@ -652,19 +652,22 @@ is_our_process (HWND hwnd)
 bool
 is_alt_tab_window (HWND hwnd)
 {
-  if (!IsWindowVisible (hwnd))
+  const bool sw_hidden = winome::ws::is_software_hidden (hwnd);
+  if (!IsWindowVisible (hwnd) && !sw_hidden)
     return false;
 
-  HWND try_ = GetAncestor (hwnd, GA_ROOTOWNER);
-  HWND walk = nullptr;
-  while (try_ != walk) {
-    walk = try_;
-    try_ = GetLastActivePopup (walk);
-    if (IsWindowVisible (try_))
-      break;
+  if (!sw_hidden) {
+    HWND try_ = GetAncestor (hwnd, GA_ROOTOWNER);
+    HWND walk = nullptr;
+    while (try_ != walk) {
+      walk = try_;
+      try_ = GetLastActivePopup (walk);
+      if (IsWindowVisible (try_))
+        break;
+    }
+    if (walk != hwnd)
+      return false;
   }
-  if (walk != hwnd)
-    return false;
 
   if (GetWindowLong (hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)
     return false;

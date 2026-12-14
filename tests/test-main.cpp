@@ -4851,11 +4851,41 @@ void test_p1_p2_theming_accent_and_vd_abi() {
   CHECK(!winome::vd::should_restore_slideshow_after_switch(true, 3, false));
   CHECK(!winome::vd::should_restore_slideshow_after_switch(true, -1, false));
 
-  // Plan A: Single-monitor Independent workspace policy & auto Slideshow promotion.
+  // Plan A + Phase 5 (P5-2): Single-monitor Independent workspace policy,
+  // auto Slideshow promotion, AND Pure WINOME Software fallback whenever native
+  // Windows VD COM is unavailable or tripped (never disable virtual desktops!).
   using winome::ws::MultiMonitorWorkspaceMode;
+  using winome::ws::WorkspaceBackend;
   CHECK(winome::ws::resolve_effective_workspace_mode(
             MultiMonitorWorkspaceMode::Independent, 1, false, true) ==
-        MultiMonitorWorkspaceMode::Span);
+        MultiMonitorWorkspaceMode::Independent);
+  CHECK(winome::ws::resolve_effective_workspace_mode(
+            MultiMonitorWorkspaceMode::Span, 1, false, false) ==
+        MultiMonitorWorkspaceMode::Independent);
+  CHECK(winome::ws::resolve_effective_workspace_mode(
+            MultiMonitorWorkspaceMode::PrimaryOnly, 2, false, false) ==
+        MultiMonitorWorkspaceMode::Independent);
+  CHECK(winome::ws::resolve_effective_workspace_backend(false, false) ==
+        WorkspaceBackend::PureWinomeSoftware);
+  CHECK(winome::ws::resolve_effective_workspace_backend(false, true) ==
+        WorkspaceBackend::PureWinomeSoftware);
+  CHECK(winome::ws::resolve_effective_workspace_backend(true, false) ==
+        WorkspaceBackend::PureWinomeSoftware);
+  CHECK(winome::ws::resolve_effective_workspace_backend(true, true) ==
+        WorkspaceBackend::NativeCom);
+  {
+    const std::vector<std::pair<uintptr_t, uint32_t>> entries = {
+        {0x001204A8ull, 4321u},
+        {0x0000ABCDull, 9876u},
+        {0ull, 111u},
+    };
+    const std::string raw =
+        winome::ws::serialize_software_hidden_recovery(entries) + "badline\n0 99\n";
+    const auto parsed = winome::ws::parse_software_hidden_recovery(raw);
+    CHECK(parsed.size() == 2);
+    CHECK(parsed[0].first == 0x001204A8ull && parsed[0].second == 4321u);
+    CHECK(parsed[1].first == 0x0000ABCDull && parsed[1].second == 9876u);
+  }
   CHECK(winome::ws::resolve_effective_workspace_mode(
             MultiMonitorWorkspaceMode::Independent, 1, true, false) ==
         MultiMonitorWorkspaceMode::Independent);

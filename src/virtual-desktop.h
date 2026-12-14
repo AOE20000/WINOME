@@ -128,6 +128,10 @@ void pin_window_async (HWND hwnd);
 // Reset the transient stuck-COM breaker flag when Explorer recovers.
 void reset_circuit_breaker (void);
 
+// TRUE when the COM worker is stuck or the VirtualDesktop subsystem circuit
+// breaker is currently tripped.
+bool is_circuit_breaker_tripped (void);
+
 // Stop background observer thread cleanly during shell shutdown.
 void shutdown (void);
 

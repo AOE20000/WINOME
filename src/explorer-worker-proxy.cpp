@@ -321,8 +321,18 @@ void apply_explorer_capability_event(const std::string& data) {
   (void)worker_json_get_string(data, "detail", &detail);
   if (id >= 0 && id < static_cast<int64_t>(SubsystemId::Count) && st >= 0 &&
       st <= static_cast<int64_t>(CapabilityState::Tripped)) {
-    capability_set(static_cast<SubsystemId>(id),
-                   static_cast<CapabilityState>(st), detail);
+    const auto sub = static_cast<SubsystemId>(id);
+    const auto state = static_cast<CapabilityState>(st);
+    capability_set(sub, state, detail);
+    if (sub == SubsystemId::VirtualDesktop) {
+      if (state == CapabilityState::Tripped ||
+          state == CapabilityState::Degraded) {
+        auto& c = ecache();
+        std::lock_guard<std::mutex> lk(c.mu);
+        c.vd_snap.valid = false;
+      }
+      queue_vd_listeners();
+    }
   }
 }
 
@@ -344,6 +354,12 @@ void on_explorer_worker_state(WorkerState st, const std::string& detail) {
                    "explorer worker tripped: " + detail);
     capability_set(SubsystemId::SysTray, CapabilityState::Tripped,
                    "explorer worker tripped: " + detail);
+    {
+      auto& c = ecache();
+      std::lock_guard<std::mutex> lk(c.mu);
+      c.vd_snap.valid = false;
+    }
+    queue_vd_listeners();
   } else if (st == WorkerState::Restarting) {
     g_print("[worker] explorer restarting (%s)\n", detail.c_str());
     auto& c = ecache();
@@ -680,6 +696,11 @@ void pin_window_async(HWND hwnd) {
 void reset_circuit_breaker(void) {
   (void)ecache().client.reset_breaker();
   (void)ecache().client.send_async("vd.reset_breaker", "{}");
+}
+
+bool is_circuit_breaker_tripped(void) {
+  const auto cap = capability_get(SubsystemId::VirtualDesktop);
+  return cap.state == CapabilityState::Tripped;
 }
 
 void shutdown(void) {

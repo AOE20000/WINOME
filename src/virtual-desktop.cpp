@@ -1700,6 +1700,20 @@ reset_circuit_breaker (void)
   obs_schedule_hint_async ();
 }
 
+bool
+is_circuit_breaker_tripped (void)
+{
+  bool stuck = false;
+  {
+    std::lock_guard<std::mutex> lock (g_queue_mu);
+    stuck = g_worker_stuck;
+  }
+  if (stuck)
+    return true;
+  const auto cap = winome::capability_get (winome::SubsystemId::VirtualDesktop);
+  return cap.state == winome::CapabilityState::Tripped;
+}
+
 VtableProfile
 vtable_slots_for_build (uint32_t build_number)
 {
