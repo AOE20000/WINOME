@@ -1013,20 +1013,51 @@ void notifications_dismiss(uint64_t key) {
 }
 
 void notifications_dismiss_group(const std::string& group_key) {
-  if (group_key.empty())
+  // Copy by value up front: callers may own @group_key on a GTK widget that
+  // notify_listeners_main() destroys synchronously.
+  const std::string target_group = group_key;
+  if (target_group.empty())
     return;
-  std::vector<uint64_t> keys;
+
+  bool removed_any = false;
+  bool removed_banner = false;
+  std::vector<uint32_t> ids_to_remove;
   {
     std::lock_guard<std::mutex> lock(g_state.mu);
-    for (const auto& item : g_state.items) {
+    auto it = g_state.items.begin();
+    while (it != g_state.items.end()) {
       const std::string gk =
-          !item.app_id.empty() ? item.app_id : item.app_name;
-      if (gk == group_key)
-        keys.push_back(item.key);
+          !it->app_id.empty() ? it->app_id : it->app_name;
+      if (gk == target_group) {
+        if (it->key == g_banner_current_key)
+          removed_banner = true;
+        if (it->from_winrt) {
+          g_state.dismissed_winrt_ids.insert(it->winrt_id);
+          ids_to_remove.push_back(it->winrt_id);
+        }
+        it = g_state.items.erase(it);
+        removed_any = true;
+      } else {
+        ++it;
+      }
+    }
+    if (removed_any)
+      ++g_state.generation;
+  }
+
+  if (removed_any) {
+    if (removed_banner)
+      dismiss_banner_immediately();
+    notify_listeners_main();
+  }
+  if (!ids_to_remove.empty()) {
+    std::lock_guard<std::mutex> lock(g_worker.mu);
+    if (!g_worker.stop) {
+      for (uint32_t id : ids_to_remove)
+        g_worker.remove_ids.push_back(id);
+      g_worker.cv.notify_one();
     }
   }
-  for (uint64_t k : keys)
-    notifications_dismiss(k);
 }
 
 void notifications_clear_all() {
@@ -1073,6 +1104,10 @@ void notifications_notify_dnd_changed() {
   if (get_do_not_disturb(&dnd) && dnd)
     dismiss_banner_immediately();
   notify_listeners_main();
+}
+
+void notifications_request_sync_async() {
+  trigger_background_poll();
 }
 
 void notifications_add_listener(NotificationsChangedCallback cb, void* user_data) {

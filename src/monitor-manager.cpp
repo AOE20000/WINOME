@@ -386,12 +386,12 @@ void wallpaper_registry_watcher_main() {
   // Spotlight rewrite TranscodedWallpaper without always updating registry keys).
   HANDLE themes_dir_notify = INVALID_HANDLE_VALUE;
   DWORD themes_wait_idx = 0;
+  std::wstring themes_dir;
   wchar_t appdata[MAX_PATH] = {};
   const DWORD appdata_len =
       GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
   if (appdata_len > 0 && appdata_len < MAX_PATH - 32) {
-    std::wstring themes_dir =
-        std::wstring(appdata) + L"\\Microsoft\\Windows\\Themes";
+    themes_dir = std::wstring(appdata) + L"\\Microsoft\\Windows\\Themes";
     themes_dir_notify = FindFirstChangeNotificationW(
         themes_dir.c_str(), TRUE,
         FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE |
@@ -416,7 +416,21 @@ void wallpaper_registry_watcher_main() {
         if (!FindNextChangeNotification(themes_dir_notify)) {
           FindCloseChangeNotification(themes_dir_notify);
           themes_dir_notify = INVALID_HANDLE_VALUE;
-          break;
+          // Attempt to reopen the Themes directory watch once; if it fails
+          // (e.g. Explorer restart / suspend), drop only the directory watch
+          // handle instead of killing the entire registry watcher thread.
+          if (!themes_dir.empty()) {
+            themes_dir_notify = FindFirstChangeNotificationW(
+                themes_dir.c_str(), TRUE,
+                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_SIZE |
+                    FILE_NOTIFY_CHANGE_FILE_NAME);
+          }
+          if (themes_dir_notify != INVALID_HANDLE_VALUE) {
+            wait_handles[themes_wait_idx] = themes_dir_notify;
+          } else {
+            wait_handles.erase(wait_handles.begin() + themes_wait_idx);
+            themes_wait_idx = 0;
+          }
         }
         g_idle_add(idle_reg_watch_notify, nullptr);
       } else if (idx >= 1 && idx < wait_handles.size()) {

@@ -6,9 +6,11 @@
 #include "win-event-hook.h"
 
 #include <windows.h>
+#include <dwmapi.h>
 #include <psapi.h>
 
 #include <atomic>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -28,6 +30,21 @@ constexpr wchar_t kXamlIslandClass[] = L"XamlExplorerHostIslandWindow";
 constexpr wchar_t kShellExperienceHost[] = L"ShellExperienceHost.exe";
 constexpr int kClassBuffer = 256;
 constexpr int kPathBuffer = MAX_PATH;
+
+constexpr UINT kMsgSuppressHwOsdBurst = WM_APP + 1;
+constexpr DWORD kHwOsdBurstDurationMs = 600;
+constexpr UINT kHwOsdBurstPollMs = 8;
+constexpr int kOffscreenParkX = -32000;
+constexpr int kOffscreenParkY = -32000;
+
+std::atomic<DWORD> g_explorer_pid{0};
+std::atomic<HWND> g_hw_osd_hwnd{nullptr};
+std::atomic<HWND> g_hw_osd_candidate_hwnd{nullptr};
+std::atomic<HWND> g_hw_osd_rgn_hwnd{nullptr};
+std::mutex g_hw_osd_rect_mu;
+HWND g_hw_osd_rect_owner = nullptr;
+RECT g_hw_osd_orig_rect{0, 0, 0, 0};
+bool g_hw_osd_has_orig_rect = false;
 
 std::wstring window_title(HWND hwnd) {
   wchar_t buffer[kClassBuffer] = {0};
@@ -62,6 +79,35 @@ bool belongs_to_process(HWND hwnd, const wchar_t* name) {
   return _wcsicmp(base.c_str(), name) == 0;
 }
 
+// Fast cached explorer.exe PID check to avoid OpenProcess +
+// QueryFullProcessImageNameW on every rapid F7/F8/F2 keypress.
+bool belongs_to_explorer_fast(HWND hwnd) {
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == 0)
+    return false;
+
+  DWORD cached = g_explorer_pid.load(std::memory_order_acquire);
+  if (cached != 0 && pid == cached)
+    return true;
+
+  if (HWND tray = FindWindowW(kTaskbarClass, nullptr)) {
+    DWORD tray_pid = 0;
+    GetWindowThreadProcessId(tray, &tray_pid);
+    if (tray_pid != 0) {
+      g_explorer_pid.store(tray_pid, std::memory_order_release);
+      if (pid == tray_pid)
+        return true;
+    }
+  }
+
+  if (belongs_to_process(hwnd, L"explorer.exe")) {
+    g_explorer_pid.store(pid, std::memory_order_release);
+    return true;
+  }
+  return false;
+}
+
 // True when @hwnd is a fullscreen Alt-Tab/Task View switcher OR a half-screen
 // Snap Assist overlay (Win+Left/Right) that must NOT be suppressed like small
 // Explorer volume/brightness/notification flyouts.
@@ -69,23 +115,158 @@ bool should_preserve_xaml_island(HWND hwnd) {
   RECT r;
   if (!GetWindowRect(hwnd, &r))
     return false;
+  if (is_offscreen_parked_rect(r))
+    return false;
 
   HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
   MONITORINFO mi{};
   mi.cbSize = sizeof(mi);
-  if (!GetMonitorInfo(mon, &mi))
+  if (!GetMonitorInfoW(mon, &mi))
     return false;
 
   return should_preserve_xaml_island_rect(r, mi.rcMonitor);
 }
 
-// Hides top-level shell flyout @hwnd WITHOUT hiding its child XAML Islands
-// hosts (DesktopWindowContentBridge / InputSite). Explorer only calls
+bool is_hardware_osd_window_rect(HWND hwnd, RECT* out_rect = nullptr) {
+  RECT r{};
+  if (!GetWindowRect(hwnd, &r))
+    return false;
+  if (out_rect != nullptr)
+    *out_rect = r;
+  if (is_offscreen_parked_rect(r))
+    return false;
+
+  HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (mon == nullptr || !GetMonitorInfoW(mon, &mi))
+    return false;
+
+  return is_hardware_osd_flyout_rect(r, mi.rcMonitor);
+}
+
+// Synchronously cloak via DWM (instant, does not wait for Explorer's message
+// queue) and hide top-level shell flyout @hwnd WITHOUT hiding its child XAML
+// Islands hosts (DesktopWindowContentBridge / InputSite). Explorer only calls
 // ShowWindow(top, SW_SHOW) when re-displaying its singleton volume/brightness
 // flyout and never re-shows hidden child bridges, so hiding child hosts would
 // leave the native Win11 flyout permanently invisible after WINOME exits.
 void suppress_window(HWND hwnd) {
+  BOOL cloak = TRUE;
+  DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
   ShowWindowAsync(hwnd, SW_HIDE);
+}
+
+// Stronger suppression specifically for Explorer's singleton bottom-center
+// Win11 hardware volume/brightness OSD pill:
+//   1. Synchronous DWMWA_CLOAK=TRUE (blocks DWM composition immediately even
+//      before Explorer processes messages).
+//   2. Attach a 0x0 empty window region once per HWND via SetWindowRgn(...,
+//      FALSE) so even if Explorer momentarily uncloaks and moves the pill back
+//      on-screen during rapid key-repeat, 0 pixels can ever be drawn or hit.
+//   3. Save its original on-screen RECT and park it off-screen at
+//      (-32000, -32000) via SWP_ASYNCWINDOWPOS as defense-in-depth.
+//   4. Intentionally DO NOT call ShowWindowAsync(SW_HIDE): hiding the window
+//      causes Explorer to see IsWindowVisible()==FALSE on every held-key repeat
+//      (~30Hz) and re-run its full ShowWindow+uncloak+SetWindowPos sequence,
+//      creating a VSync flash race. Leaving WS_VISIBLE intact (while cloaked,
+//      0x0-clipped, and parked off-screen) lets Explorer think the OSD is
+//      already open during key-repeat and naturally dismiss it after release.
+void suppress_hardware_osd(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+
+  BOOL cloak = TRUE;
+  DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+
+  g_hw_osd_hwnd.store(hwnd, std::memory_order_release);
+  HWND cand = hwnd;
+  g_hw_osd_candidate_hwnd.compare_exchange_strong(cand, nullptr,
+                                                  std::memory_order_acq_rel);
+
+  if (g_hw_osd_rgn_hwnd.load(std::memory_order_acquire) != hwnd) {
+    if (HRGN empty_rgn = CreateRectRgn(0, 0, 0, 0)) {
+      if (SetWindowRgn(hwnd, empty_rgn, FALSE) != 0)
+        g_hw_osd_rgn_hwnd.store(hwnd, std::memory_order_release);
+      else
+        DeleteObject(empty_rgn);
+    }
+  }
+
+  RECT r{};
+  if (GetWindowRect(hwnd, &r) && !is_offscreen_parked_rect(r)) {
+    {
+      std::lock_guard<std::mutex> lk(g_hw_osd_rect_mu);
+      if (!g_hw_osd_has_orig_rect || g_hw_osd_rect_owner != hwnd) {
+        g_hw_osd_rect_owner = hwnd;
+        g_hw_osd_orig_rect = r;
+        g_hw_osd_has_orig_rect = true;
+      }
+    }
+    SetWindowPos(hwnd, HWND_BOTTOM, kOffscreenParkX, kOffscreenParkY, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                     SWP_ASYNCWINDOWPOS);
+  }
+}
+
+BOOL CALLBACK sweep_hw_osd_proc(HWND hwnd, LPARAM /*lparam*/) {
+  wchar_t cls[kClassBuffer] = {0};
+  if (GetClassNameW(hwnd, cls, kClassBuffer) <= 0 ||
+      wcscmp(cls, kXamlIslandClass) != 0) {
+    return TRUE;
+  }
+  if (!window_title(hwnd).empty())
+    return TRUE;
+  if (!belongs_to_explorer_fast(hwnd))
+    return TRUE;
+  if (should_preserve_xaml_island(hwnd))
+    return TRUE;
+
+  RECT r{};
+  const bool matched_rect = is_hardware_osd_window_rect(hwnd, &r);
+  const bool is_tracked = (hwnd == g_hw_osd_hwnd.load(std::memory_order_acquire));
+  if (matched_rect || (is_tracked && is_offscreen_parked_rect(r))) {
+    BOOL cloaked = FALSE;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    const bool needs_rgn =
+        (g_hw_osd_rgn_hwnd.load(std::memory_order_acquire) != hwnd);
+    if (!cloaked || needs_rgn || !is_offscreen_parked_rect(r))
+      suppress_hardware_osd(hwnd);
+  }
+  return TRUE;
+}
+
+void sweep_hardware_osd_now(bool full_enum) {
+  HWND tracked = g_hw_osd_hwnd.load(std::memory_order_acquire);
+  if (tracked != nullptr) {
+    if (!IsWindow(tracked)) {
+      g_hw_osd_hwnd.store(nullptr, std::memory_order_release);
+      HWND rgn_owner = tracked;
+      g_hw_osd_rgn_hwnd.compare_exchange_strong(rgn_owner, nullptr,
+                                                std::memory_order_acq_rel);
+      tracked = nullptr;
+    } else if (!should_preserve_xaml_island(tracked)) {
+      RECT r{};
+      const bool got_r = GetWindowRect(tracked, &r) != FALSE;
+      BOOL cloaked = FALSE;
+      DwmGetWindowAttribute(tracked, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+      const bool needs_rgn =
+          (g_hw_osd_rgn_hwnd.load(std::memory_order_acquire) != tracked);
+      if (!cloaked || needs_rgn || (got_r && !is_offscreen_parked_rect(r))) {
+        suppress_hardware_osd(tracked);
+      }
+    }
+  }
+  HWND cand = g_hw_osd_candidate_hwnd.load(std::memory_order_acquire);
+  if (cand != nullptr) {
+    if (!IsWindow(cand)) {
+      g_hw_osd_candidate_hwnd.store(nullptr, std::memory_order_release);
+    } else if (is_hardware_osd_window_rect(cand)) {
+      suppress_hardware_osd(cand);
+    }
+  }
+  if (full_enum || tracked == nullptr)
+    EnumWindows(sweep_hw_osd_proc, 0);
 }
 
 BOOL CALLBACK restore_xaml_child_proc(HWND child, LPARAM /*lparam*/) {
@@ -99,12 +280,71 @@ BOOL CALLBACK restore_xaml_child_proc(HWND child, LPARAM /*lparam*/) {
 
 BOOL CALLBACK restore_xaml_top_proc(HWND hwnd, LPARAM /*lparam*/) {
   wchar_t cls[kClassBuffer] = {0};
-  if (GetClassNameW(hwnd, cls, kClassBuffer) > 0 &&
-      wcscmp(cls, kXamlIslandClass) == 0) {
+  if (GetClassNameW(hwnd, cls, kClassBuffer) <= 0)
+    return TRUE;
+
+  if (wcscmp(cls, kXamlIslandClass) == 0) {
+    RECT r{};
+    const bool got_rect = GetWindowRect(hwnd, &r) != FALSE;
+    const bool was_parked = got_rect && is_offscreen_parked_rect(r);
+    const bool had_rgn =
+        (hwnd == g_hw_osd_rgn_hwnd.load(std::memory_order_acquire)) ||
+        (hwnd == g_hw_osd_hwnd.load(std::memory_order_acquire));
+
+    // If our suppressed hardware OSD is still WS_VISIBLE while WINOME exits,
+    // hide it before removing the 0x0 region/cloak so no stale pill flashes.
+    if ((was_parked || had_rgn) && IsWindowVisible(hwnd)) {
+      ShowWindowAsync(hwnd, SW_HIDE);
+      Sleep(20);
+    }
+
+    if (had_rgn || was_parked)
+      SetWindowRgn(hwnd, nullptr, FALSE);
+
+    if (was_parked) {
+      RECT restore_rc{};
+      bool has_saved = false;
+      {
+        std::lock_guard<std::mutex> lk(g_hw_osd_rect_mu);
+        if (g_hw_osd_has_orig_rect && g_hw_osd_rect_owner == hwnd) {
+          restore_rc = g_hw_osd_orig_rect;
+          has_saved = true;
+        }
+      }
+      int dst_x = restore_rc.left;
+      int dst_y = restore_rc.top;
+      if (!has_saved) {
+        HMONITOR mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (mon != nullptr && GetMonitorInfoW(mon, &mi)) {
+          const int ww = r.right - r.left;
+          const int wh = r.bottom - r.top;
+          dst_x = mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - ww) / 2;
+          dst_y = mi.rcMonitor.bottom - wh - 64;
+        }
+      }
+      SetWindowPos(hwnd, nullptr, dst_x, dst_y, 0, 0,
+                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                       SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    }
+
+    // Keep top-level hidden while uncloaking so nothing flashes on exit and
+    // native Win11 volume/brightness flyouts work normally afterward.
+    if (!IsWindowVisible(hwnd) || was_parked || had_rgn) {
+      BOOL cloak = FALSE;
+      DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    }
+
     // Re-enable any DesktopWindowContentBridge / InputSite children that a
     // prior session hid while keeping the top-level island itself hidden so
     // no stale flyout flashes on exit.
     EnumChildWindows(hwnd, restore_xaml_child_proc, 0);
+  } else if (wcscmp(cls, kNotificationCenterClass) == 0 &&
+             !IsWindowVisible(hwnd) &&
+             belongs_to_process(hwnd, kShellExperienceHost)) {
+    BOOL cloak = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
   }
   return TRUE;
 }
@@ -118,6 +358,35 @@ bool is_native_flyout_window_active() {
 }
 
 void on_window_event(DWORD event, HWND hwnd) {
+  if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+    HWND tracked = g_hw_osd_hwnd.load(std::memory_order_acquire);
+    HWND cand = g_hw_osd_candidate_hwnd.load(std::memory_order_acquire);
+    if (hwnd != tracked && hwnd != cand)
+      return;
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r) || is_offscreen_parked_rect(r))
+      return;
+    if (should_preserve_xaml_island(hwnd)) {
+      if (hwnd == tracked)
+        g_hw_osd_hwnd.compare_exchange_strong(tracked, nullptr,
+                                              std::memory_order_acq_rel);
+      if (hwnd == cand)
+        g_hw_osd_candidate_hwnd.compare_exchange_strong(
+            cand, nullptr, std::memory_order_acq_rel);
+      HWND rgn_owner = hwnd;
+      if (g_hw_osd_rgn_hwnd.compare_exchange_strong(rgn_owner, nullptr,
+                                                    std::memory_order_acq_rel)) {
+        SetWindowRgn(hwnd, nullptr, FALSE);
+      }
+      BOOL cloak = FALSE;
+      DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+      return;
+    }
+    if (hwnd == tracked || is_hardware_osd_window_rect(hwnd))
+      suppress_hardware_osd(hwnd);
+    return;
+  }
+
   wchar_t cls[kClassBuffer] = {0};
   const int cls_len = GetClassNameW(hwnd, cls, kClassBuffer);
   if (cls_len <= 0)
@@ -140,7 +409,7 @@ void on_window_event(DWORD event, HWND hwnd) {
         if (!allow_flyout) {
           const std::wstring title = window_title(hwnd);
           if (is_suppressed_shell_experience_title(title.c_str()))
-            ShowWindowAsync(hwnd, SW_HIDE);
+            suppress_window(hwnd);
         }
         break;
       }
@@ -149,16 +418,14 @@ void on_window_event(DWORD event, HWND hwnd) {
       if (wcscmp(cls, kXamlIslandClass) == 0 &&
           window_title(hwnd).empty() &&
           !should_preserve_xaml_island(hwnd) &&
-          belongs_to_process(hwnd, L"explorer.exe")) {
+          belongs_to_explorer_fast(hwnd)) {
         RECT r{};
-        HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        const bool is_hw_osd =
-            GetWindowRect(hwnd, &r) && mon != nullptr &&
-            GetMonitorInfoW(mon, &mi) &&
-            is_hardware_osd_flyout_rect(r, mi.rcMonitor);
-        if (!allow_flyout || is_hw_osd)
+        const bool is_hw_osd = is_hardware_osd_window_rect(hwnd, &r);
+        const bool is_tracked =
+            (hwnd == g_hw_osd_hwnd.load(std::memory_order_acquire));
+        if (is_hw_osd || is_tracked)
+          suppress_hardware_osd(hwnd);
+        else if (!allow_flyout)
           suppress_window(hwnd);
       }
       break;
@@ -200,8 +467,28 @@ void on_window_event(DWORD event, HWND hwnd) {
       // Alt-Tab/Task View, Snap Assist, and user-triggered Win+K/P/A flyouts.
       if (wcscmp(cls, kXamlIslandClass) == 0 &&
           !should_preserve_xaml_island(hwnd)) {
-        if (!allow_flyout)
+        RECT r{};
+        const bool explorer_untitled =
+            window_title(hwnd).empty() && belongs_to_explorer_fast(hwnd);
+        const bool is_hw_osd =
+            explorer_untitled && is_hardware_osd_window_rect(hwnd, &r);
+        const bool is_tracked =
+            explorer_untitled &&
+            hwnd == g_hw_osd_hwnd.load(std::memory_order_acquire);
+        if (is_hw_osd || is_tracked) {
+          suppress_hardware_osd(hwnd);
+        } else if (explorer_untitled && event == EVENT_OBJECT_CREATE) {
+          // Track newly created untitled Explorer XAML islands (often 0x0 at
+          // creation time) so EVENT_OBJECT_LOCATIONCHANGE catches them the
+          // instant Explorer sizes/moves them to bottom-center, before Frame 1.
+          g_hw_osd_candidate_hwnd.store(hwnd, std::memory_order_release);
+          if (!allow_flyout) {
+            BOOL cloak = TRUE;
+            DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+          }
+        } else if (!allow_flyout) {
           suppress_window(hwnd);
+        }
       }
       break;
     }
@@ -225,6 +512,15 @@ void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
   if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF || hwnd == nullptr)
     return;
 
+  // Ultra-fast early exit for LOCATIONCHANGE (only tracked hardware OSD or
+  // newly created untitled Explorer XAML candidate HWND).
+  if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+    HWND tracked = g_hw_osd_hwnd.load(std::memory_order_acquire);
+    HWND cand = g_hw_osd_candidate_hwnd.load(std::memory_order_acquire);
+    if (hwnd != tracked && hwnd != cand)
+      return;
+  }
+
   on_window_event(event, hwnd);
 }
 
@@ -238,7 +534,8 @@ void hook_thread_main() {
 
   // Register each event class of interest separately rather than hooking the
   // entire EVENT_MIN..EVENT_MAX range: we only need creation/show/uncloak
-  // notifications for top-level shell windows.
+  // notifications for top-level shell windows plus fast-filtered location
+  // updates on the tracked singleton hardware OSD window.
   HWINEVENTHOOK hooks[] = {
       SetWinEventHook(EVENT_OBJECT_CREATE, EVENT_OBJECT_CREATE, nullptr,
                       win_event_proc, 0, 0,
@@ -249,12 +546,47 @@ void hook_thread_main() {
       SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
                       win_event_proc, 0, 0,
                       WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+      SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                      nullptr, win_event_proc, 0, 0,
+                      WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
   };
+
+  UINT_PTR burst_timer = 0;
+  uint64_t burst_until_tick = 0;
+
+  // Pre-suppress any pre-existing Explorer hardware OSD singleton window so
+  // even the very first F7/F8/F2 press in a session does not flash.
+  sweep_hardware_osd_now(/*full_enum=*/true);
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (msg.hwnd == nullptr && msg.message == kMsgSuppressHwOsdBurst) {
+      if (!g_session_locked.load(std::memory_order_acquire)) {
+        sweep_hardware_osd_now(/*full_enum=*/true);
+        burst_until_tick = GetTickCount64() + kHwOsdBurstDurationMs;
+        if (burst_timer == 0)
+          burst_timer = SetTimer(nullptr, 0, kHwOsdBurstPollMs, nullptr);
+      }
+      continue;
+    }
+    if (msg.hwnd == nullptr && msg.message == WM_TIMER &&
+        burst_timer != 0 && msg.wParam == burst_timer) {
+      if (g_session_locked.load(std::memory_order_acquire) ||
+          GetTickCount64() >= burst_until_tick) {
+        KillTimer(nullptr, burst_timer);
+        burst_timer = 0;
+      } else {
+        sweep_hardware_osd_now(/*full_enum=*/false);
+      }
+      continue;
+    }
     TranslateMessage(&msg);
     DispatchMessageW(&msg);
+  }
+
+  if (burst_timer != 0) {
+    KillTimer(nullptr, burst_timer);
+    burst_timer = 0;
   }
 
   for (HWINEVENTHOOK hook : hooks) {
@@ -283,6 +615,14 @@ bool win_event_hook_is_native_flyout_allowed() {
   return is_native_flyout_window_active();
 }
 
+void win_event_hook_suppress_hardware_osd_burst() {
+  if (g_session_locked.load(std::memory_order_acquire))
+    return;
+  const DWORD tid = g_hook_tid.load(std::memory_order_acquire);
+  if (tid != 0)
+    PostThreadMessageW(tid, kMsgSuppressHwOsdBurst, 0, 0);
+}
+
 void start_win_event_hook() {
   if (!g_hook_thread.joinable())
     g_hook_thread = std::thread(hook_thread_main);
@@ -290,6 +630,12 @@ void start_win_event_hook() {
 
 void restore_suppressed_shell_windows() {
   EnumWindows(restore_xaml_top_proc, 0);
+  g_hw_osd_hwnd.store(nullptr, std::memory_order_release);
+  g_hw_osd_candidate_hwnd.store(nullptr, std::memory_order_release);
+  g_hw_osd_rgn_hwnd.store(nullptr, std::memory_order_release);
+  std::lock_guard<std::mutex> lk(g_hw_osd_rect_mu);
+  g_hw_osd_rect_owner = nullptr;
+  g_hw_osd_has_orig_rect = false;
 }
 
 void stop_win_event_hook() {

@@ -756,6 +756,15 @@ PangoFontMap* init_isolated_font_map(const FontInitOptions& opts) {
   bool owns_config = false;
   FcConfig* config = build_fc_config_locked(g_active_opts, &owns_config, &g_stats);
 
+  // Install the isolated FcConfig as Fontconfig's current default BEFORE
+  // creating Pango's FontMap or GTK4 so Fontconfig never attempts to load a
+  // missing system fonts.conf ("Cannot load default config file") or crawl
+  // C:\Windows\Fonts.
+  if (config != nullptr && g_stats.isolated_mode)
+    FcConfigSetCurrent(config);
+  if (g_getenv("PANGOCAIRO_BACKEND") == nullptr)
+    g_setenv("PANGOCAIRO_BACKEND", "fc", FALSE);
+
   g_font_map = pango_cairo_font_map_new_for_font_type(CAIRO_FONT_TYPE_FT);
   if (g_font_map != nullptr) {
     if (PANGO_IS_FC_FONT_MAP(g_font_map))
@@ -781,6 +790,10 @@ bool set_font_profile(FontProfile profile) {
     bool owns_config = false;
     FcConfig* config =
         build_fc_config_locked(g_active_opts, &owns_config, &g_stats);
+    if (config != nullptr && g_stats.isolated_mode)
+      FcConfigSetCurrent(config);
+    if (g_getenv("PANGOCAIRO_BACKEND") == nullptr)
+      g_setenv("PANGOCAIRO_BACKEND", "fc", FALSE);
     g_font_map = pango_cairo_font_map_new_for_font_type(CAIRO_FONT_TYPE_FT);
     if (g_font_map != nullptr) {
       if (PANGO_IS_FC_FONT_MAP(g_font_map))
@@ -800,6 +813,8 @@ bool set_font_profile(FontProfile profile) {
   bool owns_config = false;
   FcConfig* config =
       build_fc_config_locked(g_active_opts, &owns_config, &g_stats);
+  if (config != nullptr && g_stats.isolated_mode)
+    FcConfigSetCurrent(config);
   if (g_font_map != nullptr && PANGO_IS_FC_FONT_MAP(g_font_map)) {
     pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(g_font_map), config);
     pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(g_font_map));

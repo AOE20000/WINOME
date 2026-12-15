@@ -145,6 +145,7 @@ void plugin_host_emit_quicktoggle(const std::string& plugin_id,
                                   bool active);
 void plugin_host_emit_desktop_changed(int count, int active);
 void plugin_host_emit_overview_changed(const std::string& state);
+void plugin_host_set_wallpaper_context(const std::string& path_utf8);
 void plugin_host_emit_wallpaper_changed(const std::string& monitor_id,
                                         const std::string& path_utf8,
                                         uint32_t color_rgb);

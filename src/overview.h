@@ -93,6 +93,11 @@ void overview_invalidate_wallpaper();
 // only reloads/redraws when resolved paths, timestamps, or colors changed.
 void overview_validate_wallpaper_async();
 
+// Ultra-lightweight (<0.05ms) stat-only check for silent Windows Slideshow /
+// Spotlight wallpaper changes in %APPDATA%\Microsoft\Windows\Themes; triggers
+// overview_validate_wallpaper_async() only when file mtime/size actually changed.
+void overview_check_wallpaper_files_stat_changed();
+
 // Reflow overview geometry and window bounds after display/DPI changes.
 void overview_reposition();
 

@@ -38,6 +38,21 @@ class SettingsWindow {
   // the foreground (needed on single-instance reactivation from background).
   void present_and_raise();
 
+  // Lightweight Win32 WM_COPYDATA single-instance fast-path (<5ms) called at
+  // the top of main() before Fontconfig/GTK4 initialization. Returns true if
+  // an already-running winome-settings.exe accepted activation.
+  static bool try_activate_existing_instance(const std::string& panel_id);
+
+  // Applies results from the parallel startup IPC/Worker/Plugin bootstrap
+  // thread without blocking first paint.
+  void apply_async_bootstrap(const WinomeConfig& live_cfg,
+                             bool has_live_cfg,
+                             bool shell_online,
+                             bool worker_connected,
+                             const WorkerServiceInfo& worker_info,
+                             std::vector<PluginUiSlotSpec> plugin_slots,
+                             bool slots_loaded);
+
   // Instantiates every registered panel once (used by --self-test verification).
   size_t instantiate_all_panels_for_test();
 
@@ -77,6 +92,13 @@ class SettingsWindow {
   static gboolean on_reconnect_poll_tick(gpointer ud);
 
   void build_ui(AdwApplication* app);
+  void mount_plugin_panel_slots();
+  void register_single_instance_window();
+  void destroy_single_instance_window();
+  static LRESULT CALLBACK single_instance_wnd_proc(HWND hwnd,
+                                                   UINT msg,
+                                                   WPARAM wp,
+                                                   LPARAM lp);
   void start_config_sync_monitor();
   void ensure_reconnect_timer_if_offline();
   void schedule_external_config_refresh();
@@ -117,6 +139,7 @@ class SettingsWindow {
   guint config_sync_timer_id_ = 0;
   guint reconnect_timer_id_ = 0;
   GtkCssProvider* accent_css_provider_ = nullptr;
+  HWND single_instance_hwnd_ = nullptr;
 };
 
 }  // namespace winome::settings

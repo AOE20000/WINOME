@@ -288,6 +288,40 @@ uint64_t g_last_emitted_wp_size = 0;
 uint32_t g_last_emitted_wp_color = 0;
 winome::WallpaperKind g_last_emitted_wp_kind = winome::WallpaperKind::SolidColor;
 
+struct WallpaperStatSnap {
+  bool exists = false;
+  FILETIME mtime{};
+  uint64_t size = 0;
+  bool operator==(const WallpaperStatSnap &o) const {
+    return exists == o.exists &&
+           mtime.dwLowDateTime == o.mtime.dwLowDateTime &&
+           mtime.dwHighDateTime == o.mtime.dwHighDateTime &&
+           size == o.size;
+  }
+  bool operator!=(const WallpaperStatSnap &o) const { return !(*this == o); }
+};
+
+bool g_has_transcoded_stat_baseline = false;
+WallpaperStatSnap g_last_transcoded_main_stat{};
+WallpaperStatSnap g_last_transcoded_000_stat{};
+WallpaperStatSnap g_last_cached_image_stat{};
+
+static WallpaperStatSnap stat_file_snap (const std::wstring &path) {
+  WallpaperStatSnap snap{};
+  if (path.empty ())
+    return snap;
+  WIN32_FILE_ATTRIBUTE_DATA fad{};
+  if (!GetFileAttributesExW (path.c_str (), GetFileExInfoStandard, &fad))
+    return snap;
+  if ((fad.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+    return snap;
+  snap.exists = true;
+  snap.mtime = fad.ftLastWriteTime;
+  snap.size = (static_cast<uint64_t> (fad.nFileSizeHigh) << 32) |
+              fad.nFileSizeLow;
+  return snap;
+}
+
 std::string overview_wide_to_utf8 (const std::wstring &w) {
   if (w.empty ())
     return {};
@@ -1697,6 +1731,283 @@ pixbuf_to_opaque_rgb_bytes (GdkPixbuf *pb, uint32_t fallback_rgb,
   return true;
 }
 
+static std::wstring
+active_wallpaper_snapshot_path_wide (void)
+{
+  const std::wstring dir = winome::app_data_dir ();
+  if (dir.empty ())
+    return {};
+  return dir + L"\\active-wallpaper.png";
+}
+
+static cairo_status_t
+cairo_write_win32_file_cb (void *closure,
+                           const unsigned char *data,
+                           unsigned int length)
+{
+  HANDLE h = static_cast<HANDLE> (closure);
+  if (h == INVALID_HANDLE_VALUE || h == nullptr)
+    return CAIRO_STATUS_WRITE_ERROR;
+  DWORD total = 0;
+  while (total < length) {
+    DWORD written = 0;
+    if (!WriteFile (h, data + total, length - total, &written, nullptr) ||
+        written == 0) {
+      return CAIRO_STATUS_WRITE_ERROR;
+    }
+    total += written;
+  }
+  return CAIRO_STATUS_SUCCESS;
+}
+
+static bool
+write_cairo_surface_png_atomic_wide (cairo_surface_t *surf,
+                                     const std::wstring &dest_w)
+{
+  if (surf == nullptr || dest_w.empty ())
+    return false;
+  const std::wstring tmp_w = dest_w + L".tmp";
+  HANDLE h = CreateFileW (tmp_w.c_str (), GENERIC_WRITE, FILE_SHARE_READ,
+                          nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                          nullptr);
+  if (h == INVALID_HANDLE_VALUE)
+    return false;
+  const cairo_status_t st =
+      cairo_surface_write_to_png_stream (surf, cairo_write_win32_file_cb, h);
+  CloseHandle (h);
+  if (st != CAIRO_STATUS_SUCCESS) {
+    DeleteFileW (tmp_w.c_str ());
+    return false;
+  }
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    if (MoveFileExW (tmp_w.c_str (), dest_w.c_str (),
+                     MOVEFILE_REPLACE_EXISTING)) {
+      return true;
+    }
+    Sleep (25);
+  }
+  DeleteFileW (tmp_w.c_str ());
+  return false;
+}
+
+// Captures the live ground-truth desktop wallpaper painted by Windows' own
+// win32k/Progman via PaintDesktop(HDC). This guarantees Overview and
+// wallpaper.changed plugins always match what the user actually sees on their
+// desktop — even when Windows 11 Slideshow updates TranscodedWallpaper /
+// IDesktopWallpaper in the background without updating the live desktop.
+template <typename KeyAvailPred>
+static bool
+capture_paint_desktop_bytes (const RECT &mon_rect,
+                             int target_w,
+                             int target_h,
+                             bool write_snapshot_png,
+                             KeyAvailPred &&key_already_available,
+                             std::wstring *out_snapshot_path,
+                             DecodedWallpaperKey *out_key,
+                             std::unique_ptr<DecodedWallpaperBytes> *out_bytes)
+{
+  if (out_key == nullptr || out_bytes == nullptr)
+    return false;
+  out_bytes->reset ();
+  if (out_snapshot_path != nullptr)
+    out_snapshot_path->clear ();
+
+  const int mw = static_cast<int> (mon_rect.right - mon_rect.left);
+  const int mh = static_cast<int> (mon_rect.bottom - mon_rect.top);
+  if (mw < 64 || mh < 64 || mw > 16384 || mh > 16384)
+    return false;
+
+  BITMAPINFO bmi{};
+  bmi.bmiHeader.biSize = sizeof (BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = mw;
+  bmi.bmiHeader.biHeight = -mh;  // top-down BGRA32
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+
+  HDC mem_dc = CreateCompatibleDC (nullptr);
+  if (mem_dc == nullptr)
+    return false;
+  void *bits = nullptr;
+  HBITMAP dib =
+      CreateDIBSection (mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (dib == nullptr || bits == nullptr) {
+    if (dib != nullptr)
+      DeleteObject (dib);
+    DeleteDC (mem_dc);
+    return false;
+  }
+
+  HGDIOBJ old_bmp = SelectObject (mem_dc, dib);
+  SetViewportOrgEx (mem_dc, -mon_rect.left, -mon_rect.top, nullptr);
+  SetBrushOrgEx (mem_dc, -mon_rect.left, -mon_rect.top, nullptr);
+  const BOOL painted = PaintDesktop (mem_dc);
+  GdiFlush ();
+
+  if (!painted) {
+    SelectObject (mem_dc, old_bmp);
+    DeleteObject (dib);
+    DeleteDC (mem_dc);
+    return false;
+  }
+
+  // Compute 64-bit FNV-1a fingerprint on a 40x40 grid; also reject an all-zero
+  // capture (e.g. locked / secure desktop) so file fallback remains intact.
+  const auto *px = static_cast<const uint32_t *> (bits);
+  uint64_t hash = 14695981039346656037ULL;
+  bool any_nonzero = false;
+  const int step_x = std::max (1, mw / 40);
+  const int step_y = std::max (1, mh / 40);
+  for (int y = step_y / 2; y < mh; y += step_y) {
+    const uint32_t *row = px + static_cast<size_t> (y) * static_cast<size_t> (mw);
+    for (int x = step_x / 2; x < mw; x += step_x) {
+      const uint32_t rgb = row[x] & 0x00FFFFFFu;
+      if (rgb != 0)
+        any_nonzero = true;
+      hash ^= static_cast<uint64_t> (rgb);
+      hash *= 1099511628211ULL;
+    }
+  }
+  if (!any_nonzero) {
+    SelectObject (mem_dc, old_bmp);
+    DeleteObject (dib);
+    DeleteDC (mem_dc);
+    return false;
+  }
+
+  std::wstring snap_path;
+  if (write_snapshot_png)
+    snap_path = active_wallpaper_snapshot_path_wide ();
+
+  DecodedWallpaperKey dkey{};
+  if (!snap_path.empty ()) {
+    dkey.path = snap_path;
+  } else {
+    wchar_t tag[96]{};
+    std::swprintf (tag, sizeof (tag) / sizeof (tag[0]),
+                   L"<paint-desktop>:%ld,%ld,%dx%d", mon_rect.left,
+                   mon_rect.top, mw, mh);
+    dkey.path = tag;
+  }
+  dkey.mtime.dwLowDateTime = static_cast<DWORD> (hash & 0xFFFFFFFFULL);
+  dkey.mtime.dwHighDateTime = static_cast<DWORD> ((hash >> 32) & 0xFFFFFFFFULL);
+  dkey.size = hash;
+  dkey.target_w = target_w;
+  dkey.target_h = target_h;
+  dkey.valid = true;
+
+  const bool snap_exists =
+      snap_path.empty () || stat_file_snap (snap_path).exists;
+  if (snap_exists && key_already_available (dkey)) {
+    SelectObject (mem_dc, old_bmp);
+    DeleteObject (dib);
+    DeleteDC (mem_dc);
+    *out_key = std::move (dkey);
+    if (out_snapshot_path != nullptr)
+      *out_snapshot_path = std::move (snap_path);
+    return true;
+  }
+
+  int scaled_w = mw;
+  int scaled_h = mh;
+  winome::compute_wallpaper_decode_dimensions (mw, mh, target_w, target_h,
+                                               &scaled_w, &scaled_h);
+  cairo_surface_t *src_surf = cairo_image_surface_create_for_data (
+      static_cast<unsigned char *> (bits), CAIRO_FORMAT_RGB24, mw, mh, mw * 4);
+  cairo_surface_t *full_cairo =
+      cairo_image_surface_create (CAIRO_FORMAT_RGB24, scaled_w, scaled_h);
+  if (src_surf == nullptr || cairo_surface_status (src_surf) != CAIRO_STATUS_SUCCESS ||
+      full_cairo == nullptr || cairo_surface_status (full_cairo) != CAIRO_STATUS_SUCCESS) {
+    if (src_surf != nullptr)
+      cairo_surface_destroy (src_surf);
+    if (full_cairo != nullptr)
+      cairo_surface_destroy (full_cairo);
+    SelectObject (mem_dc, old_bmp);
+    DeleteObject (dib);
+    DeleteDC (mem_dc);
+    return false;
+  }
+
+  {
+    cairo_t *cr = cairo_create (full_cairo);
+    if (scaled_w != mw || scaled_h != mh) {
+      cairo_scale (cr, static_cast<double> (scaled_w) / mw,
+                   static_cast<double> (scaled_h) / mh);
+    }
+    cairo_set_source_surface (cr, src_surf, 0.0, 0.0);
+    cairo_pattern_set_filter (cairo_get_source (cr), CAIRO_FILTER_BILINEAR);
+    cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
+    cairo_paint (cr);
+    cairo_destroy (cr);
+    cairo_surface_flush (full_cairo);
+  }
+
+  // Write the primary monitor's exact desktop snapshot to active-wallpaper.png
+  // so plugins (e.g. overview-blur) render the exact same image & crop.
+  if (write_snapshot_png && !snap_path.empty ()) {
+    if (!write_cairo_surface_png_atomic_wide (src_surf, snap_path))
+      snap_path.clear ();
+  }
+
+  cairo_surface_destroy (src_surf);
+  SelectObject (mem_dc, old_bmp);
+  DeleteObject (dib);
+  DeleteDC (mem_dc);
+
+  // Build compact <= 320x180 24bpp RGB thumbnail directly from full_cairo.
+  auto out = std::make_unique<DecodedWallpaperBytes> ();
+  out->key = dkey;
+  out->full_cairo = full_cairo;
+  const double ts = std::min ({320.0 / scaled_w, 180.0 / scaled_h, 1.0});
+  const int tw = std::max (1, static_cast<int> (std::lround (scaled_w * ts)));
+  const int th = std::max (1, static_cast<int> (std::lround (scaled_h * ts)));
+  cairo_surface_t *thumb_surf =
+      cairo_image_surface_create (CAIRO_FORMAT_RGB24, tw, th);
+  if (thumb_surf != nullptr &&
+      cairo_surface_status (thumb_surf) == CAIRO_STATUS_SUCCESS) {
+    cairo_t *tcr = cairo_create (thumb_surf);
+    cairo_scale (tcr, static_cast<double> (tw) / scaled_w,
+                 static_cast<double> (th) / scaled_h);
+    cairo_set_source_surface (tcr, full_cairo, 0.0, 0.0);
+    cairo_pattern_set_filter (cairo_get_source (tcr), CAIRO_FILTER_BILINEAR);
+    cairo_set_operator (tcr, CAIRO_OPERATOR_SOURCE);
+    cairo_paint (tcr);
+    cairo_destroy (tcr);
+    cairo_surface_flush (thumb_surf);
+
+    const gsize tstride = static_cast<gsize> (tw) * 3u;
+    guint8 *packed = static_cast<guint8 *> (
+        g_try_malloc (static_cast<gsize> (th) * tstride));
+    if (packed != nullptr) {
+      const unsigned char *sdata = cairo_image_surface_get_data (thumb_surf);
+      const int sstride = cairo_image_surface_get_stride (thumb_surf);
+      for (int y = 0; y < th; ++y) {
+        const auto *srow = reinterpret_cast<const uint32_t *> (
+            sdata + static_cast<size_t> (y) * static_cast<size_t> (sstride));
+        guint8 *drow = packed + static_cast<size_t> (y) * tstride;
+        for (int x = 0; x < tw; ++x) {
+          const uint32_t p = srow[x];
+          drow[x * 3 + 0] = static_cast<guint8> ((p >> 16) & 0xFFu);
+          drow[x * 3 + 1] = static_cast<guint8> ((p >> 8) & 0xFFu);
+          drow[x * 3 + 2] = static_cast<guint8> (p & 0xFFu);
+        }
+      }
+      out->thumb_bytes =
+          g_bytes_new_take (packed, static_cast<gsize> (th) * tstride);
+      out->thumb_w = tw;
+      out->thumb_h = th;
+      out->thumb_stride = tstride;
+    }
+    cairo_surface_destroy (thumb_surf);
+  }
+
+  *out_key = std::move (dkey);
+  *out_bytes = std::move (out);
+  if (out_snapshot_path != nullptr)
+    *out_snapshot_path = std::move (snap_path);
+  return true;
+}
+
 static DecodedWallpaperKey
 stat_wallpaper_key (const std::wstring &path, int target_w, int target_h)
 {
@@ -1871,10 +2182,41 @@ load_wallpapers_sync_for_monitor (HMONITOR monitor,
           ? active_index
           : 0;
 
+  // Ground-truth live desktop capture for the active desktop (and any
+  // non-per-desktop shared workspaces on this monitor).
+  const HMONITOR primary_mon = winome::monitor_manager_primary_monitor ();
+  const bool is_primary =
+      (primary_mon == nullptr || monitor == nullptr || monitor == primary_mon);
+  bool have_paint_desktop = false;
+  DecodedWallpaperKey pd_key{};
+  std::shared_ptr<WallpaperAsset> pd_asset;
+  std::wstring pd_snap_path;
+  if (safe_active < static_cast<int> (resolved.size ()) &&
+      resolved[safe_active].kind == winome::WallpaperKind::Image) {
+    std::unique_ptr<DecodedWallpaperBytes> pd_bytes;
+    auto cache_hit = [&] (const DecodedWallpaperKey &k) -> bool {
+      pd_asset = find_cached_wallpaper_asset (k);
+      return pd_asset != nullptr;
+    };
+    if (capture_paint_desktop_bytes (mon_rect, target_w, target_h, is_primary,
+                                     cache_hit, &pd_snap_path, &pd_key,
+                                     &pd_bytes)) {
+      if (!pd_asset && pd_bytes)
+        pd_asset = materialize_wallpaper_asset (*pd_bytes);
+      have_paint_desktop = (pd_asset != nullptr);
+    }
+  }
+
   for (size_t i = 0; i < resolved.size () && i < guids.size (); ++i) {
-    const auto &rw = resolved[i];
+    auto rw = resolved[i];
     std::shared_ptr<WallpaperAsset> asset;
-    if (rw.kind == winome::WallpaperKind::Image && !rw.path.empty ()) {
+    if (have_paint_desktop && rw.kind == winome::WallpaperKind::Image &&
+        (static_cast<int> (i) == safe_active || !rw.per_desktop)) {
+      rw.fit = winome::WallpaperFit::Fill;
+      if (is_primary && !pd_snap_path.empty ())
+        rw.path = pd_snap_path;
+      asset = pd_asset;
+    } else if (rw.kind == winome::WallpaperKind::Image && !rw.path.empty ()) {
       const int req_w =
           (rw.fit == winome::WallpaperFit::Span) ? span_w : target_w;
       const int req_h =
@@ -1892,15 +2234,31 @@ load_wallpapers_sync_for_monitor (HMONITOR monitor,
     if (static_cast<int> (i) == safe_active) {
       g_fallback_wallpaper_asset = asset;
       g_fallback_wallpaper_resolved = rw;
-      if (!g_has_emitted_wp_baseline) {
-        g_has_emitted_wp_baseline = true;
-        g_last_emitted_wp_kind = rw.kind;
-        g_last_emitted_wp_path = rw.path;
-        g_last_emitted_wp_color = rw.color_rgb;
-        if (asset && asset->key.valid) {
-          g_last_emitted_wp_mtime = asset->key.mtime;
-          g_last_emitted_wp_size = asset->key.size;
-        }
+      const bool has_stat = (asset && asset->key.valid);
+      const FILETIME cur_mtime = has_stat ? asset->key.mtime : FILETIME{};
+      const uint64_t cur_size = has_stat ? asset->key.size : 0;
+      const bool wp_diff =
+          !g_has_emitted_wp_baseline ||
+          rw.kind != g_last_emitted_wp_kind ||
+          rw.path != g_last_emitted_wp_path ||
+          rw.color_rgb != g_last_emitted_wp_color ||
+          (has_stat &&
+           (cur_mtime.dwLowDateTime != g_last_emitted_wp_mtime.dwLowDateTime ||
+            cur_mtime.dwHighDateTime != g_last_emitted_wp_mtime.dwHighDateTime ||
+            cur_size != g_last_emitted_wp_size));
+      const bool was_initialized = g_has_emitted_wp_baseline;
+      g_has_emitted_wp_baseline = true;
+      g_last_emitted_wp_kind = rw.kind;
+      g_last_emitted_wp_path = rw.path;
+      g_last_emitted_wp_color = rw.color_rgb;
+      g_last_emitted_wp_mtime = cur_mtime;
+      g_last_emitted_wp_size = cur_size;
+      const std::string wp_utf8 = overview_wide_to_utf8 (rw.path);
+      if (!was_initialized) {
+        winome::plugin_host_set_wallpaper_context (wp_utf8);
+      } else if (wp_diff) {
+        winome::plugin_host_emit_wallpaper_changed (
+            overview_wide_to_utf8 (mon_id), wp_utf8, rw.color_rgb);
       }
     }
   }
@@ -2106,10 +2464,13 @@ on_async_wallpaper_batch_ready (gpointer user_data)
         g_last_emitted_wp_mtime = FILETIME{};
         g_last_emitted_wp_size = 0;
       }
-      if (was_initialized && wp_diff) {
+      const std::string wp_utf8 =
+          overview_wide_to_utf8 (primary_wp_resolved.path);
+      if (!was_initialized) {
+        winome::plugin_host_set_wallpaper_context (wp_utf8);
+      } else if (wp_diff) {
         winome::plugin_host_emit_wallpaper_changed (
-            overview_wide_to_utf8 (primary_wp_mon_id),
-            overview_wide_to_utf8 (primary_wp_resolved.path),
+            overview_wide_to_utf8 (primary_wp_mon_id), wp_utf8,
             primary_wp_resolved.color_rgb);
       }
     }
@@ -2192,9 +2553,10 @@ start_workspace_wallpapers_refresh_async (bool force_decode,
     }
   }
 
+  const HMONITOR primary_mon_hint = winome::monitor_manager_primary_monitor ();
   std::shared_ptr<std::atomic<bool>> alive = g_overview_alive;
   std::thread ([alive, specs = std::move (specs),
-                cached_keys = std::move (cached_keys),
+                cached_keys = std::move (cached_keys), primary_mon_hint,
                 target_w, target_h, span_w, span_h, force_decode,
                 only_if_changed] () mutable {
     struct RefreshResetGuard {
@@ -2243,9 +2605,43 @@ start_workspace_wallpapers_refresh_async (bool force_decode,
           sp.monitor_rect, query_guids, sp.active_index, &mb.monitor_id);
       mb.asset_keys.resize (mb.resolved.size ());
 
+      const int safe_active =
+          (sp.active_index >= 0 &&
+           sp.active_index < static_cast<int> (mb.resolved.size ()))
+              ? sp.active_index
+              : 0;
+      const bool is_primary =
+          (primary_mon_hint == nullptr || sp.monitor == nullptr ||
+           sp.monitor == primary_mon_hint || specs.size () == 1);
+
+      bool have_paint_desktop = false;
+      DecodedWallpaperKey pd_key{};
+      std::wstring pd_snap_path;
+      if (safe_active < static_cast<int> (mb.resolved.size ()) &&
+          mb.resolved[safe_active].kind == winome::WallpaperKind::Image) {
+        std::unique_ptr<DecodedWallpaperBytes> pd_bytes;
+        if (capture_paint_desktop_bytes (sp.monitor_rect, target_w, target_h,
+                                         is_primary, key_already_available,
+                                         &pd_snap_path, &pd_key, &pd_bytes)) {
+          have_paint_desktop = true;
+          if (pd_bytes)
+            batch->decoded.push_back (std::move (pd_bytes));
+        }
+      }
+
       for (size_t i = 0; i < mb.resolved.size (); ++i) {
-        const auto &rw = mb.resolved[i];
-        if (rw.kind != winome::WallpaperKind::Image || rw.path.empty ())
+        auto &rw = mb.resolved[i];
+        if (rw.kind != winome::WallpaperKind::Image)
+          continue;
+        if (have_paint_desktop &&
+            (static_cast<int> (i) == safe_active || !rw.per_desktop)) {
+          rw.fit = winome::WallpaperFit::Fill;
+          if (is_primary && !pd_snap_path.empty ())
+            rw.path = pd_snap_path;
+          mb.asset_keys[i] = pd_key;
+          continue;
+        }
+        if (rw.path.empty ())
           continue;
         const int req_w =
             (rw.fit == winome::WallpaperFit::Span) ? span_w : target_w;
@@ -13052,6 +13448,71 @@ overview_validate_wallpaper_async (void)
   if (!g_overview_alive || !g_global_initialized)
     return;
   start_workspace_wallpapers_refresh_async (false, true);
+}
+
+void
+overview_check_wallpaper_files_stat_changed (void)
+{
+  if (!g_overview_alive || !g_global_initialized ||
+      g_wallpaper_refresh_in_flight.load (std::memory_order_acquire)) {
+    return;
+  }
+
+  static std::wstring s_transcoded_main;
+  static std::wstring s_transcoded_000;
+  static std::wstring s_cached_image;
+  static bool s_paths_init = false;
+  if (!s_paths_init) {
+    s_paths_init = true;
+    wchar_t appdata[MAX_PATH] = {};
+    const DWORD len = GetEnvironmentVariableW (L"APPDATA", appdata, MAX_PATH);
+    if (len > 0 && len < MAX_PATH - 48) {
+      std::wstring base =
+          std::wstring (appdata) + L"\\Microsoft\\Windows\\Themes\\";
+      s_transcoded_main = base + L"TranscodedWallpaper";
+      s_transcoded_000 = base + L"Transcoded_000";
+      const int sw = GetSystemMetrics (SM_CXSCREEN);
+      const int sh = GetSystemMetrics (SM_CYSCREEN);
+      if (sw > 0 && sh > 0) {
+        wchar_t ci[96]{};
+        std::swprintf (ci, sizeof (ci) / sizeof (ci[0]),
+                       L"CachedFiles\\CachedImage_%d_%d_POS4.jpg", sw, sh);
+        s_cached_image = base + ci;
+      }
+    }
+  }
+
+  const WallpaperStatSnap main_snap = stat_file_snap (s_transcoded_main);
+  const WallpaperStatSnap t000_snap = stat_file_snap (s_transcoded_000);
+  const WallpaperStatSnap ci_snap = stat_file_snap (s_cached_image);
+  if (!g_has_transcoded_stat_baseline) {
+    g_has_transcoded_stat_baseline = true;
+    g_last_transcoded_main_stat = main_snap;
+    g_last_transcoded_000_stat = t000_snap;
+    g_last_cached_image_stat = ci_snap;
+    return;
+  }
+
+  bool changed = (main_snap != g_last_transcoded_main_stat) ||
+                 (t000_snap != g_last_transcoded_000_stat) ||
+                 (ci_snap != g_last_cached_image_stat);
+  g_last_transcoded_main_stat = main_snap;
+  g_last_transcoded_000_stat = t000_snap;
+  g_last_cached_image_stat = ci_snap;
+
+  if (!changed && g_has_emitted_wp_baseline &&
+      !g_last_emitted_wp_path.empty ()) {
+    const WallpaperStatSnap wp_snap = stat_file_snap (g_last_emitted_wp_path);
+    if (wp_snap.exists &&
+        (wp_snap.mtime.dwLowDateTime != g_last_emitted_wp_mtime.dwLowDateTime ||
+         wp_snap.mtime.dwHighDateTime != g_last_emitted_wp_mtime.dwHighDateTime ||
+         wp_snap.size != g_last_emitted_wp_size)) {
+      changed = true;
+    }
+  }
+
+  if (changed)
+    overview_validate_wallpaper_async ();
 }
 
 void

@@ -33,6 +33,7 @@
 #include "run-dialog.h"
 #include "shell-panel.h"
 #include "monitor-manager.h"
+#include "win-event-hook.h"
 #include "native-taskbar.h"
 #include "system-worker-proxy.h"
 #include "virtual-desktop.h"
@@ -975,6 +976,14 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 
     const bool down = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
     const bool up = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+
+    // Pre-arm Win11 hardware OSD suppression at T=0ms before Explorer even
+    // processes held volume keys (without swallowing the key).
+    if (down && (state->vkCode == VK_VOLUME_UP ||
+                 state->vkCode == VK_VOLUME_DOWN ||
+                 state->vkCode == VK_VOLUME_MUTE)) {
+      win_event_hook_suppress_hardware_osd_burst();
+    }
 
     // Fallback recovery: if a previous Win keydown lost its matching keyup
     // (e.g. across secure desktop / UAC / Win+L lock screen), clear stale state

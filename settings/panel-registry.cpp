@@ -1158,8 +1158,14 @@ GtkWidget* create_panel_widget(const PanelDescriptor& desc,
                           : create_bridge_panel(desc, ctx);
   if (widget != nullptr && ADW_IS_PREFERENCES_PAGE(widget) && ctx != nullptr &&
       ctx->shell_online) {
-    std::vector<PluginUiSlotSpec> slots;
-    if (query_plugin_ui_slots(&slots) && !slots.empty()) {
+    if (!ctx->plugin_slots_loaded) {
+      std::vector<PluginUiSlotSpec> fetched;
+      if (query_plugin_ui_slots(&fetched)) {
+        ctx->cached_plugin_slots = std::move(fetched);
+        ctx->plugin_slots_loaded = true;
+      }
+    }
+    if (!ctx->cached_plugin_slots.empty()) {
       auto emit_cb = [ctx](const std::string& pid, const std::string& slot,
                            const std::string& wid, const std::string& ev,
                            const std::string& val_json) {
@@ -1169,10 +1175,10 @@ GtkWidget* create_panel_widget(const PanelDescriptor& desc,
         }
       };
       append_plugin_groups_for_panel(ADW_PREFERENCES_PAGE(widget), desc.id,
-                                     slots, emit_cb);
+                                     ctx->cached_plugin_slots, emit_cb);
       if (desc.id == "multitasking") {
         append_plugin_groups_for_panel(ADW_PREFERENCES_PAGE(widget), "desktop",
-                                       slots, emit_cb);
+                                       ctx->cached_plugin_slots, emit_cb);
       }
     }
   }

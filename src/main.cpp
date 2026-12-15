@@ -677,6 +677,7 @@ log_gsk_renderer (GtkWidget *widget)
 
 static GtkApplication *g_gtk_app = nullptr;
 static guint g_theme_wallpaper_check_timer = 0;
+static guint g_theme_wallpaper_late_check_timer = 0;
 static guint g_theme_sync_defer_timer = 0;
 static int g_theme_sync_defer_retries = 0;
 
@@ -799,8 +800,10 @@ position_panel (GtkWidget *panel)
     winome::set_session_locked (locked);
     winome::win_event_hook_set_session_locked (locked);
     winome::plugin_host_emit_session_lock_changed (locked);
-    if (!locked)
+    if (!locked) {
       winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
+      winome::overview_validate_wallpaper_async ();
+    }
   };
   mm_cbs.on_display_changed = [] (const RECT &primary_rect) {
     g_primary_monitor = primary_rect;
@@ -823,15 +826,25 @@ position_panel (GtkWidget *panel)
     winome::overview_validate_wallpaper_async ();
     winome::ws::on_wallpaper_mode_changed ();
     winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
-    // Trailing low-cost cache validation (600ms) catches asynchronous Explorer
-    // TranscodedWallpaper / IDesktopWallpaper settle without extra decoding
-    // when the resolved file key is already up to date.
+    // Trailing low-cost cache validations (1200ms + 6000ms) catch asynchronous
+    // Explorer PaintDesktop / CachedImage settle (slideshows can take ~2-5.5s)
+    // with zero extra decoding once the live desktop hash matches.
     if (g_theme_wallpaper_check_timer != 0)
       g_source_remove (g_theme_wallpaper_check_timer);
     g_theme_wallpaper_check_timer = g_timeout_add (
-        600,
+        1200,
         [] (gpointer G_GNUC_UNUSED) -> gboolean {
           g_theme_wallpaper_check_timer = 0;
+          winome::overview_validate_wallpaper_async ();
+          return G_SOURCE_REMOVE;
+        },
+        nullptr);
+    if (g_theme_wallpaper_late_check_timer != 0)
+      g_source_remove (g_theme_wallpaper_late_check_timer);
+    g_theme_wallpaper_late_check_timer = g_timeout_add (
+        6000,
+        [] (gpointer G_GNUC_UNUSED) -> gboolean {
+          g_theme_wallpaper_late_check_timer = 0;
           winome::overview_validate_wallpaper_async ();
           return G_SOURCE_REMOVE;
         },
@@ -2029,6 +2042,10 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   if (g_theme_wallpaper_check_timer != 0) {
     g_source_remove (g_theme_wallpaper_check_timer);
     g_theme_wallpaper_check_timer = 0;
+  }
+  if (g_theme_wallpaper_late_check_timer != 0) {
+    g_source_remove (g_theme_wallpaper_late_check_timer);
+    g_theme_wallpaper_late_check_timer = 0;
   }
   if (g_theme_sync_defer_timer != 0) {
     g_source_remove (g_theme_sync_defer_timer);

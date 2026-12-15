@@ -29,6 +29,9 @@ namespace winome::settings {
 namespace {
 
 constexpr DWORD kDwmwaUseImmersiveDarkMode = 20;
+constexpr wchar_t kSingleInstanceClassName[] =
+    L"WINOME_Settings_SingleInstance_Wnd";
+constexpr ULONG_PTR kSingleInstanceCopyDataMagic = 0x57494E53u;  // 'WINS'
 
 std::string to_lower_ascii(const std::string& s) {
   std::string out;
@@ -188,11 +191,13 @@ SettingsWindow::SettingsWindow(AdwApplication* app, SettingsContext* ctx)
   ctx_->select_panel = [this](const std::string& id) { select_panel(id); };
   build_ui(app);
   sync_theme();
+  register_single_instance_window();
   start_config_sync_monitor();
   ensure_reconnect_timer_if_offline();
 }
 
 SettingsWindow::~SettingsWindow() {
+  destroy_single_instance_window();
   if (pending_native_move_id_ != 0) {
     g_source_remove(pending_native_move_id_);
     pending_native_move_id_ = 0;
@@ -361,46 +366,200 @@ void SettingsWindow::build_ui(AdwApplication* app) {
   adw_navigation_split_view_set_content(ADW_NAVIGATION_SPLIT_VIEW(split_view_),
                                         content_nav);
 
-  // Dynamically mount plugin-contributed top-level settings panels (`settings.panel`).
-  if (ctx_->shell_online) {
-    std::vector<PluginUiSlotSpec> panel_slots;
-    if (query_plugin_ui_slots(&panel_slots, "settings.panel")) {
-      auto emit_cb = [ctx = ctx_](const std::string& pid,
-                                  const std::string& slot,
-                                  const std::string& wid,
-                                  const std::string& ev,
-                                  const std::string& val_json) {
-        const bool ok = send_plugin_ui_event(pid, slot, wid, ev, val_json);
-        if (!ok && ctx && ctx->show_toast) {
-          ctx->show_toast(ctx->tr("Extension is not running", "扩展当前未运行"));
-        }
-      };
-      for (const auto& ps : panel_slots) {
-        if (ps.widgets.empty())
-          continue;
-        PanelDescriptor pdesc;
-        pdesc.id = "plugin-panel:" + ps.key;
-        pdesc.title_en = ps.title.empty() ? ps.plugin_id : ps.title;
-        pdesc.title_zh = pdesc.title_en;
-        pdesc.icon_name = ps.icon.empty() ? "application-x-addon-symbolic" : ps.icon;
-        pdesc.keywords = ps.plugin_id + " " + pdesc.title_en + " extension plugin";
-        pdesc.section = PanelSection::System;
-        pdesc.native_implemented = true;
+  // Mount plugin-contributed top-level settings panels (`settings.panel`) from
+  // pre-fetched cache (or asynchronously once startup bootstrap completes).
+  mount_plugin_panel_slots();
+}
 
-        GtkWidget* row = make_sidebar_row(pdesc, ctx_);
-        g_object_set_data_full(
-            G_OBJECT(row), "panel-id", g_strdup(pdesc.id.c_str()), g_free);
-        g_object_set_data_full(
-            G_OBJECT(row), "plugin-panel-title",
-            g_strdup(pdesc.title_en.c_str()), g_free);
-        gtk_list_box_append(GTK_LIST_BOX(sidebar_list_), row);
-
-        GtkWidget* page = adw_preferences_page_new();
-        append_plugin_slot_to_preferences_page(
-            ADW_PREFERENCES_PAGE(page), ps, emit_cb);
-        gtk_stack_add_named(GTK_STACK(content_stack_), page, pdesc.id.c_str());
-      }
+void SettingsWindow::mount_plugin_panel_slots() {
+  if (ctx_ == nullptr || !ctx_->shell_online || sidebar_list_ == nullptr ||
+      content_stack_ == nullptr) {
+    return;
+  }
+  if (!ctx_->plugin_slots_loaded) {
+    std::vector<PluginUiSlotSpec> fetched;
+    if (query_plugin_ui_slots(&fetched)) {
+      ctx_->cached_plugin_slots = std::move(fetched);
+      ctx_->plugin_slots_loaded = true;
+    } else {
+      return;
     }
+  }
+  auto emit_cb = [ctx = ctx_](const std::string& pid,
+                              const std::string& slot,
+                              const std::string& wid,
+                              const std::string& ev,
+                              const std::string& val_json) {
+    const bool ok = send_plugin_ui_event(pid, slot, wid, ev, val_json);
+    if (!ok && ctx && ctx->show_toast) {
+      ctx->show_toast(ctx->tr("Extension is not running", "扩展当前未运行"));
+    }
+  };
+  for (const auto& ps : ctx_->cached_plugin_slots) {
+    if (ps.slot != "settings.panel" || ps.widgets.empty())
+      continue;
+    PanelDescriptor pdesc;
+    pdesc.id = "plugin-panel:" + ps.key;
+    if (gtk_stack_get_child_by_name(GTK_STACK(content_stack_),
+                                    pdesc.id.c_str()) != nullptr) {
+      continue;
+    }
+    pdesc.title_en = ps.title.empty() ? ps.plugin_id : ps.title;
+    pdesc.title_zh = pdesc.title_en;
+    pdesc.icon_name = ps.icon.empty() ? "application-x-addon-symbolic" : ps.icon;
+    pdesc.keywords = ps.plugin_id + " " + pdesc.title_en + " extension plugin";
+    pdesc.section = PanelSection::System;
+    pdesc.native_implemented = true;
+
+    GtkWidget* row = make_sidebar_row(pdesc, ctx_);
+    g_object_set_data_full(
+        G_OBJECT(row), "panel-id", g_strdup(pdesc.id.c_str()), g_free);
+    g_object_set_data_full(
+        G_OBJECT(row), "plugin-panel-title",
+        g_strdup(pdesc.title_en.c_str()), g_free);
+    gtk_list_box_append(GTK_LIST_BOX(sidebar_list_), row);
+
+    GtkWidget* page = adw_preferences_page_new();
+    append_plugin_slot_to_preferences_page(
+        ADW_PREFERENCES_PAGE(page), ps, emit_cb);
+    gtk_stack_add_named(GTK_STACK(content_stack_), page, pdesc.id.c_str());
+  }
+}
+
+bool SettingsWindow::try_activate_existing_instance(
+    const std::string& panel_id) {
+  HWND existing = FindWindowW(kSingleInstanceClassName, nullptr);
+  if (existing == nullptr || !IsWindow(existing))
+    return false;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(existing, &pid);
+  if (pid != 0)
+    AllowSetForegroundWindow(pid);
+
+  COPYDATASTRUCT cds{};
+  cds.dwData = kSingleInstanceCopyDataMagic;
+  cds.cbData = static_cast<DWORD>(panel_id.size());
+  cds.lpData = panel_id.empty() ? nullptr
+                                : const_cast<char*>(panel_id.data());
+  DWORD_PTR res = 0;
+  const LRESULT ok = SendMessageTimeoutW(
+      existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+      SMTO_ABORTIFHUNG | SMTO_NORMAL, 1500, &res);
+  return ok != 0 && res != 0;
+}
+
+LRESULT CALLBACK SettingsWindow::single_instance_wnd_proc(HWND hwnd,
+                                                          UINT msg,
+                                                          WPARAM wp,
+                                                          LPARAM lp) {
+  if (msg == WM_NCCREATE) {
+    auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA,
+                      reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+    return TRUE;
+  }
+  auto* self = reinterpret_cast<SettingsWindow*>(
+      GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  if (self != nullptr && msg == WM_COPYDATA) {
+    const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lp);
+    if (cds != nullptr && cds->dwData == kSingleInstanceCopyDataMagic) {
+      std::string requested_panel;
+      if (cds->lpData != nullptr && cds->cbData > 0 && cds->cbData <= 256) {
+        requested_panel.assign(static_cast<const char*>(cds->lpData),
+                               cds->cbData);
+      }
+      self->refresh_live_connection();
+      if (!requested_panel.empty())
+        self->select_panel(requested_panel);
+      self->present_and_raise();
+      return 1;
+    }
+  }
+  return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void SettingsWindow::register_single_instance_window() {
+  if (ctx_ == nullptr || ctx_->self_test_mode || single_instance_hwnd_ != nullptr)
+    return;
+  HINSTANCE hinst = GetModuleHandleW(nullptr);
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = &SettingsWindow::single_instance_wnd_proc;
+  wc.hInstance = hinst;
+  wc.lpszClassName = kSingleInstanceClassName;
+  RegisterClassExW(&wc);
+  single_instance_hwnd_ = CreateWindowExW(
+      0, kSingleInstanceClassName, L"WINOME Settings IPC", 0, 0, 0, 0, 0,
+      nullptr, nullptr, hinst, this);
+}
+
+void SettingsWindow::destroy_single_instance_window() {
+  if (single_instance_hwnd_ != nullptr) {
+    DestroyWindow(single_instance_hwnd_);
+    single_instance_hwnd_ = nullptr;
+  }
+}
+
+void SettingsWindow::apply_async_bootstrap(
+    const WinomeConfig& live_cfg,
+    bool has_live_cfg,
+    bool shell_online,
+    bool worker_connected,
+    const WorkerServiceInfo& worker_info,
+    std::vector<PluginUiSlotSpec> plugin_slots,
+    bool slots_loaded) {
+  if (ctx_ == nullptr)
+    return;
+  const std::string before = winome::serialize_config(ctx_->config, false);
+  const bool prev_shell = ctx_->shell_online;
+  const bool prev_worker = ctx_->system_worker_connected;
+
+  ctx_->bootstrap_in_flight = false;
+  ctx_->shell_online = shell_online;
+  ctx_->system_worker_connected = worker_connected;
+  if (worker_connected)
+    ctx_->system_worker_info = worker_info;
+  if (slots_loaded) {
+    ctx_->cached_plugin_slots = std::move(plugin_slots);
+    ctx_->plugin_slots_loaded = true;
+  }
+
+  bool cfg_changed = false;
+  if (has_live_cfg) {
+    const std::string after = winome::serialize_config(live_cfg, false);
+    if (after != before) {
+      ctx_->config = live_cfg;
+      cfg_changed = true;
+    }
+  }
+
+  mount_plugin_panel_slots();
+  ensure_reconnect_timer_if_offline();
+
+  const bool conn_changed =
+      (prev_shell != ctx_->shell_online) ||
+      (prev_worker != ctx_->system_worker_connected);
+  if (!cfg_changed && !conn_changed && !slots_loaded)
+    return;
+
+  if (cfg_changed)
+    sync_theme();
+
+  if (content_stack_ != nullptr && (cfg_changed || conn_changed ||
+      (slots_loaded && !ctx_->cached_plugin_slots.empty()))) {
+    std::vector<GtkWidget*> to_remove;
+    for (GtkWidget* child = gtk_widget_get_first_child(content_stack_);
+         child != nullptr; child = gtk_widget_get_next_sibling(child)) {
+      const char* cname =
+          gtk_stack_page_get_name(gtk_stack_get_page(GTK_STACK(content_stack_), child));
+      if (cname != nullptr && std::string(cname).rfind("plugin-panel:", 0) == 0)
+        continue;
+      to_remove.push_back(child);
+    }
+    for (GtkWidget* w : to_remove)
+      gtk_stack_remove(GTK_STACK(content_stack_), w);
+    if (!active_panel_id_.empty())
+      select_panel(active_panel_id_);
   }
 }
 
@@ -984,7 +1143,7 @@ gboolean SettingsWindow::on_reconnect_poll_tick(gpointer ud) {
 }
 
 void SettingsWindow::refresh_from_external_config() {
-  if (ctx_ == nullptr || content_stack_ == nullptr)
+  if (ctx_ == nullptr || content_stack_ == nullptr || ctx_->bootstrap_in_flight)
     return;
   const std::string before = winome::serialize_config(ctx_->config, false);
   const bool prev_shell_online = ctx_->shell_online;
@@ -996,6 +1155,14 @@ void SettingsWindow::refresh_from_external_config() {
   if (!load_effective_config(&fresh, &online))
     return;
   ctx_->shell_online = online;
+  if (online) {
+    std::vector<PluginUiSlotSpec> slots;
+    if (query_plugin_ui_slots(&slots)) {
+      ctx_->cached_plugin_slots = std::move(slots);
+      ctx_->plugin_slots_loaded = true;
+      mount_plugin_panel_slots();
+    }
+  }
 
   if (!ctx_->self_test_mode &&
       (!ctx_->system_worker_connected || !ctx_->system_worker.is_connected())) {
@@ -1003,11 +1170,11 @@ void SettingsWindow::refresh_from_external_config() {
     winome::WorkerServiceConnectOptions opts;
     opts.domain = "system";
     opts.auto_spawn_standalone = false;
-    opts.connect_timeout_ms = 600;
+    opts.connect_timeout_ms = 350;
     std::string err;
     if (ctx_->system_worker.connect(opts, &err)) {
       winome::WorkerServiceInfo info;
-      if (ctx_->system_worker.query_info(&info, &err, 800)) {
+      if (ctx_->system_worker.query_info(&info, &err, 450)) {
         ctx_->system_worker_connected = true;
         ctx_->system_worker_info = info;
       } else {

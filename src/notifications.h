@@ -65,6 +65,11 @@ void notifications_media_action(WinomeMediaAction action);
 // floating banner when DND is enabled).
 void notifications_notify_dnd_changed();
 
+// Request an immediate asynchronous pull from the cached WinRT/worker snapshot
+// so SMTC media and notification updates propagate without waiting for the
+// periodic poll timer.
+void notifications_request_sync_async();
+
 // Subscribe to asynchronous updates when notifications or media state change.
 void notifications_add_listener(NotificationsChangedCallback cb, void* user_data);
 void notifications_remove_listener(NotificationsChangedCallback cb, void* user_data);

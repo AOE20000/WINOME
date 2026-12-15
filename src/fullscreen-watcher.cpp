@@ -1334,6 +1334,10 @@ gboolean maintenance_tick(gpointer G_GNUC_UNUSED user_data) {
   if (!primary_panel_hidden_or_hiding() && !is_overview_blocking_workarea()) {
     reassert_primary_workarea_and_styles();
   }
+  // Low-cost (<0.05ms) stat-only backstop for silent Windows Slideshow /
+  // Spotlight wallpaper changes that bypass WM_SETTINGCHANGE & registry keys.
+  if (!g_session_locked)
+    winome::overview_check_wallpaper_files_stat_changed();
   return G_SOURCE_CONTINUE;
 }
 

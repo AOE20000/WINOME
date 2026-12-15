@@ -6964,6 +6964,31 @@ int main() {
     CHECK(winome::is_hardware_osd_flyout_rect(osd_pill, mon_1080));
     CHECK(!winome::is_hardware_osd_flyout_rect(quick_settings_corner, mon_1080));
     CHECK(!winome::is_hardware_osd_flyout_rect(fullscreen_tv, mon_1080));
+    const RECT parked_osd = {-32000, -32000, -31760, -31930};
+    const RECT left_monitor_osd = {-1080, 930, -840, 1000};
+    CHECK(winome::is_offscreen_parked_rect(parked_osd));
+    CHECK(!winome::is_offscreen_parked_rect(osd_pill));
+    CHECK(!winome::is_offscreen_parked_rect(left_monitor_osd));
+
+    // Group dismissal removes all items in one generation increment and does
+    // not touch other notification groups.
+    winome::notify_shell("GroupA-1", "Body 1", "TestGroupA");
+    winome::notify_shell("GroupA-2", "Body 2", "TestGroupA");
+    winome::notify_shell("GroupB-1", "Body 3", "TestGroupB");
+    const uint64_t gen_before = winome::notifications_generation();
+    std::string gkey_owned = "TestGroupA";
+    winome::notifications_dismiss_group(gkey_owned);
+    CHECK(winome::notifications_generation() == gen_before + 1);
+    const auto remaining = winome::notifications_get_all();
+    bool saw_a = false;
+    bool saw_b = false;
+    for (const auto& n : remaining) {
+      if (n.app_name == "TestGroupA") saw_a = true;
+      if (n.app_name == "TestGroupB") saw_b = true;
+    }
+    CHECK(!saw_a);
+    CHECK(saw_b);
+    winome::notifications_dismiss_group("TestGroupB");
 
     // Rapid workspace move hotkey coalescing.
     CHECK(winome::coalesce_workspace_move_target(0, 4, +3) == 3);

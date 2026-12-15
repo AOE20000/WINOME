@@ -26,6 +26,12 @@ void win_event_hook_set_session_locked(bool locked);
 void win_event_hook_allow_native_flyout(DWORD duration_ms = 10000);
 bool win_event_hook_is_native_flyout_allowed();
 
+// Trigger a brief high-priority hardware OSD suppression burst on the WinEvent
+// hook thread (non-blocking). Called when WINOME displays its own volume or
+// brightness OSD so rapid F7/F8/F2 key repeats cannot flash Explorer's
+// singleton Win11 XamlExplorerHostIslandWindow pill.
+void win_event_hook_suppress_hardware_osd_burst();
+
 // Pure helper: identifies ShellExperienceHost CoreWindow titles that belong
 // specifically to native notifications / Action Center (which WINOME replaces),
 // while returning false for Cast / Connect / Project / Wireless Display so
@@ -72,6 +78,13 @@ inline bool is_xaml_island_child_class(const wchar_t* cls) {
     return false;
   return _wcsicmp(cls, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0 ||
          _wcsicmp(cls, L"Windows.UI.Input.InputSite.WindowClass") == 0;
+}
+
+// Pure geometry helper: returns true when @win_rc has been parked off-screen
+// by WINOME's hardware OSD suppression (so rapid key repeats cannot flash it
+// onto any monitor).
+inline bool is_offscreen_parked_rect(const RECT& win_rc) {
+  return win_rc.left <= -16000 || win_rc.top <= -16000;
 }
 
 // Pure geometry helper: returns true when @win_rc matches the compact

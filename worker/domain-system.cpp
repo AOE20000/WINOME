@@ -418,7 +418,7 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
       int64_t act = 0;
       (void)worker_json_get_int64(params_json, "action", &act);
       const bool ok = winrt_media_control(static_cast<WinomeMediaAction>(act));
-      request_notif_push(true);
+      request_notif_push(true, /*schedule_settle_probes=*/true);
       *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
       return true;
     }
@@ -504,11 +504,18 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
     cv_.notify_one();
   }
 
-  void request_notif_push(bool force) {
+  void request_notif_push(bool force, bool schedule_settle_probes = false) {
     {
       std::lock_guard<std::mutex> lk(notif_mu_);
       notif_dirty_ = true;
       if (force) notif_force_ = true;
+      if (schedule_settle_probes) {
+        const auto now = std::chrono::steady_clock::now();
+        notif_reprobe_at_1_ = now + std::chrono::milliseconds(250);
+        notif_reprobe_at_2_ = now + std::chrono::milliseconds(750);
+        has_notif_reprobe_1_ = true;
+        has_notif_reprobe_2_ = true;
+      }
     }
     notif_cv_.notify_one();
   }
@@ -662,11 +669,23 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
       bool force = false;
       if (!first) {
         std::unique_lock<std::mutex> lk(notif_mu_);
-        notif_cv_.wait_for(lk, std::chrono::milliseconds(1500), [&] {
+        const auto now = std::chrono::steady_clock::now();
+        auto wake_at = now + std::chrono::milliseconds(1000);
+        if (has_notif_reprobe_1_ && notif_reprobe_at_1_ < wake_at)
+          wake_at = notif_reprobe_at_1_;
+        if (has_notif_reprobe_2_ && notif_reprobe_at_2_ < wake_at)
+          wake_at = notif_reprobe_at_2_;
+
+        notif_cv_.wait_until(lk, wake_at, [&] {
           return stop_flag_.load(std::memory_order_acquire) || notif_dirty_;
         });
         if (stop_flag_.load(std::memory_order_acquire))
           break;
+        const auto woke = std::chrono::steady_clock::now();
+        if (has_notif_reprobe_1_ && woke >= notif_reprobe_at_1_)
+          has_notif_reprobe_1_ = false;
+        if (has_notif_reprobe_2_ && woke >= notif_reprobe_at_2_)
+          has_notif_reprobe_2_ = false;
         notif_dirty_ = false;
         force = notif_force_;
         notif_force_ = false;
@@ -710,6 +729,10 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
   std::condition_variable notif_cv_;
   bool notif_dirty_ = false;
   bool notif_force_ = false;
+  bool has_notif_reprobe_1_ = false;
+  bool has_notif_reprobe_2_ = false;
+  std::chrono::steady_clock::time_point notif_reprobe_at_1_{};
+  std::chrono::steady_clock::time_point notif_reprobe_at_2_{};
   std::thread notif_thread_;
 };
 

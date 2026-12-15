@@ -685,7 +685,16 @@ ComPtr get_current_smtc_session() {
     return {};
 
   ComPtr raw;
-  vcall<HRESULT>(mgr.ptr, 6, raw.put());  // GetCurrentSession
+  HRESULT hr = vcall<HRESULT>(mgr.ptr, 6, raw.put());  // GetCurrentSession
+  if (FAILED(hr)) {
+    // Re-acquire the cached manager once if the Windows media broker restarted
+    // (e.g. RPC_E_DISCONNECTED / RPC_S_SERVER_UNAVAILABLE).
+    WinRtWorker::instance().smtc_manager_.reset();
+    mgr = get_smtc_manager();
+    if (!mgr)
+      return {};
+    hr = vcall<HRESULT>(mgr.ptr, 6, raw.put());
+  }
   if (!raw) {
     ComPtr list;
     if (SUCCEEDED(vcall<HRESULT>(mgr.ptr, 7, list.put())) && list) {

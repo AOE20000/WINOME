@@ -758,6 +758,7 @@ bool plugin_allows_slot_locked(const PluginManifest& m, const std::string& slot)
 
 std::mutex g_mu;
 std::vector<PluginRecord> g_plugins;
+std::string g_current_wallpaper_path_utf8;
 PluginHostCallbacks g_cbs {};
 std::atomic<uint64_t> g_epoch{1};
 bool g_initialized = false;
@@ -1541,6 +1542,11 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
 
   if (do_query_context) {
     const auto cfg = get_config();
+    std::string wp_path_copy;
+    {
+      std::lock_guard<std::mutex> lock(g_mu);
+      wp_path_copy = g_current_wallpaper_path_utf8;
+    }
     std::string reply = "{\"type\":\"query.result\",\"req_id\":";
     append_json_escaped(query_req_id, &reply);
     reply += ",\"topic\":\"shell.context\",\"result\":{\"developer_mode\":";
@@ -1555,6 +1561,8 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
     append_json_escaped(query_data_dir, &reply);
     reply += ",\"dev_allowed\":";
     reply += (query_dev_allowed ? "true" : "false");
+    reply += ",\"wallpaper_path\":";
+    append_json_escaped(wp_path_copy, &reply);
     reply += "}}";
     run->write_line(reply);
   }
@@ -2886,12 +2894,18 @@ void plugin_host_emit_overview_changed(const std::string& state) {
     dev_modules_fire_trigger("overview_open");
 }
 
+void plugin_host_set_wallpaper_context(const std::string& path_utf8) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  g_current_wallpaper_path_utf8 = path_utf8;
+}
+
 void plugin_host_emit_wallpaper_changed(const std::string& monitor_id,
                                         const std::string& path_utf8,
                                         uint32_t color_rgb) {
   std::vector<std::shared_ptr<PluginRun>> targets;
   {
     std::lock_guard<std::mutex> lock(g_mu);
+    g_current_wallpaper_path_utf8 = path_utf8;
     for (const auto& p : g_plugins) {
       if (p.current_run &&
           (plugin_has_capability(p.manifest, "shell.events") ||

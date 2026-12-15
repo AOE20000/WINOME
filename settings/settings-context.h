@@ -7,6 +7,7 @@
 #pragma once
 
 #include "config.h"
+#include "plugin-ui-schema.h"
 #include "winome-i18n.h"
 #include "worker-service-client.h"
 
@@ -15,6 +16,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace winome::settings {
 
@@ -22,6 +24,12 @@ struct SettingsContext {
   WinomeConfig config;
   bool shell_online = false;
   bool self_test_mode = false;
+  bool bootstrap_in_flight = false;
+
+  // Pre-fetched plugin UI slots (`plugin.ui_slots`) so panel creation never
+  // blocks on redundant Named Pipe RPCs during cold start or tab switching.
+  std::vector<PluginUiSlotSpec> cached_plugin_slots;
+  bool plugin_slots_loaded = false;
 
   // Optional shared client connected to `\\.\pipe\WINOME_Service_system`.
   WorkerServiceClient system_worker;

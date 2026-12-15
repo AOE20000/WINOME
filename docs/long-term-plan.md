@@ -83,8 +83,8 @@ flowchart LR
 
 ## 第四阶段：独立 GNOME 设置中心（`winome-settings.exe`）与开源后端矩阵
 
-### 4.1 现状与已落地基础（v0.5.0-Beta – 当前）
-- **已落地独立应用 `winome-settings.exe`**（[settings/](../settings/)）：采用 **方案 A（`GPL-2.0-only` 洁净室重构）**，基于 **GTK4 + `libadwaita 1.10`**（`LGPL-2.1-or-later`）与 `AdwNavigationSplitView` + 响应式 `AdwBreakpoint` + 可搜索侧边栏构建，以普通用户权限（Medium IL）独立运行，复用 `libwinome-fonts`、`libwinome-i18n` 与 `libwinome-service-client` 并与 `WINOME_Shell_IPC` 双向实时同步（离线自动读写 `config.json`）。
+### 4.1 现状与已落地基础（v0.5.0-Beta – v0.5.1）
+- **已落地独立应用 `winome-settings.exe`**（[settings/](../settings/)）：采用 **方案 A（`GPL-2.0-only` 洁净室重构）**，基于 **GTK4 + `libadwaita 1.10`**（`LGPL-2.1-or-later`）与 `AdwNavigationSplitView` + 响应式 `AdwBreakpoint` + 可搜索侧边栏构建，以普通用户权限（Medium IL）独立运行，复用 `libwinome-fonts`、`libwinome-i18n` 与 `libwinome-service-client` 并与 `WINOME_Shell_IPC` 双向实时同步（离线自动读写 `config.json`）；v0.5.1 已通过 Cairo + DComp、`<5ms` `WM_COPYDATA` 单实例快速路径、并行非阻塞初始化与 `FcConfigSetCurrent()` 共享字体表将冷启动优化至 ~400ms。
 - **已交付 16 个原生面板**：`wifi`（Wi-Fi 与网络）、`bluetooth`（蓝牙）、`appearance`（外观与主题/字体/强调色）、`multitasking`（多任务与桌面）、`notifications`（通知）、`extensions`（扩展与 DEV 模块管理器，含文件夹/ZIP 导入、原生 `AdwPreferencesDialog` 扩展设置与实时日志查看器）、`display`（显示器）、`sound`（声音）、`power`（电源）、`keyboard`（键盘与快捷键）、`mouse`（鼠标与触控板）、`apps`（应用）、`privacy`（隐私与安全）、`datetime`（日期与时间，含可选自动时间同步开关）、`region`（区域与语言）、`system`（系统诊断、一键导出排障包与关于）。
 - **合规与质量门禁**：CI 与 `meson test` 内置 `settings-license-guard`（确保全部源码保持 `GPL-2.0-only`）、`settings-smoke`（`--self-test` 全量实例化全部面板校验）与 `winome-settings.exe` 禁用 DLL 隔离检查；`src/settings-window.cpp` 已收敛为统一路由器（优先以 `CreateProcessWithTokenW` 无 SmartScreen 弹窗拉起并激活单实例 `winome-settings.exe`）。
 - **后续深化方向**：对照 [upstream/gnome-control-center/](../upstream/gnome-control-center/)（`51.beta`，`GPL-2.0-or-later`）持续丰富各硬件/系统面板的高级原位读写能力（如 CCD 多屏排列、Per-App 混音、蓝牙原生配对与打印机管理），其余受 Win11 强保护的高风险项优雅跳转 `ms-settings:*`。

@@ -8,6 +8,7 @@
 #include "system-worker-proxy.h"
 
 #include "i18n.h"
+#include "notifications.h"
 #include "osd-window.h"
 #include "perf-metrics.h"
 #include "plugin-host.h"
@@ -520,6 +521,10 @@ void apply_notifications_event(const std::string& data) {
     c.toast_allowed = toast_allowed;
     c.notifs = std::move(parsed);
   }
+  // Wake notifications.cpp immediately so open Notification Center media
+  // controls and notifications refresh in real time without waiting for the
+  // 2s/12s fallback poll timer.
+  winome::notifications_request_sync_async();
   if (emit_media) {
     winome::plugin_host_emit_media_changed(
         media_copy.active, media_copy.playing, media_copy.title,

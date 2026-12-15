@@ -22,6 +22,7 @@
 #include "st-engine.h"
 #include "system-worker-proxy.h"
 #include "virtual-desktop.h"
+#include "win-event-hook.h"
 #include "workspace-manager.h"
 
 #include <gtk/gtk.h>
@@ -1076,6 +1077,7 @@ osd_show_media (const char* icon_name,
 void
 osd_show_volume (double level, bool muted)
 {
+  win_event_hook_suppress_hardware_osd_burst ();
   const char* icon = osd_volume_icon_name (level, muted);
   const double bar_val = osd_effective_volume_level (level, muted, 1.0);
   osd_show_media (icon, nullptr, bar_val, 1.0);
@@ -1084,6 +1086,7 @@ osd_show_volume (double level, bool muted)
 void
 osd_show_brightness (double level)
 {
+  win_event_hook_suppress_hardware_osd_burst ();
   osd_show_media ("display-brightness-symbolic", nullptr,
                   std::clamp (level, 0.0, 1.0), 1.0);
 }
@@ -1091,6 +1094,7 @@ osd_show_brightness (double level)
 void
 osd_show_volume_async (double level, bool muted)
 {
+  win_event_hook_suppress_hardware_osd_burst ();
   auto* p = new AsyncMediaPayload{true, level, muted};
   g_idle_add_full (
       G_PRIORITY_HIGH_IDLE,
@@ -1106,6 +1110,7 @@ osd_show_volume_async (double level, bool muted)
 void
 osd_show_brightness_async (double level)
 {
+  win_event_hook_suppress_hardware_osd_burst ();
   auto* p = new AsyncMediaPayload{false, level, false};
   g_idle_add_full (
       G_PRIORITY_HIGH_IDLE,

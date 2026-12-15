@@ -131,6 +131,7 @@ typedef struct {
   int selected_day;
   int week_start;       // 0=Sunday..6=Saturday
 
+  GtkWidget *root;
   GtkWidget *grid;
   GtkWidget *month_label;
   GtkWidget *today_btn;
@@ -403,12 +404,44 @@ on_media_next_clicked (GtkButton *b G_GNUC_UNUSED,
 }
 
 static void
+schedule_calendar_popover_sync (GtkWidget *widget)
+{
+  if (widget == nullptr)
+    return;
+  g_object_ref (widget);
+  g_idle_add_full (
+      G_PRIORITY_DEFAULT_IDLE,
+      +[] (gpointer ud) -> gboolean {
+        GtkWidget *w = GTK_WIDGET (ud);
+        if (w != nullptr && gtk_widget_get_mapped (w)) {
+          winome_shell_panel_sync_popover_size (w);
+          gtk_widget_queue_draw (w);
+        }
+        return G_SOURCE_REMOVE;
+      },
+      widget, g_object_unref);
+}
+
+static void
 on_notif_close_clicked (GtkButton *btn, gpointer G_GNUC_UNUSED user_data)
 {
   uint64_t *key = static_cast<uint64_t *> (
       g_object_get_data (G_OBJECT (btn), "notif-key"));
-  if (key != nullptr)
-    winome::notifications_dismiss (*key);
+  if (key == nullptr || *key == 0)
+    return;
+  const uint64_t k = *key;
+  // Defer dismissal out of GtkButton::clicked so rebuilding the message list
+  // never destroys @btn while its click signal is still dispatching.
+  g_idle_add_full (
+      G_PRIORITY_DEFAULT_IDLE,
+      +[] (gpointer ud) -> gboolean {
+        auto *kp = static_cast<uint64_t *> (ud);
+        if (kp != nullptr)
+          winome::notifications_dismiss (*kp);
+        return G_SOURCE_REMOVE;
+      },
+      new uint64_t (k),
+      +[] (gpointer p) { delete static_cast<uint64_t *> (p); });
 }
 
 static void
@@ -535,6 +568,7 @@ on_notif_expand_clicked (GtkButton *btn, gpointer G_GNUC_UNUSED user_data)
     gtk_widget_add_css_class (GTK_WIDGET (btn), "expanded");
   else
     gtk_widget_remove_css_class (GTK_WIDGET (btn), "expanded");
+  schedule_calendar_popover_sync (GTK_WIDGET (btn));
 }
 
 static void
@@ -865,6 +899,52 @@ rebuild_message_list (CalendarData *data, bool force = false)
     }
   }
 
+  struct GroupToggleCtx {
+    GtkWidget *root;
+    std::string group_key;
+  };
+  auto connect_group_toggle = [&] (GtkWidget *btn, const std::string &gkey) {
+    auto *tctx = new GroupToggleCtx {data->root, gkey};
+    if (tctx->root != nullptr)
+      g_object_ref (tctx->root);
+    g_signal_connect_data (
+        btn, "clicked",
+        G_CALLBACK (+[] (GtkButton * /*b*/, gpointer ud) {
+          auto *c = static_cast<GroupToggleCtx *> (ud);
+          if (c == nullptr || c->root == nullptr)
+            return;
+          if (g_expanded_notif_groups.count (c->group_key) > 0)
+            g_expanded_notif_groups.erase (c->group_key);
+          else
+            g_expanded_notif_groups.insert (c->group_key);
+          // Defer rebuild out of GtkButton::clicked so @b is never destroyed
+          // mid-signal.
+          GtkWidget *cal = c->root;
+          g_object_ref (cal);
+          g_idle_add_full (
+              G_PRIORITY_DEFAULT_IDLE,
+              +[] (gpointer p) -> gboolean {
+                GtkWidget *w = GTK_WIDGET (p);
+                CalendarData *d = static_cast<CalendarData *> (
+                    g_object_get_data (G_OBJECT (w), "calendar-data"));
+                if (d != nullptr)
+                  rebuild_message_list (d, true);
+                return G_SOURCE_REMOVE;
+              },
+              cal, g_object_unref);
+        }),
+        tctx,
+        [] (gpointer p, GClosure *) {
+          auto *c = static_cast<GroupToggleCtx *> (p);
+          if (c != nullptr) {
+            if (c->root != nullptr)
+              g_object_unref (c->root);
+            delete c;
+          }
+        },
+        static_cast<GConnectFlags> (0));
+  };
+
   for (const auto &grp : groups) {
     if (grp.items.size () <= 1) {
       gtk_box_append (GTK_BOX (data->message_view),
@@ -873,63 +953,115 @@ rebuild_message_list (CalendarData *data, bool force = false)
     }
 
     const bool expanded = g_expanded_notif_groups.count (grp.group_key) > 0;
-    GtkWidget *hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
-    gtk_widget_set_margin_top (hdr, 4);
-    gtk_widget_set_margin_bottom (hdr, 2);
+    GtkWidget *group_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+    gtk_widget_add_css_class (group_box, "message-notification-group");
 
-    char title_buf[160];
-    std::snprintf (title_buf, sizeof (title_buf), "%s (%zu)",
-                   grp.display_name.c_str (), grp.items.size ());
-    GtkWidget *toggle_btn = gtk_button_new_with_label (
-        (std::string (expanded ? "▾ " : "▸ ") + title_buf).c_str ());
-    gtk_widget_add_css_class (toggle_btn, "flat");
+    GtkWidget *hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_add_css_class (hdr, "message-group-header");
+
+    GtkWidget *toggle_btn = gtk_button_new ();
+    gtk_widget_add_css_class (toggle_btn, "message-group-toggle");
     gtk_widget_set_hexpand (toggle_btn, TRUE);
-    gtk_widget_set_halign (toggle_btn, GTK_ALIGN_START);
+    gtk_widget_set_halign (toggle_btn, GTK_ALIGN_FILL);
     gtk_widget_set_focus_on_click (toggle_btn, FALSE);
-    struct GroupToggleCtx {
-      CalendarData *cal;
-      std::string group_key;
-    };
-    auto *tctx = new GroupToggleCtx {data, grp.group_key};
-    g_signal_connect_data (
-        toggle_btn, "clicked",
-        G_CALLBACK (+[] (GtkButton * /*b*/, gpointer ud) {
-          auto *c = static_cast<GroupToggleCtx *> (ud);
-          if (c == nullptr || c->cal == nullptr)
-            return;
-          if (g_expanded_notif_groups.count (c->group_key) > 0)
-            g_expanded_notif_groups.erase (c->group_key);
-          else
-            g_expanded_notif_groups.insert (c->group_key);
-          rebuild_message_list (c->cal, true);
-        }),
-        tctx,
-        [] (gpointer p, GClosure *) { delete static_cast<GroupToggleCtx *> (p); },
-        static_cast<GConnectFlags> (0));
+
+    GtkWidget *toggle_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *chev = gtk_image_new_from_icon_name (
+        expanded ? "pan-down-symbolic" : "pan-end-symbolic");
+    gtk_image_set_pixel_size (GTK_IMAGE (chev), 14);
+    gtk_widget_add_css_class (chev, "message-group-chevron");
+    gtk_box_append (GTK_BOX (toggle_row), chev);
+
+    GtkWidget *title_lbl = gtk_label_new (grp.display_name.c_str ());
+    gtk_widget_add_css_class (title_lbl, "message-group-title");
+    gtk_label_set_xalign (GTK_LABEL (title_lbl), 0.0f);
+    gtk_label_set_ellipsize (GTK_LABEL (title_lbl), PANGO_ELLIPSIZE_END);
+    gtk_label_set_max_width_chars (GTK_LABEL (title_lbl), 24);
+    gtk_widget_set_hexpand (title_lbl, TRUE);
+    gtk_box_append (GTK_BOX (toggle_row), title_lbl);
+
+    char count_buf[32];
+    std::snprintf (count_buf, sizeof (count_buf), "%zu", grp.items.size ());
+    GtkWidget *count_lbl = gtk_label_new (count_buf);
+    gtk_widget_add_css_class (count_lbl, "message-group-count");
+    gtk_widget_set_valign (count_lbl, GTK_ALIGN_CENTER);
+    gtk_box_append (GTK_BOX (toggle_row), count_lbl);
+
+    gtk_button_set_child (GTK_BUTTON (toggle_btn), toggle_row);
+    connect_group_toggle (toggle_btn, grp.group_key);
     gtk_box_append (GTK_BOX (hdr), toggle_btn);
 
     GtkWidget *clear_grp_btn = gtk_button_new_with_label (winome::tr ("Clear", "清除"));
-    gtk_widget_add_css_class (clear_grp_btn, "flat");
+    gtk_widget_add_css_class (clear_grp_btn, "message-group-clear");
+    gtk_widget_set_valign (clear_grp_btn, GTK_ALIGN_CENTER);
     gtk_widget_set_focus_on_click (clear_grp_btn, FALSE);
     auto *gkey_copy = new std::string (grp.group_key);
     g_signal_connect_data (
         clear_grp_btn, "clicked",
         G_CALLBACK (+[] (GtkButton * /*b*/, gpointer ud) {
           auto *k = static_cast<std::string *> (ud);
-          if (k != nullptr)
-            winome::notifications_dismiss_group (*k);
+          if (k == nullptr || k->empty ())
+            return;
+          auto *owned = new std::string (*k);
+          g_idle_add_full (
+              G_PRIORITY_DEFAULT_IDLE,
+              +[] (gpointer p) -> gboolean {
+                auto *s = static_cast<std::string *> (p);
+                if (s != nullptr)
+                  winome::notifications_dismiss_group (*s);
+                return G_SOURCE_REMOVE;
+              },
+              owned,
+              +[] (gpointer p) { delete static_cast<std::string *> (p); });
         }),
         gkey_copy,
         [] (gpointer p, GClosure *) { delete static_cast<std::string *> (p); },
         static_cast<GConnectFlags> (0));
     gtk_box_append (GTK_BOX (hdr), clear_grp_btn);
-    gtk_box_append (GTK_BOX (data->message_view), hdr);
+    gtk_box_append (GTK_BOX (group_box), hdr);
 
-    const size_t show_count = expanded ? grp.items.size () : 1;
-    for (size_t i = 0; i < show_count; ++i) {
-      gtk_box_append (GTK_BOX (data->message_view),
-                      create_notification_card (*grp.items[i], now_unix));
+    if (expanded) {
+      for (size_t i = 0; i < grp.items.size (); ++i) {
+        gtk_box_append (GTK_BOX (group_box),
+                        create_notification_card (*grp.items[i], now_unix));
+      }
+    } else {
+      GtkWidget *stack_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+      GtkWidget *top_card = create_notification_card (*grp.items[0], now_unix);
+      gtk_widget_add_css_class (top_card, "message-stack-top");
+      gtk_box_append (GTK_BOX (stack_box), top_card);
+
+      const size_t hidden_count = grp.items.size () - 1;
+      char peek_buf[96];
+      if (is_zh ()) {
+        std::snprintf (peek_buf, sizeof (peek_buf), "还有 %zu 条堆叠通知",
+                       hidden_count);
+      } else {
+        std::snprintf (peek_buf, sizeof (peek_buf),
+                       hidden_count == 1 ? "+1 more notification"
+                                         : "+%zu more notifications",
+                       hidden_count);
+      }
+      GtkWidget *peek_btn = gtk_button_new ();
+      gtk_widget_add_css_class (peek_btn, "message-stack-peek");
+      gtk_widget_set_hexpand (peek_btn, TRUE);
+      gtk_widget_set_halign (peek_btn, GTK_ALIGN_FILL);
+      gtk_widget_set_focus_on_click (peek_btn, FALSE);
+
+      GtkWidget *peek_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+      gtk_widget_set_halign (peek_row, GTK_ALIGN_CENTER);
+      GtkWidget *peek_icon = gtk_image_new_from_icon_name ("pan-down-symbolic");
+      gtk_image_set_pixel_size (GTK_IMAGE (peek_icon), 12);
+      GtkWidget *peek_lbl = gtk_label_new (peek_buf);
+      gtk_box_append (GTK_BOX (peek_row), peek_icon);
+      gtk_box_append (GTK_BOX (peek_row), peek_lbl);
+      gtk_button_set_child (GTK_BUTTON (peek_btn), peek_row);
+      connect_group_toggle (peek_btn, grp.group_key);
+      gtk_box_append (GTK_BOX (stack_box), peek_btn);
+      gtk_box_append (GTK_BOX (group_box), stack_box);
     }
+
+    gtk_box_append (GTK_BOX (data->message_view), group_box);
   }
 
   const bool has_content = media.active || !notifs.empty ();
@@ -943,6 +1075,10 @@ rebuild_message_list (CalendarData *data, bool force = false)
     gtk_widget_set_visible (data->clear_btn, TRUE);
     gtk_widget_set_sensitive (data->clear_btn, !notifs.empty () ? TRUE : FALSE);
   }
+
+  gtk_widget_queue_resize (data->message_view);
+  if (data->root != nullptr && gtk_widget_get_mapped (data->root))
+    schedule_calendar_popover_sync (data->root);
 }
 
 static void
@@ -973,6 +1109,7 @@ on_calendar_notifications_changed (void *user_data)
       }
     }
   }
+  winome::notifications_request_sync_async ();
   rebuild_message_list (data, false);
 }
 
@@ -1162,6 +1299,7 @@ winome_calendar_new (void)
 
   GtkWidget *root = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_set_name (root, "calendarArea");
+  data->root = root;
 
   // --- Left column: notifications / message list & DND controls ---
   GtkWidget *msg_list = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
@@ -1492,5 +1630,6 @@ winome_calendar_refresh (GtkWidget *calendar)
     }
   }
 
+  winome::notifications_request_sync_async ();
   rebuild_message_list (data, false);
 }
