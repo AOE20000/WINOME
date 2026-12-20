@@ -3728,6 +3728,19 @@ struct OverviewView {
   int m_press_slot_ws = -1;
   bool m_drag_thumbs_revealed = false;
 
+  // Win32 WM_POINTER (PT_TOUCH) gesture tracker (#39): handles touchscreen
+  // swipes directly at the HWND level even when GTK4 Win32 synthesizes mouse
+  // events or GtkGestureDrag claims single-finger sequences.
+  bool m_touch_active = false;
+  UINT32 m_touch_primary_id = 0;
+  int m_touch_finger_count = 0;
+  bool m_touch_multi_finger = false;
+  bool m_touch_started_on_interactive = false;
+  POINT m_touch_start_pt{};
+  POINT m_touch_cur_pt{};
+  gint64 m_touch_start_us = 0;
+  gint64 m_last_touch_swipe_us = 0;
+
   std::string m_search_query;
   std::string m_search_raw_text;
   bool m_search_preedit_active = false;
@@ -10397,8 +10410,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     g_signal_connect (ws_scroll, "scroll", G_CALLBACK (on_overview_scroll_cb), this);
     gtk_widget_add_controller (m_window, ws_scroll);
 
-    // #23 Touchscreen swipe gestures (horizontal = switch workspace,
-    // vertical up = App Grid, vertical down = return/dismiss).
+    // #23/#39 Touchscreen swipe gestures (horizontal = switch workspace or flip
+    // App Grid pages, vertical up = App Grid, vertical down = return/dismiss).
     GtkGesture *touch_swipe = gtk_gesture_swipe_new ();
     gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (touch_swipe), TRUE);
     g_signal_connect (
@@ -10410,27 +10423,47 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
               self->m_folder_dialog_open) {
             return;
           }
+          const gint64 now_us = g_get_monotonic_time ();
+          if (self->m_last_touch_swipe_us > 0 &&
+              (now_us - self->m_last_touch_swipe_us) < 250000) {
+            return;
+          }
           const double ax = std::fabs (vx);
           const double ay = std::fabs (vy);
-          if (ax > ay * 1.4 && ax > 220.0) {
-            if (self->m_desktops.size () > 1 && self->m_desktop_active >= 0) {
+          bool handled = false;
+          if (ax > ay * 1.35 && ax > 200.0) {
+            if (self->m_app_grid_mode && self->m_app_grid != nullptr) {
+              if (vx < 0.0)
+                app_grid_next_page (self->m_app_grid);
+              else
+                app_grid_prev_page (self->m_app_grid);
+              handled = true;
+            } else if (self->m_desktops.size () > 1 && self->m_desktop_active >= 0) {
               const int step = (vx < 0.0) ? 1 : -1;
               const int target = self->m_desktop_active + step;
               if (target >= 0 &&
                   target < static_cast<int> (self->m_desktops.size ())) {
                 self->switch_workspace_from_user (target);
+                handled = true;
               }
             }
-          } else if (ay > ax * 1.4 && ay > 280.0) {
+          } else if (ay > ax * 1.35 && ay > 240.0) {
             if (vy < 0.0) {
-              if (!self->m_app_grid_mode)
+              if (!self->m_app_grid_mode) {
                 self->on_dash_show_apps_clicked (nullptr);
+                handled = true;
+              }
             } else {
               if (self->m_app_grid_mode)
                 self->on_dash_show_apps_clicked (nullptr);
               else
                 self->dismiss ("touch-swipe");
+              handled = true;
             }
+          }
+          if (handled) {
+            self->m_last_touch_swipe_us = now_us;
+            self->m_drag_end_us = now_us;
           }
         }),
         this);
@@ -12124,6 +12157,213 @@ on_chrome_scroll_cb (GtkEventControllerScroll *ctrl, double dx, double dy,
 constexpr const wchar_t *kOverviewOrigProcProp = L"WINOME_OverviewOrigProc";
 constexpr const wchar_t *kOverviewViewProp = L"WINOME_OverviewViewPtr";
 
+static bool
+query_touch_pointer_screen_pt (WPARAM wParam, POINT *out_pt, UINT32 *out_id)
+{
+  static constexpr UINT32 kPtTouch = 2u;
+  using GetPointerTypeFn = BOOL (WINAPI *) (UINT32, UINT32 *);
+  struct WinPointerInfoMinimal {
+    UINT32 pointerType;
+    UINT32 pointerId;
+    UINT32 frameId;
+    UINT32 pointerFlags;
+    HANDLE sourceDevice;
+    HWND hwndTarget;
+    POINT ptPixelLocation;
+    POINT ptHimetricLocation;
+    POINT ptPixelLocationRaw;
+    POINT ptHimetricLocationRaw;
+    DWORD dwTime;
+    UINT32 historyCount;
+    INT32 InputData;
+    DWORD dwKeyStates;
+    UINT64 PerformanceCount;
+    INT32 ButtonChangeType;
+  };
+  using GetPointerInfoFn = BOOL (WINAPI *) (UINT32, WinPointerInfoMinimal *);
+  static GetPointerTypeFn s_get_type = reinterpret_cast<GetPointerTypeFn> (
+      reinterpret_cast<void *> (
+          GetProcAddress (GetModuleHandleW (L"user32.dll"), "GetPointerType")));
+  static GetPointerInfoFn s_get_info = reinterpret_cast<GetPointerInfoFn> (
+      reinterpret_cast<void *> (
+          GetProcAddress (GetModuleHandleW (L"user32.dll"), "GetPointerInfo")));
+  if (s_get_type == nullptr || s_get_info == nullptr)
+    return false;
+  const UINT32 pid = static_cast<UINT32> (LOWORD (wParam));
+  UINT32 ptype = 0;
+  if (!s_get_type (pid, &ptype) || ptype != kPtTouch)
+    return false;
+  WinPointerInfoMinimal info{};
+  if (!s_get_info (pid, &info))
+    return false;
+  if (out_pt != nullptr)
+    *out_pt = info.ptPixelLocation;
+  if (out_id != nullptr)
+    *out_id = pid;
+  return true;
+}
+
+static void
+handle_overview_win32_touch_pointer (OverviewView *v,
+                                     HWND hwnd,
+                                     UINT msg,
+                                     WPARAM wParam)
+{
+  static constexpr UINT kWmPointerUpdate = 0x0245u;
+  static constexpr UINT kWmPointerDown = 0x0246u;
+  static constexpr UINT kWmPointerUp = 0x0247u;
+  static constexpr UINT kWmPointerCaptureChanged = 0x024Cu;
+
+  if (v == nullptr || !get_config ().touch_gestures_enabled || !v->m_placed ||
+      v->m_target_state == ControlsState::HIDDEN || v->m_search_mode ||
+      v->m_folder_dialog_open) {
+    return;
+  }
+
+  POINT scr_pt{};
+  UINT32 pid = 0;
+  if (!query_touch_pointer_screen_pt (wParam, &scr_pt, &pid))
+    return;
+
+  if (msg == kWmPointerDown) {
+    ++v->m_touch_finger_count;
+    if (v->m_touch_finger_count > 1)
+      v->m_touch_multi_finger = true;
+    if (!v->m_touch_active) {
+      v->m_touch_active = true;
+      v->m_touch_primary_id = pid;
+      v->m_touch_start_pt = scr_pt;
+      v->m_touch_cur_pt = scr_pt;
+      v->m_touch_start_us = g_get_monotonic_time ();
+      v->m_touch_multi_finger = (v->m_touch_finger_count > 1);
+      v->m_touch_started_on_interactive = false;
+
+      RECT wr{};
+      if (GetWindowRect (hwnd, &wr)) {
+        const int px = scr_pt.x - wr.left;
+        const int py = scr_pt.y - wr.top;
+        if (py >= v->m_dash_top ||
+            (px >= v->m_search_rect.left && px < v->m_search_rect.right &&
+             py >= v->m_search_rect.top && py < v->m_search_rect.bottom) ||
+            (v->m_thumbs_rect.right > v->m_thumbs_rect.left &&
+             px >= v->m_thumbs_rect.left && px < v->m_thumbs_rect.right &&
+             py >= v->m_thumbs_rect.top && py < v->m_thumbs_rect.bottom)) {
+          v->m_touch_started_on_interactive = true;
+        } else if (!v->m_app_grid_mode) {
+          const int active_ws = std::max (v->m_desktop_active, 0);
+          for (int i = 0; i < static_cast<int> (v->m_slots.size ()); ++i) {
+            if (v->m_slots[static_cast<size_t> (i)].desktop_index != active_ws)
+              continue;
+            const RECT r = v->slot_display_rect (i);
+            if (px >= r.left && px < r.right && py >= r.top && py < r.bottom) {
+              v->m_touch_started_on_interactive = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+    return;
+  }
+
+  if (msg == kWmPointerUpdate) {
+    if (v->m_touch_active && pid == v->m_touch_primary_id)
+      v->m_touch_cur_pt = scr_pt;
+    return;
+  }
+
+  if (msg == kWmPointerCaptureChanged) {
+    v->m_touch_active = false;
+    v->m_touch_finger_count = 0;
+    v->m_touch_multi_finger = false;
+    return;
+  }
+
+  if (msg == kWmPointerUp) {
+    if (v->m_touch_finger_count > 0)
+      --v->m_touch_finger_count;
+    if (!v->m_touch_active || pid != v->m_touch_primary_id)
+      return;
+    const POINT start_pt = v->m_touch_start_pt;
+    const gint64 start_us = v->m_touch_start_us;
+    const bool multi = v->m_touch_multi_finger;
+    const bool on_interactive = v->m_touch_started_on_interactive;
+    v->m_touch_active = false;
+    v->m_touch_multi_finger = false;
+
+    const gint64 now_us = g_get_monotonic_time ();
+    if (v->m_drag_active || (now_us - start_us) > 900000 ||
+        (v->m_last_touch_swipe_us > 0 &&
+         (now_us - v->m_last_touch_swipe_us) < 250000)) {
+      return;
+    }
+    if (!multi && on_interactive)
+      return;
+
+    const int scale =
+        v->m_window != nullptr ? std::max (gtk_widget_get_scale_factor (v->m_window), 1) : 1;
+    const double dx = static_cast<double> (scr_pt.x - start_pt.x);
+    const double dy = static_cast<double> (scr_pt.y - start_pt.y);
+    const auto action =
+        resolve_overview_touch_swipe (dx, dy, scale, v->m_app_grid_mode);
+    if (action == OverviewTouchSwipeAction::None)
+      return;
+
+    bool handled = false;
+    switch (action) {
+      case OverviewTouchSwipeAction::WorkspaceNext:
+      case OverviewTouchSwipeAction::WorkspacePrev:
+        if (v->m_desktops.size () > 1 && v->m_desktop_active >= 0) {
+          const int step =
+              (action == OverviewTouchSwipeAction::WorkspaceNext) ? 1 : -1;
+          const int target = v->m_desktop_active + step;
+          if (target >= 0 &&
+              target < static_cast<int> (v->m_desktops.size ())) {
+            v->switch_workspace_from_user (target);
+            handled = true;
+          }
+        }
+        break;
+      case OverviewTouchSwipeAction::AppGridNextPage:
+        if (v->m_app_grid != nullptr) {
+          app_grid_next_page (v->m_app_grid);
+          handled = true;
+        }
+        break;
+      case OverviewTouchSwipeAction::AppGridPrevPage:
+        if (v->m_app_grid != nullptr) {
+          app_grid_prev_page (v->m_app_grid);
+          handled = true;
+        }
+        break;
+      case OverviewTouchSwipeAction::OpenAppGrid:
+        if (!v->m_app_grid_mode) {
+          v->on_dash_show_apps_clicked (nullptr);
+          handled = true;
+        }
+        break;
+      case OverviewTouchSwipeAction::CloseAppGrid:
+        if (v->m_app_grid_mode) {
+          v->on_dash_show_apps_clicked (nullptr);
+          handled = true;
+        }
+        break;
+      case OverviewTouchSwipeAction::DismissOverview:
+        if (!v->m_app_grid_mode) {
+          v->dismiss ("touch-swipe");
+          handled = true;
+        }
+        break;
+      case OverviewTouchSwipeAction::None:
+        break;
+    }
+    if (handled) {
+      v->m_last_touch_swipe_us = now_us;
+      v->m_drag_end_us = now_us;
+    }
+  }
+}
+
 static LRESULT CALLBACK
 overview_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
@@ -12138,6 +12378,11 @@ overview_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 
   OverviewView *v = reinterpret_cast<OverviewView *> (
       GetPropW (hwnd, kOverviewViewProp));
+
+  if (v != nullptr &&
+      (msg == 0x0245u || msg == 0x0246u || msg == 0x0247u || msg == 0x024Cu)) {
+    handle_overview_win32_touch_pointer (v, hwnd, msg, wParam);
+  }
 
   if (msg == WM_MOUSEACTIVATE && v != nullptr && overview_active () &&
       v->m_target_state != ControlsState::HIDDEN &&

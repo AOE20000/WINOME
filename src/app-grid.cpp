@@ -1210,8 +1210,14 @@ show_folder_context_menu (GtkWidget *tile, WinomeAppGrid *self,
 }
 
 void
-on_tile_clicked (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
+on_tile_clicked (GtkButton *btn, gpointer user_data)
 {
+  const gint64 last_lp = static_cast<gint64> (reinterpret_cast<intptr_t> (
+      g_object_get_data (G_OBJECT (btn), "winome-tile-lp-us")));
+  if (last_lp > 0 && (g_get_monotonic_time () - last_lp) < 600000) {
+    g_object_set_data (G_OBJECT (btn), "winome-tile-lp-us", nullptr);
+    return;
+  }
   auto *ctx = static_cast<TileActionCtx *> (user_data);
   if ((ctx->self->main_drag != nullptr && ctx->self->main_drag->active) ||
       (ctx->self->folder_drag != nullptr && ctx->self->folder_drag->active)) {
@@ -1253,6 +1259,28 @@ on_tile_right_click (GtkGestureClick *gesture, int n_press G_GNUC_UNUSED,
 }
 
 void
+on_tile_long_press (GtkGestureLongPress *gesture, double x G_GNUC_UNUSED,
+                    double y G_GNUC_UNUSED, gpointer user_data)
+{
+  auto *ctx = static_cast<TileActionCtx *> (user_data);
+  if (ctx == nullptr || ctx->self == nullptr)
+    return;
+  if ((ctx->self->main_drag != nullptr && ctx->self->main_drag->active) ||
+      (ctx->self->folder_drag != nullptr && ctx->self->folder_drag->active)) {
+    return;
+  }
+  GtkWidget *tile =
+      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  if (tile != nullptr) {
+    g_object_set_data (G_OBJECT (tile), "winome-tile-lp-us",
+                       reinterpret_cast<gpointer> (
+                           static_cast<intptr_t> (g_get_monotonic_time ())));
+  }
+  show_tile_context_menu (tile, ctx->self, ctx->entry, ctx->in_folder_id);
+}
+
+void
 on_folder_tile_right_click (GtkGestureClick *gesture, int n_press G_GNUC_UNUSED,
                             double x G_GNUC_UNUSED, double y G_GNUC_UNUSED,
                             gpointer user_data)
@@ -1261,6 +1289,26 @@ on_folder_tile_right_click (GtkGestureClick *gesture, int n_press G_GNUC_UNUSED,
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
   GtkWidget *tile =
       gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
+  show_folder_context_menu (tile, ctx->self, ctx->item);
+}
+
+void
+on_folder_tile_long_press (GtkGestureLongPress *gesture, double x G_GNUC_UNUSED,
+                           double y G_GNUC_UNUSED, gpointer user_data)
+{
+  auto *ctx = static_cast<FolderTileCtx *> (user_data);
+  if (ctx == nullptr || ctx->self == nullptr)
+    return;
+  if (ctx->self->main_drag != nullptr && ctx->self->main_drag->active)
+    return;
+  GtkWidget *tile =
+      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  if (tile != nullptr) {
+    g_object_set_data (G_OBJECT (tile), "winome-tile-lp-us",
+                       reinterpret_cast<gpointer> (
+                           static_cast<intptr_t> (g_get_monotonic_time ())));
+  }
   show_folder_context_menu (tile, ctx->self, ctx->item);
 }
 
@@ -1731,6 +1779,11 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
                                  GDK_BUTTON_SECONDARY);
   g_signal_connect (rclick, "released", G_CALLBACK (on_tile_right_click), ctx);
   gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (rclick));
+
+  GtkGesture *lpress = gtk_gesture_long_press_new ();
+  gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (lpress), FALSE);
+  g_signal_connect (lpress, "pressed", G_CALLBACK (on_tile_long_press), ctx);
+  gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (lpress));
 
   GtkEventController *keys = gtk_event_controller_key_new ();
   g_signal_connect (keys, "key-pressed", G_CALLBACK (on_tile_key_pressed), ctx);
@@ -2918,8 +2971,14 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
 }
 
 void
-on_folder_tile_clicked (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
+on_folder_tile_clicked (GtkButton *btn, gpointer user_data)
 {
+  const gint64 last_lp = static_cast<gint64> (reinterpret_cast<intptr_t> (
+      g_object_get_data (G_OBJECT (btn), "winome-tile-lp-us")));
+  if (last_lp > 0 && (g_get_monotonic_time () - last_lp) < 600000) {
+    g_object_set_data (G_OBJECT (btn), "winome-tile-lp-us", nullptr);
+    return;
+  }
   auto *fctx = static_cast<FolderTileCtx *> (user_data);
   if (fctx->self->main_drag != nullptr && fctx->self->main_drag->active)
     return;
@@ -3052,6 +3111,12 @@ build_folder_tile (WinomeAppGrid *self, const AppGridItem &folder,
   g_signal_connect (rclick, "released", G_CALLBACK (on_folder_tile_right_click),
                     fctx);
   gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (rclick));
+
+  GtkGesture *lpress = gtk_gesture_long_press_new ();
+  gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (lpress), FALSE);
+  g_signal_connect (lpress, "pressed", G_CALLBACK (on_folder_tile_long_press),
+                    fctx);
+  gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (lpress));
 
   return winome_app_tile_slot_new (btn, tile_w, tile_h);
 }

@@ -414,4 +414,46 @@ inline bool compute_wallpaper_decode_dimensions(int img_w,
   return true;
 }
 
+enum class OverviewTouchSwipeAction {
+  None = 0,
+  WorkspacePrev,
+  WorkspaceNext,
+  AppGridPrevPage,
+  AppGridNextPage,
+  OpenAppGrid,
+  CloseAppGrid,
+  DismissOverview,
+};
+
+// Classify a completed touchscreen swipe vector (@dx, @dy in physical pixels)
+// for either Window Picker or App Grid mode. Requires clear directional
+// dominance (1.35x) and minimum travel scaled by @scale (DPI scale factor).
+inline OverviewTouchSwipeAction resolve_overview_touch_swipe(
+    double dx,
+    double dy,
+    int scale,
+    bool app_grid_mode) {
+  const double s = static_cast<double>(std::max(scale, 1));
+  const double ax = std::fabs(dx);
+  const double ay = std::fabs(dy);
+  const double min_h = 64.0 * s;
+  const double min_v = 76.0 * s;
+  if (ax >= min_h && ax >= ay * 1.35) {
+    if (app_grid_mode)
+      return (dx < 0.0) ? OverviewTouchSwipeAction::AppGridNextPage
+                        : OverviewTouchSwipeAction::AppGridPrevPage;
+    return (dx < 0.0) ? OverviewTouchSwipeAction::WorkspaceNext
+                      : OverviewTouchSwipeAction::WorkspacePrev;
+  }
+  if (ay >= min_v && ay >= ax * 1.35) {
+    if (dy < 0.0) {
+      return app_grid_mode ? OverviewTouchSwipeAction::None
+                           : OverviewTouchSwipeAction::OpenAppGrid;
+    }
+    return app_grid_mode ? OverviewTouchSwipeAction::CloseAppGrid
+                         : OverviewTouchSwipeAction::DismissOverview;
+  }
+  return OverviewTouchSwipeAction::None;
+}
+
 }  // namespace winome

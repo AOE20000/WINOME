@@ -29,6 +29,18 @@ std::wstring jump_list_normalize_known_folder_path(const std::wstring& path);
 // digits) from a normalized KnownFolder path or AUMID.
 std::string jump_list_compute_app_id_hash(const std::wstring& app_id);
 
+// Resolve Windows indirect resource strings such as "@shell32.dll,-12345" via
+// SHLoadIndirectString. Non-indirect strings are returned verbatim; failed
+// indirect strings return empty rather than leaking raw "@dll,-id" tokens.
+std::wstring jump_list_resolve_indirect_string(const std::wstring& raw);
+
+// Choose the best display title for a Jump List shell link from
+// PKEY_Title -> GetDescription -> PIDL normal display name -> file stem.
+std::string jump_list_select_display_title(const std::wstring& prop_title,
+                                           const std::wstring& description,
+                                           const std::wstring& pidl_display,
+                                           const std::wstring& target_path);
+
 // Query up to @max_items recent items / tasks for an app given its AUMID and/or
 // executable path. Uses read-only OLE storage access with a short TTL cache.
 std::vector<JumpListEntry> jump_list_query_for_app(const std::string& app_id,

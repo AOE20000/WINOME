@@ -1082,9 +1082,17 @@ on_cast_toggled (GtkToggleButton *button, gpointer G_GNUC_UNUSED user_data)
 }
 
 static void
-on_settings_clicked (GtkButton *button G_GNUC_UNUSED,
+on_settings_clicked (GtkButton *button,
                      gpointer G_GNUC_UNUSED user_data)
 {
+  if (button != nullptr) {
+    const gint64 last_lp = static_cast<gint64> (reinterpret_cast<intptr_t> (
+        g_object_get_data (G_OBJECT (button), "winome-qs-lp-us")));
+    if (last_lp > 0 && (g_get_monotonic_time () - last_lp) < 600000) {
+      g_object_set_data (G_OBJECT (button), "winome-qs-lp-us", nullptr);
+      return;
+    }
+  }
   winome_shell_panel_close_popovers ();
   winome::open_settings_window ();
 }
@@ -2656,14 +2664,8 @@ build_power_menu (gpointer user_data)
 // Open handler for the system power capsule and shutdown button: toggles
 // the inline Power Off Menu directly below Row 0.
 static void
-on_settings_gear_right_click (GtkGestureClick *gesture,
-                              int /*n_press*/,
-                              double /*x*/,
-                              double /*y*/,
-                              gpointer user_data)
+open_settings_gear_menu_for_row (GtkWidget *row, GtkWidget *gear_btn)
 {
-  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-  GtkWidget *row = GTK_WIDGET (user_data);
   GtkWidget *qs = find_quick_settings_root (row);
   if (qs == nullptr || row == nullptr)
     return;
@@ -2735,13 +2737,41 @@ on_settings_gear_right_click (GtkGestureClick *gesture,
   };
   ++n;
 
-  GtkWidget *gear_btn =
-      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
   GtkWidget *menu = build_quick_menu_full (
       items, n, "preferences-system-symbolic",
       tr ("Settings Shortcut", "设置快捷菜单"), nullptr, FALSE);
   if (menu != nullptr)
     quick_settings_toggle_inline_menu (qs, row, menu, gear_btn);
+}
+
+static void
+on_settings_gear_right_click (GtkGestureClick *gesture,
+                              int /*n_press*/,
+                              double /*x*/,
+                              double /*y*/,
+                              gpointer user_data)
+{
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  GtkWidget *gear_btn =
+      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
+  open_settings_gear_menu_for_row (GTK_WIDGET (user_data), gear_btn);
+}
+
+static void
+on_settings_gear_long_press (GtkGestureLongPress *gesture,
+                             double /*x*/,
+                             double /*y*/,
+                             gpointer user_data)
+{
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  GtkWidget *gear_btn =
+      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
+  if (gear_btn != nullptr) {
+    g_object_set_data (G_OBJECT (gear_btn), "winome-qs-lp-us",
+                       reinterpret_cast<gpointer> (
+                           static_cast<intptr_t> (g_get_monotonic_time ())));
+  }
+  open_settings_gear_menu_for_row (GTK_WIDGET (user_data), gear_btn);
 }
 
 static void
@@ -4200,8 +4230,17 @@ on_bg_app_row_primary_pressed (GtkGestureClick *gesture,
                                double y G_GNUC_UNUSED,
                                gpointer user_data)
 {
+  GtkWidget *row = GTK_WIDGET (user_data);
+  if (row != nullptr) {
+    const gint64 last_lp = static_cast<gint64> (reinterpret_cast<intptr_t> (
+        g_object_get_data (G_OBJECT (row), "winome-bg-lp-us")));
+    if (last_lp > 0 && (g_get_monotonic_time () - last_lp) < 600000) {
+      g_object_set_data (G_OBJECT (row), "winome-bg-lp-us", nullptr);
+      return;
+    }
+  }
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-  const auto *entry = bg_app_row_entry (GTK_WIDGET (user_data));
+  const auto *entry = bg_app_row_entry (row);
   if (entry == nullptr)
     return;
   winome::BackgroundAppEntry copy = *entry;
@@ -4340,7 +4379,7 @@ make_background_app_item_row (const winome::BackgroundAppEntry &entry)
   GtkGesture *primary_click = gtk_gesture_click_new ();
   gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (primary_click),
                                  GDK_BUTTON_PRIMARY);
-  g_signal_connect (primary_click, "pressed",
+  g_signal_connect (primary_click, "released",
                     G_CALLBACK (on_bg_app_row_primary_pressed), row);
   gtk_widget_add_controller (info_box, GTK_EVENT_CONTROLLER (primary_click));
 
@@ -4351,6 +4390,30 @@ make_background_app_item_row (const winome::BackgroundAppEntry &entry)
     g_signal_connect (secondary_click, "pressed",
                       G_CALLBACK (on_bg_app_row_secondary_pressed), row);
     gtk_widget_add_controller (info_box, GTK_EVENT_CONTROLLER (secondary_click));
+
+    GtkGesture *lp = gtk_gesture_long_press_new ();
+    gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (lp), FALSE);
+    g_signal_connect (
+        lp, "pressed",
+        G_CALLBACK (+[] (GtkGestureLongPress *g, double, double, gpointer ud) {
+          GtkWidget *r = GTK_WIDGET (ud);
+          gtk_gesture_set_state (GTK_GESTURE (g), GTK_EVENT_SEQUENCE_CLAIMED);
+          if (r != nullptr) {
+            g_object_set_data (G_OBJECT (r), "winome-bg-lp-us",
+                               reinterpret_cast<gpointer> (
+                                   static_cast<intptr_t> (g_get_monotonic_time ())));
+          }
+          const auto *e = bg_app_row_entry (r);
+          if (e == nullptr || e->kind != winome::BackgroundAppKind::TrayApp)
+            return;
+          winome::BackgroundAppEntry copy = *e;
+          POINT pt{};
+          GetCursorPos (&pt);
+          winome_shell_panel_close_popovers_immediate ();
+          winome::background_apps_activate (copy, true, pt.x, pt.y);
+        }),
+        row);
+    gtk_widget_add_controller (info_box, GTK_EVENT_CONTROLLER (lp));
   }
 
   GtkWidget *actions_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
@@ -4725,6 +4788,12 @@ winome_quick_settings_new (void)
       g_signal_connect (rclick, "pressed",
                         G_CALLBACK (on_settings_gear_right_click), row);
       gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (rclick));
+
+      GtkGesture *lpress = gtk_gesture_long_press_new ();
+      gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (lpress), FALSE);
+      g_signal_connect (lpress, "pressed",
+                        G_CALLBACK (on_settings_gear_long_press), row);
+      gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (lpress));
     }
     gtk_box_append (GTK_BOX (row), btn);
 

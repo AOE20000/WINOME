@@ -133,6 +133,7 @@ struct WinomeDash {
   std::vector<DashTileRect> tile_rects;
   int hover_index = -1;    // -1 = none
   int pressed_index = -1;  // -1 = none
+  gint64 long_press_us = 0;
   bool show_apps_active = false;
 
   HMONITOR last_monitor = nullptr;
@@ -1404,6 +1405,30 @@ on_dash_click_stopped (GtkGestureClick *gesture G_GNUC_UNUSED,
 }
 
 void
+on_dash_long_press (GtkGestureLongPress *gesture, double x, double y,
+                    gpointer user_data)
+{
+  WinomeDash *self = WINOME_DASH (user_data);
+  if (self == nullptr || self->drag_active)
+    return;
+  int index = tile_at (self, x, y);
+  if (index >= 0 && index < (int)self->apps.size ()) {
+    self->long_press_us = g_get_monotonic_time ();
+    if (self->pressed_index != -1) {
+      self->pressed_index = -1;
+      gtk_widget_queue_draw (GTK_WIDGET (self));
+    }
+    gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    show_dash_context_menu (self, index);
+  } else if (x >= self->pill_x && x < self->pill_x + self->pill_w &&
+             y >= self->pill_y && y < self->pill_y + self->pill_h) {
+    self->long_press_us = g_get_monotonic_time ();
+    gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    show_dash_scope_menu (self, x, y);
+  }
+}
+
+void
 on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
                gpointer user_data)
 {
@@ -1415,6 +1440,12 @@ on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
   }
   if (self->drag_active)
     return;
+  if (self->long_press_us > 0 &&
+      (g_get_monotonic_time () - self->long_press_us) < 600000) {
+    self->long_press_us = 0;
+    return;
+  }
+  self->long_press_us = 0;
 
   guint button =
       gtk_gesture_single_get_current_button (GTK_GESTURE_SINGLE (gesture));
@@ -2111,6 +2142,11 @@ overview_dash_new (GtkWidget *root_fixed)
   g_signal_connect (click, "stopped", G_CALLBACK (on_dash_click_stopped), self);
   g_signal_connect (click, "released", G_CALLBACK (on_dash_click), self);
   gtk_widget_add_controller (GTK_WIDGET (self), GTK_EVENT_CONTROLLER (click));
+
+  GtkGesture *long_press = gtk_gesture_long_press_new ();
+  gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (long_press), FALSE);
+  g_signal_connect (long_press, "pressed", G_CALLBACK (on_dash_long_press), self);
+  gtk_widget_add_controller (GTK_WIDGET (self), GTK_EVENT_CONTROLLER (long_press));
 
   GtkGesture *drag = gtk_gesture_drag_new ();
   gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (drag), GDK_BUTTON_PRIMARY);

@@ -9334,6 +9334,50 @@ int main() {
     CHECK(del_args.find(L"/reg:64") != std::wstring::npos);
   }
 
+  // Stage 2 tests: Jump List indirect string & display title priority (#6),
+  // and Overview touchscreen swipe recognizer (#39).
+  {
+    CHECK(winome::jump_list_resolve_indirect_string(L"  New Tab  ") == L"New Tab");
+    CHECK(winome::jump_list_resolve_indirect_string(L"@nonexistent_winome_dll_999.dll,-1").empty());
+    // Real Windows shell32 resource string must resolve cleanly instead of being dropped.
+    const std::wstring sys_res =
+        winome::jump_list_resolve_indirect_string(L"@%SystemRoot%\\system32\\shell32.dll,-21799");
+    CHECK(!sys_res.empty() && sys_res[0] != L'@');
+
+    CHECK(winome::jump_list_select_display_title(
+              L"New Incognito Window", L"Fallback Desc", L"PIDL Name",
+              L"C:\\Apps\\chrome.exe") == "New Incognito Window");
+    CHECK(winome::jump_list_select_display_title(
+              L"@nonexistent_winome_dll_999.dll,-1", L"Open Folder",
+              L"PIDL Name", L"C:\\Apps\\explorer.exe") == "Open Folder");
+    CHECK(winome::jump_list_select_display_title(
+              L"", L"@nonexistent_winome_dll_999.dll,-1", L"Downloads",
+              L"C:\\Users\\Alice\\Downloads") == "Downloads");
+    CHECK(winome::jump_list_select_display_title(
+              L"", L"", L"", L"C:\\Docs\\notes.txt") == "notes.txt");
+
+    using Act = winome::OverviewTouchSwipeAction;
+    CHECK(winome::resolve_overview_touch_swipe(-120.0, 10.0, 1, false) ==
+          Act::WorkspaceNext);
+    CHECK(winome::resolve_overview_touch_swipe(120.0, -15.0, 1, false) ==
+          Act::WorkspacePrev);
+    CHECK(winome::resolve_overview_touch_swipe(-120.0, 5.0, 1, true) ==
+          Act::AppGridNextPage);
+    CHECK(winome::resolve_overview_touch_swipe(120.0, 5.0, 1, true) ==
+          Act::AppGridPrevPage);
+    CHECK(winome::resolve_overview_touch_swipe(10.0, -120.0, 1, false) ==
+          Act::OpenAppGrid);
+    CHECK(winome::resolve_overview_touch_swipe(10.0, 120.0, 1, true) ==
+          Act::CloseAppGrid);
+    CHECK(winome::resolve_overview_touch_swipe(10.0, 120.0, 1, false) ==
+          Act::DismissOverview);
+    // Below DPI-scaled threshold or ambiguous diagonal -> None.
+    CHECK(winome::resolve_overview_touch_swipe(-90.0, 0.0, 2, false) ==
+          Act::None);
+    CHECK(winome::resolve_overview_touch_swipe(-100.0, -90.0, 1, false) ==
+          Act::None);
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

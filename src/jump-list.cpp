@@ -11,6 +11,7 @@
 
 #include <objbase.h>
 #include <objidl.h>
+#include <propsys.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -98,6 +99,28 @@ std::string stem_label_from_path(const std::wstring& path) {
   return wide_to_utf8_jl(name);
 }
 
+// PKEY_Title = {F29F85E0-4FF9-1068-AB91-08002B27B3D9}, 2
+const PROPERTYKEY kPkeyTitle = {
+    {0xF29F85E0u, 0x4FF9u, 0x1068u,
+     {0xAB, 0x91, 0x08, 0x00, 0x2B, 0x27, 0xB3, 0xD9}},
+    2};
+
+// PKEY_AppUserModel_IsDestListSeparator =
+// {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 6
+const PROPERTYKEY kPkeyIsDestListSeparator = {
+    {0x9F4C2855u, 0x9F79u, 0x4B39u,
+     {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+    6};
+
+std::wstring trim_ws_wide(std::wstring s) {
+  auto is_sp = [](wchar_t c) { return iswspace(c) != 0; };
+  while (!s.empty() && is_sp(s.front()))
+    s.erase(s.begin());
+  while (!s.empty() && is_sp(s.back()))
+    s.pop_back();
+  return s;
+}
+
 bool extract_entry_from_shell_link_stream(IStream* stream,
                                           bool is_task,
                                           JumpListEntry* out) {
@@ -115,22 +138,78 @@ bool extract_entry_from_shell_link_stream(IStream* stream,
                                    reinterpret_cast<void**>(&ps))) &&
       ps != nullptr) {
     if (SUCCEEDED(ps->Load(stream))) {
-      wchar_t target[MAX_PATH * 2] = {};
-      wchar_t args[1024] = {};
-      wchar_t desc[256] = {};
-      (void)sl->GetPath(target, MAX_PATH * 2, nullptr, SLGP_RAWPATH);
-      (void)sl->GetArguments(args, 1024);
-      (void)sl->GetDescription(desc, 256);
+      bool is_separator = false;
+      std::wstring prop_title;
+      IPropertyStore* store = nullptr;
+      if (SUCCEEDED(sl->QueryInterface(IID_IPropertyStore,
+                                       reinterpret_cast<void**>(&store))) &&
+          store != nullptr) {
+        PROPVARIANT pv_sep;
+        PropVariantInit(&pv_sep);
+        if (SUCCEEDED(store->GetValue(kPkeyIsDestListSeparator, &pv_sep))) {
+          if (pv_sep.vt == VT_BOOL && pv_sep.boolVal != VARIANT_FALSE)
+            is_separator = true;
+          PropVariantClear(&pv_sep);
+        }
+        if (!is_separator) {
+          PROPVARIANT pv_title;
+          PropVariantInit(&pv_title);
+          if (SUCCEEDED(store->GetValue(kPkeyTitle, &pv_title))) {
+            if (pv_title.vt == VT_LPWSTR && pv_title.pwszVal != nullptr)
+              prop_title = pv_title.pwszVal;
+            else if (pv_title.vt == VT_BSTR && pv_title.bstrVal != nullptr)
+              prop_title = pv_title.bstrVal;
+            PropVariantClear(&pv_title);
+          }
+        }
+        store->Release();
+      }
 
-      if (target[0] != L'\0') {
-        out->target_path = target;
-        out->arguments = args;
-        out->is_task = is_task;
-        if (desc[0] != L'\0' && desc[0] != L'@')
-          out->title = wide_to_utf8_jl(desc);
-        if (out->title.empty())
-          out->title = stem_label_from_path(out->target_path);
-        ok = !out->title.empty();
+      if (!is_separator) {
+        wchar_t target[MAX_PATH * 2] = {};
+        wchar_t args[2048] = {};
+        wchar_t desc[512] = {};
+        (void)sl->GetPath(target, MAX_PATH * 2, nullptr, SLGP_RAWPATH);
+        if (target[0] == L'\0')
+          (void)sl->GetPath(target, MAX_PATH * 2, nullptr, 0);
+        (void)sl->GetArguments(args, 2048);
+        (void)sl->GetDescription(desc, 512);
+
+        std::wstring pidl_display;
+        PIDLIST_ABSOLUTE pidl = nullptr;
+        if (SUCCEEDED(sl->GetIDList(&pidl)) && pidl != nullptr) {
+          PWSTR disp = nullptr;
+          if (SUCCEEDED(SHGetNameFromIDList(pidl, SIGDN_NORMALDISPLAY, &disp)) &&
+              disp != nullptr) {
+            pidl_display = disp;
+            CoTaskMemFree(disp);
+          }
+          if (target[0] == L'\0') {
+            PWSTR fpath = nullptr;
+            if (SUCCEEDED(SHGetNameFromIDList(pidl, SIGDN_FILESYSPATH, &fpath)) &&
+                fpath != nullptr) {
+              wcsncpy(target, fpath, MAX_PATH * 2 - 1);
+              target[MAX_PATH * 2 - 1] = L'\0';
+              CoTaskMemFree(fpath);
+            } else if (SUCCEEDED(SHGetNameFromIDList(
+                           pidl, SIGDN_DESKTOPABSOLUTEPARSING, &fpath)) &&
+                       fpath != nullptr) {
+              wcsncpy(target, fpath, MAX_PATH * 2 - 1);
+              target[MAX_PATH * 2 - 1] = L'\0';
+              CoTaskMemFree(fpath);
+            }
+          }
+          CoTaskMemFree(pidl);
+        }
+
+        if (target[0] != L'\0') {
+          out->target_path = target;
+          out->arguments = args;
+          out->is_task = is_task;
+          out->title = jump_list_select_display_title(
+              prop_title, desc, pidl_display, out->target_path);
+          ok = !out->title.empty();
+        }
       }
     }
     ps->Release();
@@ -230,15 +309,195 @@ void parse_custom_destinations_file(const std::wstring& file_path,
   }
 }
 
+bool bytes_contain_ascii_ci(const std::vector<BYTE>& hay,
+                            const std::string& needle) {
+  if (needle.empty() || hay.size() < needle.size())
+    return false;
+  const char f0 = static_cast<char>(tolower(static_cast<unsigned char>(needle[0])));
+  const char f1 = static_cast<char>(toupper(static_cast<unsigned char>(needle[0])));
+  const size_t limit = hay.size() - needle.size();
+  for (size_t i = 0; i <= limit; ++i) {
+    const char c = static_cast<char>(hay[i]);
+    if (c != f0 && c != f1)
+      continue;
+    bool match = true;
+    for (size_t j = 1; j < needle.size(); ++j) {
+      if (tolower(hay[i + j]) !=
+          tolower(static_cast<unsigned char>(needle[j]))) {
+        match = false;
+        break;
+      }
+    }
+    if (match)
+      return true;
+  }
+  return false;
+}
+
+bool bytes_contain_utf16_ci(const std::vector<BYTE>& hay,
+                            const std::wstring& needle) {
+  const size_t nbytes = needle.size() * 2;
+  if (needle.empty() || hay.size() < nbytes)
+    return false;
+  const wchar_t f0 = static_cast<wchar_t>(towlower(needle[0]));
+  const wchar_t f1 = static_cast<wchar_t>(towupper(needle[0]));
+  const size_t limit = hay.size() - nbytes;
+  for (size_t i = 0; i <= limit; ++i) {
+    const wchar_t c = static_cast<wchar_t>(hay[i] | (hay[i + 1] << 8));
+    if (c != f0 && c != f1)
+      continue;
+    bool match = true;
+    for (size_t j = 1; j < needle.size(); ++j) {
+      const wchar_t cj = static_cast<wchar_t>(
+          hay[i + j * 2] | (hay[i + j * 2 + 1] << 8));
+      if (towlower(cj) != towlower(needle[j])) {
+        match = false;
+        break;
+      }
+    }
+    if (match)
+      return true;
+  }
+  return false;
+}
+
+void scan_custom_destinations_by_exe_fallback(
+    const std::wstring& custom_dir,
+    const std::wstring& exe_path,
+    size_t max_items,
+    std::vector<JumpListEntry>* out,
+    std::unordered_set<std::wstring>* seen) {
+  if (exe_path.empty() || out == nullptr || out->size() >= max_items)
+    return;
+  std::wstring exe_lower = exe_path;
+  std::replace(exe_lower.begin(), exe_lower.end(), L'/', L'\\');
+  std::transform(exe_lower.begin(), exe_lower.end(), exe_lower.begin(),
+                 [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+  const size_t slash = exe_lower.find_last_of(L'\\');
+  std::wstring stem = (slash == std::wstring::npos) ? exe_lower
+                                                    : exe_lower.substr(slash + 1);
+  if (stem.size() > 4 && stem.rfind(L".exe") == stem.size() - 4)
+    stem.resize(stem.size() - 4);
+  if (stem.size() < 2)
+    return;
+  const std::string stem_ascii = wide_to_utf8_jl(stem);
+
+  struct FileCandidate {
+    ULONGLONG mtime = 0;
+    std::wstring path;
+  };
+  std::vector<FileCandidate> files;
+  WIN32_FIND_DATAW fd{};
+  HANDLE h = FindFirstFileW((custom_dir + L"\\*.customDestinations-ms").c_str(), &fd);
+  if (h == INVALID_HANDLE_VALUE)
+    return;
+  do {
+    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+      continue;
+    ULARGE_INTEGER ui{};
+    ui.LowPart = fd.ftLastWriteTime.dwLowDateTime;
+    ui.HighPart = fd.ftLastWriteTime.dwHighDateTime;
+    files.push_back(FileCandidate{ui.QuadPart, custom_dir + L"\\" + fd.cFileName});
+  } while (FindNextFileW(h, &fd));
+  FindClose(h);
+
+  std::sort(files.begin(), files.end(),
+            [](const FileCandidate& a, const FileCandidate& b) {
+              return a.mtime > b.mtime;
+            });
+  if (files.size() > 32)
+    files.resize(32);
+
+  for (const auto& cand : files) {
+    HANDLE f = CreateFileW(cand.path.c_str(), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE)
+      continue;
+    LARGE_INTEGER sz{};
+    if (!GetFileSizeEx(f, &sz) || sz.QuadPart < 80 || sz.QuadPart > 2 * 1024 * 1024) {
+      CloseHandle(f);
+      continue;
+    }
+    std::vector<BYTE> buf(static_cast<size_t>(sz.QuadPart));
+    DWORD got = 0;
+    const BOOL ok = ReadFile(f, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr);
+    CloseHandle(f);
+    if (!ok || got < 80)
+      continue;
+    buf.resize(got);
+    if (!bytes_contain_utf16_ci(buf, stem) && !bytes_contain_ascii_ci(buf, stem_ascii))
+      continue;
+
+    std::vector<JumpListEntry> probe;
+    std::unordered_set<std::wstring> probe_seen;
+    parse_custom_destinations_file(cand.path, max_items, &probe, &probe_seen);
+    bool matches_exe = false;
+    for (const auto& entry : probe) {
+      std::wstring tp = entry.target_path;
+      std::replace(tp.begin(), tp.end(), L'/', L'\\');
+      std::transform(tp.begin(), tp.end(), tp.begin(),
+                     [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+      if (tp == exe_lower) {
+        matches_exe = true;
+        break;
+      }
+    }
+    if (!matches_exe)
+      continue;
+    for (auto& entry : probe) {
+      if (out->size() >= max_items)
+        break;
+      std::wstring dedup = entry.target_path + L"|" + entry.arguments;
+      std::transform(dedup.begin(), dedup.end(), dedup.begin(),
+                     [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+      if (seen->insert(dedup).second)
+        out->push_back(std::move(entry));
+    }
+    if (!out->empty())
+      break;
+  }
+}
+
 struct CachedJumpList {
   ULONGLONG fetched_ms = 0;
   std::vector<JumpListEntry> items;
 };
 
+constexpr size_t kJumpListCacheMaxEntries = 64;
 std::mutex g_jl_mu;
 std::unordered_map<std::string, CachedJumpList> g_jl_cache;
 
 }  // namespace
+
+std::wstring jump_list_resolve_indirect_string(const std::wstring& raw) {
+  std::wstring trimmed = trim_ws_wide(raw);
+  if (trimmed.empty())
+    return {};
+  if (trimmed[0] != L'@')
+    return trimmed;
+  wchar_t buf[512] = {};
+  if (SUCCEEDED(SHLoadIndirectString(trimmed.c_str(), buf, 512, nullptr))) {
+    return trim_ws_wide(buf);
+  }
+  return {};
+}
+
+std::string jump_list_select_display_title(const std::wstring& prop_title,
+                                           const std::wstring& description,
+                                           const std::wstring& pidl_display,
+                                           const std::wstring& target_path) {
+  const std::wstring resolved_prop = jump_list_resolve_indirect_string(prop_title);
+  if (!resolved_prop.empty())
+    return wide_to_utf8_jl(resolved_prop);
+  const std::wstring resolved_desc = jump_list_resolve_indirect_string(description);
+  if (!resolved_desc.empty())
+    return wide_to_utf8_jl(resolved_desc);
+  const std::wstring resolved_pidl = jump_list_resolve_indirect_string(pidl_display);
+  if (!resolved_pidl.empty())
+    return wide_to_utf8_jl(resolved_pidl);
+  return stem_label_from_path(target_path);
+}
 
 std::wstring jump_list_normalize_known_folder_path(const std::wstring& path) {
   if (path.empty())
@@ -357,11 +616,31 @@ std::vector<JumpListEntry> jump_list_query_for_app(const std::string& app_id,
           max_items, &out, &seen);
     }
   }
+  if (out.empty() && !exe_path.empty()) {
+    scan_custom_destinations_by_exe_fallback(
+        recent_dir + L"\\CustomDestinations", exe_path, max_items, &out, &seen);
+  }
   if (SUCCEEDED(hr_com))
     CoUninitialize();
 
   {
     std::lock_guard<std::mutex> lk(g_jl_mu);
+    if (g_jl_cache.size() >= kJumpListCacheMaxEntries) {
+      for (auto it = g_jl_cache.begin(); it != g_jl_cache.end();) {
+        if (now >= it->second.fetched_ms && (now - it->second.fetched_ms) >= 30000ULL)
+          it = g_jl_cache.erase(it);
+        else
+          ++it;
+      }
+      while (g_jl_cache.size() >= kJumpListCacheMaxEntries) {
+        auto oldest = g_jl_cache.begin();
+        for (auto it = g_jl_cache.begin(); it != g_jl_cache.end(); ++it) {
+          if (it->second.fetched_ms < oldest->second.fetched_ms)
+            oldest = it;
+        }
+        g_jl_cache.erase(oldest);
+      }
+    }
     g_jl_cache[cache_key] = CachedJumpList{now, out};
   }
   return out;

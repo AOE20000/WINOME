@@ -58,6 +58,9 @@
 #include <vector>
 
 #include <windows.h>
+#include <msctf.h>
+#include <oleauto.h>
+#include <shlwapi.h>
 
 // --- GNOME theme constants, resolved through the St engine -----------------
 
@@ -3883,6 +3886,12 @@ update_tray_host_anchor_from_widget (GtkWidget *widget, const POINT &fallback_pt
 static void
 on_tray_item_clicked (GtkButton *button, gpointer G_GNUC_UNUSED data)
 {
+  const gint64 last_lp = static_cast<gint64> (reinterpret_cast<intptr_t> (
+      g_object_get_data (G_OBJECT (button), "winome-tray-lp-us")));
+  if (last_lp > 0 && (g_get_monotonic_time () - last_lp) < 600000) {
+    g_object_set_data (G_OBJECT (button), "winome-tray-lp-us", nullptr);
+    return;
+  }
   TrayRowPayload *payload = static_cast<TrayRowPayload *> (
       g_object_get_data (G_OBJECT (button), "tray-payload"));
   if (payload == nullptr)
@@ -3897,14 +3906,10 @@ on_tray_item_clicked (GtkButton *button, gpointer G_GNUC_UNUSED data)
 }
 
 static void
-on_tray_item_right_click (GtkGestureClick *gesture,
-                          int n_press G_GNUC_UNUSED,
-                          double x G_GNUC_UNUSED,
-                          double y G_GNUC_UNUSED,
-                          gpointer user_data)
+trigger_tray_item_context_menu (GtkWidget *button)
 {
-  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-  GtkWidget *button = GTK_WIDGET (user_data);
+  if (button == nullptr)
+    return;
   TrayRowPayload *payload = static_cast<TrayRowPayload *> (
       g_object_get_data (G_OBJECT (button), "tray-payload"));
   if (payload == nullptr)
@@ -3916,6 +3921,33 @@ on_tray_item_right_click (GtkGestureClick *gesture,
   winome_shell_panel_close_popovers_immediate ();
   AllowSetForegroundWindow (ASFW_ANY);
   winome::systray_activate_item (payload->id, true, pt.x, pt.y);
+}
+
+static void
+on_tray_item_right_click (GtkGestureClick *gesture,
+                          int n_press G_GNUC_UNUSED,
+                          double x G_GNUC_UNUSED,
+                          double y G_GNUC_UNUSED,
+                          gpointer user_data)
+{
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  trigger_tray_item_context_menu (GTK_WIDGET (user_data));
+}
+
+static void
+on_tray_item_long_press (GtkGestureLongPress *gesture,
+                         double x G_GNUC_UNUSED,
+                         double y G_GNUC_UNUSED,
+                         gpointer user_data)
+{
+  GtkWidget *button = GTK_WIDGET (user_data);
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  if (button != nullptr) {
+    g_object_set_data (G_OBJECT (button), "winome-tray-lp-us",
+                       reinterpret_cast<gpointer> (
+                           static_cast<intptr_t> (g_get_monotonic_time ())));
+  }
+  trigger_tray_item_context_menu (button);
 }
 
 static void
@@ -4017,6 +4049,13 @@ rebuild_tray_views (PanelStatus *st)
         g_signal_connect (rc, "released", G_CALLBACK (on_tray_item_right_click),
                           pbtn);
         gtk_widget_add_controller (pbtn, GTK_EVENT_CONTROLLER (rc));
+
+        GtkGesture *lp = gtk_gesture_long_press_new ();
+        gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (lp), FALSE);
+        g_signal_connect (lp, "pressed", G_CALLBACK (on_tray_item_long_press),
+                          pbtn);
+        gtk_widget_add_controller (pbtn, GTK_EVENT_CONTROLLER (lp));
+
         gtk_box_append (GTK_BOX (st->tray_pinned_box), pbtn);
         ++pinned_shown;
       }
@@ -4091,6 +4130,12 @@ rebuild_tray_views (PanelStatus *st)
       g_signal_connect (right_click, "released",
                         G_CALLBACK (on_tray_item_right_click), tile);
       gtk_widget_add_controller (tile, GTK_EVENT_CONTROLLER (right_click));
+
+      GtkGesture *long_press = gtk_gesture_long_press_new ();
+      gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (long_press), FALSE);
+      g_signal_connect (long_press, "pressed",
+                        G_CALLBACK (on_tray_item_long_press), tile);
+      gtk_widget_add_controller (tile, GTK_EVENT_CONTROLLER (long_press));
 
       // Middle-click toggles pinning this tray app directly to top bar (#2).
       GtkGesture *mid_click = gtk_gesture_click_new ();
@@ -5303,14 +5348,321 @@ ime_wide_to_utf8 (const wchar_t *w)
   return out;
 }
 
+static constexpr CLSID kClsidTfInputProcessorProfiles = {
+    0x33c53a50u, 0xf456u, 0x4884u,
+    {0xb0, 0x49, 0x85, 0xfd, 0x64, 0x3e, 0xcf, 0xed}};
+static constexpr IID kIidTfInputProcessorProfileMgr = {
+    0x71c6e74cu, 0x0f28u, 0x11d8u,
+    {0xa8, 0x2a, 0x00, 0x06, 0x5b, 0x84, 0x43, 0x5c}};
+static constexpr IID kIidTfInputProcessorProfiles = {
+    0x1f02b6c5u, 0x7842u, 0x4ee6u,
+    {0x8a, 0x0b, 0x9a, 0x24, 0x18, 0x3a, 0x95, 0xca}};
+static constexpr GUID kGuidTfcatTipKeyboard = {
+    0x34745c63u, 0xb2f0u, 0x4784u,
+    {0x8b, 0x67, 0x5e, 0x12, 0xc8, 0x70, 0x1a, 0x31}};
+
+static constexpr DWORD kTfIppFlagEnabled = 0x00000002u;
+static constexpr DWORD kTfIppFlagSubstitutedByTip = 0x00000004u;
+static constexpr DWORD kTfIppmfForSession = 0x00000002u;
+static constexpr DWORD kTfIppmfDontCareCurrentLang = 0x00000004u;
+
+struct InputSourceItem {
+  DWORD profile_type = TF_PROFILETYPE_KEYBOARDLAYOUT;
+  LANGID langid = 0x0409u;
+  CLSID clsid{};
+  GUID guid_profile{};
+  HKL hkl = nullptr;
+  std::string label;
+  bool is_active = false;
+};
+
+static bool
+guid_equal_ime (const GUID &a, const GUID &b)
+{
+  return memcmp (&a, &b, sizeof (GUID)) == 0;
+}
+
+static std::wstring
+read_reg_sz_hklm (const wchar_t *subkey, const wchar_t *value_name)
+{
+  HKEY hkey = nullptr;
+  if (RegOpenKeyExW (HKEY_LOCAL_MACHINE, subkey, 0, KEY_READ, &hkey) !=
+      ERROR_SUCCESS) {
+    return {};
+  }
+  wchar_t buf[256] = {};
+  DWORD cb = sizeof (buf);
+  DWORD type = 0;
+  std::wstring out;
+  if (RegQueryValueExW (hkey, value_name, nullptr, &type,
+                        reinterpret_cast<LPBYTE> (buf), &cb) == ERROR_SUCCESS &&
+      (type == REG_SZ || type == REG_EXPAND_SZ) && cb >= sizeof (wchar_t)) {
+    buf[255] = L'\0';
+    out = buf;
+  }
+  RegCloseKey (hkey);
+  return out;
+}
+
+static std::wstring
+resolve_klid_for_hkl (HKL hkl)
+{
+  const uint32_t bits = static_cast<uint32_t> (reinterpret_cast<uintptr_t> (hkl));
+  const uint16_t device = static_cast<uint16_t> ((bits >> 16) & 0xFFFFu);
+  const uint16_t lang = static_cast<uint16_t> (bits & 0xFFFFu);
+  wchar_t klid[16] = {};
+  if ((device & 0xF000u) == 0xF000u) {
+    const uint16_t target_lid = static_cast<uint16_t> (device & 0x0FFFu);
+    HKEY root = nullptr;
+    if (RegOpenKeyExW (HKEY_LOCAL_MACHINE,
+                       L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts",
+                       0, KEY_READ, &root) == ERROR_SUCCESS) {
+      wchar_t sub[64] = {};
+      for (DWORD i = 0;; ++i) {
+        DWORD sub_len = 64;
+        if (RegEnumKeyExW (root, i, sub, &sub_len, nullptr, nullptr, nullptr,
+                           nullptr) != ERROR_SUCCESS) {
+          break;
+        }
+        std::wstring full =
+            std::wstring (
+                L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\") +
+            sub;
+        std::wstring lid_str = read_reg_sz_hklm (full.c_str (), L"Layout Id");
+        if (!lid_str.empty ()) {
+          unsigned long parsed = wcstoul (lid_str.c_str (), nullptr, 16);
+          if (parsed == target_lid) {
+            RegCloseKey (root);
+            return std::wstring (sub);
+          }
+        }
+      }
+      RegCloseKey (root);
+    }
+    return {};
+  }
+  const uint16_t id = (device != 0) ? device : lang;
+  swprintf (klid, 16, L"%08X", static_cast<unsigned> (id));
+  return klid;
+}
+
+static std::string
+localized_layout_label_for_hkl (LANGID langid, HKL hkl)
+{
+  std::string layout_name;
+  const std::wstring klid = resolve_klid_for_hkl (hkl);
+  if (!klid.empty ()) {
+    const std::wstring subkey =
+        L"SYSTEM\\CurrentControlSet\\Control\\Keyboard Layouts\\" + klid;
+    std::wstring disp = read_reg_sz_hklm (subkey.c_str (), L"Layout Display Name");
+    if (!disp.empty ()) {
+      wchar_t resolved[256] = {};
+      if (SUCCEEDED (SHLoadIndirectString (disp.c_str (), resolved, 256,
+                                           nullptr)) &&
+          resolved[0] != L'\0') {
+        layout_name = ime_wide_to_utf8 (resolved);
+      }
+    }
+    if (layout_name.empty ()) {
+      std::wstring text = read_reg_sz_hklm (subkey.c_str (), L"Layout Text");
+      if (!text.empty ())
+        layout_name = ime_wide_to_utf8 (text.c_str ());
+    }
+  }
+
+  wchar_t loc_name[128] = {};
+  std::string lang_name;
+  if (GetLocaleInfoW (MAKELCID (langid, SORT_DEFAULT),
+                      LOCALE_SLOCALIZEDDISPLAYNAME, loc_name, 128) > 0) {
+    lang_name = ime_wide_to_utf8 (loc_name);
+  }
+  if (!layout_name.empty () && !lang_name.empty () &&
+      layout_name.find (lang_name) == std::string::npos) {
+    return lang_name + " · " + layout_name;
+  }
+  if (!layout_name.empty ())
+    return layout_name;
+  if (!lang_name.empty ())
+    return lang_name;
+  char buf[32];
+  std::snprintf (buf, sizeof (buf), "0x%04X", static_cast<unsigned> (langid));
+  return buf;
+}
+
+static std::vector<InputSourceItem>
+enumerate_input_sources (HWND target_hwnd, uint16_t active_lid)
+{
+  std::vector<InputSourceItem> items;
+
+  HKL loaded_hkls[32] = {};
+  const int loaded_count = GetKeyboardLayoutList (32, loaded_hkls);
+  auto find_hkl_for_lang = [&] (LANGID lid) -> HKL {
+    for (int i = 0; i < loaded_count; ++i) {
+      if (static_cast<LANGID> (
+              LOWORD (reinterpret_cast<uintptr_t> (loaded_hkls[i]))) == lid) {
+        return loaded_hkls[i];
+      }
+    }
+    return reinterpret_cast<HKL> (
+        static_cast<uintptr_t> ((static_cast<uint32_t> (lid) << 16) | lid));
+  };
+
+  DWORD target_tid = 0;
+  if (target_hwnd != nullptr && IsWindow (target_hwnd))
+    target_tid = GetWindowThreadProcessId (target_hwnd, nullptr);
+  HKL active_hkl = GetKeyboardLayout (target_tid);
+
+  ITfInputProcessorProfileMgr *mgr = nullptr;
+  if (SUCCEEDED (CoCreateInstance (
+          kClsidTfInputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
+          kIidTfInputProcessorProfileMgr, reinterpret_cast<void **> (&mgr))) &&
+      mgr != nullptr) {
+    ITfInputProcessorProfiles *profiles = nullptr;
+    (void)mgr->QueryInterface (kIidTfInputProcessorProfiles,
+                               reinterpret_cast<void **> (&profiles));
+
+    TF_INPUTPROCESSORPROFILE active_prof{};
+    const bool has_active_prof =
+        SUCCEEDED (mgr->GetActiveProfile (kGuidTfcatTipKeyboard, &active_prof));
+
+    IEnumTfInputProcessorProfiles *en = nullptr;
+    if (SUCCEEDED (mgr->EnumProfiles (0, &en)) && en != nullptr) {
+      TF_INPUTPROCESSORPROFILE p{};
+      ULONG fetched = 0;
+      while (en->Next (1, &p, &fetched) == S_OK && fetched == 1) {
+        if ((p.dwFlags & kTfIppFlagEnabled) == 0)
+          continue;
+        if (p.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR) {
+          if (!guid_equal_ime (p.catid, kGuidTfcatTipKeyboard))
+            continue;
+          InputSourceItem item;
+          item.profile_type = TF_PROFILETYPE_INPUTPROCESSOR;
+          item.langid = p.langid;
+          item.clsid = p.clsid;
+          item.guid_profile = p.guidProfile;
+          item.hkl = (p.hkl != nullptr) ? p.hkl : find_hkl_for_lang (p.langid);
+
+          if (profiles != nullptr) {
+            BSTR desc = nullptr;
+            if (SUCCEEDED (profiles->GetLanguageProfileDescription (
+                    p.clsid, p.langid, p.guidProfile, &desc)) &&
+                desc != nullptr) {
+              item.label = ime_wide_to_utf8 (desc);
+              SysFreeString (desc);
+            }
+          }
+          if (item.label.empty ())
+            item.label = localized_layout_label_for_hkl (p.langid, item.hkl);
+
+          item.is_active =
+              has_active_prof &&
+              active_prof.dwProfileType == TF_PROFILETYPE_INPUTPROCESSOR &&
+              active_prof.langid == p.langid &&
+              guid_equal_ime (active_prof.clsid, p.clsid) &&
+              guid_equal_ime (active_prof.guidProfile, p.guidProfile);
+          items.push_back (std::move (item));
+        } else if (p.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT) {
+          if ((p.dwFlags & kTfIppFlagSubstitutedByTip) != 0)
+            continue;
+          InputSourceItem item;
+          item.profile_type = TF_PROFILETYPE_KEYBOARDLAYOUT;
+          item.langid = p.langid;
+          item.hkl = (p.hkl != nullptr) ? p.hkl : find_hkl_for_lang (p.langid);
+          item.label = localized_layout_label_for_hkl (p.langid, item.hkl);
+          item.is_active =
+              has_active_prof &&
+              active_prof.dwProfileType == TF_PROFILETYPE_KEYBOARDLAYOUT &&
+              active_prof.langid == p.langid &&
+              (active_prof.hkl == item.hkl || active_hkl == item.hkl);
+          items.push_back (std::move (item));
+        }
+      }
+      en->Release ();
+    }
+    if (profiles != nullptr)
+      profiles->Release ();
+    mgr->Release ();
+  }
+
+  // Fallback to loaded HKLs when TSF returned no enabled profiles.
+  if (items.empty ()) {
+    for (int i = 0; i < loaded_count; ++i) {
+      HKL hkl = loaded_hkls[i];
+      const LANGID lid =
+          static_cast<LANGID> (LOWORD (reinterpret_cast<uintptr_t> (hkl)));
+      InputSourceItem item;
+      item.profile_type = TF_PROFILETYPE_KEYBOARDLAYOUT;
+      item.langid = lid;
+      item.hkl = hkl;
+      item.label = localized_layout_label_for_hkl (lid, hkl);
+      item.is_active = (hkl == active_hkl || lid == active_lid);
+      items.push_back (std::move (item));
+    }
+  } else {
+    // Ensure at least one row reflects the target window's current layout when
+    // TSF's own thread profile lagged behind a remote window's HKL.
+    bool any_active = false;
+    for (const auto &it : items) {
+      if (it.is_active && it.langid == active_lid) {
+        any_active = true;
+        break;
+      }
+    }
+    if (!any_active) {
+      for (auto &it : items)
+        it.is_active = false;
+      for (auto &it : items) {
+        if (it.langid == active_lid &&
+            (it.hkl == active_hkl ||
+             it.profile_type == TF_PROFILETYPE_INPUTPROCESSOR)) {
+          it.is_active = true;
+          any_active = true;
+          break;
+        }
+      }
+      if (!any_active) {
+        for (auto &it : items) {
+          if (it.langid == active_lid) {
+            it.is_active = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+  return items;
+}
+
+static void
+activate_input_source (HWND fg, const InputSourceItem &src)
+{
+  ITfInputProcessorProfileMgr *mgr = nullptr;
+  if (SUCCEEDED (CoCreateInstance (
+          kClsidTfInputProcessorProfiles, nullptr, CLSCTX_INPROC_SERVER,
+          kIidTfInputProcessorProfileMgr, reinterpret_cast<void **> (&mgr))) &&
+      mgr != nullptr) {
+    if (src.profile_type == TF_PROFILETYPE_INPUTPROCESSOR) {
+      (void)mgr->ActivateProfile (
+          TF_PROFILETYPE_INPUTPROCESSOR, src.langid, src.clsid,
+          src.guid_profile, nullptr,
+          kTfIppmfForSession | kTfIppmfDontCareCurrentLang);
+    } else {
+      (void)mgr->ActivateProfile (
+          TF_PROFILETYPE_KEYBOARDLAYOUT, src.langid, GUID_NULL, GUID_NULL,
+          src.hkl, kTfIppmfForSession | kTfIppmfDontCareCurrentLang);
+    }
+    mgr->Release ();
+  }
+  if (fg != nullptr && IsWindow (fg) && src.hkl != nullptr) {
+    PostMessageW (fg, WM_INPUTLANGCHANGEREQUEST, 0,
+                  reinterpret_cast<LPARAM> (src.hkl));
+  }
+}
+
 static void
 cycle_keyboard_layout_for_panel (PanelStatus *st, int delta)
 {
   if (st == nullptr || st->destroyed)
-    return;
-  HKL layouts[16] = {};
-  const int count = GetKeyboardLayoutList (16, layouts);
-  if (count <= 1)
     return;
   HWND fg = (st->last_external_fg != nullptr && IsWindow (st->last_external_fg))
                 ? st->last_external_fg
@@ -5318,20 +5670,20 @@ cycle_keyboard_layout_for_panel (PanelStatus *st, int delta)
   uint16_t active_lid = 0;
   bool active_open = false;
   query_window_ime_state (fg, &active_lid, &active_open);
+  const std::vector<InputSourceItem> sources =
+      enumerate_input_sources (fg, active_lid);
+  if (sources.size () <= 1)
+    return;
   int cur_idx = 0;
-  for (int i = 0; i < count; ++i) {
-    const uint16_t lid = static_cast<uint16_t> (
-        LOWORD (reinterpret_cast<uintptr_t> (layouts[i])));
-    if (lid == active_lid) {
+  for (int i = 0; i < static_cast<int> (sources.size ()); ++i) {
+    if (sources[static_cast<size_t> (i)].is_active) {
       cur_idx = i;
       break;
     }
   }
+  const int count = static_cast<int> (sources.size ());
   const int next_idx = ((cur_idx + delta) % count + count) % count;
-  if (fg != nullptr && IsWindow (fg)) {
-    PostMessageW (fg, WM_INPUTLANGCHANGEREQUEST, 0,
-                  reinterpret_cast<LPARAM> (layouts[next_idx]));
-  }
+  activate_input_source (fg, sources[static_cast<size_t> (next_idx)]);
 }
 
 static void
@@ -5364,24 +5716,10 @@ rebuild_ime_popover_list (PanelStatus *st)
   bool active_open = false;
   query_window_ime_state (target, &active_lid, &active_open);
 
-  HKL layouts[16] = {};
-  const int count = GetKeyboardLayoutList (16, layouts);
-  for (int i = 0; i < count; ++i) {
-    HKL hkl = layouts[i];
-    const uint16_t lid = static_cast<uint16_t> (
-        LOWORD (reinterpret_cast<uintptr_t> (hkl)));
-    const bool is_active = (lid == active_lid);
-    wchar_t wname[128] = {};
-    std::string label;
-    if (GetLocaleInfoW (MAKELCID (lid, SORT_DEFAULT),
-                        LOCALE_SLOCALIZEDDISPLAYNAME, wname, 128) > 0) {
-      label = ime_wide_to_utf8 (wname);
-    }
-    if (label.empty ()) {
-      char buf[32];
-      std::snprintf (buf, sizeof (buf), "0x%04X", static_cast<unsigned> (lid));
-      label = buf;
-    }
+  const std::vector<InputSourceItem> sources =
+      enumerate_input_sources (target, active_lid);
+  for (const auto &src : sources) {
+    const bool is_active = src.is_active;
 
     GtkWidget *btn = gtk_button_new ();
     gtk_widget_add_css_class (btn, "flat");
@@ -5400,7 +5738,7 @@ rebuild_ime_popover_list (PanelStatus *st)
     gtk_widget_set_opacity (check, is_active ? 1.0 : 0.0);
     gtk_box_append (GTK_BOX (row), check);
 
-    GtkWidget *name_lbl = gtk_label_new (label.c_str ());
+    GtkWidget *name_lbl = gtk_label_new (src.label.c_str ());
     gtk_label_set_xalign (GTK_LABEL (name_lbl), 0.0f);
     gtk_label_set_ellipsize (GTK_LABEL (name_lbl), PANGO_ELLIPSIZE_END);
     gtk_label_set_max_width_chars (GTK_LABEL (name_lbl), 24);
@@ -5408,7 +5746,7 @@ rebuild_ime_popover_list (PanelStatus *st)
     gtk_box_append (GTK_BOX (row), name_lbl);
 
     const std::string short_code =
-        winome::format_ime_short_label (lid, is_active ? active_open : true);
+        winome::format_ime_short_label (src.langid, is_active ? active_open : true);
     GtkWidget *badge = gtk_label_new (short_code.c_str ());
     gtk_widget_add_css_class (badge, "winome-ime-code-badge");
     gtk_widget_set_valign (badge, GTK_ALIGN_CENTER);
@@ -5418,9 +5756,9 @@ rebuild_ime_popover_list (PanelStatus *st)
 
     struct ImePickCtx {
       PanelStatus *st;
-      HKL hkl;
+      InputSourceItem src;
     };
-    auto *pctx = new ImePickCtx {st, hkl};
+    auto *pctx = new ImePickCtx {st, src};
     g_signal_connect_data (
         btn, "clicked",
         G_CALLBACK (+[] (GtkButton *, gpointer ud) {
@@ -5432,10 +5770,7 @@ rebuild_ime_popover_list (PanelStatus *st)
                      IsWindow (p->st->last_external_fg))
                         ? p->st->last_external_fg
                         : GetForegroundWindow ();
-          if (fg != nullptr && IsWindow (fg)) {
-            PostMessageW (fg, WM_INPUTLANGCHANGEREQUEST, 0,
-                          reinterpret_cast<LPARAM> (p->hkl));
-          }
+          activate_input_source (fg, p->src);
         }),
         pctx,
         [] (gpointer p, GClosure *) { delete static_cast<ImePickCtx *> (p); },
