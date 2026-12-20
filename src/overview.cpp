@@ -3743,6 +3743,7 @@ struct OverviewView {
 
   std::string m_search_query;
   std::string m_search_raw_text;
+  guint m_search_plugin_debounce = 0;
   bool m_search_preedit_active = false;
   guint m_search_fade_source = 0;
   gint64 m_search_fade_start_us = 0;
@@ -10030,6 +10031,22 @@ on_search_changed (GtkEditable *editable, gpointer user_data G_GNUC_UNUSED)
   m_search_raw_text = std::move (raw);
   m_search_query = std::move (norm);
   sync_search_mode_ui ();
+
+  // Debounced real-time search query event for subscribed plugins (#3).
+  if (m_search_plugin_debounce != 0)
+    g_source_remove (m_search_plugin_debounce);
+  m_search_plugin_debounce = g_timeout_add (
+      100,
+      +[] (gpointer ud) -> gboolean {
+        auto *self = static_cast<OverviewView *> (ud);
+        if (self != nullptr) {
+          self->m_search_plugin_debounce = 0;
+          winome::plugin_host_emit_overview_search_changed (
+              self->m_search_raw_text);
+        }
+        return G_SOURCE_REMOVE;
+      },
+      this);
 }
 
 void
@@ -11021,6 +11038,10 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       m_scale_anim_source = 0;
     }
     m_scale_anims.clear ();
+    if (m_search_plugin_debounce != 0) {
+      g_source_remove (m_search_plugin_debounce);
+      m_search_plugin_debounce = 0;
+    }
     if (m_search_fade_source != 0 && w != nullptr) {
       gtk_widget_remove_tick_callback (w, m_search_fade_source);
       m_search_fade_source = 0;

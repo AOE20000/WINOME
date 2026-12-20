@@ -601,12 +601,17 @@ bool is_valid_plugin_slot(const std::string& slot) {
       "quick_settings.sliders",
       "quick_settings.footer",
       "calendar.sidebar",
+      "calendar.events",
       "calendar.notifications_header",
       "overview.search",
+      "overview.window_menu",
       "dash.context_menu",
       "app_grid.context_menu",
       "tray.popover_header",
       "tray.popover_footer",
+      "winx.menu",
+      "run.providers",
+      "background_apps.actions",
       "settings.panel",
       "settings.prefs",
   };
@@ -614,9 +619,15 @@ bool is_valid_plugin_slot(const std::string& slot) {
     if (slot == s)
       return true;
   }
-  const std::string prefix = "settings.group:";
-  if (slot.size() > prefix.size() && slot.compare(0, prefix.size(), prefix) == 0) {
-    return is_safe_panel_suffix(slot.substr(prefix.size()));
+  const std::string settings_prefix = "settings.group:";
+  if (slot.size() > settings_prefix.size() &&
+      slot.compare(0, settings_prefix.size(), settings_prefix) == 0) {
+    return is_safe_panel_suffix(slot.substr(settings_prefix.size()));
+  }
+  const std::string qs_menu_prefix = "quick_settings.menu:";
+  if (slot.size() > qs_menu_prefix.size() &&
+      slot.compare(0, qs_menu_prefix.size(), qs_menu_prefix) == 0) {
+    return is_safe_panel_suffix(slot.substr(qs_menu_prefix.size()));
   }
   return false;
 }
@@ -626,9 +637,13 @@ std::string required_capability_for_slot(const std::string& slot) {
   if (slot.rfind("quick_settings.", 0) == 0) return "quicksettings";
   if (slot.rfind("calendar.", 0) == 0) return "calendar";
   if (slot == "overview.search") return "search";
-  if (slot == "dash.context_menu" || slot == "app_grid.context_menu")
+  if (slot == "dash.context_menu" || slot == "app_grid.context_menu" ||
+      slot == "overview.window_menu" || slot == "winx.menu") {
     return "context_menu";
+  }
   if (slot.rfind("tray.", 0) == 0) return "tray";
+  if (slot == "background_apps.actions") return "quicksettings";
+  if (slot == "run.providers") return "search";
   if (slot.rfind("settings.", 0) == 0) return "settings";
   return "ui.slots";
 }

@@ -760,6 +760,11 @@ bool plugin_allows_slot_locked(const PluginManifest& m, const std::string& slot)
 std::mutex g_mu;
 std::vector<PluginRecord> g_plugins;
 std::string g_current_wallpaper_path_utf8;
+std::string g_current_overview_state = "hidden";
+std::string g_current_search_query;
+std::string g_current_popover_name = "none";
+int g_current_desktop_count = 1;
+int g_current_desktop_active = 0;
 std::string g_last_emitted_wp_event_path;
 int64_t g_last_emitted_wp_event_ms = 0;
 struct PendingWallpaperEvent {
@@ -1433,7 +1438,8 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
           do_qs_remove = true;
         }
       } else if (msg.type == "query") {
-        if (msg.topic == "shell.context" || msg.topic.empty()) {
+        if (msg.topic == "shell.context" || msg.topic == "shell.state.get" ||
+            msg.topic.empty()) {
           do_query_context = true;
           query_req_id = msg.req_id;
           query_data_dir = utf8_from_wide(plugin_data_directory(rec->manifest.id));
@@ -1600,9 +1606,19 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
   if (do_query_context) {
     const auto cfg = get_config();
     std::string wp_path_copy;
+    std::string ov_state_copy;
+    std::string search_query_copy;
+    std::string popover_copy;
+    int desk_count_copy = 1;
+    int desk_active_copy = 0;
     {
       std::lock_guard<std::mutex> lock(g_mu);
       wp_path_copy = g_current_wallpaper_path_utf8;
+      ov_state_copy = g_current_overview_state;
+      search_query_copy = g_current_search_query;
+      popover_copy = g_current_popover_name;
+      desk_count_copy = g_current_desktop_count;
+      desk_active_copy = g_current_desktop_active;
     }
     std::string reply = "{\"type\":\"query.result\",\"req_id\":";
     append_json_escaped(query_req_id, &reply);
@@ -1620,6 +1636,16 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
     reply += (query_dev_allowed ? "true" : "false");
     reply += ",\"wallpaper_path\":";
     append_json_escaped(wp_path_copy, &reply);
+    reply += ",\"overview_state\":";
+    append_json_escaped(ov_state_copy, &reply);
+    reply += ",\"search_query\":";
+    append_json_escaped(search_query_copy, &reply);
+    reply += ",\"active_popover\":";
+    append_json_escaped(popover_copy, &reply);
+    reply += ",\"desktop_count\":";
+    reply += std::to_string(desk_count_copy);
+    reply += ",\"desktop_active\":";
+    reply += std::to_string(desk_active_copy);
     reply += "}}";
     run->write_line(reply);
   }
@@ -2979,10 +3005,35 @@ void plugin_host_emit_quicktoggle(const std::string& plugin_id,
   run->write_line(msg);
 }
 
+void plugin_host_emit_quicktoggle_action(const std::string& plugin_id,
+                                         const std::string& slot,
+                                         const std::string& action) {
+  std::shared_ptr<PluginRun> run;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (const auto& p : g_plugins) {
+      if (p.manifest.id == plugin_id) {
+        run = p.current_run;
+        break;
+      }
+    }
+  }
+  if (!run)
+    return;
+  std::string msg = "{\"type\":\"event\",\"event\":\"quicksettings.action\",\"slot\":";
+  append_json_escaped(slot, &msg);
+  msg += ",\"action\":";
+  append_json_escaped(action, &msg);
+  msg.push_back('}');
+  run->write_line(msg);
+}
+
 void plugin_host_emit_desktop_changed(int count, int active) {
   std::vector<std::shared_ptr<PluginRun>> targets;
   {
     std::lock_guard<std::mutex> lock(g_mu);
+    g_current_desktop_count = count;
+    g_current_desktop_active = active;
     for (const auto& p : g_plugins) {
       if (p.current_run && plugin_has_capability(p.manifest, "desktop.read"))
         targets.push_back(p.current_run);
@@ -3002,6 +3053,9 @@ void plugin_host_emit_overview_changed(const std::string& state) {
   std::vector<std::shared_ptr<PluginRun>> targets;
   {
     std::lock_guard<std::mutex> lock(g_mu);
+    g_current_overview_state = state;
+    if (state == "hidden")
+      g_current_search_query.clear();
     for (const auto& p : g_plugins) {
       if (p.current_run &&
           (plugin_has_capability(p.manifest, "shell.events") ||
@@ -3019,6 +3073,52 @@ void plugin_host_emit_overview_changed(const std::string& state) {
   }
   if (state == "window_picker" || state == "app_grid")
     dev_modules_fire_trigger("overview_open");
+}
+
+void plugin_host_emit_overview_search_changed(const std::string& query) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_current_search_query == query)
+      return;
+    g_current_search_query = query;
+    for (const auto& p : g_plugins) {
+      if (p.current_run &&
+          (plugin_has_capability(p.manifest, "search.query") ||
+           plugin_has_capability(p.manifest, "search") ||
+           plugin_has_capability(p.manifest, "shell.events"))) {
+        targets.push_back(p.current_run);
+      }
+    }
+  }
+  if (targets.empty())
+    return;
+  std::string msg = "{\"type\":\"event\",\"event\":\"overview.search_changed\",\"query\":";
+  append_json_escaped(query, &msg);
+  msg.push_back('}');
+  for (auto& run : targets)
+    run->write_line(msg);
+}
+
+void plugin_host_emit_popover_changed(const std::string& popover_name) {
+  std::vector<std::shared_ptr<PluginRun>> targets;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_current_popover_name == popover_name)
+      return;
+    g_current_popover_name = popover_name;
+    for (const auto& p : g_plugins) {
+      if (p.current_run && plugin_has_capability(p.manifest, "shell.events"))
+        targets.push_back(p.current_run);
+    }
+  }
+  if (targets.empty())
+    return;
+  std::string msg = "{\"type\":\"event\",\"event\":\"popover.changed\",\"popover\":";
+  append_json_escaped(popover_name, &msg);
+  msg.push_back('}');
+  for (auto& run : targets)
+    run->write_line(msg);
 }
 
 void plugin_host_set_wallpaper_context(const std::string& path_utf8) {

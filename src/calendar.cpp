@@ -148,6 +148,7 @@ typedef struct {
   GtkWidget *clear_btn;
   GtkWidget *notif_header_slots_box;
   GtkWidget *sidebar_slots_box;
+  GtkWidget *events_slots_box;
   uint64_t last_notif_gen;
   int64_t last_age_minute;
   bool messages_dirty;
@@ -1133,6 +1134,9 @@ sync_calendar_declarative_slots (
   winome::rebuild_plugin_slot_box_gtk (
       data->sidebar_slots_box, "calendar.sidebar", all_slots,
       winome::PluginUiSurface::PopoverCard, emit_cb);
+  winome::rebuild_plugin_slot_box_gtk (
+      data->events_slots_box, "calendar.events", all_slots,
+      winome::PluginUiSurface::PopoverCard, emit_cb);
 }
 
 static void
@@ -1485,6 +1489,10 @@ winome_calendar_new (void)
 
   gtk_button_set_child (GTK_BUTTON (clocks_btn), clocks_grid);
   gtk_box_append (GTK_BOX (displays_box), clocks_btn);
+
+  data->events_slots_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_set_visible (data->events_slots_box, FALSE);
+  gtk_box_append (GTK_BOX (displays_box), data->events_slots_box);
 
   data->sidebar_slots_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
   gtk_widget_set_visible (data->sidebar_slots_box, FALSE);

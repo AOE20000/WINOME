@@ -11,6 +11,7 @@
 | [build-and-env.md](build-and-env.md) | MSYS2 UCRT64 开发环境、`build.sh` 三方案构建、版本同步、ETW/WPR 基准脚本与已知构建问题 |
 | [architecture.md](architecture.md) | 宿主启动流程、三域 Worker 与跨进程共享服务、任务栏隐藏、顶栏/弹出窗、Activities 概览、虚拟桌面 COM、数据源与性能基线 |
 | [dev-channel.md](dev-channel.md) | 开发者模式调试总手册：`winome-ctl` IPC 协议、错误分类、`dev.*`（36 个全通道原语）、`test.*` 与 `service` 子命令 |
+| [plugin-development.md](plugin-development.md) | 第三方插件与扩展开发手册：Medium-IL 沙盒边界、`manifest.json`、全部 UI 槽位、16 种组件、快速设置折叠菜单/中右键与宿主事件总线 |
 | [theme-and-ui.md](theme-and-ui.md) | 双 CSS 管线（`st-compat` + `convert-st-css.py`）、构建期自检、Clutter 动效层与快速设置菜单规范 |
 | [pitfalls.md](pitfalls.md) | 工程硬约束、Win32/GTK4/GCC LTO 踩坑汇总、样式排查方法论与已评估暂缓项 |
 | [roadmap.md](roadmap.md) | 生产级完善开发计划（P0–P5 六阶段路线图、验收标准与已交付汇总） |

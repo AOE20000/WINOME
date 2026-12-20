@@ -106,11 +106,13 @@ PluginWidgetType parse_plugin_widget_type(const std::string& name);
 // Canonical extension slot validation & capability lookup.
 // Valid slots:
 //   topbar.left, topbar.center, topbar.right
-//   quick_settings.header, quick_settings.toggles, quick_settings.sliders, quick_settings.footer
-//   calendar.sidebar, calendar.notifications_header
-//   overview.search
+//   quick_settings.header, quick_settings.toggles, quick_settings.sliders,
+//   quick_settings.footer, quick_settings.menu:<toggle_slot>
+//   calendar.sidebar, calendar.events, calendar.notifications_header
+//   overview.search, overview.window_menu
 //   dash.context_menu, app_grid.context_menu
 //   tray.popover_header, tray.popover_footer
+//   winx.menu, run.providers, background_apps.actions
 //   settings.panel, settings.prefs, settings.group:<panel_id>
 bool is_valid_plugin_slot(const std::string& slot);
 

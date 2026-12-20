@@ -64,6 +64,41 @@ void on_button_clicked(GtkButton*, gpointer ud) {
     ctx->cb(ctx->plugin_id, ctx->slot, ctx->widget_id, "click", "null");
 }
 
+void on_widget_secondary_click(GtkGestureClick* gesture,
+                               int /*n_press*/,
+                               double /*x*/,
+                               double /*y*/,
+                               gpointer ud) {
+  auto* ctx = static_cast<WidgetEventCtx*>(ud);
+  if (!ctx || !ctx->cb)
+    return;
+  const guint button =
+      gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(gesture));
+  if (button == GDK_BUTTON_MIDDLE) {
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    ctx->cb(ctx->plugin_id, ctx->slot, ctx->widget_id, "middle_click", "null");
+  } else if (button == GDK_BUTTON_SECONDARY) {
+    gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    ctx->cb(ctx->plugin_id, ctx->slot, ctx->widget_id, "right_click", "null");
+  }
+}
+
+void attach_plugin_secondary_clicks(GtkWidget* widget,
+                                    const std::string& plugin_id,
+                                    const std::string& slot,
+                                    const std::string& widget_id,
+                                    const PluginUiEventCallback& on_event) {
+  if (widget == nullptr || widget_id.empty() || !on_event)
+    return;
+  GtkGesture* click = gtk_gesture_click_new();
+  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), 0);
+  auto* ctx = new WidgetEventCtx{plugin_id, slot, widget_id, on_event, {}, {}};
+  g_signal_connect_data(click, "released",
+                        G_CALLBACK(on_widget_secondary_click), ctx, destroy_ctx,
+                        static_cast<GConnectFlags>(0));
+  gtk_widget_add_controller(widget, GTK_EVENT_CONTROLLER(click));
+}
+
 void on_switch_state_changed(GObject* obj, GParamSpec*, gpointer ud) {
   auto* ctx = static_cast<WidgetEventCtx*>(ud);
   if (!ctx || !ctx->cb)
@@ -492,6 +527,10 @@ GtkWidget* build_plugin_widget_gtk(const PluginWidgetSpec& spec,
       gtk_widget_set_tooltip_text(out, spec.tooltip.c_str());
     gtk_widget_set_sensitive(out, spec.enabled ? TRUE : FALSE);
     apply_extra_css_classes(out, spec.css_class);
+    if (!spec.id.empty() && on_event &&
+        spec.type != PluginWidgetType::Separator) {
+      attach_plugin_secondary_clicks(out, plugin_id, slot, spec.id, on_event);
+    }
   }
   return out;
 }

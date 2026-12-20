@@ -9433,6 +9433,29 @@ int main() {
     CHECK(c_out.taskbar_pins_imported);
   }
 
+  // Stage 4 tests: extended plugin slots (#0), quick_settings.menu:<slot> (#17),
+  // capability mapping, and security boundary verification (#4/#18).
+  {
+    CHECK(winome::is_valid_plugin_slot("quick_settings.menu:vpn"));
+    CHECK(winome::is_valid_plugin_slot("quick_settings.menu:default"));
+    CHECK(!winome::is_valid_plugin_slot("quick_settings.menu:../bad"));
+    CHECK(winome::is_valid_plugin_slot("calendar.events"));
+    CHECK(winome::is_valid_plugin_slot("winx.menu"));
+    CHECK(winome::is_valid_plugin_slot("overview.window_menu"));
+    CHECK(winome::is_valid_plugin_slot("run.providers"));
+    CHECK(winome::is_valid_plugin_slot("background_apps.actions"));
+
+    CHECK(winome::required_capability_for_slot("quick_settings.menu:vpn") ==
+          "quicksettings");
+    CHECK(winome::required_capability_for_slot("calendar.events") == "calendar");
+    CHECK(winome::required_capability_for_slot("winx.menu") == "context_menu");
+    CHECK(winome::required_capability_for_slot("overview.window_menu") ==
+          "context_menu");
+    CHECK(winome::required_capability_for_slot("run.providers") == "search");
+    CHECK(winome::required_capability_for_slot("background_apps.actions") ==
+          "quicksettings");
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

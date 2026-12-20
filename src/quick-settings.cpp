@@ -5093,7 +5093,9 @@ struct QuickPluginEntry {
 struct QuickPluginWidgetRow {
   std::string key;
   std::string icon_name;
-  GtkWidget *button = nullptr;
+  bool has_menu = false;
+  GtkWidget *container = nullptr;  // widget attached to grid (toggle or menu-toggle box)
+  GtkWidget *button = nullptr;     // GtkToggleButton
   GtkWidget *icon = nullptr;
   GtkWidget *title = nullptr;
   GtkWidget *subtitle = nullptr;
@@ -5102,11 +5104,93 @@ struct QuickPluginWidgetRow {
 struct QuickPluginTogglePayload {
   std::string plugin_id;
   std::string slot;
+  std::string title;
+  std::string icon;
 };
 
 static std::vector<QuickPluginEntry> g_qs_plugin_entries;
 static std::vector<GtkWidget *> g_qs_root_instances;
 static WinomePluginQuickToggleCb g_qs_plugin_toggle_cb = nullptr;
+
+static bool
+plugin_toggle_has_menu_slot (const std::string &plugin_id,
+                             const std::string &slot,
+                             const std::vector<winome::PluginUiSlotSpec> &slots)
+{
+  const std::string want_slot =
+      "quick_settings.menu:" + (slot.empty () ? std::string ("default") : slot);
+  for (const auto &s : slots) {
+    if (s.plugin_id == plugin_id && s.slot == want_slot && !s.widgets.empty ())
+      return true;
+  }
+  return false;
+}
+
+static GtkWidget *
+build_plugin_toggle_inline_menu (gpointer user_data)
+{
+  auto *payload = static_cast<QuickPluginTogglePayload *> (user_data);
+  if (payload == nullptr)
+    return nullptr;
+  const std::string slot_name =
+      "quick_settings.menu:" +
+      (payload->slot.empty () ? std::string ("default") : payload->slot);
+  winome::plugin_host_emit_quicktoggle_action (payload->plugin_id,
+                                               payload->slot, "menu_open");
+
+  GtkWidget *menu = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  gtk_widget_add_css_class (menu, "quick-toggle-menu");
+  gtk_widget_set_hexpand (menu, TRUE);
+
+  GtkWidget *header = build_quick_menu_header (
+      payload->icon.empty () ? "application-x-addon-symbolic"
+                             : payload->icon.c_str (),
+      payload->title.empty () ? payload->plugin_id.c_str ()
+                              : payload->title.c_str (),
+      nullptr, FALSE);
+  if (header != nullptr)
+    gtk_box_append (GTK_BOX (menu), header);
+
+  GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+  const auto all_slots = winome::plugin_host_snapshot_ui_slots (slot_name);
+  std::vector<winome::PluginUiSlotSpec> mine;
+  for (const auto &s : all_slots) {
+    if (s.plugin_id == payload->plugin_id && s.slot == slot_name)
+      mine.push_back (s);
+  }
+  auto emit_cb = [] (const std::string &pid, const std::string &slot,
+                     const std::string &wid, const std::string &ev,
+                     const std::string &val_json) {
+    winome::plugin_host_emit_ui_event (pid, slot, wid, ev, val_json);
+  };
+  winome::rebuild_plugin_slot_box_gtk (
+      items_box, slot_name, mine, winome::PluginUiSurface::PopoverCard, emit_cb);
+  gtk_box_append (GTK_BOX (menu), items_box);
+  return menu;
+}
+
+static void
+on_qs_plugin_secondary_click (GtkGestureClick *gesture,
+                              int /*n_press*/,
+                              double /*x*/,
+                              double /*y*/,
+                              gpointer user_data)
+{
+  auto *payload = static_cast<QuickPluginTogglePayload *> (user_data);
+  if (payload == nullptr)
+    return;
+  const guint button =
+      gtk_gesture_single_get_current_button (GTK_GESTURE_SINGLE (gesture));
+  if (button == GDK_BUTTON_MIDDLE) {
+    gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    winome::plugin_host_emit_quicktoggle_action (payload->plugin_id,
+                                                 payload->slot, "middle_click");
+  } else if (button == GDK_BUTTON_SECONDARY) {
+    gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    winome::plugin_host_emit_quicktoggle_action (payload->plugin_id,
+                                                 payload->slot, "right_click");
+  }
+}
 
 static void
 on_qs_plugin_toggled (GtkToggleButton *button, gpointer G_GNUC_UNUSED data)
@@ -5141,6 +5225,8 @@ sync_quick_settings_plugins (GtkWidget *quick_settings)
         });
   }
 
+  const auto all_slots = winome::plugin_host_snapshot_ui_slots ();
+
   for (size_t i = rows->size (); i > 0; --i) {
     auto &r = (*rows)[i - 1];
     const QuickPluginEntry *match = nullptr;
@@ -5150,10 +5236,15 @@ sync_quick_settings_plugins (GtkWidget *quick_settings)
         break;
       }
     }
+    const bool want_menu =
+        match != nullptr &&
+        plugin_toggle_has_menu_slot (match->plugin_id, match->slot, all_slots);
     const bool sub_shape_mismatch =
-        match != nullptr && ((r.subtitle != nullptr) != !match->subtitle.empty ());
+        match != nullptr &&
+        (((r.subtitle != nullptr) != !match->subtitle.empty ()) ||
+         (r.has_menu != want_menu));
     if (match == nullptr || sub_shape_mismatch) {
-      winome_quick_settings_grid_detach (grid, r.button);
+      winome_quick_settings_grid_detach (grid, r.container != nullptr ? r.container : r.button);
       rows->erase (rows->begin () + static_cast<ptrdiff_t> (i - 1));
     }
   }
@@ -5186,26 +5277,54 @@ sync_quick_settings_plugins (GtkWidget *quick_settings)
       continue;
     }
 
+    const bool has_menu =
+        plugin_toggle_has_menu_slot (e.plugin_id, e.slot, all_slots);
     QuickPluginWidgetRow row;
     row.key = e.key;
     row.icon_name = e.icon;
-    row.button = create_toggle_capsule (
-        true,
-        e.icon.c_str (),
-        e.title.c_str (),
-        e.subtitle.empty () ? NULL : e.subtitle.c_str (),
-        &row.icon,
-        &row.title,
-        &row.subtitle);
+    row.has_menu = has_menu;
+    auto *payload =
+        new QuickPluginTogglePayload{e.plugin_id, e.slot, e.title, e.icon};
+    if (has_menu) {
+      row.container = make_quick_menu_toggle (
+          e.icon.c_str (), e.title.c_str (),
+          e.subtitle.empty () ? NULL : e.subtitle.c_str (),
+          build_plugin_toggle_inline_menu, payload);
+      row.button = quick_menu_toggle_button (row.container);
+      row.icon = GTK_WIDGET (
+          g_object_get_data (G_OBJECT (row.container), "quick-toggle-icon"));
+      row.title = GTK_WIDGET (
+          g_object_get_data (G_OBJECT (row.container), "quick-toggle-title"));
+      row.subtitle = GTK_WIDGET (
+          g_object_get_data (G_OBJECT (row.container), "quick-toggle-subtitle"));
+    } else {
+      row.button = create_toggle_capsule (
+          true,
+          e.icon.c_str (),
+          e.title.c_str (),
+          e.subtitle.empty () ? NULL : e.subtitle.c_str (),
+          &row.icon,
+          &row.title,
+          &row.subtitle);
+      row.container = row.button;
+    }
     gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (row.button),
                                   e.active ? TRUE : FALSE);
-    auto *payload = new QuickPluginTogglePayload{e.plugin_id, e.slot};
     g_object_set_data_full (
         G_OBJECT (row.button), "qs-plugin-payload", payload,
         +[](gpointer p) { delete static_cast<QuickPluginTogglePayload *> (p); });
     g_signal_connect (row.button, "toggled",
                       G_CALLBACK (on_qs_plugin_toggled), NULL);
-    winome_quick_settings_grid_attach (grid, row.button, 1);
+
+    // Support middle-click and right-click forwarding on all plugin Quick
+    // Settings toggles (#17).
+    GtkGesture *sec_click = gtk_gesture_click_new ();
+    gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (sec_click), 0);
+    g_signal_connect (sec_click, "released",
+                      G_CALLBACK (on_qs_plugin_secondary_click), payload);
+    gtk_widget_add_controller (row.container, GTK_EVENT_CONTROLLER (sec_click));
+
+    winome_quick_settings_grid_attach (grid, row.container, 1);
     rows->push_back (std::move (row));
   }
   if (GtkWidget *bg_apps = GTK_WIDGET (
@@ -5318,8 +5437,10 @@ void
 winome_quick_settings_refresh_ui_slots (void)
 {
   const auto all_slots = winome::plugin_host_snapshot_ui_slots ();
-  for (GtkWidget *qs : g_qs_root_instances)
+  for (GtkWidget *qs : g_qs_root_instances) {
+    sync_quick_settings_plugins (qs);
     sync_quick_settings_declarative_slots (qs, all_slots);
+  }
 }
 
 void

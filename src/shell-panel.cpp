@@ -1993,10 +1993,26 @@ panel_popover_close_ex (PanelPopover *pp, const char *reason, gboolean immediate
       });
 }
 
+static const char *
+popover_kind_name (PanelPopover *pp)
+{
+  if (pp == nullptr || pp->child == nullptr)
+    return "none";
+  if (pp->centered)
+    return "calendar";
+  if (g_object_get_data (G_OBJECT (pp->child), "tray-popover") != nullptr)
+    return "tray";
+  if (g_object_get_data (G_OBJECT (pp->child), "compact-menu-popover") != nullptr)
+    return "ime";
+  return "quick_settings";
+}
+
 static void
 panel_popover_close (PanelPopover *pp, const char *reason)
 {
   panel_popover_close_ex (pp, reason, FALSE);
+  if (g_open_popovers == nullptr)
+    winome::plugin_host_emit_popover_changed ("none");
 }
 
 // After GTK maps the popover, re-assert the shell-chrome ex styles, the
@@ -2200,6 +2216,7 @@ panel_popover_open (PanelPopover *pp)
   pp->open_raise_done = FALSE;
   panel_popover_cancel_uncloak_fallback (pp);
   gtk_widget_add_css_class (pp->button, "open");
+  winome::plugin_host_emit_popover_changed (popover_kind_name (pp));
 
   if (pp->child != nullptr) {
     if (!was_visible && !pp->centered)

@@ -144,8 +144,13 @@ void plugin_host_emit_topbar_click(const std::string& plugin_id,
 void plugin_host_emit_quicktoggle(const std::string& plugin_id,
                                   const std::string& slot,
                                   bool active);
+void plugin_host_emit_quicktoggle_action(const std::string& plugin_id,
+                                         const std::string& slot,
+                                         const std::string& action);
 void plugin_host_emit_desktop_changed(int count, int active);
 void plugin_host_emit_overview_changed(const std::string& state);
+void plugin_host_emit_overview_search_changed(const std::string& query);
+void plugin_host_emit_popover_changed(const std::string& popover_name);
 void plugin_host_set_wallpaper_context(const std::string& path_utf8);
 // Pure coalescing/throttling policy for outbound wallpaper.changed plugin
 // events: suppresses animated live-wallpaper snapshot (active-wallpaper.png)
