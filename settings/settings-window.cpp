@@ -344,6 +344,7 @@ void SettingsWindow::build_ui(AdwApplication* app) {
 
   AdwNavigationPage* sidebar_nav = adw_navigation_page_new(
       sidebar_toolbar, ctx_->tr("Settings", "设置"));
+  sidebar_page_ = GTK_WIDGET(sidebar_nav);
   adw_navigation_split_view_set_sidebar(ADW_NAVIGATION_SPLIT_VIEW(split_view_),
                                         sidebar_nav);
 
@@ -1037,27 +1038,72 @@ gboolean SettingsWindow::on_begin_native_move_idle(gpointer ud) {
   return G_SOURCE_REMOVE;
 }
 
+void SettingsWindow::rebuild_sidebar_for_language() {
+  if (ctx_ == nullptr || sidebar_list_ == nullptr)
+    return;
+  if (window_ != nullptr)
+    gtk_window_set_title(GTK_WINDOW(window_), ctx_->tr("Settings", "设置"));
+  if (sidebar_page_ != nullptr) {
+    adw_navigation_page_set_title(ADW_NAVIGATION_PAGE(sidebar_page_),
+                                  ctx_->tr("Settings", "设置"));
+  }
+  if (search_button_ != nullptr) {
+    gtk_widget_set_tooltip_text(search_button_,
+                                ctx_->tr("Search Settings", "搜索设置"));
+  }
+  if (search_entry_ != nullptr) {
+    gtk_search_entry_set_placeholder_text(
+        GTK_SEARCH_ENTRY(search_entry_),
+        ctx_->tr("Search panels…", "搜索设置面板…"));
+  }
+  g_signal_handlers_block_by_func(sidebar_list_,
+                                  reinterpret_cast<gpointer>(on_row_selected),
+                                  this);
+  while (GtkWidget* child = gtk_widget_get_first_child(sidebar_list_))
+    gtk_list_box_remove(GTK_LIST_BOX(sidebar_list_), child);
+  for (const auto& panel : registered_panels()) {
+    gtk_list_box_append(GTK_LIST_BOX(sidebar_list_),
+                        make_sidebar_row(panel, ctx_));
+  }
+  mount_plugin_panel_slots();
+  for (GtkWidget* child = gtk_widget_get_first_child(sidebar_list_);
+       child != nullptr; child = gtk_widget_get_next_sibling(child)) {
+    const char* pid =
+        static_cast<const char*>(g_object_get_data(G_OBJECT(child), "panel-id"));
+    if (pid != nullptr && active_panel_id_ == pid) {
+      gtk_list_box_select_row(GTK_LIST_BOX(sidebar_list_),
+                              GTK_LIST_BOX_ROW(child));
+      break;
+    }
+  }
+  g_signal_handlers_unblock_by_func(sidebar_list_,
+                                    reinterpret_cast<gpointer>(on_row_selected),
+                                    this);
+}
+
 void SettingsWindow::start_config_sync_monitor() {
   if (ctx_ == nullptr || ctx_->self_test_mode)
     return;
   std::wstring dir = winome::app_data_dir();
   if (dir.empty())
     return;
-  std::wstring cfg_path = dir + L"\\config.json";
-  const int need = WideCharToMultiByte(CP_UTF8, 0, cfg_path.c_str(),
-                                       static_cast<int>(cfg_path.size()),
+  // Watch the directory rather than the single file handle so atomic
+  // write-to-.tmp + MoveFileExW replacements on Windows never miss an event (#16).
+  const int need = WideCharToMultiByte(CP_UTF8, 0, dir.c_str(),
+                                       static_cast<int>(dir.size()),
                                        nullptr, 0, nullptr, nullptr);
   if (need <= 0)
     return;
   std::string utf8(static_cast<size_t>(need), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, cfg_path.c_str(),
-                      static_cast<int>(cfg_path.size()), &utf8[0], need,
+  WideCharToMultiByte(CP_UTF8, 0, dir.c_str(),
+                      static_cast<int>(dir.size()), &utf8[0], need,
                       nullptr, nullptr);
-  GFile* f = g_file_new_for_path(utf8.c_str());
-  if (f == nullptr)
+  GFile* d = g_file_new_for_path(utf8.c_str());
+  if (d == nullptr)
     return;
-  config_monitor_ = g_file_monitor_file(f, G_FILE_MONITOR_NONE, nullptr, nullptr);
-  g_object_unref(f);
+  config_monitor_ =
+      g_file_monitor_directory(d, G_FILE_MONITOR_NONE, nullptr, nullptr);
+  g_object_unref(d);
   if (config_monitor_ != nullptr) {
     g_signal_connect(config_monitor_, "changed",
                      G_CALLBACK(on_config_file_changed), this);
@@ -1065,18 +1111,29 @@ void SettingsWindow::start_config_sync_monitor() {
 }
 
 void SettingsWindow::on_config_file_changed(GFileMonitor* /*monitor*/,
-                                            GFile* /*file*/,
-                                            GFile* /*other_file*/,
+                                            GFile* file,
+                                            GFile* other_file,
                                             GFileMonitorEvent event_type,
                                             gpointer ud) {
   auto* self = static_cast<SettingsWindow*>(ud);
   if (self == nullptr)
     return;
+  auto is_config_json = [](GFile* f) -> bool {
+    if (f == nullptr)
+      return false;
+    char* base = g_file_get_basename(f);
+    const bool match = (base != nullptr && _stricmp(base, "config.json") == 0);
+    g_free(base);
+    return match;
+  };
+  if (!is_config_json(file) && !is_config_json(other_file))
+    return;
   if (event_type == G_FILE_MONITOR_EVENT_CHANGED ||
       event_type == G_FILE_MONITOR_EVENT_CHANGES_DONE_HINT ||
       event_type == G_FILE_MONITOR_EVENT_CREATED ||
-      event_type == G_FILE_MONITOR_EVENT_MOVED_IN) {
-    self->schedule_external_config_refresh();
+      event_type == G_FILE_MONITOR_EVENT_MOVED_IN ||
+      event_type == G_FILE_MONITOR_EVENT_RENAMED) {
+    self->schedule_external_config_refresh(false);
   }
 }
 
@@ -1086,12 +1143,14 @@ void SettingsWindow::on_window_is_active_changed(GObject* obj,
   auto* self = static_cast<SettingsWindow*>(ud);
   if (self == nullptr || !gtk_window_is_active(GTK_WINDOW(obj)))
     return;
-  self->schedule_external_config_refresh();
+  self->schedule_external_config_refresh(true);
 }
 
-void SettingsWindow::schedule_external_config_refresh() {
+void SettingsWindow::schedule_external_config_refresh(bool force_active_panel) {
   if (ctx_ == nullptr || ctx_->self_test_mode)
     return;
+  if (force_active_panel)
+    pending_force_active_refresh_ = true;
   if (config_sync_timer_id_ != 0)
     g_source_remove(config_sync_timer_id_);
   config_sync_timer_id_ =
@@ -1103,12 +1162,14 @@ gboolean SettingsWindow::on_config_sync_debounce(gpointer ud) {
   if (self == nullptr)
     return G_SOURCE_REMOVE;
   self->config_sync_timer_id_ = 0;
-  self->refresh_from_external_config();
+  const bool force_active = self->pending_force_active_refresh_;
+  self->pending_force_active_refresh_ = false;
+  self->refresh_from_external_config(force_active);
   return G_SOURCE_REMOVE;
 }
 
 void SettingsWindow::refresh_live_connection() {
-  refresh_from_external_config();
+  refresh_from_external_config(true);
 }
 
 void SettingsWindow::ensure_reconnect_timer_if_offline() {
@@ -1142,9 +1203,10 @@ gboolean SettingsWindow::on_reconnect_poll_tick(gpointer ud) {
   return G_SOURCE_CONTINUE;
 }
 
-void SettingsWindow::refresh_from_external_config() {
+void SettingsWindow::refresh_from_external_config(bool force_active_panel) {
   if (ctx_ == nullptr || content_stack_ == nullptr || ctx_->bootstrap_in_flight)
     return;
+  const std::string prev_lang = ctx_->config.language;
   const std::string before = winome::serialize_config(ctx_->config, false);
   const bool prev_shell_online = ctx_->shell_online;
   const bool prev_worker_ok =
@@ -1190,13 +1252,34 @@ void SettingsWindow::refresh_from_external_config() {
   const bool conn_changed =
       (prev_shell_online != ctx_->shell_online) ||
       (prev_worker_ok != now_worker_ok);
+  const bool lang_changed = (prev_lang != fresh.language);
   if (before == after && !conn_changed) {
-    // Windows system dark/light theme may still have toggled when mode=="auto".
+    // Windows system dark/light theme may still have toggled when mode=="auto",
+    // and top-bar Quick Settings changes (volume, Wi-Fi, Bluetooth, power mode,
+    // dark mode, DND) do not write config.json — refresh the active live panel
+    // when the window regains focus (#16).
     sync_theme();
+    if (force_active_panel && !active_panel_id_.empty()) {
+      const bool is_live_panel =
+          (active_panel_id_ == "wifi" || active_panel_id_ == "network" ||
+           active_panel_id_ == "bluetooth" || active_panel_id_ == "sound" ||
+           active_panel_id_ == "power" || active_panel_id_ == "appearance" ||
+           active_panel_id_ == "notifications" || active_panel_id_ == "display" ||
+           active_panel_id_ == "extensions");
+      if (is_live_panel) {
+        if (GtkWidget* cur = gtk_stack_get_child_by_name(
+                GTK_STACK(content_stack_), active_panel_id_.c_str())) {
+          gtk_stack_remove(GTK_STACK(content_stack_), cur);
+          select_panel(active_panel_id_);
+        }
+      }
+    }
     return;
   }
   ctx_->config = std::move(fresh);
   sync_theme();
+  if (lang_changed)
+    rebuild_sidebar_for_language();
 
   // Rebuild cached panels so switches/combos/spins and IPC/Worker status stay
   // 100% in sync with WINOME Shell.

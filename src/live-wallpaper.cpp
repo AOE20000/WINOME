@@ -1229,21 +1229,100 @@ RECT compute_wgc_crop_rect(const RECT& host_rect,
   return out;
 }
 
+static bool is_known_live_wallpaper_engine_exe(const std::wstring& proc_lower) {
+  static const wchar_t* const kEngines[] = {
+      L"wallpaper32.exe",
+      L"wallpaper64.exe",
+      L"webwallpaper32.exe",
+      L"lively.exe",
+      L"lively.player.web.exe",
+      L"lively.player.cefsharp.exe",
+      L"lively.player.mpv.exe",
+      L"lively.player.vlc.exe",
+      L"sucrose.livewallpaper.exe",
+      L"sucrose.player.cefsharp.exe",
+      L"sucrose.player.mpv.exe",
+      L"sucrose.player.webview.exe",
+      L"rs-wallpaper.exe",
+      L"weebp.exe",
+      L"mpv.exe",
+      L"komorebi.exe",
+      L"rainwallpaper.exe",
+      L"desktophut.exe",
+  };
+  for (const wchar_t* name : kEngines) {
+    if (proc_lower == name)
+      return true;
+  }
+  return false;
+}
+
 LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
   LiveWallpaperTarget best;
   long long best_area = 0;
 
-  auto inspect_children = [&](HWND container, auto&& self_ref, int depth) -> void {
-    if (container == nullptr || depth > 2)
+  auto record_candidate = [&](HWND child, HWND preferred_host,
+                              const std::wstring& proc, const RECT& rc) {
+    const LONG ix1 = std::max(rc.left, monitor_rect.left);
+    const LONG iy1 = std::max(rc.top, monitor_rect.top);
+    const LONG ix2 = std::min(rc.right, monitor_rect.right);
+    const LONG iy2 = std::min(rc.bottom, monitor_rect.bottom);
+    const long long area =
+        static_cast<long long>(ix2 - ix1) * static_cast<long long>(iy2 - iy1);
+    if (area <= best_area)
+      return;
+
+    // On Windows 11 24H2, the background WorkerW is a child of Progman rather
+    // than a top-level sibling. Using GetAncestor(child, GA_ROOT) returns
+    // Progman itself (which composites desktop icons in SHELLDLL_DefView on
+    // top of the wallpaper). Prefer the direct non-Progman WorkerW container
+    // or the engine window itself when Progman is the root ancestor.
+    HWND capture = GetAncestor(child, GA_ROOT);
+    if (capture == nullptr)
+      capture = preferred_host;
+    if (capture != nullptr) {
+      wchar_t cap_cls[64] = {};
+      GetClassNameW(capture, cap_cls, 64);
+      if (_wcsicmp(cap_cls, L"Progman") == 0) {
+        if (preferred_host != nullptr && preferred_host != capture) {
+          wchar_t host_cls[64] = {};
+          GetClassNameW(preferred_host, host_cls, 64);
+          if (_wcsicmp(host_cls, L"Progman") != 0)
+            capture = preferred_host;
+          else
+            capture = child;
+        } else {
+          capture = child;
+        }
+      }
+    }
+    if (capture == nullptr)
+      capture = child;
+
+    RECT host_rc{};
+    if (!GetWindowRect(capture, &host_rc))
+      host_rc = rc;
+    best_area = area;
+    best.active = true;
+    best.engine_child_hwnd = child;
+    best.capture_hwnd = capture;
+    best.host_rect = host_rc;
+    best.child_rect = rc;
+    best.process_name = proc;
+  };
+
+  auto inspect_children = [&](HWND container, HWND workerw_host,
+                              auto&& self_ref, int depth) -> void {
+    if (container == nullptr || depth > 5)
       return;
     for (HWND child = GetWindow(container, GW_CHILD); child != nullptr;
          child = GetWindow(child, GW_HWNDNEXT)) {
       wchar_t cls[128] = {};
       GetClassNameW(child, cls, 128);
       // Win11 24H2 nests a background WorkerW directly under Progman; descend
-      // into nested WorkerW containers while never matching WorkerW itself.
+      // into nested WorkerW containers while remembering that WorkerW as host.
       if (_wcsicmp(cls, L"WorkerW") == 0) {
-        self_ref(child, self_ref, depth + 1);
+        self_ref(child, child, self_ref, depth + 1);
         continue;
       }
       // Skip built-in desktop shell children BEFORE OpenProcess / QueryFullProcessImageNameW.
@@ -1262,43 +1341,82 @@ LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
       if (!IsWindowVisible(child))
         continue;
       RECT rc{};
-      if (!GetWindowRect(child, &rc))
-        continue;
-      const std::wstring proc = query_hwnd_process_basename(child);
-      if (!is_live_wallpaper_candidate(cls, proc, rc, monitor_rect, true))
-        continue;
-
-      const LONG ix1 = std::max(rc.left, monitor_rect.left);
-      const LONG iy1 = std::max(rc.top, monitor_rect.top);
-      const LONG ix2 = std::min(rc.right, monitor_rect.right);
-      const LONG iy2 = std::min(rc.bottom, monitor_rect.bottom);
-      const long long area =
-          static_cast<long long>(ix2 - ix1) * static_cast<long long>(iy2 - iy1);
-      if (area > best_area) {
-        HWND root = GetAncestor(child, GA_ROOT);
-        if (root == nullptr)
-          root = container;
-        RECT host_rc{};
-        if (!GetWindowRect(root, &host_rc))
-          host_rc = monitor_rect;
-        best_area = area;
-        best.active = true;
-        best.engine_child_hwnd = child;
-        best.capture_hwnd = root;
-        best.host_rect = host_rc;
-        best.child_rect = rc;
-        best.process_name = proc;
+      if (GetWindowRect(child, &rc)) {
+        const std::wstring proc = query_hwnd_process_basename(child);
+        if (is_live_wallpaper_candidate(cls, proc, rc, monitor_rect, true)) {
+          record_candidate(child, workerw_host != nullptr ? workerw_host : container,
+                           proc, rc);
+          continue;
+        }
       }
+      // Descend into third-party host wrappers (e.g. CEF / WebView2 / Electron
+      // wrapper hosts that nest the actual D3D render window 2-4 levels deep).
+      self_ref(child, workerw_host, self_ref, depth + 1);
     }
   };
 
   if (HWND progman = FindWindowW(L"Progman", nullptr))
-    inspect_children(progman, inspect_children, 0);
+    inspect_children(progman, nullptr, inspect_children, 0);
 
   for (HWND ww = FindWindowExW(nullptr, nullptr, L"WorkerW", nullptr);
        ww != nullptr;
        ww = FindWindowExW(nullptr, ww, L"WorkerW", nullptr)) {
-    inspect_children(ww, inspect_children, 0);
+    inspect_children(ww, ww, inspect_children, 0);
+  }
+
+  // Fallback for engines that run as borderless HWND_BOTTOM top-level windows
+  // instead of parenting under WorkerW (e.g. Win11 24H2 or standalone players).
+  if (!best.active) {
+    struct BottomScanCtx {
+      RECT mon_rect;
+      LiveWallpaperTarget* best;
+      long long* best_area;
+    };
+    BottomScanCtx scan{monitor_rect, &best, &best_area};
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+          auto* ctx = reinterpret_cast<BottomScanCtx*>(lp);
+          if (ctx == nullptr || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+            return TRUE;
+          const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+          if ((ex & WS_EX_TOPMOST) != 0)
+            return TRUE;
+          const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+          // Require a borderless/popup wallpaper-style window (not a regular titled app).
+          if ((style & WS_CAPTION) == WS_CAPTION && (style & WS_THICKFRAME) != 0)
+            return TRUE;
+          RECT rc{};
+          if (!GetWindowRect(hwnd, &rc))
+            return TRUE;
+          const LONG ix1 = std::max(rc.left, ctx->mon_rect.left);
+          const LONG iy1 = std::max(rc.top, ctx->mon_rect.top);
+          const LONG ix2 = std::min(rc.right, ctx->mon_rect.right);
+          const LONG iy2 = std::min(rc.bottom, ctx->mon_rect.bottom);
+          if (ix2 <= ix1 || iy2 <= iy1)
+            return TRUE;
+          const LONG mon_w = std::max<LONG>(1, ctx->mon_rect.right - ctx->mon_rect.left);
+          const LONG mon_h = std::max<LONG>(1, ctx->mon_rect.bottom - ctx->mon_rect.top);
+          if (static_cast<double>(ix2 - ix1) / mon_w < 0.85 ||
+              static_cast<double>(iy2 - iy1) / mon_h < 0.85) {
+            return TRUE;
+          }
+          const std::wstring proc = query_hwnd_process_basename(hwnd);
+          if (!is_known_live_wallpaper_engine_exe(to_lower_wide(proc)))
+            return TRUE;
+          const long long area =
+              static_cast<long long>(ix2 - ix1) * static_cast<long long>(iy2 - iy1);
+          if (area > *ctx->best_area) {
+            *ctx->best_area = area;
+            ctx->best->active = true;
+            ctx->best->engine_child_hwnd = hwnd;
+            ctx->best->capture_hwnd = hwnd;
+            ctx->best->host_rect = rc;
+            ctx->best->child_rect = rc;
+            ctx->best->process_name = proc;
+          }
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&scan));
   }
 
   return best;

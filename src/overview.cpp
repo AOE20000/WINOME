@@ -5900,13 +5900,16 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
   const OverviewMonitorRole role = resolve_monitor_overview_role (
       ws::effective_mode (), monitor_manager_is_shell_primary (monitor));
 
-  // Workspace thumbnails (ThumbnailsBox, shown in WINDOW_PICKER for >1
-  // desktop or during drag on multi-workspace monitors).
+  // Workspace thumbnails (ThumbnailsBox, aligned with upstream GNOME Shell
+  // workspaceThumbnail.js: dynamic workspaces hide until >2, fixed until >1,
+  // and always reveal while actively dragging a window).
   bool can_manage = role.multi_workspace && ws::can_manage_workspaces ();
+  const bool dynamic_ws =
+      (ws::effective_mode () == ws::MultiMonitorWorkspaceMode::Independent ||
+       ws::effective_mode () == ws::MultiMonitorWorkspaceMode::PrimaryOnly);
   int thumbs_h = 0;  // physical
-  m_thumbs_has_pills =
-      role.multi_workspace &&
-      (m_desktops.size () > 1 || (m_drag_active && !m_desktops.empty ()));
+  m_thumbs_has_pills = should_show_overview_workspace_thumbs (
+      role.multi_workspace, m_desktops.size (), dynamic_ws, m_drag_active);
   if (m_thumbs_has_pills) {
     int box_h = (int)(wa_h * kMaxThumbnailScale) / scale;  // logical
     const double panel_ratio =
@@ -13342,7 +13345,13 @@ on_overview_config_changed_global (void *user_data G_GNUC_UNUSED)
   }
 
   for (auto &up : g_views) {
-    if (up && up->is_open ())
+    if (!up)
+      continue;
+    if (up->m_search != nullptr) {
+      g_object_set (up->m_search, "placeholder-text",
+                    winome::tr ("Type to search", "键入以搜索"), nullptr);
+    }
+    if (up->is_open ())
       up->refresh_dash_in_place ();
   }
 

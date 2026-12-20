@@ -64,6 +64,18 @@ std::vector<StartMenuPinnedItem> parse_windows_start_layout_json(
     const std::string& json_text);
 std::vector<StartMenuPinnedItem> load_windows_start_menu_pinned();
 std::vector<StartMenuPinnedItem> app_index_get_pinned_layout();
+
+// Scan raw Taskband\FavoritesResolve bytes for embedded ShellLink header offsets.
+std::vector<size_t> extract_shell_link_header_offsets(const uint8_t* data,
+                                                      size_t len);
+#ifndef WINOME_NO_GLIB
+// Import pinned apps from Windows Taskbar (Taskband\FavoritesResolve +
+// User Pinned\TaskBar\*.lnk) as deduplicated canonical Dash app IDs.
+std::vector<std::string> app_index_import_windows_taskbar_pins();
+// One-time first-run taskbar pin import when pinned_apps is empty and
+// config.taskbar_pins_imported is false. Returns count imported.
+size_t app_index_maybe_import_taskbar_pins_once();
+#endif
 std::vector<AppGridItem> build_app_grid_items(
     const std::vector<AppEntry>& apps,
     const std::vector<StartMenuPinnedItem>& pinned_items,

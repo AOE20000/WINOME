@@ -16,12 +16,19 @@
 #include "winome-version.h"
 
 #include <adwaita.h>
+#include <objbase.h>
+#include <propsys.h>
 #include <shellapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
+#include <cstring>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace winome::settings {
@@ -529,6 +536,124 @@ GtkWidget* create_multitasking_panel(SettingsContext* ctx) {
           "Only show running apps from the active workspace in the Dash",
           "仅在 Dash 中突出显示当前工作区正在运行的应用",
           "dash_isolate_workspaces", ctx->config.dash_isolate_workspaces));
+
+  // Action row: Import pinned apps from Windows Taskbar into Dash (#7)
+  {
+    GtkWidget* import_row = adw_action_row_new();
+    adw_preferences_row_set_title(
+        ADW_PREFERENCES_ROW(import_row),
+        ctx->tr("Import Windows Taskbar Pins", "从 Windows 任务栏导入固定应用"));
+    adw_action_row_set_subtitle(
+        ADW_ACTION_ROW(import_row),
+        ctx->tr("Add apps pinned to the native Windows taskbar into the Dash",
+                "将固定在 Windows 原生任务栏中的应用追加固定到 WINOME Dash"));
+    GtkWidget* import_btn =
+        gtk_button_new_with_label(ctx->tr("Import", "导入"));
+    gtk_widget_set_valign(import_btn, GTK_ALIGN_CENTER);
+    auto on_import_cb = +[](GtkButton*, gpointer ud) {
+          auto* c = static_cast<SettingsContext*>(ud);
+          if (c == nullptr)
+            return;
+          std::vector<std::string> found;
+          std::unordered_set<std::string> seen;
+          for (const auto& existing : c->config.pinned_apps) {
+            std::string lo = existing;
+            std::transform(lo.begin(), lo.end(), lo.begin(), [](unsigned char ch) {
+              return static_cast<char>(std::tolower(ch));
+            });
+            seen.insert(lo);
+          }
+          auto push_lnk = [&](const std::wstring& lnk_path) {
+            IShellLinkW* sl = nullptr;
+            if (FAILED(CoCreateInstance(CLSID_ShellLink, nullptr,
+                                        CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                        reinterpret_cast<void**>(&sl))) ||
+                sl == nullptr) {
+              return;
+            }
+            IPersistFile* pf = nullptr;
+            if (SUCCEEDED(sl->QueryInterface(IID_IPersistFile,
+                                             reinterpret_cast<void**>(&pf))) &&
+                pf != nullptr) {
+              if (SUCCEEDED(pf->Load(lnk_path.c_str(), STGM_READ))) {
+                std::wstring id_w;
+                IPropertyStore* ps = nullptr;
+                if (SUCCEEDED(sl->QueryInterface(
+                        IID_IPropertyStore, reinterpret_cast<void**>(&ps))) &&
+                    ps != nullptr) {
+                  static constexpr PROPERTYKEY kPkeyAumid = {
+                      {0x9F4C2855u, 0x9F79u, 0x4B39u,
+                       {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+                      5};
+                  PROPVARIANT pv;
+                  PropVariantInit(&pv);
+                  if (SUCCEEDED(ps->GetValue(kPkeyAumid, &pv))) {
+                    if (pv.vt == VT_LPWSTR && pv.pwszVal != nullptr)
+                      id_w = pv.pwszVal;
+                    PropVariantClear(&pv);
+                  }
+                  ps->Release();
+                }
+                if (id_w.empty()) {
+                  wchar_t tgt[MAX_PATH * 2] = {};
+                  (void)sl->GetPath(tgt, MAX_PATH * 2, nullptr, SLGP_RAWPATH);
+                  if (tgt[0] == L'\0')
+                    (void)sl->GetPath(tgt, MAX_PATH * 2, nullptr, 0);
+                  id_w = tgt;
+                }
+                if (!id_w.empty()) {
+                  std::string id = wide_to_utf8_local(id_w);
+                  std::string lo = id;
+                  std::transform(lo.begin(), lo.end(), lo.begin(),
+                                 [](unsigned char ch) {
+                                   return static_cast<char>(std::tolower(ch));
+                                 });
+                  if (!lo.empty() && seen.insert(lo).second)
+                    found.push_back(lo);
+                }
+              }
+              pf->Release();
+            }
+            sl->Release();
+          };
+          const HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+          wchar_t appdata[MAX_PATH] = {};
+          const DWORD n = GetEnvironmentVariableW(L"APPDATA", appdata, MAX_PATH);
+          if (n > 0 && n < MAX_PATH) {
+            const std::wstring dir =
+                std::wstring(appdata, n) +
+                L"\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar";
+            WIN32_FIND_DATAW fd{};
+            HANDLE hf = FindFirstFileW((dir + L"\\*.lnk").c_str(), &fd);
+            if (hf != INVALID_HANDLE_VALUE) {
+              do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+                  push_lnk(dir + L"\\" + fd.cFileName);
+              } while (FindNextFileW(hf, &fd));
+              FindClose(hf);
+            }
+          }
+          if (SUCCEEDED(hr))
+            CoUninitialize();
+
+          if (!found.empty()) {
+            for (const auto& id : found)
+              c->config.pinned_apps.push_back(id);
+            c->config.taskbar_pins_imported = true;
+            winome::update_config(c->config);
+            if (c->show_toast) {
+              c->show_toast(c->tr("Imported Windows taskbar pins into Dash",
+                                  "已将 Windows 任务栏固定应用导入 Dash"));
+            }
+          } else if (c->show_toast) {
+            c->show_toast(c->tr("No new taskbar pins to import",
+                                "没有需要新增导入的任务栏固定应用"));
+          }
+        };
+    g_signal_connect(import_btn, "clicked", G_CALLBACK(on_import_cb), ctx);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(import_row), import_btn);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(ov_group), import_row);
+  }
 
   adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                            ADW_PREFERENCES_GROUP(ov_group));

@@ -15,6 +15,7 @@
 #include <commoncontrols.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <shlwapi.h>
 #include <shobjidl.h>
 
 #include <algorithm>
@@ -28,6 +29,7 @@
 #include <random>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace winome {
 
@@ -2693,7 +2695,209 @@ app_index_find_by_id (const std::string &id_or_aumid, AppEntry *out)
   return false;
 }
 
+std::vector<size_t>
+extract_shell_link_header_offsets (const uint8_t *data, size_t len)
+{
+  std::vector<size_t> offsets;
+  static constexpr uint8_t kLnkHeader[20] = {
+      0x4C, 0x00, 0x00, 0x00,
+      0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+  };
+  if (data == nullptr || len < sizeof (kLnkHeader))
+    return offsets;
+  const size_t limit = len - sizeof (kLnkHeader);
+  for (size_t i = 0; i <= limit; ++i) {
+    if (memcmp (data + i, kLnkHeader, sizeof (kLnkHeader)) == 0) {
+      offsets.push_back (i);
+      i += 75;
+    }
+  }
+  return offsets;
+}
+
 #ifndef WINOME_NO_GLIB
+static std::string
+canonical_pin_id_from_shell_link (IShellLinkW *sl, const std::wstring &lnk_path)
+{
+  if (sl == nullptr)
+    return {};
+  std::wstring aumid;
+  IPropertyStore *ps = nullptr;
+  if (SUCCEEDED (sl->QueryInterface (IID_IPropertyStore,
+                                     reinterpret_cast<void **> (&ps))) &&
+      ps != nullptr) {
+    static constexpr PROPERTYKEY kPkeyAumid = {
+        {0x9F4C2855u, 0x9F79u, 0x4B39u,
+         {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+        5};
+    PROPVARIANT pv;
+    PropVariantInit (&pv);
+    if (SUCCEEDED (ps->GetValue (kPkeyAumid, &pv))) {
+      if (pv.vt == VT_LPWSTR && pv.pwszVal != nullptr)
+        aumid = pv.pwszVal;
+      PropVariantClear (&pv);
+    }
+    ps->Release ();
+  }
+
+  wchar_t target[MAX_PATH * 2] = {};
+  (void)sl->GetPath (target, MAX_PATH * 2, nullptr, SLGP_RAWPATH);
+  if (target[0] == L'\0')
+    (void)sl->GetPath (target, MAX_PATH * 2, nullptr, 0);
+
+  std::wstring target_w = target;
+  if (target_w.size () > 4 &&
+      _wcsicmp (target_w.c_str () + target_w.size () - 4, L".lnk") == 0 &&
+      GetFileAttributesW (target_w.c_str ()) != INVALID_FILE_ATTRIBUTES) {
+    IShellLinkW *inner = nullptr;
+    IPersistFile *pf = nullptr;
+    if (SUCCEEDED (CoCreateInstance (CLSID_ShellLink, nullptr,
+                                     CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                     reinterpret_cast<void **> (&inner))) &&
+        inner != nullptr) {
+      if (SUCCEEDED (inner->QueryInterface (IID_IPersistFile,
+                                            reinterpret_cast<void **> (&pf))) &&
+          pf != nullptr) {
+        if (SUCCEEDED (pf->Load (target_w.c_str (), STGM_READ))) {
+          std::string nested =
+              canonical_pin_id_from_shell_link (inner, target_w);
+          pf->Release ();
+          inner->Release ();
+          if (!nested.empty ())
+            return nested;
+        } else {
+          pf->Release ();
+        }
+      }
+      inner->Release ();
+    }
+  }
+
+  if (aumid.empty () && target_w.empty ())
+    return {};
+  std::string raw_id = canonical_app_id (aumid, target_w, lnk_path);
+  if (raw_id.empty ())
+    return {};
+  return resolve_canonical_pin_id (raw_id);
+}
+
+std::vector<std::string>
+app_index_import_windows_taskbar_pins ()
+{
+  std::vector<std::string> imported;
+  std::unordered_set<std::string> seen;
+  auto add_pin = [&] (const std::string &id) {
+    if (id.empty ())
+      return;
+    const std::string norm = normalize_app_id (id);
+    if (!norm.empty () && seen.insert (norm).second)
+      imported.push_back (id);
+  };
+
+  const HRESULT hr_co = CoInitializeEx (
+      nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  const bool need_uninit = SUCCEEDED (hr_co);
+
+  {
+    DWORD cb = 0;
+    const wchar_t *subkey =
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband";
+    if (RegGetValueW (HKEY_CURRENT_USER, subkey, L"FavoritesResolve",
+                      RRF_RT_REG_BINARY, nullptr, nullptr, &cb) ==
+            ERROR_SUCCESS &&
+        cb >= 76 && cb <= 4 * 1024 * 1024) {
+      std::vector<uint8_t> blob (cb);
+      if (RegGetValueW (HKEY_CURRENT_USER, subkey, L"FavoritesResolve",
+                        RRF_RT_REG_BINARY, nullptr, blob.data (), &cb) ==
+          ERROR_SUCCESS) {
+        const std::vector<size_t> offsets =
+            extract_shell_link_header_offsets (blob.data (), cb);
+        for (size_t i = 0; i < offsets.size (); ++i) {
+          const size_t start = offsets[i];
+          const size_t end = (i + 1 < offsets.size ()) ? offsets[i + 1] : cb;
+          if (end <= start + 76)
+            continue;
+          IStream *mem = SHCreateMemStream (blob.data () + start,
+                                            static_cast<UINT> (end - start));
+          if (mem == nullptr)
+            continue;
+          IShellLinkW *sl = nullptr;
+          if (SUCCEEDED (CoCreateInstance (CLSID_ShellLink, nullptr,
+                                           CLSCTX_INPROC_SERVER,
+                                           IID_IShellLinkW,
+                                           reinterpret_cast<void **> (&sl))) &&
+              sl != nullptr) {
+            IPersistStream *pst = nullptr;
+            if (SUCCEEDED (sl->QueryInterface (
+                    IID_IPersistStream, reinterpret_cast<void **> (&pst))) &&
+                pst != nullptr) {
+              if (SUCCEEDED (pst->Load (mem))) {
+                add_pin (canonical_pin_id_from_shell_link (sl, L""));
+              }
+              pst->Release ();
+            }
+            sl->Release ();
+          }
+          mem->Release ();
+        }
+      }
+    }
+  }
+
+  wchar_t appdata[MAX_PATH] = {};
+  const DWORD n = GetEnvironmentVariableW (L"APPDATA", appdata, MAX_PATH);
+  if (n > 0 && n < MAX_PATH) {
+    const std::wstring dir =
+        std::wstring (appdata, n) +
+        L"\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar";
+    WIN32_FIND_DATAW fd{};
+    HANDLE hf = FindFirstFileW ((dir + L"\\*.lnk").c_str (), &fd);
+    if (hf != INVALID_HANDLE_VALUE) {
+      do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
+          continue;
+        const std::wstring full = dir + L"\\" + fd.cFileName;
+        IShellLinkW *sl = nullptr;
+        if (SUCCEEDED (CoCreateInstance (CLSID_ShellLink, nullptr,
+                                         CLSCTX_INPROC_SERVER, IID_IShellLinkW,
+                                         reinterpret_cast<void **> (&sl))) &&
+            sl != nullptr) {
+          IPersistFile *pf = nullptr;
+          if (SUCCEEDED (sl->QueryInterface (
+                  IID_IPersistFile, reinterpret_cast<void **> (&pf))) &&
+              pf != nullptr) {
+            if (SUCCEEDED (pf->Load (full.c_str (), STGM_READ))) {
+              add_pin (canonical_pin_id_from_shell_link (sl, full));
+            }
+            pf->Release ();
+          }
+          sl->Release ();
+        }
+      } while (FindNextFileW (hf, &fd));
+      FindClose (hf);
+    }
+  }
+
+  if (need_uninit)
+    CoUninitialize ();
+  return imported;
+}
+
+size_t
+app_index_maybe_import_taskbar_pins_once ()
+{
+  WinomeConfig cfg = get_config ();
+  if (cfg.taskbar_pins_imported || !cfg.pinned_apps.empty ())
+    return 0;
+  std::vector<std::string> pins = app_index_import_windows_taskbar_pins ();
+  cfg.taskbar_pins_imported = true;
+  if (!pins.empty ())
+    cfg.pinned_apps = pins;
+  update_config (cfg);
+  return pins.size ();
+}
+
 bool
 app_entry_matches_pin_id (const AppEntry &entry, const std::string &pin_id)
 {

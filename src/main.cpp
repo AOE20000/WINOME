@@ -1377,6 +1377,12 @@ on_activate (GtkApplication      *app,
   winome::media_worker_init ();
   winome::notifications_init ();
 
+  // Cache Explorer's Medium-IL token early so de-elevated app launching keeps
+  // working cleanly even if explorer.exe stops/restarts (#20).
+  (void)winome::cache_medium_il_token_from_explorer ();
+  // One-time import of Windows Taskbar pinned apps on first run (#7).
+  (void)winome::app_index_maybe_import_taskbar_pins_once ();
+
   // Compatible system tray collector (classic toolbar + Win11 UIA).
   winome::systray_init ();
   winome::background_apps_init ();

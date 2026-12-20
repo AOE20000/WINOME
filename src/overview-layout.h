@@ -456,4 +456,20 @@ inline OverviewTouchSwipeAction resolve_overview_touch_swipe(
   return OverviewTouchSwipeAction::None;
 }
 
+// Match upstream GNOME Shell workspaceThumbnail.js (_updateShouldShow):
+// dynamic workspaces always keep a trailing empty workspace, so the thumbnail
+// strip stays hidden until nWorkspaces > 2 (or while actively dragging);
+// fixed workspaces show thumbnails as soon as nWorkspaces > 1.
+inline bool should_show_overview_workspace_thumbs(bool multi_workspace,
+                                                  size_t desktop_count,
+                                                  bool dynamic_workspaces,
+                                                  bool drag_active) {
+  if (!multi_workspace || desktop_count == 0)
+    return false;
+  if (drag_active)
+    return true;
+  const size_t threshold = dynamic_workspaces ? 2u : 1u;
+  return desktop_count > threshold;
+}
+
 }  // namespace winome

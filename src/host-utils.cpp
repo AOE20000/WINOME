@@ -18,6 +18,8 @@
 
 #include <cctype>
 #include <cwchar>
+#include <mutex>
+#include <thread>
 
 #ifndef DWM_CLOAKED_APP
 #define DWM_CLOAKED_APP 0x00000001
@@ -38,6 +40,59 @@ namespace {
 // dynamically so the binary keeps running on older systems.
 using SetDpiAwarenessContextFn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
 using SetProcessDpiAwarenessFn = HRESULT(WINAPI*)(PROCESS_DPI_AWARENESS);
+
+std::mutex g_medium_tok_mu;
+HANDLE g_cached_medium_primary_token = nullptr;
+
+HANDLE duplicate_medium_primary_token_from_shell_locked() {
+  constexpr DWORD kAccess = TOKEN_QUERY | TOKEN_DUPLICATE |
+                            TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT |
+                            TOKEN_ADJUST_SESSIONID;
+  HWND shell_wnd = GetShellWindow();
+  if (shell_wnd != nullptr && IsWindow(shell_wnd)) {
+    DWORD shell_pid = 0;
+    GetWindowThreadProcessId(shell_wnd, &shell_pid);
+    if (shell_pid != 0) {
+      HANDLE h_shell =
+          OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, shell_pid);
+      if (h_shell != nullptr) {
+        HANDLE h_shell_tok = nullptr;
+        HANDLE h_primary = nullptr;
+        if (OpenProcessToken(h_shell, TOKEN_DUPLICATE, &h_shell_tok) &&
+            h_shell_tok != nullptr) {
+          if (DuplicateTokenEx(h_shell_tok, kAccess, nullptr,
+                               SecurityImpersonation, TokenPrimary,
+                               &h_primary) &&
+              h_primary != nullptr) {
+            HANDLE h_cache_copy = nullptr;
+            if (DuplicateTokenEx(h_primary, kAccess, nullptr,
+                                 SecurityImpersonation, TokenPrimary,
+                                 &h_cache_copy) &&
+                h_cache_copy != nullptr) {
+              if (g_cached_medium_primary_token != nullptr)
+                CloseHandle(g_cached_medium_primary_token);
+              g_cached_medium_primary_token = h_cache_copy;
+            }
+          }
+          CloseHandle(h_shell_tok);
+        }
+        CloseHandle(h_shell);
+        if (h_primary != nullptr)
+          return h_primary;
+      }
+    }
+  }
+  // Explorer is stopped/unavailable: duplicate our cached Medium-IL token!
+  if (g_cached_medium_primary_token != nullptr) {
+    HANDLE h_primary = nullptr;
+    if (DuplicateTokenEx(g_cached_medium_primary_token, kAccess, nullptr,
+                         SecurityImpersonation, TokenPrimary, &h_primary) &&
+        h_primary != nullptr) {
+      return h_primary;
+    }
+  }
+  return nullptr;
+}
 
 }  // namespace
 
@@ -86,6 +141,10 @@ bool shell_execute_deelevated(const std::wstring& file,
                               const std::wstring& working_dir,
                               int show_cmd) {
   if (file.empty())
+    return false;
+  // When explorer.exe is stopped/crashed, skip IShellWindows COM immediately so
+  // launching apps never stalls waiting on a dead COM local server (#20).
+  if (!is_explorer_shell_running())
     return false;
 
   const HRESULT hr_co = CoInitializeEx(
@@ -209,65 +268,76 @@ bool create_process_deelevated(const std::wstring& exe_path,
   // CreateProcessWithTokenW succeeds cleanly.
   (void)enable_privilege(L"SeIncreaseQuotaPrivilege");
 
-  HWND shell_wnd = GetShellWindow();
-  if (shell_wnd == nullptr)
-    return false;
-  DWORD shell_pid = 0;
-  GetWindowThreadProcessId(shell_wnd, &shell_pid);
-  if (shell_pid == 0)
-    return false;
-
-  HANDLE h_shell =
-      OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, shell_pid);
-  if (h_shell == nullptr)
+  HANDLE h_primary = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(g_medium_tok_mu);
+    h_primary = duplicate_medium_primary_token_from_shell_locked();
+  }
+  if (h_primary == nullptr)
     return false;
 
-  HANDLE h_shell_tok = nullptr;
   bool ok = false;
   DWORD last_err = 0;
-  if (OpenProcessToken(h_shell, TOKEN_DUPLICATE, &h_shell_tok) &&
-      h_shell_tok != nullptr) {
-    HANDLE h_primary = nullptr;
-    constexpr DWORD kAccess = TOKEN_QUERY | TOKEN_DUPLICATE |
-                              TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT |
-                              TOKEN_ADJUST_SESSIONID;
-    if (DuplicateTokenEx(h_shell_tok, kAccess, nullptr, SecurityImpersonation,
-                         TokenPrimary, &h_primary) &&
-        h_primary != nullptr) {
-      std::wstring cmdline = L"\"" + exe_path + L"\"";
-      if (!args.empty()) {
-        cmdline.push_back(L' ');
-        cmdline += args;
-      }
-      STARTUPINFOW si{};
-      si.cb = sizeof(si);
-      si.dwFlags = STARTF_USESHOWWINDOW;
-      si.wShowWindow = static_cast<WORD>(show_cmd);
-      PROCESS_INFORMATION pi{};
-      AllowSetForegroundWindow(ASFW_ANY);
-      if (CreateProcessWithTokenW(
-              h_primary, 0, exe_path.c_str(), &cmdline[0], 0, nullptr,
-              working_dir.empty() ? nullptr : working_dir.c_str(), &si, &pi)) {
-        AllowSetForegroundWindow(pi.dwProcessId);
-        AllowSetForegroundWindow(ASFW_ANY);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-        ok = true;
-      } else {
-        last_err = GetLastError();
-      }
-      CloseHandle(h_primary);
-    } else {
-      last_err = GetLastError();
-    }
-    CloseHandle(h_shell_tok);
+  std::wstring cmdline = L"\"" + exe_path + L"\"";
+  if (!args.empty()) {
+    cmdline.push_back(L' ');
+    cmdline += args;
+  }
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  si.dwFlags = STARTF_USESHOWWINDOW;
+  si.wShowWindow = static_cast<WORD>(show_cmd);
+  PROCESS_INFORMATION pi{};
+  AllowSetForegroundWindow(ASFW_ANY);
+  if (CreateProcessWithTokenW(
+          h_primary, 0, exe_path.c_str(), &cmdline[0], 0, nullptr,
+          working_dir.empty() ? nullptr : working_dir.c_str(), &si, &pi)) {
+    AllowSetForegroundWindow(pi.dwProcessId);
+    AllowSetForegroundWindow(ASFW_ANY);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    ok = true;
   } else {
     last_err = GetLastError();
   }
-  CloseHandle(h_shell);
+  CloseHandle(h_primary);
   if (!ok && last_err != 0)
     SetLastError(last_err);
   return ok;
+}
+
+bool cache_medium_il_token_from_explorer() {
+  std::lock_guard<std::mutex> lk(g_medium_tok_mu);
+  HANDLE tok = duplicate_medium_primary_token_from_shell_locked();
+  if (tok != nullptr) {
+    CloseHandle(tok);
+    return true;
+  }
+  return g_cached_medium_primary_token != nullptr;
+}
+
+bool is_explorer_shell_running() {
+  HWND shell_wnd = GetShellWindow();
+  return shell_wnd != nullptr && IsWindow(shell_wnd);
+}
+
+void restart_explorer_shell_async() {
+  std::thread([]() {
+    wchar_t win_dir[MAX_PATH] = {};
+    const UINT n = GetWindowsDirectoryW(win_dir, MAX_PATH);
+    std::wstring explorer_exe =
+        (n > 0 && n < MAX_PATH) ? (std::wstring(win_dir, n) + L"\\explorer.exe")
+                                : L"C:\\Windows\\explorer.exe";
+    if (!create_process_deelevated(explorer_exe, L"", L"", SW_SHOWNORMAL)) {
+      SHELLEXECUTEINFOW sei{};
+      sei.cbSize = sizeof(sei);
+      sei.fMask = SEE_MASK_FLAG_NO_UI;
+      sei.lpVerb = L"open";
+      sei.lpFile = explorer_exe.c_str();
+      sei.nShow = SW_SHOWNORMAL;
+      (void)ShellExecuteExW(&sei);
+    }
+  }).detach();
 }
 
 bool launch_deelevated_best_effort(const std::wstring& file,

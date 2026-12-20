@@ -101,8 +101,9 @@ class SettingsWindow {
                                                    LPARAM lp);
   void start_config_sync_monitor();
   void ensure_reconnect_timer_if_offline();
-  void schedule_external_config_refresh();
-  void refresh_from_external_config();
+  void schedule_external_config_refresh(bool force_active_panel = false);
+  void refresh_from_external_config(bool force_active_panel = false);
+  void rebuild_sidebar_for_language();
   void attach_header_drag_fix(GtkWidget* header);
   void cache_normal_geometry();
   void apply_dwm_dark_frame();
@@ -111,6 +112,7 @@ class SettingsWindow {
   SettingsContext* ctx_ = nullptr;
   GtkWidget* window_ = nullptr;
   GtkWidget* split_view_ = nullptr;
+  GtkWidget* sidebar_page_ = nullptr;
   GtkWidget* sidebar_list_ = nullptr;
   GtkWidget* search_bar_ = nullptr;
   GtkWidget* search_entry_ = nullptr;
@@ -137,6 +139,7 @@ class SettingsWindow {
   guint pending_native_move_id_ = 0;
   GFileMonitor* config_monitor_ = nullptr;
   guint config_sync_timer_id_ = 0;
+  bool pending_force_active_refresh_ = false;
   guint reconnect_timer_id_ = 0;
   GtkCssProvider* accent_css_provider_ = nullptr;
   HWND single_instance_hwnd_ = nullptr;

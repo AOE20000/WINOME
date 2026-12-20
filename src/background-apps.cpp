@@ -32,10 +32,20 @@ struct CloseEnumCtx {
   std::vector<HWND> hwnds;
 };
 
+struct RecentBackgroundGrace {
+  BackgroundAppEntry entry;
+  gint64 last_bg_us = 0;
+};
+
+constexpr gint64 kForegroundGraceUs = 25LL * 1000LL * 1000LL;
+constexpr gint64 kCloseFailedHoldUs = 60LL * 1000LL * 1000LL;
+
 std::mutex g_state_mu;
 std::vector<BackgroundAppEntry> g_snapshot;
 std::string g_snapshot_digest;
 std::vector<ListenerEntry> g_listeners;
+std::unordered_map<std::string, RecentBackgroundGrace> g_recent_bg_history;
+std::unordered_map<std::string, gint64> g_close_failed_keys;
 bool g_has_snapshot = false;
 
 std::atomic<bool> g_running{false};
@@ -97,6 +107,9 @@ std::string compute_snapshot_digest(
     digest += std::to_string(item.pids.size());
     digest += '|';
     digest += std::to_string(item.rgba_pixels.size());
+    digest += '|';
+    digest += item.moved_to_foreground ? 'F' : 'B';
+    digest += item.close_failed ? 'X' : 'O';
     digest += '\n';
   }
   return digest;
@@ -209,7 +222,53 @@ bool is_process_still_alive(DWORD pid) {
   return wait_rc == WAIT_TIMEOUT;
 }
 
+std::vector<ProcessTreeNode> snapshot_process_tree_nodes() {
+  std::vector<ProcessTreeNode> nodes;
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE)
+    return nodes;
+  PROCESSENTRY32W pe{};
+  pe.dwSize = sizeof(pe);
+  if (Process32FirstW(snap, &pe)) {
+    do {
+      if (pe.th32ProcessID != 0) {
+        nodes.push_back(ProcessTreeNode{
+            static_cast<uint32_t>(pe.th32ProcessID),
+            static_cast<uint32_t>(pe.th32ParentProcessID),
+        });
+      }
+    } while (Process32NextW(snap, &pe));
+  }
+  CloseHandle(snap);
+  return nodes;
+}
+
 }  // namespace
+
+std::vector<uint32_t> collect_process_tree_bottom_up(
+    const std::vector<uint32_t>& roots,
+    const std::vector<ProcessTreeNode>& snapshot) {
+  std::unordered_map<uint32_t, std::vector<uint32_t>> children_by_parent;
+  for (const auto& node : snapshot) {
+    if (node.pid != 0 && node.parent_pid != 0 && node.pid != node.parent_pid)
+      children_by_parent[node.parent_pid].push_back(node.pid);
+  }
+  std::vector<uint32_t> order;
+  std::unordered_set<uint32_t> visited;
+  auto dfs = [&](uint32_t pid, auto&& self) -> void {
+    if (pid == 0 || !visited.insert(pid).second)
+      return;
+    auto it = children_by_parent.find(pid);
+    if (it != children_by_parent.end()) {
+      for (uint32_t child : it->second)
+        self(child, self);
+    }
+    order.push_back(pid);
+  };
+  for (uint32_t root : roots)
+    dfs(root, dfs);
+  return order;
+}
 
 std::string compact_tray_title_and_detail(const std::string& raw_title,
                                           const std::string& app_hint,
@@ -580,6 +639,8 @@ void background_apps_shutdown() {
   g_listeners.clear();
   g_snapshot.clear();
   g_snapshot_digest.clear();
+  g_recent_bg_history.clear();
+  g_close_failed_keys.clear();
   g_has_snapshot = false;
 }
 
@@ -646,6 +707,70 @@ void background_apps_refresh_async(bool force) {
     std::vector<BackgroundAppEntry> next = merge_background_and_tray_apps(
         tray_items, tray_owners, installed_apps, running_procs, visible_windows,
         include_tray, static_cast<uint32_t>(GetCurrentProcessId()));
+
+    // Retain background apps that recently transitioned to foreground (grace
+    // period) and surface close_failed flags so the user can force-kill the
+    // process tree immediately when standard close fails or pops a foreground
+    // prompt (#11).
+    const gint64 now_snap_us = g_get_monotonic_time();
+    std::unordered_set<uint32_t> alive_pids;
+    alive_pids.reserve(running_procs.size());
+    for (const auto& p : running_procs)
+      alive_pids.insert(p.pid);
+    std::unordered_set<std::string> present_keys;
+    present_keys.reserve(next.size());
+    for (const auto& e : next)
+      present_keys.insert(e.key);
+
+    {
+      std::lock_guard<std::mutex> lock(g_state_mu);
+      for (auto it = g_close_failed_keys.begin();
+           it != g_close_failed_keys.end();) {
+        if ((now_snap_us - it->second) > kCloseFailedHoldUs)
+          it = g_close_failed_keys.erase(it);
+        else
+          ++it;
+      }
+      for (auto& e : next) {
+        e.moved_to_foreground = false;
+        e.close_failed = (g_close_failed_keys.count(e.key) > 0);
+        g_recent_bg_history[e.key] = RecentBackgroundGrace{e, now_snap_us};
+      }
+      for (auto it = g_recent_bg_history.begin();
+           it != g_recent_bg_history.end();) {
+        if (present_keys.count(it->first) > 0) {
+          ++it;
+          continue;
+        }
+        if ((now_snap_us - it->second.last_bg_us) > kForegroundGraceUs) {
+          it = g_recent_bg_history.erase(it);
+          continue;
+        }
+        // Keep only if at least one of its PIDs is still running in this session.
+        std::vector<uint32_t> live_pids;
+        for (uint32_t pid : it->second.entry.pids) {
+          if (alive_pids.count(pid) > 0)
+            live_pids.push_back(pid);
+        }
+        if (live_pids.empty() && it->second.entry.pid != 0 &&
+            alive_pids.count(it->second.entry.pid) > 0) {
+          live_pids.push_back(it->second.entry.pid);
+        }
+        if (live_pids.empty()) {
+          g_close_failed_keys.erase(it->first);
+          it = g_recent_bg_history.erase(it);
+          continue;
+        }
+        BackgroundAppEntry retained = it->second.entry;
+        retained.pids = std::move(live_pids);
+        retained.pid = retained.pids.front();
+        retained.moved_to_foreground = true;
+        retained.close_failed = (g_close_failed_keys.count(retained.key) > 0);
+        next.push_back(std::move(retained));
+        ++it;
+      }
+    }
+
     std::string next_digest = compute_snapshot_digest(next);
 
     bool changed = false;
@@ -749,8 +874,10 @@ void background_apps_quit_async(const BackgroundAppEntry& entry,
     pids.push_back(entry.pid);
   }
   const uintptr_t hwnd_hint = entry.hwnd;
+  const std::string entry_key = entry.key;
 
-  std::thread([pids = std::move(pids), hwnd_hint, on_done, user_data]() {
+  std::thread([pids = std::move(pids), hwnd_hint, entry_key, on_done,
+               user_data]() {
     CloseEnumCtx ctx;
     for (uint32_t pid : pids) {
       if (pid != 0)
@@ -763,6 +890,7 @@ void background_apps_quit_async(const BackgroundAppEntry& entry,
         PostMessageW(hw, WM_CLOSE, 0, 0);
     }
 
+    bool any_remained_alive = false;
     if (!ctx.pids.empty()) {
       EnumWindows(collect_pid_top_windows_cb, reinterpret_cast<LPARAM>(&ctx));
       for (HWND hw : ctx.hwnds) {
@@ -792,8 +920,69 @@ void background_apps_quit_async(const BackgroundAppEntry& entry,
           CloseHandle(proc);
         }
       }
+      Sleep(80);
+      for (DWORD pid : ctx.pids) {
+        if (is_process_still_alive(pid)) {
+          any_remained_alive = true;
+          break;
+        }
+      }
     }
 
+    if (!entry_key.empty()) {
+      std::lock_guard<std::mutex> lock(g_state_mu);
+      if (any_remained_alive)
+        g_close_failed_keys[entry_key] = g_get_monotonic_time();
+      else
+        g_close_failed_keys.erase(entry_key);
+    }
+
+    struct DonePayload {
+      void (*on_done)(void*) = nullptr;
+      void* user_data = nullptr;
+    };
+    auto* done = new DonePayload{on_done, user_data};
+    g_idle_add(
+        [](gpointer ud) -> gboolean {
+          std::unique_ptr<DonePayload> p(static_cast<DonePayload*>(ud));
+          if (p->on_done != nullptr)
+            p->on_done(p->user_data);
+          background_apps_refresh_async(true);
+          return G_SOURCE_REMOVE;
+        },
+        done);
+  }).detach();
+}
+
+void background_apps_force_kill_tree_async(const BackgroundAppEntry& entry,
+                                           void (*on_done)(void*),
+                                           void* user_data) {
+  std::vector<uint32_t> roots = entry.pids;
+  if (entry.pid != 0 &&
+      std::find(roots.begin(), roots.end(), entry.pid) == roots.end()) {
+    roots.push_back(entry.pid);
+  }
+  const std::string entry_key = entry.key;
+
+  std::thread([roots = std::move(roots), entry_key, on_done, user_data]() {
+    const DWORD self_pid = GetCurrentProcessId();
+    const std::vector<ProcessTreeNode> snap = snapshot_process_tree_nodes();
+    const std::vector<uint32_t> tree_pids =
+        collect_process_tree_bottom_up(roots, snap);
+    for (uint32_t pid : tree_pids) {
+      if (pid == 0 || pid == self_pid)
+        continue;
+      HANDLE proc = OpenProcess(PROCESS_TERMINATE, FALSE, static_cast<DWORD>(pid));
+      if (proc != nullptr) {
+        TerminateProcess(proc, 1);
+        CloseHandle(proc);
+      }
+    }
+    if (!entry_key.empty()) {
+      std::lock_guard<std::mutex> lock(g_state_mu);
+      g_close_failed_keys.erase(entry_key);
+      g_recent_bg_history.erase(entry_key);
+    }
     struct DonePayload {
       void (*on_done)(void*) = nullptr;
       void* user_data = nullptr;

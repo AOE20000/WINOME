@@ -43,6 +43,7 @@ struct WinomeConfig {
   bool touch_gestures_enabled = true;     // #23 touchscreen swipe gestures & touch-friendly controls
   bool game_quiet_mode = true;            // #9 auto-quiet polling when fullscreen game/anti-cheat runs
   bool developer_mode = false;
+  bool taskbar_pins_imported = false;
   std::vector<std::string> pinned_apps;
   std::vector<std::string> pinned_tray_icons;  // #2 tray items pinned inline on top bar
   std::vector<std::string> disabled_plugins;

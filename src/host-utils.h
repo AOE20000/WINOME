@@ -74,13 +74,25 @@ inline std::wstring build_explorer_deelevated_args(const std::wstring& file,
 }
 
 // Best-effort Medium-IL launch: tries IShellDispatch2::ShellExecute first, then
-// falls back to CreateProcessWithTokenW using Explorer's Medium-IL token for
-// explorer.exe / shell: URIs and direct .exe paths so elevated WINOME shells
-// do not silently fall back to High-IL ShellExecuteExW.
+// falls back to CreateProcessWithTokenW using Explorer's Medium-IL token (or
+// startup-cached Medium-IL token when Explorer is stopped) for explorer.exe /
+// shell: URIs and direct .exe paths so elevated WINOME shells do not silently
+// fall back to High-IL ShellExecuteExW.
 bool launch_deelevated_best_effort(const std::wstring& file,
                                    const std::wstring& params = L"",
                                    const std::wstring& working_dir = L"",
                                    int show_cmd = SW_SHOWNORMAL);
+
+// Snapshot Explorer's Medium-IL primary token while explorer.exe is running so
+// de-elevated app launches keep working cleanly if explorer.exe stops/crashes.
+bool cache_medium_il_token_from_explorer();
+
+// True when Windows Explorer's desktop shell window (GetShellWindow) is alive.
+bool is_explorer_shell_running();
+
+// Relaunch Windows File Explorer (explorer.exe) at Medium IL when stopped or
+// unresponsive (safe on any thread).
+void restart_explorer_shell_async();
 
 // Pure helpers controlling startup self-elevation and safe relaunch arguments.
 inline bool should_attempt_auto_elevate(bool config_enabled,

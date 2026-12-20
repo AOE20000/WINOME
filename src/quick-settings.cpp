@@ -10,6 +10,7 @@
 //          light, dark mode, do-not-disturb, keyboard, airplane mode.
 
 #include "quick-settings.h"
+#include "host-utils.h"
 #include "config.h"
 #include "easing.h"
 #include "end-session-dialog.h"
@@ -2675,7 +2676,7 @@ open_settings_gear_menu_for_row (GtkWidget *row, GtkWidget *gear_btn)
     return;
   }
 
-  WinomeMenuEntry items[7] = {};
+  WinomeMenuEntry items[8] = {};
   size_t n = 0;
 
   items[n].label = tr ("WINOME Settings", "打开 WINOME 设置");
@@ -2734,6 +2735,14 @@ open_settings_gear_menu_for_row (GtkWidget *row, GtkWidget *gear_btn)
       ShellExecuteW (nullptr, L"open", dir.c_str (), nullptr, nullptr,
                      SW_SHOWNORMAL);
     }
+  };
+  ++n;
+
+  items[n].label = tr ("Restart File Explorer", "重启资源管理器");
+  items[n].icon_name = "system-reboot-symbolic";
+  items[n].callback = +[] (gpointer) {
+    winome_shell_panel_close_popovers ();
+    winome::restart_explorer_shell_async ();
   };
   ++n;
 
@@ -4298,6 +4307,21 @@ on_bg_app_quit_clicked (GtkButton *button, gpointer user_data)
 }
 
 static void
+on_bg_app_force_kill_tree_clicked (GtkButton *button, gpointer user_data)
+{
+  const auto *entry = bg_app_row_entry (GTK_WIDGET (user_data));
+  if (entry == nullptr)
+    return;
+  gtk_widget_set_sensitive (GTK_WIDGET (button), FALSE);
+  GtkWidget *spinner = gtk_spinner_new ();
+  gtk_widget_add_css_class (spinner, "spinner");
+  gtk_widget_set_size_request (spinner, 16, 16);
+  gtk_spinner_start (GTK_SPINNER (spinner));
+  gtk_button_set_child (button, spinner);
+  winome::background_apps_force_kill_tree_async (*entry);
+}
+
+static void
 on_bg_apps_refresh_clicked (GtkButton *button G_GNUC_UNUSED,
                             gpointer G_GNUC_UNUSED user_data)
 {
@@ -4362,8 +4386,15 @@ make_background_app_item_row (const winome::BackgroundAppEntry &entry)
   gtk_label_set_ellipsize (GTK_LABEL (title_lbl), PANGO_ELLIPSIZE_END);
   gtk_box_append (GTK_BOX (text_col), title_lbl);
 
-  const std::string sub = winome::format_background_app_subtitle (
+  std::string sub = winome::format_background_app_subtitle (
       entry.kind, entry.detail, winome::is_zh ());
+  if (entry.close_failed) {
+    sub += " · ";
+    sub += tr ("Close failed", "常规关闭未生效");
+  } else if (entry.moved_to_foreground) {
+    sub += " · ";
+    sub += tr ("Moved to foreground", "已切回前台");
+  }
   GtkWidget *sub_lbl = gtk_label_new (sub.c_str ());
   gtk_widget_add_css_class (sub_lbl, "subtitle");
   gtk_label_set_xalign (GTK_LABEL (sub_lbl), 0.0f);
@@ -4440,6 +4471,20 @@ make_background_app_item_row (const winome::BackgroundAppEntry &entry)
     g_signal_connect (quit_btn, "clicked",
                       G_CALLBACK (on_bg_app_quit_clicked), row);
     gtk_box_append (GTK_BOX (actions_box), quit_btn);
+
+    if (entry.close_failed || entry.moved_to_foreground) {
+      GtkWidget *kill_btn =
+          gtk_button_new_from_icon_name ("process-stop-symbolic");
+      gtk_widget_add_css_class (kill_btn, "icon-button");
+      gtk_widget_add_css_class (kill_btn, "bg-app-action-btn");
+      gtk_widget_add_css_class (kill_btn, "destructive-action");
+      gtk_widget_set_focus_on_click (kill_btn, FALSE);
+      gtk_widget_set_tooltip_text (
+          kill_btn, tr ("Force Kill Process Tree", "立即强制结束进程树"));
+      g_signal_connect (kill_btn, "clicked",
+                        G_CALLBACK (on_bg_app_force_kill_tree_clicked), row);
+      gtk_box_append (GTK_BOX (actions_box), kill_btn);
+    }
   }
 
   if (gtk_widget_get_first_child (actions_box) != nullptr)
@@ -4460,7 +4505,8 @@ compute_bg_menu_digest (const std::vector<winome::BackgroundAppEntry> &entries,
     out += e.title;
     out += ':';
     out += e.detail;
-    out += ';';
+    out += e.moved_to_foreground ? ":F" : ":B";
+    out += e.close_failed ? "X;" : "O;";
   }
   return out;
 }

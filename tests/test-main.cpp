@@ -9378,6 +9378,61 @@ int main() {
           Act::None);
   }
 
+  // Stage 3 tests: workspace thumbnail threshold (#9), process-tree bottom-up
+  // kill ordering (#11), Taskband FavoritesResolve ShellLink scanner (#7), and
+  // taskbar_pins_imported config roundtrip.
+  {
+    // Dynamic workspaces: hidden for 1 or 2 desktops (1 active + 1 trailing empty),
+    // shown for >= 3 or during active window drag.
+    CHECK(!winome::should_show_overview_workspace_thumbs(true, 1, true, false));
+    CHECK(!winome::should_show_overview_workspace_thumbs(true, 2, true, false));
+    CHECK(winome::should_show_overview_workspace_thumbs(true, 3, true, false));
+    CHECK(winome::should_show_overview_workspace_thumbs(true, 2, true, true));
+    // Fixed workspaces: shown as soon as >= 2 desktops.
+    CHECK(!winome::should_show_overview_workspace_thumbs(true, 1, false, false));
+    CHECK(winome::should_show_overview_workspace_thumbs(true, 2, false, false));
+    CHECK(!winome::should_show_overview_workspace_thumbs(false, 4, true, true));
+
+    // Process tree bottom-up ordering (grandchildren before children before root) + cycle safety.
+    std::vector<winome::ProcessTreeNode> nodes = {
+        {100, 1},
+        {200, 100},
+        {201, 100},
+        {300, 200},
+        {400, 999},  // unrelated process
+    };
+    const auto tree = winome::collect_process_tree_bottom_up({100}, nodes);
+    CHECK(tree.size() == 4);
+    CHECK(tree[0] == 300);  // deepest child first
+    CHECK(tree[1] == 200);
+    CHECK(tree[2] == 201);
+    CHECK(tree[3] == 100);  // root last
+    // Cycle safety: 500 -> 501 -> 500 must terminate cleanly.
+    const auto cyc = winome::collect_process_tree_bottom_up(
+        {500}, {{500, 501}, {501, 500}});
+    CHECK(cyc.size() == 2);
+
+    // Embedded ShellLink header scanner for Taskband\FavoritesResolve (#7).
+    std::vector<uint8_t> blob(220, 0);
+    static constexpr uint8_t kSig[20] = {
+        0x4C, 0x00, 0x00, 0x00,
+        0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46,
+    };
+    std::memcpy(blob.data() + 12, kSig, 20);
+    std::memcpy(blob.data() + 110, kSig, 20);
+    const auto offs = winome::extract_shell_link_header_offsets(blob.data(), blob.size());
+    CHECK(offs.size() == 2 && offs[0] == 12 && offs[1] == 110);
+
+    // Config serialization roundtrip for taskbar_pins_imported.
+    winome::WinomeConfig c_in;
+    c_in.taskbar_pins_imported = true;
+    const std::string serialized = winome::serialize_config(c_in, false);
+    winome::WinomeConfig c_out;
+    CHECK(winome::parse_config(serialized, &c_out));
+    CHECK(c_out.taskbar_pins_imported);
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

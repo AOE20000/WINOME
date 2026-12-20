@@ -38,6 +38,13 @@ struct BackgroundAppEntry {
   int icon_height = 0;
   std::vector<uint8_t> rgba_pixels;
   std::string fallback_icon_name;
+  bool moved_to_foreground = false;  // retained briefly after leaving background
+  bool close_failed = false;         // standard close did not terminate all PIDs
+};
+
+struct ProcessTreeNode {
+  uint32_t pid = 0;
+  uint32_t parent_pid = 0;
 };
 
 struct RawProcessInfo {
@@ -78,6 +85,18 @@ void background_apps_activate(const BackgroundAppEntry& entry,
 void background_apps_quit_async(const BackgroundAppEntry& entry,
                                 void (*on_done)(void*) = nullptr,
                                 void* user_data = nullptr);
+
+// Immediately force-kill the entire descendant process tree (children first)
+// using CreateToolhelp32Snapshot on a worker thread.
+void background_apps_force_kill_tree_async(const BackgroundAppEntry& entry,
+                                           void (*on_done)(void*) = nullptr,
+                                           void* user_data = nullptr);
+
+// Pure helper: expand @roots through @snapshot (pid -> parent_pid) and return
+// unique PIDs ordered children-before-parents (cycle-safe, deterministic).
+std::vector<uint32_t> collect_process_tree_bottom_up(
+    const std::vector<uint32_t>& roots,
+    const std::vector<ProcessTreeNode>& snapshot);
 
 // Pure helpers exposed for deterministic unit testing.
 std::string compact_tray_title_and_detail(const std::string& raw_title,

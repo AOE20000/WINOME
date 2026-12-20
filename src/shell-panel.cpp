@@ -3384,6 +3384,7 @@ typedef struct PanelStatus {
   guint ime_timer_id;
   HWND last_external_fg;
   PanelPopover *win_x_pp;
+  char last_lang[16];
 } PanelStatus;
 
 // Sync Activities workspace dots with active Windows virtual desktops
@@ -5014,12 +5015,55 @@ winome_shell_panel_popover_just_closed (void)
 
 // --- Panel entry point ------------------------------------------------------
 
+static void rebuild_ime_popover_list (PanelStatus *st);
+
+static void
+replace_panel_popover_child (GtkWidget *old_child, GtkWidget *new_child)
+{
+  if (old_child == nullptr || new_child == nullptr)
+    return;
+  GtkWidget *top = GTK_WIDGET (gtk_widget_get_root (old_child));
+  PanelPopover *pp =
+      (top != nullptr)
+          ? static_cast<PanelPopover *> (
+                g_object_get_data (G_OBJECT (top), "panel-popover"))
+          : nullptr;
+  if (pp == nullptr || pp->card == nullptr)
+    return;
+  gtk_box_remove (GTK_BOX (pp->card), old_child);
+  pp->child = new_child;
+  gtk_box_append (GTK_BOX (pp->card), new_child);
+}
+
 static void
 on_panel_config_changed (void *data)
 {
   auto *st = static_cast<PanelStatus *> (data);
   if (st == nullptr || st->destroyed)
     return;
+  const char *cur_lang = winome::current_locale ();
+  const bool lang_changed =
+      (cur_lang != nullptr && st->last_lang[0] != '\0' &&
+       std::strcmp (st->last_lang, cur_lang) != 0);
+  if (cur_lang != nullptr)
+    std::snprintf (st->last_lang, sizeof (st->last_lang), "%s", cur_lang);
+
+  if (lang_changed) {
+    winome_shell_panel_close_popovers_immediate ();
+    if (st->quick_settings != nullptr) {
+      GtkWidget *fresh_qs = winome_quick_settings_new ();
+      replace_panel_popover_child (st->quick_settings, fresh_qs);
+      st->quick_settings = fresh_qs;
+    }
+    if (st->date_menu != nullptr) {
+      GtkWidget *fresh_cal = winome_calendar_new ();
+      replace_panel_popover_child (st->date_menu, fresh_cal);
+      st->date_menu = fresh_cal;
+    }
+    if (st->ime_list_box != nullptr)
+      rebuild_ime_popover_list (st);
+  }
+
   if (st->tray_button != nullptr) {
     const bool show_top_tray = (winome::get_config ().tray_location == "panel");
     if (!show_top_tray && st->tray_menu != nullptr &&
@@ -6139,6 +6183,8 @@ build_shell_panel (bool primary)
   status->is_primary = primary;
   status->desktop_count = -1;
   status->active_desktop = -1;
+  if (const char *loc = winome::current_locale ())
+    std::snprintf (status->last_lang, sizeof (status->last_lang), "%s", loc);
   g_object_set_data (G_OBJECT (panel), "panel-status", status);
   GtkWidget *activities_indicators = nullptr;
   GtkWidget *activities_btn =

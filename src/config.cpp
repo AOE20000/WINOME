@@ -556,6 +556,12 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += ",";
   out += nl;
   out += ind;
+  out += "\"taskbar_pins_imported\":";
+  out += sp;
+  out += cfg.taskbar_pins_imported ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
   out += "\"pinned_apps\":";
   out += sp;
   out += "[";
@@ -703,6 +709,8 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_bool(json, &pos, &cfg.game_quiet_mode);
     else if (key == "developer_mode")
       ok = parse_json_bool(json, &pos, &cfg.developer_mode);
+    else if (key == "taskbar_pins_imported")
+      ok = parse_json_bool(json, &pos, &cfg.taskbar_pins_imported);
     else if (key == "pinned_apps")
       ok = parse_json_string_array(json, &pos, &cfg.pinned_apps);
     else if (key == "pinned_tray_icons")
