@@ -2434,10 +2434,16 @@ overview_dash_repopulate (
                                           &batch_desktops);
   }
 
+  const bool isolate_by_monitor =
+      cfg.dash_isolate_workspaces && monitor != nullptr &&
+      (ws_mode == ws::MultiMonitorWorkspaceMode::Independent ||
+       ws_mode == ws::MultiMonitorWorkspaceMode::PrimaryOnly);
   std::vector<DashWindowEntry> windows;
   windows.reserve (raw_candidates.size ());
   for (size_t i = 0; i < raw_candidates.size (); ++i) {
     DashWindowEntry &cand = raw_candidates[i];
+    const bool same_monitor =
+        !isolate_by_monitor || ws::window_belongs_to_monitor (cand.hwnd, monitor);
     int win_ws = -1;
     bool on_cur = false;
     if (vd_avail) {
@@ -2456,8 +2462,9 @@ overview_dash_repopulate (
       if (win_ws < 0 && cfg.dash_isolate_workspaces)
         on_cur = ws::window_on_active_workspace (cand.hwnd, monitor);
     }
-    if (!should_include_dash_window (cfg.dash_isolate_workspaces, vd_avail,
-                                     target_ws, win_ws, on_cur, cand.cloaked)) {
+    if (!should_include_dash_window_on_monitor (
+            cfg.dash_isolate_workspaces, isolate_by_monitor, same_monitor,
+            vd_avail, target_ws, win_ws, on_cur, cand.cloaked)) {
       continue;
     }
     cand.desktop_index = win_ws;

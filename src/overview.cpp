@@ -5937,12 +5937,20 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
 
   double wa_aspect = (double)mw / (double)wa_h;
 
-  // WINDOW_PICKER workspace box.
-  int picker_ws_h = std::max ((int)(box.bottom - box.top), 72);
-  int picker_ws_w = std::min ((int)(picker_ws_h * wa_aspect + 0.5), mw);
+  // WINDOW_PICKER workspace box: strictly preserve monitor workarea aspect
+  // ratio even on portrait/tall screens so wallpaper cards never show a blank
+  // side seam (Item 35).
+  int avail_picker_h = std::max ((int)(box.bottom - box.top), 72);
+  int picker_ws_h = avail_picker_h;
+  int picker_ws_w = (int)(picker_ws_h * wa_aspect + 0.5);
+  if (picker_ws_w > mw) {
+    picker_ws_w = mw;
+    picker_ws_h = std::clamp ((int)(mw / wa_aspect + 0.5), 72, avail_picker_h);
+  }
   int picker_ws_x = (mw - picker_ws_w) / 2;
-  RECT ws_box_picker = {picker_ws_x, box.top, picker_ws_x + picker_ws_w,
-                        box.top + picker_ws_h};
+  int picker_ws_y = box.top + (avail_picker_h - picker_ws_h) / 2;
+  RECT ws_box_picker = {picker_ws_x, picker_ws_y, picker_ws_x + picker_ws_w,
+                        picker_ws_y + picker_ws_h};
 
   // APP_GRID 15% workspace bar & AppGrid vertical band.
   // Note: search_total already includes .search-entry's CSS margin-top (24px)
@@ -5952,7 +5960,11 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
   int max_ws_h = std::max (72, avail_bottom - grid_ws_top - spacing - 320);
   int grid_ws_h =
       std::clamp ((int)(wa_h * kSmallWorkspaceRatio + 0.5), 72, max_ws_h);
-  int grid_ws_w = std::min ((int)(grid_ws_h * wa_aspect + 0.5), mw);
+  int grid_ws_w = (int)(grid_ws_h * wa_aspect + 0.5);
+  if (grid_ws_w > mw) {
+    grid_ws_w = mw;
+    grid_ws_h = std::clamp ((int)(mw / wa_aspect + 0.5), 72, max_ws_h);
+  }
   int grid_ws_x = (mw - grid_ws_w) / 2;
   RECT ws_box_grid = {grid_ws_x, grid_ws_top, grid_ws_x + grid_ws_w,
                       grid_ws_top + grid_ws_h};
@@ -7407,6 +7419,12 @@ switch_finish (bool restore_hover)
       m_target_state == ControlsState::WINDOW_PICKER) {
     set_hover (slot_at_cursor ());
   }
+  // Release dynamic empty-workspace pruning deferral now that the 250ms slide
+  // animation has settled, then prune cleanly after a short quiet period (Item 33).
+  if (ws::is_defer_dynamic_prune ()) {
+    ws::set_defer_dynamic_prune (false);
+    schedule_dynamic_workspaces_check (160);
+  }
   if (m_anim.source == 0)
     if (g_live_wallpaper_owner == this) live_wallpaper_set_paused (false);
   // Synchronize live window stamps after the workspace switch completes so
@@ -7619,6 +7637,10 @@ switch_workspace_from_user (int target)
   // Explorer COM roundtrips on the GTK main thread) and coalesce rapid OS
   // desktop switches onto a 45ms latest-target-wins async commit (flushed
   // immediately if Overview starts closing).
+  // Defer dynamic empty-workspace pruning while the 250ms scroll animation is
+  // running so scrolling off empty workspace 1 -> workspace 2 never removes 1
+  // mid-slide and shifts indices out from under the user (Item 33).
+  ws::set_defer_dynamic_prune (true);
   switch_workspace_animated (target, true, count);
   if (ws::effective_mode () == ws::MultiMonitorWorkspaceMode::Span) {
     sync_sibling_views_workspace_switch (this, target, count);
@@ -8015,6 +8037,10 @@ finish_hide (void)
   m_uncloak_on_after_paint = false;
   cancel_uncloak_fallback ();
   cancel_vd_cloak_guard ();
+  if (ws::is_defer_dynamic_prune ()) {
+    ws::set_defer_dynamic_prune (false);
+    schedule_dynamic_workspaces_check (160);
+  }
   winome_shell_panel_set_workspace_scroll_for_monitor (resolve_monitor (), -1, -1.0);
   if (g_live_wallpaper_owner == this) {
     live_wallpaper_stop ();
@@ -8300,10 +8326,23 @@ delayed_rebuild_cb (gpointer user_data G_GNUC_UNUSED)
           dismiss ("ov-close-confirm");
           return G_SOURCE_REMOVE;
         }
-        m_last_stubborn_close_hwnd = closed;
-        m_last_stubborn_close_us = g_get_monotonic_time ();
-        g_print ("[ov] close target=%p still open after delay (no-op rebuild skipped; click again to focus)\n",
-                 static_cast<void *> (closed));
+        const bool modal_blocked = !IsWindowEnabled (closed);
+        if (modal_blocked) {
+          m_last_stubborn_close_hwnd = closed;
+          m_last_stubborn_close_us = g_get_monotonic_time ();
+          g_print ("[ov] close target=%p disabled by modal dialog (click again to focus)\n",
+                   static_cast<void *> (closed));
+        } else {
+          // Multi-tab window (e.g. Win11 File Explorer / browser / terminal)
+          // stayed open after closing one tab: do NOT treat as stubborn modal
+          // so the next click continues closing tabs inside Overview (Item 1).
+          if (m_last_stubborn_close_hwnd == closed) {
+            m_last_stubborn_close_hwnd = nullptr;
+            m_last_stubborn_close_us = 0;
+          }
+          g_print ("[ov] close target=%p still open and enabled (multi-tab; keeping Overview open)\n",
+                   static_cast<void *> (closed));
+        }
         return G_SOURCE_REMOVE;
       }
       // Only rebuild if live-watch has not already removed @closed from slots.
@@ -9392,8 +9431,10 @@ on_overview_scroll (GtkEventControllerScroll *ctrl G_GNUC_UNUSED, double dx,
     if (!m_opening_in_progress)
       return GDK_EVENT_PROPAGATE;
     const gint64 now_us = g_get_monotonic_time ();
+    // Match App Grid scroll cooldown (150ms discrete & smooth, Item 38).
     const int step = winome::resolve_workspace_scroll_step (
-        delta, now_us - m_last_ws_scroll_us, &m_ws_scroll_accum);
+        delta, now_us - m_last_ws_scroll_us, &m_ws_scroll_accum,
+        150000, 150000);
     if (step != 0) {
       m_last_ws_scroll_us = now_us;
       m_pending_open_ws_delta =
@@ -9422,8 +9463,10 @@ on_overview_scroll (GtkEventControllerScroll *ctrl G_GNUC_UNUSED, double dx,
     return GDK_EVENT_PROPAGATE;
 
   const gint64 now_us = g_get_monotonic_time ();
+  // Match App Grid scroll cooldown (150ms discrete & smooth, Item 38).
   const int step = winome::resolve_workspace_scroll_step (
-      delta, now_us - m_last_ws_scroll_us, &m_ws_scroll_accum);
+      delta, now_us - m_last_ws_scroll_us, &m_ws_scroll_accum,
+      150000, 150000);
   if (step == 0)
     return GDK_EVENT_STOP;
 
@@ -11160,6 +11203,8 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
                 pat, animating ? CAIRO_FILTER_FAST : CAIRO_FILTER_BILINEAR);
             if (wr.repeat_tile)
               cairo_pattern_set_extend (pat, CAIRO_EXTEND_REPEAT);
+            else
+              cairo_pattern_set_extend (pat, CAIRO_EXTEND_PAD);
 
             const double r =
                 use_rounded
@@ -11245,6 +11290,8 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
                 pat, animating ? CAIRO_FILTER_FAST : CAIRO_FILTER_BILINEAR);
             if (wr.repeat_tile)
               cairo_pattern_set_extend (pat, CAIRO_EXTEND_REPEAT);
+            else
+              cairo_pattern_set_extend (pat, CAIRO_EXTEND_PAD);
             cairo_paint (cr);
             cairo_destroy (cr);
             gtk_snapshot_pop (snapshot);
@@ -11612,14 +11659,22 @@ on_chrome_clicked (GtkButton *btn G_GNUC_UNUSED,
       owner->m_last_stubborn_close_hwnd == target &&
       (g_get_monotonic_time () - owner->m_last_stubborn_close_us) <=
           8LL * 1000LL * 1000LL) {
+    HWND popup = GetLastActivePopup (target);
+    const bool modal_blocked =
+        !IsWindowEnabled (target) ||
+        (popup != nullptr && popup != target && IsWindow (popup) &&
+         IsWindowVisible (popup));
     owner->m_last_stubborn_close_hwnd = nullptr;
     owner->m_last_stubborn_close_us = 0;
-    g_print ("[ov] close target=%p clicked again while still open -> focusing for in-app dialog\n",
-             static_cast<void *> (target));
-    owner->set_hover (-1, true);
-    g_pending_activate_hwnd = target;
-    owner->dismiss ("ov-close-stubborn-focus");
-    return;
+    if (modal_blocked) {
+      g_print ("[ov] close target=%p clicked again while modal-blocked -> focusing\n",
+               static_cast<void *> (target));
+      owner->set_hover (-1, true);
+      g_pending_activate_hwnd =
+          (popup != nullptr && popup != target) ? popup : target;
+      owner->dismiss ("ov-close-stubborn-focus");
+      return;
+    }
   }
   if (target != nullptr && IsWindow (target)) {
     const BOOL posted = PostMessageW (target, WM_CLOSE, 0, 0);

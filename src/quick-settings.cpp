@@ -65,7 +65,8 @@ static gboolean quick_settings_is_menu_open_for (GtkWidget *quick_settings,
                                                  GtkWidget *anchor);
 static void quick_settings_toggle_inline_menu (GtkWidget *quick_settings,
                                                GtkWidget *anchor,
-                                               GtkWidget *menu);
+                                               GtkWidget *menu,
+                                               GtkWidget *highlight = NULL);
 
 // --- QuickToggle -------------------------------------------------------------
 //
@@ -1554,8 +1555,10 @@ typedef struct {
   GPtrArray *children;
   GtkWidget *drawer_child;
   GtkWidget *drawer_anchor;
+  GtkWidget *drawer_highlight;
   GtkWidget *pending_child;
   GtkWidget *pending_anchor;
+  GtkWidget *pending_highlight;
   DrawerPhase drawer_phase;
   guint anim_tick_id;
   gint64 anim_start_us;
@@ -1605,6 +1608,7 @@ grid_clear_pending (WinomeQuickSettingsGrid *self)
 {
   g_clear_object (&self->pending_child);
   self->pending_anchor = NULL;
+  self->pending_highlight = NULL;
 }
 
 static void
@@ -1615,6 +1619,7 @@ grid_detach_drawer (WinomeQuickSettingsGrid *self)
     self->drawer_child = NULL;
   }
   self->drawer_anchor = NULL;
+  self->drawer_highlight = NULL;
 }
 
 // Measure natural height of the inline QuickToggleMenu card at @for_width.
@@ -1652,16 +1657,67 @@ grid_current_slot_height (WinomeQuickSettingsGrid *self, int for_width,
   return (int)(self->drawer_slot_h + 0.5);
 }
 
+static bool
+widget_contains_descendant (GtkWidget *ancestor, GtkWidget *target)
+{
+  for (GtkWidget *cur = target; cur != NULL; cur = gtk_widget_get_parent (cur)) {
+    if (cur == ancestor)
+      return true;
+  }
+  return false;
+}
+
 static void
-grid_set_dimmed (WinomeQuickSettingsGrid *self, GtkWidget *keep_clear)
+clear_dimmed_recursive (GtkWidget *w)
+{
+  if (w == NULL)
+    return;
+  gtk_widget_remove_css_class (w, "quick-settings-dimmed");
+  for (GtkWidget *ch = gtk_widget_get_first_child (w); ch != NULL;
+       ch = gtk_widget_get_next_sibling (ch)) {
+    clear_dimmed_recursive (ch);
+  }
+}
+
+static void
+dim_siblings_except_target (GtkWidget *container, GtkWidget *target)
+{
+  if (container == NULL || target == NULL)
+    return;
+  for (GtkWidget *ch = gtk_widget_get_first_child (container); ch != NULL;
+       ch = gtk_widget_get_next_sibling (ch)) {
+    if (ch == target) {
+      clear_dimmed_recursive (ch);
+    } else if (widget_contains_descendant (ch, target)) {
+      gtk_widget_remove_css_class (ch, "quick-settings-dimmed");
+      dim_siblings_except_target (ch, target);
+    } else {
+      gtk_widget_add_css_class (ch, "quick-settings-dimmed");
+    }
+  }
+}
+
+static void
+grid_set_dimmed (WinomeQuickSettingsGrid *self, GtkWidget *keep_clear,
+                 GtkWidget *highlight = NULL)
 {
   for (guint i = 0; i < self->children->len; i++) {
     QuickGridChild *c =
         static_cast<QuickGridChild *> (g_ptr_array_index (self->children, i));
-    if (keep_clear != NULL && c->widget != keep_clear)
+    if (keep_clear == NULL) {
+      clear_dimmed_recursive (c->widget);
+    } else if (c->widget != keep_clear) {
+      clear_dimmed_recursive (c->widget);
       gtk_widget_add_css_class (c->widget, "quick-settings-dimmed");
-    else
-      gtk_widget_remove_css_class (c->widget, "quick-settings-dimmed");
+    } else if (highlight != NULL && highlight != keep_clear &&
+               widget_contains_descendant (keep_clear, highlight)) {
+      // Multi-button header row (Item 12): dim sibling buttons inside the
+      // header row so only the active trigger button (e.g. Power) stays bright.
+      clear_dimmed_recursive (c->widget);
+      dim_siblings_except_target (c->widget, highlight);
+    } else {
+      clear_dimmed_recursive (c->widget);
+    }
   }
 }
 
@@ -1752,12 +1808,14 @@ grid_target_slot_height (WinomeQuickSettingsGrid *self)
 // Attach @menu under @anchor with opacity 0 and start Phase 1 (height expansion).
 static void
 grid_open_drawer_now (WinomeQuickSettingsGrid *self, GtkWidget *anchor,
-                      GtkWidget *menu, double from_slot_h)
+                      GtkWidget *menu, double from_slot_h,
+                      GtkWidget *highlight = NULL)
 {
   grid_stop_anim (self);
   grid_detach_drawer (self);
 
   self->drawer_anchor = anchor;
+  self->drawer_highlight = highlight;
   self->drawer_child = menu;
   gtk_widget_set_opacity (menu, 0.0);
   gtk_widget_set_can_target (menu, FALSE);
@@ -1765,7 +1823,7 @@ grid_open_drawer_now (WinomeQuickSettingsGrid *self, GtkWidget *anchor,
 
   self->drawer_opacity = 0.0;
   self->drawer_slot_h = MAX (0.0, from_slot_h);
-  grid_set_dimmed (self, anchor);
+  grid_set_dimmed (self, anchor, highlight);
 
   int target_h = grid_target_slot_height (self);
   const int base_ms = winome::QUICK_SETTINGS_ANIMATION_TIME / 2;
@@ -1783,8 +1841,10 @@ static void
 grid_promote_pending (WinomeQuickSettingsGrid *self, double from_slot_h)
 {
   GtkWidget *anchor = self->pending_anchor;
+  GtkWidget *highlight = self->pending_highlight;
   GtkWidget *menu = self->pending_child;
   self->pending_anchor = NULL;
+  self->pending_highlight = NULL;
   self->pending_child = NULL;
   if (anchor == NULL || menu == NULL) {
     g_clear_object (&menu);
@@ -1792,7 +1852,7 @@ grid_promote_pending (WinomeQuickSettingsGrid *self, double from_slot_h)
   }
   // grid_open_drawer_now parents @menu and sinks/uses the ref we transfer.
   GtkWidget *menu_unowned = menu;
-  grid_open_drawer_now (self, anchor, menu_unowned, from_slot_h);
+  grid_open_drawer_now (self, anchor, menu_unowned, from_slot_h, highlight);
   g_object_unref (menu_unowned);
 }
 
@@ -2227,13 +2287,16 @@ quick_settings_is_menu_open_for (GtkWidget *quick_settings, GtkWidget *anchor)
 
 static void
 quick_settings_toggle_inline_menu (GtkWidget *quick_settings,
-                                   GtkWidget *anchor, GtkWidget *menu)
+                                   GtkWidget *anchor, GtkWidget *menu,
+                                   GtkWidget *highlight)
 {
   WinomeQuickSettingsGrid *grid = get_qs_grid (quick_settings);
   if (grid == NULL || anchor == NULL || menu == NULL)
     return;
 
-  if (quick_settings_is_menu_open_for (quick_settings, anchor)) {
+  const bool same_trigger =
+      grid->drawer_anchor == anchor && grid->drawer_highlight == highlight;
+  if (same_trigger && quick_settings_is_menu_open_for (quick_settings, anchor)) {
     g_object_ref_sink (menu);
     g_object_unref (menu);
     winome_quick_settings_close_menu (quick_settings, TRUE);
@@ -2241,11 +2304,11 @@ quick_settings_toggle_inline_menu (GtkWidget *quick_settings,
   }
 
   // Re-opening the same drawer mid-close cleanly reverses the active tween.
-  if (grid->drawer_anchor == anchor && grid->drawer_child != NULL) {
+  if (same_trigger && grid->drawer_child != NULL) {
     g_object_ref_sink (menu);
     g_object_unref (menu);
     grid_clear_pending (grid);
-    grid_set_dimmed (grid, anchor);
+    grid_set_dimmed (grid, anchor, highlight);
     const int base_ms = winome::QUICK_SETTINGS_ANIMATION_TIME / 2;
     if (grid->drawer_phase == DrawerPhase::ClosingFade) {
       gtk_widget_set_can_target (grid->drawer_child, TRUE);
@@ -2268,13 +2331,14 @@ quick_settings_toggle_inline_menu (GtkWidget *quick_settings,
 
   if (grid->drawer_phase == DrawerPhase::Closed || grid->drawer_child == NULL) {
     grid_clear_pending (grid);
-    grid_open_drawer_now (grid, anchor, menu, 0.0);
+    grid_open_drawer_now (grid, anchor, menu, 0.0, highlight);
     return;
   }
 
   // Another menu is currently open or closing: queue @menu after fade-out.
   grid_clear_pending (grid);
   grid->pending_anchor = anchor;
+  grid->pending_highlight = highlight;
   grid->pending_child = GTK_WIDGET (g_object_ref_sink (menu));
   if (grid->drawer_phase == DrawerPhase::Open ||
       grid->drawer_phase == DrawerPhase::OpeningFade ||
@@ -2671,11 +2735,13 @@ on_settings_gear_right_click (GtkGestureClick *gesture,
   };
   ++n;
 
+  GtkWidget *gear_btn =
+      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
   GtkWidget *menu = build_quick_menu_full (
       items, n, "preferences-system-symbolic",
       tr ("Settings Shortcut", "设置快捷菜单"), nullptr, FALSE);
   if (menu != nullptr)
-    quick_settings_toggle_inline_menu (qs, row, menu);
+    quick_settings_toggle_inline_menu (qs, row, menu, gear_btn);
 }
 
 static void
@@ -2688,14 +2754,9 @@ on_power_item_clicked (GtkButton *button, gpointer user_data)
   if (qs == NULL || anchor == NULL)
     return;
 
-  if (quick_settings_is_menu_open_for (qs, anchor)) {
-    winome_quick_settings_close_menu (qs, TRUE);
-    return;
-  }
-
   GtkWidget *menu = build_power_menu (NULL);
   if (menu != NULL)
-    quick_settings_toggle_inline_menu (qs, anchor, menu);
+    quick_settings_toggle_inline_menu (qs, anchor, menu, GTK_WIDGET (button));
 }
 
 // Each row needs its own target mode, so wrap it in a tiny heap struct kept

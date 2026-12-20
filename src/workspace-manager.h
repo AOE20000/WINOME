@@ -627,8 +627,14 @@ inline RECT compute_cross_monitor_window_rect(const RECT& src_win,
 
 // Query or move a specific window's workspace.
 int window_workspace(HWND hwnd, HMONITOR mon_hint = nullptr);
+bool window_belongs_to_monitor(HWND hwnd, HMONITOR mon);
 bool window_on_active_workspace(HWND hwnd, HMONITOR mon_hint = nullptr);
 bool move_window_to_workspace(HWND hwnd, HMONITOR mon, int target_index);
+
+// Defer dynamic empty-workspace pruning during active Overview workspace-switch
+// animations so leaving an empty workspace slides cleanly before removal (Item 33).
+void set_defer_dynamic_prune(bool defer);
+bool is_defer_dynamic_prune();
 
 // Transfer @hwnd onto (@dst_mon, @dst_ws), repositioning it across displays
 // cleanly (handling normal, maximized, and minimized windows) and updating

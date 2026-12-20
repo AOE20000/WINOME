@@ -87,6 +87,23 @@ should_include_dash_window (bool isolate_workspaces, bool vd_available,
   return window_desktop >= 0 && ((cloaked_flags & 0x2u) != 0);
 }
 
+inline bool
+should_include_dash_window_on_monitor (bool isolate_workspaces,
+                                       bool isolate_by_monitor,
+                                       bool same_monitor,
+                                       bool vd_available,
+                                       int active_desktop,
+                                       int window_desktop,
+                                       bool on_current,
+                                       DWORD cloaked_flags)
+{
+  if (isolate_workspaces && isolate_by_monitor && !same_monitor)
+    return false;
+  return should_include_dash_window (isolate_workspaces, vd_available,
+                                     active_desktop, window_desktop,
+                                     on_current, cloaked_flags);
+}
+
 // Pure helper (unit-tested): applies a drag-and-drop reorder or pin insertion
 // of @dragged_id at insertion gap @target_pos in @pinned_ids (normalized and
 // deduplicated). Matches upstream dash.js moveFavoriteToPos / addFavoriteAtPos.

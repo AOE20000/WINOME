@@ -3711,6 +3711,32 @@ void test_workarea_clamp_guard_and_fullscreen_hysteresis() {
     CHECK(skips.apply(1, 0x1001u, alive_fn));
     CHECK(!skips.contains(0x1001u));
   }
+
+  // Stage 1 P0 tests: Dash per-monitor workspace isolation (Item 36), deferred
+  // dynamic workspace prune flag (Item 33), and 150ms overview scroll cooldown (Item 38).
+  {
+    // Screen 2 window on ws 0 must be excluded from Screen 1 Dash when isolated.
+    CHECK(!winome::should_include_dash_window_on_monitor(
+        true, true, false, true, 0, 0, true, 0));
+    // Same-monitor window on ws 0 is included.
+    CHECK(winome::should_include_dash_window_on_monitor(
+        true, true, true, true, 0, 0, true, 0));
+    // Non-isolated Dash includes other-monitor windows.
+    CHECK(winome::should_include_dash_window_on_monitor(
+        false, false, false, true, 0, 0, true, 0));
+
+    // Deferred dynamic workspace prune toggle.
+    winome::ws::set_defer_dynamic_prune(true);
+    CHECK(winome::ws::is_defer_dynamic_prune());
+    winome::ws::set_defer_dynamic_prune(false);
+    CHECK(!winome::ws::is_defer_dynamic_prune());
+
+    // 150ms overview scroll cooldown matches App Grid.
+    double accum = 0.0;
+    CHECK(winome::resolve_workspace_scroll_step(1.0, 200000, &accum, 150000, 150000) == 1);
+    CHECK(winome::resolve_workspace_scroll_step(1.0, 80000, &accum, 150000, 150000) == 0);
+    CHECK(winome::resolve_workspace_scroll_step(1.0, 150000, &accum, 150000, 150000) == 1);
+  }
 }
 
 void test_hook_watchdog_and_lockfree_ring() {

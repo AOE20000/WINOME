@@ -58,6 +58,7 @@ struct RuntimeState {
   std::vector<ListenerEntry> listeners;
   guint primary_only_sync_timer = 0;
   std::atomic<bool> internal_vd_op{false};
+  std::atomic<bool> defer_dynamic_prune{false};
   std::mutex move_queue_mu;
   std::condition_variable move_queue_cv;
   std::deque<std::vector<BatchMoveIntent>> move_queue;
@@ -1154,7 +1155,8 @@ bool switch_to(HMONITOR mon, int target_index, HWND promote_hwnd) {
       moves = g_ws.model.switch_monitor(
           mon_key(mon), target_index, now_ms, &z_ranks,
           reinterpret_cast<uintptr_t>(promote_hwnd));
-      g_ws.model.sync_dynamic(mon_key(mon));
+      if (!g_ws.defer_dynamic_prune.load(std::memory_order_acquire))
+        g_ws.model.sync_dynamic(mon_key(mon));
       st = g_ws.model.state_for(mon_key(mon));
     }
     if (st.active == old_active && moves.empty())
@@ -1332,6 +1334,27 @@ bool move_window_to_workspace(HWND hwnd, HMONITOR mon, int target_index) {
   return vd::move_window_to_desktop(hwnd, target_index);
 }
 
+bool window_belongs_to_monitor(HWND hwnd, HMONITOR mon) {
+  if (hwnd == nullptr || mon == nullptr)
+    return true;
+  if (effective_mode() == MultiMonitorWorkspaceMode::Independent) {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    WindowPlacement wp{};
+    if (g_ws.model.find_window(hwnd_key(hwnd), &wp) && wp.monitor != 0)
+      return wp.monitor == mon_key(mon);
+  }
+  HMONITOR cur_mon = monitor_of_window(hwnd);
+  return cur_mon == nullptr || cur_mon == mon;
+}
+
+void set_defer_dynamic_prune(bool defer) {
+  g_ws.defer_dynamic_prune.store(defer, std::memory_order_release);
+}
+
+bool is_defer_dynamic_prune() {
+  return g_ws.defer_dynamic_prune.load(std::memory_order_acquire);
+}
+
 bool transfer_window_to_monitor_workspace(HWND hwnd,
                                           HMONITOR dst_mon,
                                           int dst_ws,
@@ -1339,6 +1362,13 @@ bool transfer_window_to_monitor_workspace(HWND hwnd,
                                           bool use_drop_point) {
   if (hwnd == nullptr || !IsWindow(hwnd) || dst_mon == nullptr)
     return false;
+  // Never issue Win32 placement/show calls on a hung window from the GTK UI
+  // thread — synchronous window messages would freeze WINOME (Item 37).
+  if (IsHungAppWindow(hwnd) != FALSE) {
+    g_print("[ws] skip cross-monitor transfer for hung hwnd=%p\n",
+            static_cast<void*>(hwnd));
+    return false;
+  }
 
   MONITORINFO dst_mi{};
   dst_mi.cbSize = sizeof(dst_mi);
@@ -1383,19 +1413,32 @@ bool transfer_window_to_monitor_workspace(HWND hwnd,
 
     if (was_iconic && have_wp) {
       wp.rcNormalPosition = dst_rect;
+      wp.flags |= WPF_ASYNCWINDOWPLACEMENT;
       SetWindowPlacement(hwnd, &wp);
     } else if (was_zoomed) {
-      ShowWindow(hwnd, SW_RESTORE);
+      // Non-blocking restore -> move -> re-maximize sequence so a slow or
+      // suddenly hung app can never stall the GTK main thread (Item 37).
+      ShowWindowAsync(hwnd, SW_RESTORE);
       SetWindowPos(hwnd, nullptr, dst_rect.left, dst_rect.top,
                    dst_rect.right - dst_rect.left,
                    dst_rect.bottom - dst_rect.top,
-                   SWP_NOZORDER | SWP_NOACTIVATE);
-      ShowWindow(hwnd, SW_MAXIMIZE);
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+      g_timeout_add(
+          75,
+          [](gpointer ud) -> gboolean {
+            HWND target = static_cast<HWND>(ud);
+            if (target != nullptr && IsWindow(target) &&
+                !IsHungAppWindow(target) && !IsIconic(target)) {
+              ShowWindowAsync(target, SW_MAXIMIZE);
+            }
+            return G_SOURCE_REMOVE;
+          },
+          hwnd);
     } else {
       SetWindowPos(hwnd, nullptr, dst_rect.left, dst_rect.top,
                    dst_rect.right - dst_rect.left,
                    dst_rect.bottom - dst_rect.top,
-                   SWP_NOZORDER | SWP_NOACTIVATE);
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
     }
   } else if (!IsIconic(hwnd) && !IsZoomed(hwnd)) {
     // If Windows already dragged >50% of a live window onto dst_mon, ensure
@@ -1412,7 +1455,7 @@ bool transfer_window_to_monitor_workspace(HWND hwnd,
         SetWindowPos(hwnd, nullptr, clamped.left, clamped.top,
                      clamped.right - clamped.left,
                      clamped.bottom - clamped.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
       }
     }
   }
