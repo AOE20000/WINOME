@@ -8,7 +8,9 @@
 #include "live-wallpaper.h"
 
 #include <d3d11.h>
+#include <dcomptypes.h>
 #include <dxgi.h>
+#include <dxgi1_3.h>
 #include <inspectable.h>
 #include <windows.foundation.h>
 #include <windows.graphics.capture.h>
@@ -83,10 +85,24 @@ static const IID kIidDirect3DDevice = {
 static const IID kIidDxgiInterfaceAccess = {
     0xa9b3d012, 0x3df2, 0x4ee3,
     {0xb8, 0xd1, 0x86, 0x95, 0xf4, 0x57, 0xd3, 0xc1}};
+static const IID kIidIDXGIAdapterLocal = {
+    0x2411e7e1, 0x12ac, 0x4ccf,
+    {0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0}};
+static const IID kIidIDXGIFactoryMediaLocal = {
+    0x41e7d1f2, 0xa591, 0x4f7b,
+    {0xa2, 0xe5, 0xfa, 0x9c, 0x84, 0x3e, 0x1c, 0x12}};
+static const IID kIidID3D11Texture2DLocal = {
+    0x6f15aaf2, 0xd208, 0x4e89,
+    {0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}};
+
+#ifndef COMPOSITIONOBJECT_ALL_ACCESS
+#define COMPOSITIONOBJECT_ALL_ACCESS 0x0003L
+#endif
 
 struct DynamicWgcApi {
   HMODULE combase = nullptr;
   HMODULE d3d11 = nullptr;
+  HMODULE dcomp = nullptr;
   HRESULT (WINAPI* RoInitialize)(int) = nullptr;
   void (WINAPI* RoUninitialize)() = nullptr;
   HRESULT (WINAPI* RoGetActivationFactory)(HSTRING, REFIID, void**) = nullptr;
@@ -98,6 +114,8 @@ struct DynamicWgcApi {
       ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**) = nullptr;
   HRESULT (WINAPI* CreateDirect3D11DeviceFromDXGIDeviceFn)(
       IDXGIDevice*, IInspectable**) = nullptr;
+  HRESULT (WINAPI* DCompositionCreateSurfaceHandleFn)(
+      DWORD, SECURITY_ATTRIBUTES*, HANDLE*) = nullptr;
   bool ready = false;
   bool probed = false;
 };
@@ -108,6 +126,7 @@ DynamicWgcApi& wgc_api() {
     api.probed = true;
     api.combase = LoadLibraryW(L"combase.dll");
     api.d3d11 = LoadLibraryW(L"d3d11.dll");
+    api.dcomp = LoadLibraryW(L"dcomp.dll");
     auto load = [](HMODULE mod, auto& fn, const char* name) {
       if (mod != nullptr) {
         fn = reinterpret_cast<std::decay_t<decltype(fn)>>(
@@ -122,6 +141,8 @@ DynamicWgcApi& wgc_api() {
     load(api.d3d11, api.D3D11CreateDeviceFn, "D3D11CreateDevice");
     load(api.d3d11, api.CreateDirect3D11DeviceFromDXGIDeviceFn,
          "CreateDirect3D11DeviceFromDXGIDevice");
+    load(api.dcomp, api.DCompositionCreateSurfaceHandleFn,
+         "DCompositionCreateSurfaceHandle");
     api.ready = api.RoInitialize && api.RoUninitialize &&
                 api.RoGetActivationFactory && api.WindowsCreateString &&
                 api.WindowsDeleteString && api.D3D11CreateDeviceFn &&
@@ -360,10 +381,13 @@ struct LiveSessionState {
   LiveWallpaperTarget target{};
   RECT monitor_rect{};
   bool live_stream = true;
+  bool prefer_gpu_surface = false;
 #ifdef WINOME_NO_GLIB
   LiveWallpaperRawFrameCb on_raw_frame = nullptr;
+  LiveWallpaperGpuSurfaceCb on_gpu_surface = nullptr;
 #else
   LiveWallpaperFrameCb on_frame = nullptr;
+  LiveWallpaperGpuHandleCb on_gpu_handle = nullptr;
 #endif
   void* user_data = nullptr;
 
@@ -386,10 +410,14 @@ gboolean deliver_frame_idle(gpointer /*user_data*/) {
     frame = std::move(g_session.latest_frame);
     frame_gen = g_session.latest_frame_gen;
   }
-  if (!frame || frame->full_bytes == nullptr || frame->full_w <= 0 ||
-      frame->full_h <= 0) {
+  const bool has_full =
+      (frame && frame->full_bytes != nullptr && frame->full_w > 0 &&
+       frame->full_h > 0);
+  const bool has_thumb =
+      (frame && frame->thumb_bytes != nullptr && frame->thumb_w > 0 &&
+       frame->thumb_h > 0);
+  if (!has_full && !has_thumb)
     return G_SOURCE_REMOVE;
-  }
   if (frame_gen != g_session.session_gen.load(std::memory_order_acquire))
     return G_SOURCE_REMOVE;
 
@@ -405,19 +433,23 @@ gboolean deliver_frame_idle(gpointer /*user_data*/) {
     return G_SOURCE_REMOVE;
 
   gsize full_len = 0;
-  const auto* full_ptr = static_cast<const uint8_t*>(
-      g_bytes_get_data(frame->full_bytes, &full_len));
+  const uint8_t* full_ptr = nullptr;
+  if (has_full) {
+    full_ptr = static_cast<const uint8_t*>(
+        g_bytes_get_data(frame->full_bytes, &full_len));
+  }
   gsize thumb_len = 0;
   const uint8_t* thumb_ptr = nullptr;
-  if (frame->thumb_bytes != nullptr && frame->thumb_w > 0 &&
-      frame->thumb_h > 0) {
+  if (has_thumb) {
     thumb_ptr = static_cast<const uint8_t*>(
         g_bytes_get_data(frame->thumb_bytes, &thumb_len));
   }
-  if (full_ptr != nullptr && full_len > 0) {
-    cb(full_ptr, full_len, frame->full_w, frame->full_h, frame->full_stride,
-       thumb_ptr, thumb_len, frame->thumb_w, frame->thumb_h,
-       frame->thumb_stride, ud);
+  if ((full_ptr != nullptr && full_len > 0) ||
+      (thumb_ptr != nullptr && thumb_len > 0)) {
+    cb(full_ptr, full_len, has_full ? frame->full_w : 0,
+       has_full ? frame->full_h : 0, has_full ? frame->full_stride : 0,
+       thumb_ptr, thumb_len, has_thumb ? frame->thumb_w : 0,
+       has_thumb ? frame->thumb_h : 0, has_thumb ? frame->thumb_stride : 0, ud);
   }
   return G_SOURCE_REMOVE;
 #else
@@ -431,20 +463,22 @@ gboolean deliver_frame_idle(gpointer /*user_data*/) {
   if (cb == nullptr)
     return G_SOURCE_REMOVE;
 
-  GdkTexture* full_tex = gdk_memory_texture_new(
-      frame->full_w, frame->full_h, GDK_MEMORY_B8G8R8X8, frame->full_bytes,
-      frame->full_stride);
+  GdkTexture* full_tex = nullptr;
+  if (has_full) {
+    full_tex = gdk_memory_texture_new(
+        frame->full_w, frame->full_h, GDK_MEMORY_B8G8R8X8, frame->full_bytes,
+        frame->full_stride);
+  }
   GdkTexture* thumb_tex = nullptr;
-  if (frame->thumb_bytes != nullptr && frame->thumb_w > 0 &&
-      frame->thumb_h > 0) {
+  if (has_thumb) {
     thumb_tex = gdk_memory_texture_new(
         frame->thumb_w, frame->thumb_h, GDK_MEMORY_B8G8R8X8, frame->thumb_bytes,
         frame->thumb_stride);
   }
-  if (full_tex != nullptr) {
+  if (full_tex != nullptr || thumb_tex != nullptr)
     cb(full_tex, thumb_tex, ud);
+  if (full_tex != nullptr)
     g_object_unref(full_tex);
-  }
   if (thumb_tex != nullptr)
     g_object_unref(thumb_tex);
   return G_SOURCE_REMOVE;
@@ -482,6 +516,7 @@ void close_and_release_inspectable(IUnknown* obj) {
 void worker_main(LiveWallpaperTarget target,
                  RECT monitor_rect,
                  bool live_stream,
+                 bool prefer_gpu_surface,
                  uint64_t gen,
                  HANDLE stop_event) {
   DynamicWgcApi& api = wgc_api();
@@ -495,6 +530,16 @@ void worker_main(LiveWallpaperTarget target,
     ID3D11Device* d3d_dev = nullptr;
     ID3D11DeviceContext* d3d_ctx = nullptr;
     IDXGIDevice* dxgi_dev = nullptr;
+#ifdef WINOME_NO_GLIB
+    IDXGIFactoryMedia* factory_media = nullptr;
+    IDXGISwapChain1* gpu_swapchain = nullptr;
+    HANDLE gpu_comp_handle = nullptr;
+    HANDLE prev_comp_handle = nullptr;
+    int gpu_sc_w = 0;
+    int gpu_sc_h = 0;
+    uint64_t gpu_surface_seq = 0;
+    bool gpu_surface_announced = false;
+#endif
     IInspectable* winrt_dev_insp = nullptr;
     IDirect3DDevice* winrt_dev = nullptr;
     IGraphicsCaptureItemInterop* interop = nullptr;
@@ -511,6 +556,24 @@ void worker_main(LiveWallpaperTarget target,
     HANDLE frame_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
 
     auto cleanup_wgc = [&]() {
+#ifdef WINOME_NO_GLIB
+      if (gpu_swapchain != nullptr) {
+        gpu_swapchain->Release();
+        gpu_swapchain = nullptr;
+      }
+      if (factory_media != nullptr) {
+        factory_media->Release();
+        factory_media = nullptr;
+      }
+      if (gpu_comp_handle != nullptr) {
+        CloseHandle(gpu_comp_handle);
+        gpu_comp_handle = nullptr;
+      }
+      if (prev_comp_handle != nullptr) {
+        CloseHandle(prev_comp_handle);
+        prev_comp_handle = nullptr;
+      }
+#endif
       if (staging != nullptr) {
         staging->Release();
         staging = nullptr;
@@ -663,14 +726,47 @@ void worker_main(LiveWallpaperTarget target,
     }
 
     if (wgc_started) {
-      g_print("[live-wp] WGC started hwnd=%p engine=%ls mode=%s\n",
+      bool use_gpu_zero_copy = false;
+#ifdef WINOME_NO_GLIB
+      if (live_stream && prefer_gpu_surface &&
+          api.DCompositionCreateSurfaceHandleFn != nullptr &&
+          dxgi_dev != nullptr) {
+        LiveWallpaperGpuSurfaceCb gpu_cb = nullptr;
+        {
+          std::lock_guard<std::mutex> lk(g_session.mu);
+          gpu_cb = g_session.on_gpu_surface;
+        }
+        if (gpu_cb != nullptr) {
+          IDXGIAdapter* adapter = nullptr;
+          if (SUCCEEDED(dxgi_dev->GetParent(
+                  kIidIDXGIAdapterLocal,
+                  reinterpret_cast<void**>(&adapter))) &&
+              adapter != nullptr) {
+            if (SUCCEEDED(adapter->GetParent(
+                    kIidIDXGIFactoryMediaLocal,
+                    reinterpret_cast<void**>(&factory_media))) &&
+                factory_media != nullptr) {
+              use_gpu_zero_copy = true;
+            }
+            adapter->Release();
+          }
+        }
+      }
+#else
+      (void)prefer_gpu_surface;
+#endif
+      g_print("[live-wp] WGC started hwnd=%p engine=%ls mode=%s gpu_zc=%d\n",
               static_cast<void*>(target.capture_hwnd),
               target.process_name.c_str(),
-              live_stream ? "live" : "snapshot");
+              live_stream ? "live" : "snapshot",
+              use_gpu_zero_copy ? 1 : 0);
 
       HANDLE waits[2] = {stop_event, frame_event};
       uint64_t delivered_count = 0;
       auto last_deliver = std::chrono::steady_clock::time_point{};
+#ifdef WINOME_NO_GLIB
+      auto last_thumb_deliver = std::chrono::steady_clock::time_point{};
+#endif
       SizeInt32 pool_size = item_size;
 
       for (;;) {
@@ -701,15 +797,17 @@ void worker_main(LiveWallpaperTarget target,
           continue;
 
         // Always allow frame 0 through so opening Overview gets fresh imagery
-        // immediately; throttle subsequent live frames to ~30 FPS and pause
-        // during 250ms Overview animations to preserve Intel iGPU headroom.
+        // immediately. In Stage B zero-copy GPU mode, blit at full native
+        // refresh rate (zero 33ms cap) and only respect explicit pauses (e.g.
+        // Search Mode); in Stage A SHM mode, throttle to ~30 FPS.
         const auto now = std::chrono::steady_clock::now();
         const bool skip_frame =
             (delivered_count > 0) &&
             (g_session.paused.load(std::memory_order_acquire) ||
-             std::chrono::duration_cast<std::chrono::milliseconds>(
-                 now - last_deliver)
-                     .count() < 33);
+             (!use_gpu_zero_copy &&
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  now - last_deliver)
+                      .count() < 33));
 
         SizeInt32 content_size{0, 0};
         latest->get_ContentSize(&content_size);
@@ -745,6 +843,181 @@ void worker_main(LiveWallpaperTarget target,
                 const int cw = crop.right - crop.left;
                 const int ch = crop.bottom - crop.top;
                 if (cw > 0 && ch > 0) {
+                  D3D11_BOX box{};
+                  box.left = static_cast<UINT>(crop.left);
+                  box.top = static_cast<UINT>(crop.top);
+                  box.right = static_cast<UINT>(crop.right);
+                  box.bottom = static_cast<UINT>(crop.bottom);
+                  box.front = 0;
+                  box.back = 1;
+
+                  bool handled_zero_copy = false;
+#ifdef WINOME_NO_GLIB
+                  if (use_gpu_zero_copy && factory_media != nullptr) {
+                    if (gpu_swapchain == nullptr || gpu_sc_w != cw ||
+                        gpu_sc_h != ch) {
+                      if (gpu_swapchain != nullptr) {
+                        gpu_swapchain->Release();
+                        gpu_swapchain = nullptr;
+                      }
+                      if (prev_comp_handle != nullptr) {
+                        CloseHandle(prev_comp_handle);
+                        prev_comp_handle = nullptr;
+                      }
+                      prev_comp_handle = gpu_comp_handle;
+                      gpu_comp_handle = nullptr;
+                      gpu_sc_w = 0;
+                      gpu_sc_h = 0;
+                      gpu_surface_announced = false;
+
+                      HANDLE new_handle = nullptr;
+                      HRESULT hhr = api.DCompositionCreateSurfaceHandleFn(
+                          COMPOSITIONOBJECT_ALL_ACCESS, nullptr, &new_handle);
+                      if (SUCCEEDED(hhr) && new_handle != nullptr) {
+                        DXGI_SWAP_CHAIN_DESC1 sc_desc{};
+                        sc_desc.Width = static_cast<UINT>(cw);
+                        sc_desc.Height = static_cast<UINT>(ch);
+                        sc_desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                        sc_desc.Stereo = FALSE;
+                        sc_desc.SampleDesc.Count = 1;
+                        sc_desc.SampleDesc.Quality = 0;
+                        sc_desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                        sc_desc.BufferCount = 2;
+                        sc_desc.Scaling = DXGI_SCALING_STRETCH;
+                        sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                        sc_desc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+                        sc_desc.Flags = 0;
+
+                        IDXGISwapChain1* new_sc = nullptr;
+                        hhr = factory_media->CreateSwapChainForCompositionSurfaceHandle(
+                            d3d_dev, new_handle, &sc_desc, nullptr, &new_sc);
+                        if (FAILED(hhr) || new_sc == nullptr) {
+                          sc_desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                          hhr = factory_media->CreateSwapChainForCompositionSurfaceHandle(
+                              d3d_dev, new_handle, &sc_desc, nullptr, &new_sc);
+                        }
+                        if (SUCCEEDED(hhr) && new_sc != nullptr) {
+                          gpu_comp_handle = new_handle;
+                          gpu_swapchain = new_sc;
+                          gpu_sc_w = cw;
+                          gpu_sc_h = ch;
+                        } else {
+                          CloseHandle(new_handle);
+                          use_gpu_zero_copy = false;
+                          g_print("[live-wp] zero-copy GPU swapchain unavailable (hr=0x%08lx); falling back to SHM\n",
+                                  static_cast<unsigned long>(hhr));
+                        }
+                      } else {
+                        use_gpu_zero_copy = false;
+                        g_print("[live-wp] DCompositionCreateSurfaceHandle failed (hr=0x%08lx); falling back to SHM\n",
+                                static_cast<unsigned long>(hhr));
+                      }
+                    }
+
+                    if (gpu_swapchain != nullptr) {
+                      ID3D11Texture2D* backbuf = nullptr;
+                      HRESULT bhr = gpu_swapchain->GetBuffer(
+                          0, kIidID3D11Texture2DLocal,
+                          reinterpret_cast<void**>(&backbuf));
+                      if (SUCCEEDED(bhr) && backbuf != nullptr) {
+                        d3d_ctx->CopySubresourceRegion(backbuf, 0, 0, 0, 0,
+                                                       gpu_tex, 0, &box);
+                        backbuf->Release();
+                        HRESULT phr = gpu_swapchain->Present(0, 0);
+                        if (SUCCEEDED(phr)) {
+                          handled_zero_copy = true;
+                          if (!gpu_surface_announced &&
+                              gen == g_session.session_gen.load(
+                                         std::memory_order_acquire)) {
+                            LiveWallpaperGpuSurfaceCb gpu_cb = nullptr;
+                            void* gpu_ud = nullptr;
+                            {
+                              std::lock_guard<std::mutex> lk(g_session.mu);
+                              gpu_cb = g_session.on_gpu_surface;
+                              gpu_ud = g_session.user_data;
+                            }
+                            if (gpu_cb != nullptr) {
+                              ++gpu_surface_seq;
+                              gpu_cb(gpu_comp_handle, cw, ch, gpu_surface_seq,
+                                     gpu_ud);
+                              gpu_surface_announced = true;
+                              g_print("[live-wp] zero-copy GPU surface active %dx%d seq=%llu\n",
+                                      cw, ch,
+                                      static_cast<unsigned long long>(
+                                          gpu_surface_seq));
+                            }
+                          }
+
+                          // Periodically (~2Hz, plus Frame 0) supply a tiny
+                          // <=320x180 thumb-only update for workspace switcher
+                          // pills without ever allocating full-res SHM.
+                          const bool need_thumb =
+                              (delivered_count == 0) ||
+                              (std::chrono::duration_cast<
+                                   std::chrono::milliseconds>(
+                                   now - last_thumb_deliver)
+                                   .count() >= 500);
+                          if (need_thumb) {
+                            if (staging == nullptr || staging_w != cw ||
+                                staging_h != ch) {
+                              if (staging != nullptr) {
+                                staging->Release();
+                                staging = nullptr;
+                              }
+                              D3D11_TEXTURE2D_DESC sdesc{};
+                              sdesc.Width = static_cast<UINT>(cw);
+                              sdesc.Height = static_cast<UINT>(ch);
+                              sdesc.MipLevels = 1;
+                              sdesc.ArraySize = 1;
+                              sdesc.Format = desc.Format;
+                              sdesc.SampleDesc.Count = 1;
+                              sdesc.Usage = D3D11_USAGE_STAGING;
+                              sdesc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                              if (SUCCEEDED(d3d_dev->CreateTexture2D(
+                                      &sdesc, nullptr, &staging))) {
+                                staging_w = cw;
+                                staging_h = ch;
+                              }
+                            }
+                            if (staging != nullptr) {
+                              d3d_ctx->CopySubresourceRegion(
+                                  staging, 0, 0, 0, 0, gpu_tex, 0, &box);
+                              D3D11_MAPPED_SUBRESOURCE mapped{};
+                              if (SUCCEEDED(d3d_ctx->Map(staging, 0,
+                                                         D3D11_MAP_READ, 0,
+                                                         &mapped)) &&
+                                  mapped.pData != nullptr) {
+                                auto frame =
+                                    std::make_unique<CapturedFrameBuffers>();
+                                frame->thumb_bytes = downsample_bgrx_thumb(
+                                    static_cast<const uint8_t*>(mapped.pData),
+                                    cw, ch, mapped.RowPitch, &frame->thumb_w,
+                                    &frame->thumb_h, &frame->thumb_stride);
+                                d3d_ctx->Unmap(staging, 0);
+                                if (frame->thumb_bytes != nullptr) {
+                                  publish_frame(std::move(frame), gen);
+                                  last_thumb_deliver = now;
+                                }
+                              }
+                            }
+                          }
+                          ++delivered_count;
+                          last_deliver = now;
+                        } else {
+                          gpu_swapchain->Release();
+                          gpu_swapchain = nullptr;
+                          use_gpu_zero_copy = false;
+                        }
+                      } else {
+                        gpu_swapchain->Release();
+                        gpu_swapchain = nullptr;
+                        use_gpu_zero_copy = false;
+                      }
+                    }
+                  }
+#endif
+
+                  if (!handled_zero_copy) {
                   if (staging == nullptr || staging_w != cw || staging_h != ch) {
                     if (staging != nullptr) {
                       staging->Release();
@@ -766,13 +1039,6 @@ void worker_main(LiveWallpaperTarget target,
                     }
                   }
                   if (staging != nullptr) {
-                    D3D11_BOX box{};
-                    box.left = static_cast<UINT>(crop.left);
-                    box.top = static_cast<UINT>(crop.top);
-                    box.right = static_cast<UINT>(crop.right);
-                    box.bottom = static_cast<UINT>(crop.bottom);
-                    box.front = 0;
-                    box.back = 1;
                     d3d_ctx->CopySubresourceRegion(staging, 0, 0, 0, 0, gpu_tex,
                                                    0, &box);
                     D3D11_MAPPED_SUBRESOURCE mapped{};
@@ -834,6 +1100,7 @@ void worker_main(LiveWallpaperTarget target,
                       }
                       d3d_ctx->Unmap(staging, 0);
                     }
+                  }
                   }
                 }
                 gpu_tex->Release();
@@ -1042,9 +1309,11 @@ bool live_wallpaper_start_raw(const LiveWallpaperTarget& target,
                               const RECT& monitor_rect,
                               bool live_stream,
                               LiveWallpaperRawFrameCb on_raw_frame,
-                              void* user_data) {
+                              void* user_data,
+                              bool prefer_gpu_surface,
+                              LiveWallpaperGpuSurfaceCb on_gpu_surface) {
   if (!target.active || target.capture_hwnd == nullptr ||
-      on_raw_frame == nullptr) {
+      (on_raw_frame == nullptr && on_gpu_surface == nullptr)) {
     live_wallpaper_stop();
     return false;
   }
@@ -1054,8 +1323,10 @@ bool live_wallpaper_start_raw(const LiveWallpaperTarget& target,
         g_session.target.capture_hwnd == target.capture_hwnd &&
         g_session.target.engine_child_hwnd == target.engine_child_hwnd &&
         EqualRect(&g_session.monitor_rect, &monitor_rect) &&
-        g_session.live_stream == live_stream) {
+        g_session.live_stream == live_stream &&
+        g_session.prefer_gpu_surface == prefer_gpu_surface) {
       g_session.on_raw_frame = on_raw_frame;
+      g_session.on_gpu_surface = on_gpu_surface;
       g_session.user_data = user_data;
       return true;
     }
@@ -1070,7 +1341,9 @@ bool live_wallpaper_start_raw(const LiveWallpaperTarget& target,
   g_session.target = target;
   g_session.monitor_rect = monitor_rect;
   g_session.live_stream = live_stream;
+  g_session.prefer_gpu_surface = prefer_gpu_surface;
   g_session.on_raw_frame = on_raw_frame;
+  g_session.on_gpu_surface = on_gpu_surface;
   g_session.user_data = user_data;
   const uint64_t gen =
       g_session.session_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -1078,7 +1351,7 @@ bool live_wallpaper_start_raw(const LiveWallpaperTarget& target,
 
   HANDLE ev = g_session.stop_event;
   g_session.worker = std::thread(worker_main, target, monitor_rect, live_stream,
-                                 gen, ev);
+                                 prefer_gpu_surface, gen, ev);
   return true;
 }
 #else
@@ -1086,7 +1359,9 @@ bool live_wallpaper_start(const LiveWallpaperTarget& target,
                           const RECT& monitor_rect,
                           bool live_stream,
                           LiveWallpaperFrameCb on_frame,
-                          void* user_data) {
+                          void* user_data,
+                          bool prefer_gpu_surface,
+                          LiveWallpaperGpuHandleCb on_gpu_handle) {
   if (!target.active || target.capture_hwnd == nullptr || on_frame == nullptr) {
     live_wallpaper_stop();
     return false;
@@ -1098,8 +1373,10 @@ bool live_wallpaper_start(const LiveWallpaperTarget& target,
         g_session.target.capture_hwnd == target.capture_hwnd &&
         g_session.target.engine_child_hwnd == target.engine_child_hwnd &&
         EqualRect(&g_session.monitor_rect, &monitor_rect) &&
-        g_session.live_stream == live_stream) {
+        g_session.live_stream == live_stream &&
+        g_session.prefer_gpu_surface == prefer_gpu_surface) {
       g_session.on_frame = on_frame;
+      g_session.on_gpu_handle = on_gpu_handle;
       g_session.user_data = user_data;
       return true;
     }
@@ -1115,7 +1392,9 @@ bool live_wallpaper_start(const LiveWallpaperTarget& target,
   g_session.target = target;
   g_session.monitor_rect = monitor_rect;
   g_session.live_stream = live_stream;
+  g_session.prefer_gpu_surface = prefer_gpu_surface;
   g_session.on_frame = on_frame;
+  g_session.on_gpu_handle = on_gpu_handle;
   g_session.user_data = user_data;
   const uint64_t gen =
       g_session.session_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -1123,7 +1402,7 @@ bool live_wallpaper_start(const LiveWallpaperTarget& target,
 
   HANDLE ev = g_session.stop_event;
   g_session.worker = std::thread(worker_main, target, monitor_rect, live_stream,
-                                 gen, ev);
+                                 prefer_gpu_surface, gen, ev);
   return true;
 }
 #endif
@@ -1148,8 +1427,10 @@ void live_wallpaper_stop() {
     to_retire = std::move(g_session.worker);
 #ifdef WINOME_NO_GLIB
     g_session.on_raw_frame = nullptr;
+    g_session.on_gpu_surface = nullptr;
 #else
     g_session.on_frame = nullptr;
+    g_session.on_gpu_handle = nullptr;
 #endif
     g_session.user_data = nullptr;
   }

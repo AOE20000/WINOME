@@ -40,6 +40,7 @@ struct MonitorRuntimeCallbacks {
   int (*workarea_coalesce_delay_ms)() = nullptr;
   void (*on_shell_primary_changed)(HMONITOR new_primary) = nullptr;
   void (*on_os_primary_display_changed)() = nullptr;
+  void (*on_os_primary_settle)() = nullptr;
 };
 
 struct DisplayPositionSpec {

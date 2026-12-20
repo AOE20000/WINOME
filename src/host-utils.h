@@ -48,6 +48,40 @@ bool create_process_deelevated(const std::wstring& exe_path,
                                const std::wstring& working_dir = L"",
                                int show_cmd = SW_SHOWNORMAL);
 
+// Pure helper identifying Explorer or shell: URI launch targets that must
+// never silently spawn a separate High-IL explorer.exe process.
+inline bool is_explorer_or_shell_target(const std::wstring& file) {
+  if (file.empty())
+    return false;
+  if (file.size() >= 6 && _wcsnicmp(file.c_str(), L"shell:", 6) == 0)
+    return true;
+  const size_t sep = file.find_last_of(L"\\/");
+  const wchar_t* base =
+      (sep == std::wstring::npos) ? file.c_str() : (file.c_str() + sep + 1);
+  return _wcsicmp(base, L"explorer.exe") == 0;
+}
+
+// Pure helper constructing Medium-IL explorer.exe arguments for a shell: URI or
+// direct explorer.exe invocation when falling back to CreateProcessWithTokenW.
+inline std::wstring build_explorer_deelevated_args(const std::wstring& file,
+                                                   const std::wstring& params) {
+  if (file.size() >= 6 && _wcsnicmp(file.c_str(), L"shell:", 6) == 0) {
+    if (params.empty())
+      return file;
+    return file + L" " + params;
+  }
+  return params;
+}
+
+// Best-effort Medium-IL launch: tries IShellDispatch2::ShellExecute first, then
+// falls back to CreateProcessWithTokenW using Explorer's Medium-IL token for
+// explorer.exe / shell: URIs and direct .exe paths so elevated WINOME shells
+// do not silently fall back to High-IL ShellExecuteExW.
+bool launch_deelevated_best_effort(const std::wstring& file,
+                                   const std::wstring& params = L"",
+                                   const std::wstring& working_dir = L"",
+                                   int show_cmd = SW_SHOWNORMAL);
+
 // Pure helpers controlling startup self-elevation and safe relaunch arguments.
 inline bool should_attempt_auto_elevate(bool config_enabled,
                                         bool already_elevated,
@@ -79,8 +113,9 @@ inline bool should_open_overview_on_startup(bool config_start_in_overview,
 inline bool should_wait_for_startup_overview_ready(bool vd_ready,
                                                    bool app_index_ready,
                                                    int64_t elapsed_ms,
-                                                   int64_t max_wait_ms = 800) {
-  if (vd_ready && app_index_ready)
+                                                   int64_t max_wait_ms = 800,
+                                                   bool wallpaper_ready = true) {
+  if (vd_ready && app_index_ready && wallpaper_ready)
     return false;
   return elapsed_ms < max_wait_ms;
 }
@@ -368,5 +403,31 @@ inline int clamp_day_for_month(int year, int month_1_based, int day) {
     return 1;
   return day > max_d ? max_d : day;
 }
+
+// Pure helpers for Windows DWM Multiplane Overlay (MPO) registry toggle
+// (HKLM\SOFTWARE\Microsoft\Windows\Dwm\OverlayTestMode = DWORD 5 disables MPO).
+inline bool is_dwm_mpo_disabled_from_reg_value(bool value_exists,
+                                               uint32_t reg_type,
+                                               uint32_t dword_value) {
+  return value_exists && reg_type == REG_DWORD && dword_value == 5u;
+}
+
+inline std::wstring build_dwm_mpo_reg_exe_args(bool disable_mpo) {
+  if (disable_mpo) {
+    return L"add \"HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\" "
+           L"/v OverlayTestMode /t REG_DWORD /d 5 /f /reg:64";
+  }
+  return L"delete \"HKLM\\SOFTWARE\\Microsoft\\Windows\\Dwm\" "
+         L"/v OverlayTestMode /f /reg:64";
+}
+
+// Query live Windows registry state for DWM MPO disablement (OverlayTestMode=5).
+bool query_dwm_mpo_disabled();
+
+// Apply or remove OverlayTestMode=5 in HKLM\SOFTWARE\Microsoft\Windows\Dwm.
+// Attempts direct registry write first; if ERROR_ACCESS_DENIED (Medium-IL),
+// elevates System32\reg.exe via UAC (`runas`) and waits for completion.
+// Returns true iff live registry state matches @disable_mpo afterward.
+bool apply_dwm_mpo_disabled(bool disable_mpo, HWND parent_hwnd = nullptr);
 
 }  // namespace winome

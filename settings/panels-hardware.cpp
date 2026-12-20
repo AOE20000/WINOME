@@ -7,11 +7,13 @@
 
 #include "panels-hardware.h"
 
+#include "host-utils.h"
 #include "panel-registry.h"
 #include "shell-client.h"
 #include "worker-protocol.h"
 
 #include <adwaita.h>
+#include <gdk/win32/gdkwin32.h>
 #include <shellapi.h>
 #include <windows.h>
 
@@ -19,6 +21,7 @@
 #include <cmath>
 #include <cstdio>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace winome::settings {
@@ -1062,6 +1065,109 @@ GtkWidget* create_display_panel(SettingsContext* ctx) {
 
   adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
                            ADW_PREFERENCES_GROUP(ctrl_grp));
+
+  // Graphics Compatibility Group (Windows DWM Hardware Overlay / MPO)
+  GtkWidget* compat_grp = adw_preferences_group_new();
+  adw_preferences_group_set_title(
+      ADW_PREFERENCES_GROUP(compat_grp),
+      ctx->tr("Graphics Compatibility", "显卡与合成兼容性"));
+
+  GtkWidget* mpo_row = adw_switch_row_new();
+  adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(mpo_row), FALSE);
+  adw_preferences_row_set_title(
+      ADW_PREFERENCES_ROW(mpo_row),
+      ctx->tr("Disable Windows Hardware Overlay (MPO)",
+              "禁用 Windows 硬件叠加平面 (MPO)"));
+  adw_action_row_set_subtitle(
+      ADW_ACTION_ROW(mpo_row),
+      ctx->tr("Fixes dual-monitor flicker and stuck cursor with live "
+              "wallpapers or Chromium windows (requires admin & reboot)",
+              "修复双屏、动态壁纸或未聚焦窗口导致的闪烁与残影鼠标（需管理员权限，重启电脑后生效）"));
+  const bool init_mpo_disabled =
+      ctx->self_test_mode ? false : winome::query_dwm_mpo_disabled();
+  g_object_set_data(G_OBJECT(mpo_row), "winome-syncing",
+                    GINT_TO_POINTER(1));
+  adw_switch_row_set_active(ADW_SWITCH_ROW(mpo_row),
+                            init_mpo_disabled ? TRUE : FALSE);
+  g_object_set_data(G_OBJECT(mpo_row), "winome-syncing", nullptr);
+
+  struct MpoToggleJob {
+    GWeakRef row_ref;
+    SettingsContext* ctx = nullptr;
+    bool ok = false;
+    bool actual_disabled = false;
+  };
+
+  g_signal_connect(
+      mpo_row, "notify::active",
+      G_CALLBACK(+[](GObject* obj, GParamSpec*, gpointer ud) {
+        auto* c = static_cast<SettingsContext*>(ud);
+        if (c == nullptr || c->self_test_mode ||
+            g_object_get_data(obj, "winome-syncing") != nullptr) {
+          return;
+        }
+        GtkWidget* row_w = GTK_WIDGET(obj);
+        const bool want_disable =
+            adw_switch_row_get_active(ADW_SWITCH_ROW(row_w)) != FALSE;
+        gtk_widget_set_sensitive(row_w, FALSE);
+
+        HWND parent_hwnd = nullptr;
+        if (GtkRoot* root = gtk_widget_get_root(row_w)) {
+          if (GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(root))) {
+            parent_hwnd =
+                static_cast<HWND>(gdk_win32_surface_get_handle(surf));
+          }
+        }
+
+        auto* job = new MpoToggleJob();
+        g_weak_ref_init(&job->row_ref, obj);
+        job->ctx = c;
+
+        std::thread([job, want_disable, parent_hwnd]() {
+          job->ok = winome::apply_dwm_mpo_disabled(want_disable, parent_hwnd);
+          job->actual_disabled = winome::query_dwm_mpo_disabled();
+          g_idle_add(
+              +[](gpointer p) -> gboolean {
+                auto* j = static_cast<MpoToggleJob*>(p);
+                GtkWidget* rw = static_cast<GtkWidget*>(
+                    g_weak_ref_get(&j->row_ref));
+                if (rw != nullptr) {
+                  g_object_set_data(G_OBJECT(rw), "winome-syncing",
+                                    GINT_TO_POINTER(1));
+                  adw_switch_row_set_active(
+                      ADW_SWITCH_ROW(rw),
+                      j->actual_disabled ? TRUE : FALSE);
+                  g_object_set_data(G_OBJECT(rw), "winome-syncing", nullptr);
+                  gtk_widget_set_sensitive(rw, TRUE);
+                  if (j->ctx != nullptr && j->ctx->show_toast) {
+                    if (j->ok && j->actual_disabled) {
+                      j->ctx->show_toast(j->ctx->tr(
+                          "Hardware Overlay (MPO) disabled — restart Windows to apply",
+                          "已禁用硬件叠加平面 (MPO)，重启电脑后生效"));
+                    } else if (j->ok && !j->actual_disabled) {
+                      j->ctx->show_toast(j->ctx->tr(
+                          "Hardware Overlay (MPO) restored to default — restart Windows to apply",
+                          "已恢复 Windows 默认 MPO 设置，重启电脑后生效"));
+                    } else {
+                      j->ctx->show_toast(j->ctx->tr(
+                          "Administrator permission required to change DWM MPO setting",
+                          "已取消或未获得管理员权限，未更改 MPO 设置"));
+                    }
+                  }
+                  g_object_unref(rw);
+                }
+                g_weak_ref_clear(&j->row_ref);
+                delete j;
+                return G_SOURCE_REMOVE;
+              },
+              job);
+        }).detach();
+      }),
+      ctx);
+
+  adw_preferences_group_add(ADW_PREFERENCES_GROUP(compat_grp), mpo_row);
+  adw_preferences_page_add(ADW_PREFERENCES_PAGE(page),
+                           ADW_PREFERENCES_GROUP(compat_grp));
   return page;
 }
 

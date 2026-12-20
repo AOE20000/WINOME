@@ -2424,6 +2424,13 @@ pinned_items_equal (const std::vector<StartMenuPinnedItem> &a,
   return true;
 }
 
+bool
+app_icon_decode_path_raw (const std::wstring &path, int size,
+                          RawDecodedIcon *out)
+{
+  return load_shell_image_raw_for_path (path, size, out);
+}
+
 #ifdef WINOME_NO_GLIB
 void
 app_index_set_on_snapshot_changed (void (*cb) (void *), void *user_data)
@@ -2978,8 +2985,13 @@ shell_execute_async (std::wstring verb,
     const bool explicit_admin = (_wcsicmp (v.c_str (), L"runas") == 0);
     if (should_deelevate_launch (is_process_elevated (), explicit_admin,
                                  get_config ().deelevate_launched_apps)) {
-      if (shell_execute_deelevated (f, p, L"", SW_SHOWNORMAL))
+      if (launch_deelevated_best_effort (f, p, L"", SW_SHOWNORMAL))
         return;
+      if (is_explorer_or_shell_target (f)) {
+        g_print ("[launch] de-elevated explorer/shell launch failed (gle=%lu); "
+                 "falling back to ShellExecuteExW\n",
+                 static_cast<unsigned long> (GetLastError ()));
+      }
     }
     HRESULT hr = CoInitializeEx (
         nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -3284,6 +3296,18 @@ store_neg_icon_cache (const std::string &cache_key, int size)
   g_neg_icon_cache[skey] = rev;
 }
 }  // namespace
+
+bool
+app_icon_is_neg_cached (const std::string &cache_key, int size)
+{
+  return is_neg_icon_cached (cache_key, size);
+}
+
+void
+app_icon_store_neg_cache (const std::string &cache_key, int size)
+{
+  store_neg_icon_cache (cache_key, size);
+}
 
 GdkTexture *
 app_icon_cache_lookup (const std::string &cache_key, int size)

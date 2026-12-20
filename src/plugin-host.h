@@ -11,6 +11,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -146,6 +147,30 @@ void plugin_host_emit_quicktoggle(const std::string& plugin_id,
 void plugin_host_emit_desktop_changed(int count, int active);
 void plugin_host_emit_overview_changed(const std::string& state);
 void plugin_host_set_wallpaper_context(const std::string& path_utf8);
+// Pure coalescing/throttling policy for outbound wallpaper.changed plugin
+// events: suppresses animated live-wallpaper snapshot (active-wallpaper.png)
+// churn on every Overview open and coalesces rapid Windows wallpaper bursts.
+inline bool should_throttle_wallpaper_event(const std::string& prev_path,
+                                            const std::string& next_path,
+                                            int64_t elapsed_ms,
+                                            int64_t same_snapshot_cooldown_ms = 10000,
+                                            int64_t burst_cooldown_ms = 1200) {
+  if (prev_path.empty() || elapsed_ms < 0)
+    return false;
+  auto is_live_snapshot_path = [](const std::string& p) {
+    const size_t sep = p.find_last_of("\\/");
+    const char* base =
+        (sep == std::string::npos) ? p.c_str() : (p.c_str() + sep + 1);
+    return _stricmp(base, "active-wallpaper.png") == 0;
+  };
+  if (_stricmp(prev_path.c_str(), next_path.c_str()) == 0) {
+    const int64_t limit = is_live_snapshot_path(next_path)
+                              ? same_snapshot_cooldown_ms
+                              : burst_cooldown_ms;
+    return elapsed_ms < limit;
+  }
+  return elapsed_ms < burst_cooldown_ms;
+}
 void plugin_host_emit_wallpaper_changed(const std::string& monitor_id,
                                         const std::string& path_utf8,
                                         uint32_t color_rgb);

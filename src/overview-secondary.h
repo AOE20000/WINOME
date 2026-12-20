@@ -311,4 +311,35 @@ inline bool should_rescue_overview_vd_cloak(DWORD dwm_cloaked_flags,
          ((dwm_cloaked_flags & kDwmCloakedShell) != 0u);
 }
 
+// Under GskCairoRenderer + GSK_DEBUG=full-redraw, two full-screen Overview
+// surfaces (e.g. 1920x1080 + 2048x1536) repainting concurrently on the single
+// GTK main thread exceed the 16.67ms VBlank budget and drag BOTH monitors to
+// ~20-30fps. Pace the non-focused secondary view's Cairo repaints using an
+// explicit skipped-tick stride plus a time floor (so slow >33ms frames cannot
+// defeat pacing via positive feedback), while always painting first_frame and
+// t >= 1.0 and keeping DWM live thumbnails updating at full refresh rate.
+inline bool should_pace_secondary_overview_cairo_frame(
+    bool is_focused_view,
+    int concurrent_anim_views,
+    bool first_frame,
+    double t,
+    int64_t now_us,
+    int64_t last_cairo_paint_us,
+    int skipped_ticks_since_last_cairo = 0,
+    int64_t secondary_pixel_count = 0) {
+  if (is_focused_view || concurrent_anim_views < 2 || first_frame || t >= 1.0)
+    return false;
+  if (last_cairo_paint_us <= 0 || now_us < last_cairo_paint_us)
+    return false;
+  // Pace the non-focused secondary view to ~30Hz (skipping 1 tick / >=30ms
+  // between intermediate Cairo repaints, ~8-9 smooth frames across 250ms) so
+  // it stays visually fluid while giving the focused monitor 60Hz headroom.
+  const int min_skip_ticks = 1;
+  const int64_t min_interval_us = 30000;
+  (void)secondary_pixel_count;
+  if (skipped_ticks_since_last_cairo < min_skip_ticks)
+    return true;
+  return (now_us - last_cairo_paint_us) < min_interval_us;
+}
+
 }  // namespace winome

@@ -66,6 +66,7 @@ struct WinomeThumbs {
   GdkTexture *wallpaper = nullptr;
   std::vector<GdkTexture *> pill_wallpapers;
   std::vector<uint32_t> pill_colors;
+  bool live_dwm_active = false;
 
   double spacing = kSpacingFallback;
   double padding = kPaddingFallback;
@@ -163,28 +164,37 @@ winome_thumbs_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
     gtk_snapshot_push_rounded_clip (snapshot, &clip);
 
     bool drawn = false;
-    const bool has_per_desktop = !self->pill_wallpapers.empty ();
-    GdkTexture *pill_tex =
-        has_per_desktop
-            ? ((i < static_cast<int> (self->pill_wallpapers.size ()))
-                   ? self->pill_wallpapers[static_cast<size_t> (i)]
-                   : nullptr)
-            : self->wallpaper;
-    if (pill_tex != nullptr) {
-      double tw = gdk_texture_get_width (pill_tex);
-      double th = gdk_texture_get_height (pill_tex);
-      if (tw > 0 && th > 0 && pill.w > 0 && pill.h > 0) {
-        WallpaperDrawRect wr = compute_workarea_wallpaper_draw_rect (
-            pill.x, pill.y, pill.w, pill.h, tw, th, self->panel_top_ratio);
-        graphene_rect_t tex_rect;
-        graphene_rect_init (&tex_rect, (float)wr.x, (float)wr.y, (float)wr.w,
-                            (float)wr.h);
-        gtk_snapshot_append_scaled_texture (
-            snapshot, pill_tex,
-            has_transform ? GSK_SCALING_FILTER_NEAREST
-                          : GSK_SCALING_FILTER_LINEAR,
-            &tex_rect);
-        drawn = true;
+    if (self->live_dwm_active) {
+      // Native DWM live-wallpaper thumbnails fill the pill interior directly:
+      // paint the dark overview backdrop underneath so zero static wallpaper
+      // ever peeks around pill edges or corners.
+      GdkRGBA bg = {34.0f / 255.0f, 34.0f / 255.0f, 38.0f / 255.0f, 1.0f};
+      gtk_snapshot_append_color (snapshot, &bg, &rect);
+      drawn = true;
+    } else {
+      const bool has_per_desktop = !self->pill_wallpapers.empty ();
+      GdkTexture *pill_tex =
+          has_per_desktop
+              ? ((i < static_cast<int> (self->pill_wallpapers.size ()))
+                     ? self->pill_wallpapers[static_cast<size_t> (i)]
+                     : nullptr)
+              : self->wallpaper;
+      if (pill_tex != nullptr) {
+        double tw = gdk_texture_get_width (pill_tex);
+        double th = gdk_texture_get_height (pill_tex);
+        if (tw > 0 && th > 0 && pill.w > 0 && pill.h > 0) {
+          WallpaperDrawRect wr = compute_workarea_wallpaper_draw_rect (
+              pill.x, pill.y, pill.w, pill.h, tw, th, self->panel_top_ratio);
+          graphene_rect_t tex_rect;
+          graphene_rect_init (&tex_rect, (float)wr.x, (float)wr.y, (float)wr.w,
+                              (float)wr.h);
+          gtk_snapshot_append_scaled_texture (
+              snapshot, pill_tex,
+              has_transform ? GSK_SCALING_FILTER_NEAREST
+                            : GSK_SCALING_FILTER_LINEAR,
+              &tex_rect);
+          drawn = true;
+        }
       }
     }
     if (!drawn) {
@@ -205,7 +215,19 @@ winome_thumbs_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
     GdkRGBA b_col = {1.0f, 1.0f, 1.0f,
                      (i == self->hover_index) ? 0.22f : 0.10f};
     GdkRGBA b_cols[4] = {b_col, b_col, b_col, b_col};
-    gtk_snapshot_append_border (snapshot, &clip, b_widths, b_cols);
+    if (self->live_dwm_active) {
+      // Draw the 1px frame outside the pill rect so the edge-to-edge DWM live
+      // wallpaper thumbnail sits cleanly inside it.
+      graphene_rect_t brect;
+      graphene_rect_init (&brect, (float)(pill.x - 1.0), (float)(pill.y - 1.0),
+                          (float)(pill.w + 2.0), (float)(pill.h + 2.0));
+      GskRoundedRect bclip;
+      gsk_rounded_rect_init_from_rect (&bclip, &brect,
+                                       (float)(self->thumb_radius + 1.0));
+      gtk_snapshot_append_border (snapshot, &bclip, b_widths, b_cols);
+    } else {
+      gtk_snapshot_append_border (snapshot, &clip, b_widths, b_cols);
+    }
   }
 
   // Drop-target outline highlight during drag.
@@ -412,6 +434,7 @@ winome_thumbs_init (WinomeThumbs *self)
   self->thumb_radius = kThumbRadiusFallback;
   self->indicator_width = kIndicatorWidthFallback;
   self->indicator_radius = kIndicatorRadiusFallback;
+  self->live_dwm_active = false;
   gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
   GtkEventController *motion = gtk_event_controller_motion_new ();
   g_signal_connect (motion, "enter", G_CALLBACK (winome_thumbs_motion), self);
@@ -694,6 +717,18 @@ overview_thumbs_drop_target_at (GtkWidget *thumbs, double x, double y)
       return i;
   }
   return -1;
+}
+
+void
+overview_thumbs_set_live_dwm_active (GtkWidget *thumbs, bool active)
+{
+  if (thumbs == nullptr)
+    return;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  if (self->live_dwm_active == active)
+    return;
+  self->live_dwm_active = active;
+  gtk_widget_queue_draw (thumbs);
 }
 
 void

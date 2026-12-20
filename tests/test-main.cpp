@@ -30,6 +30,7 @@
 #include "overview-layout.h"
 #include "overview-search.h"
 #include "overview-secondary.h"
+#include "dcomp-wallpaper-layer.h"
 #include "overview-thumbs.h"
 #include "overview-trigger.h"
 #include "fullscreen-watcher.h"
@@ -59,6 +60,9 @@
 #include <zlib.h>
 
 #include <windows.h>
+#include <d3d11.h>
+#include <dcomptypes.h>
+#include <dxgi1_3.h>
 #include <dwmapi.h>
 #include <glib.h>
 #include <pango/pangocairo.h>
@@ -4802,6 +4806,21 @@ void test_p1_p2_theming_accent_and_vd_abi() {
         std::string::npos);
   CHECK(blue_css.find(".workspace-thumbnail-indicator") != std::string::npos);
   CHECK(blue_css.find(".app-grid-drop-indicator") != std::string::npos);
+  // GTK4 CSS does not support `!important`; verify it never leaks into dynamic
+  // accent CSS and that GtkCssProvider parses the generated rules cleanly.
+  CHECK(blue_css.find("!important") == std::string::npos);
+  {
+    GtkCssProvider* provider = gtk_css_provider_new();
+    int parse_errors = 0;
+    g_signal_connect(
+        provider, "parsing-error",
+        G_CALLBACK(+[](GtkCssProvider*, GtkCssSection*, const GError*,
+                       gpointer ud) { ++(*static_cast<int*>(ud)); }),
+        &parse_errors);
+    gtk_css_provider_load_from_string(provider, blue_css.c_str());
+    CHECK(parse_errors == 0);
+    g_object_unref(provider);
+  }
 
   const std::string bright_css = winome_shell_build_accent_override_css(0xF6D32Du);
   CHECK(bright_css.find("rgb(246, 211, 45)") != std::string::npos);
@@ -7387,6 +7406,71 @@ int main() {
             winome::WorkareaAssertGuard::kNormalCoalesceDelayMs);
     }
 
+    // WorkareaAssertGuard: topology change (new primary monitor rect) and
+    // explicit TaskbarCreated/display reset clear backoff/sustained counters
+    // while keeping resume quiet window intact.
+    {
+      winome::WorkareaAssertGuard topo_guard;
+      const RECT work_1080{0, 32, 1920, 1080};
+      const RECT mon_1080{0, 0, 1920, 1080};
+      const RECT work_2k{0, 32, 2048, 1536};
+      const RECT mon_2k{0, 0, 2048, 1536};
+      topo_guard.note_resume_or_unlock(1000);
+      int64_t t = 2000;
+      for (int k = 0; k < winome::WorkareaAssertGuard::kMaxBurstApplies; ++k) {
+        CHECK(topo_guard.evaluate(t, work_1080, mon_1080, true, false, false) ==
+              winome::WorkareaAssertAction::Apply);
+        t += 150;
+      }
+      CHECK(topo_guard.evaluate(t, work_1080, mon_1080, true, false, false) ==
+            winome::WorkareaAssertAction::DeferBackoff);
+      CHECK(topo_guard.consecutive_backoff_count == 1);
+      // Switching primary monitor to 2048x1536 immediately clears old backoff.
+      CHECK(topo_guard.evaluate(t + 100, work_2k, mon_2k, true, false, false) ==
+            winome::WorkareaAssertAction::Apply);
+      CHECK(topo_guard.consecutive_backoff_count == 0);
+      CHECK(topo_guard.in_resume_quiet_window(t + 100));
+      // Explicit shell reset (TaskbarCreated) also clears backoff without
+      // discarding resume quiet window.
+      topo_guard.consecutive_backoff_count = 2;
+      topo_guard.backoff_until_ms = t + 9000;
+      topo_guard.note_topology_or_shell_reset();
+      CHECK(topo_guard.consecutive_backoff_count == 0);
+      CHECK(topo_guard.backoff_until_ms == 0);
+      CHECK(topo_guard.in_resume_quiet_window(t + 100));
+    }
+
+    // Dual-monitor secondary overview Cairo pacing: never skips focused view,
+    // single-monitor view, first_frame, or final t >= 1.0 frame; skips
+    // intermediate <30ms frames on non-focused concurrent view.
+    {
+      CHECK(!winome::should_pace_secondary_overview_cairo_frame(
+          true, 2, false, 0.5, 116667, 100000, 0, 2073600));
+      CHECK(!winome::should_pace_secondary_overview_cairo_frame(
+          false, 1, false, 0.5, 116667, 100000, 0, 2073600));
+      CHECK(!winome::should_pace_secondary_overview_cairo_frame(
+          false, 2, true, 0.0, 116667, 100000, 0, 3145728));
+      CHECK(!winome::should_pace_secondary_overview_cairo_frame(
+          false, 2, false, 1.0, 116667, 100000, 0, 3145728));
+      // Secondary concurrent view skips at least 1 tick even if elapsed >= 30ms
+      // (preventing slow-frame positive feedback), then paints smoothly at ~30Hz.
+      CHECK(winome::should_pace_secondary_overview_cairo_frame(
+          false, 2, false, 0.5, 145000, 100000, 0, 2073600));
+      CHECK(!winome::should_pace_secondary_overview_cairo_frame(
+          false, 2, false, 0.5, 133333, 100000, 1, 2073600));
+      CHECK(winome::should_pace_secondary_overview_cairo_frame(
+          false, 2, false, 0.5, 180000, 100000, 0, 3145728));
+      CHECK(winome::should_pace_secondary_overview_cairo_frame(
+          false, 2, false, 0.5, 120000, 100000, 1, 3145728));
+      CHECK(!winome::should_pace_secondary_overview_cairo_frame(
+          false, 2, false, 0.5, 133333, 100000, 1, 3145728));
+
+      // Startup overview readiness waits for wallpaper cache as well as VD + AppIndex.
+      CHECK(winome::should_wait_for_startup_overview_ready(true, true, 100, 1200, false));
+      CHECK(!winome::should_wait_for_startup_overview_ready(true, true, 100, 1200, true));
+      CHECK(!winome::should_wait_for_startup_overview_ready(true, true, 1250, 1200, false));
+    }
+
     // Overview trigger backlog coalescing: drops stale queued triggers after a
     // main-loop stall, cancels 2-toggle pairs, collapses 3+ mashed toggles to 1,
     // and always preserves CloseAll.
@@ -8594,6 +8678,358 @@ int main() {
     RemoveDirectoryW((pdir + L"\\.data").c_str());
     RemoveDirectoryW(pdir.c_str());
     winome::update_config(saved_cfg);
+  }
+
+  // Diagnostics-bundle regression tests:
+  // (1) Explorer / shell: URI de-elevation target classification & args,
+  // (2) wallpaper.changed live-snapshot throttling & burst coalescing.
+  {
+    CHECK(winome::is_explorer_or_shell_target(L"explorer.exe"));
+    CHECK(winome::is_explorer_or_shell_target(L"C:\\Windows\\EXPLORER.EXE"));
+    CHECK(winome::is_explorer_or_shell_target(L"shell:MyComputerFolder"));
+    CHECK(winome::is_explorer_or_shell_target(
+        L"shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"));
+    CHECK(winome::is_explorer_or_shell_target(
+        L"shell:AppsFolder\\Microsoft.Windows.Explorer"));
+    CHECK(!winome::is_explorer_or_shell_target(L"C:\\Program Files\\Google\\Chrome\\chrome.exe"));
+    CHECK(!winome::is_explorer_or_shell_target(L""));
+
+    CHECK(winome::build_explorer_deelevated_args(L"shell:MyComputerFolder", L"") ==
+          L"shell:MyComputerFolder");
+    CHECK(winome::build_explorer_deelevated_args(
+              L"shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}", L"") ==
+          L"shell:::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}");
+    CHECK(winome::build_explorer_deelevated_args(
+              L"explorer.exe", L"/select,\"C:\\test\\a.exe\"") ==
+          L"/select,\"C:\\test\\a.exe\"");
+
+    // First emit is never throttled.
+    CHECK(!winome::should_throttle_wallpaper_event(
+        "", "C:\\Users\\a\\AppData\\Local\\WINOME\\active-wallpaper.png", -1));
+    // Repeated active-wallpaper.png live snapshots throttle for 10s.
+    CHECK(winome::should_throttle_wallpaper_event(
+        "C:\\Users\\a\\AppData\\Local\\WINOME\\active-wallpaper.png",
+        "C:\\Users\\a\\AppData\\Local\\WINOME\\active-wallpaper.png", 3000));
+    CHECK(!winome::should_throttle_wallpaper_event(
+        "C:\\Users\\a\\AppData\\Local\\WINOME\\active-wallpaper.png",
+        "C:\\Users\\a\\AppData\\Local\\WINOME\\active-wallpaper.png", 10500));
+    // Rapid different-path bursts (< 1200ms) coalesce, then settle cleanly.
+    CHECK(winome::should_throttle_wallpaper_event(
+        "C:\\Themes\\CachedImage.jpg", "C:\\Themes\\TranscodedWallpaper", 350));
+    CHECK(!winome::should_throttle_wallpaper_event(
+        "C:\\Themes\\CachedImage.jpg", "C:\\Themes\\TranscodedWallpaper", 1500));
+
+    // DirectComposition GPU wallpaper card transform & corner-radius helpers.
+    const auto tf = winome::compute_dcomp_wallpaper_transform(
+        100.0f, 50.0f, 1566.0f, 1150.0f, 2048, 1536);
+    CHECK(std::fabs(tf.sx - (1566.0f / 2048.0f)) < 1e-4f);
+    CHECK(std::fabs(tf.sy - (1150.0f / 1536.0f)) < 1e-4f);
+    CHECK(std::fabs(tf.tx - 100.0f) < 1e-4f);
+    CHECK(std::fabs(tf.ty - 50.0f) < 1e-4f);
+    CHECK(winome::clamp_dcomp_corner_radius(0.2f, 1000.0f, 800.0f) == 0.0f);
+    CHECK(winome::clamp_dcomp_corner_radius(24.0f, 1000.0f, 800.0f) == 24.0f);
+    CHECK(winome::clamp_dcomp_corner_radius(60.0f, 80.0f, 40.0f) == 20.0f);
+
+    // Overview GTK HWND Z-order clamp: whenever the DComp overlay is visible &
+    // topmost, m_hwnd must never jump above own_dcomp (even on click/focus).
+    HWND fake_dcomp = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1001));
+    HWND fake_panel = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x2002));
+    bool overridden = false;
+    CHECK(winome::resolve_overview_dcomp_insert_after(
+              HWND_TOP, fake_dcomp, true, &overridden) == fake_dcomp);
+    CHECK(overridden);
+    CHECK(winome::resolve_overview_dcomp_insert_after(
+              fake_panel, fake_dcomp, true, &overridden) == fake_dcomp);
+    CHECK(overridden);
+    CHECK(winome::resolve_overview_dcomp_insert_after(
+              fake_dcomp, fake_dcomp, true, &overridden) == fake_dcomp);
+    CHECK(!overridden);
+    CHECK(winome::resolve_overview_dcomp_insert_after(
+              fake_panel, fake_dcomp, false, &overridden) == fake_panel);
+    CHECK(!overridden);
+
+    // Stage B live-wallpaper animation pause policy: never pause when both
+    // DComp Overview layer and zero-copy GPU surface sharing are active.
+    CHECK(!winome::should_pause_live_wallpaper_for_animation(true, true));
+    CHECK(winome::should_pause_live_wallpaper_for_animation(true, false));
+    CHECK(winome::should_pause_live_wallpaper_for_animation(false, true));
+    CHECK(winome::should_pause_live_wallpaper_for_animation(false, false));
+
+    // Self-driving top-panel Overview color transition state machine:
+    // smooth open, idempotent re-targets, seamless mid-flight reversal, snap.
+    {
+      winome::PanelOverviewTransition tr;
+      CHECK(!tr.animating);
+      CHECK(tr.current == 0.0);
+
+      // Open 0 -> 1 over 250ms; duplicate set_target(1.0) is a strict no-op.
+      CHECK(tr.set_target(1.0, 250, 1000000));
+      CHECK(tr.animating);
+      CHECK(!tr.set_target(1.0, 250, 1020000));
+
+      // First tick anchors start_us to frame_time - half_frame (even after 80ms setup delay).
+      CHECK(tr.advance(1080000, 8000));
+      CHECK(tr.current > 0.01 && tr.current < 0.15);
+      const double p1 = tr.current;
+      // Mid-way (125ms later): monotonic progress.
+      CHECK(tr.advance(1205000, 8000));
+      CHECK(tr.current > p1 && tr.current < 0.99);
+      const double mid = tr.current;
+
+      // Mid-flight reversal back to 0.0 starts seamlessly from @mid with zero jump.
+      CHECK(tr.set_target(0.0, 250, 1205000));
+      CHECK(tr.animating);
+      CHECK(std::fabs(tr.current - mid) < 1e-9);
+      CHECK(tr.duration_us < 250000);
+      CHECK(tr.advance(1205000, 8000));
+      CHECK(tr.current < mid && tr.current > 0.0);
+
+      // Finish closing cleanly at exact 0.0.
+      CHECK(!tr.advance(1500000, 8000));
+      CHECK(!tr.animating);
+      CHECK(tr.current == 0.0);
+
+      // Immediate snap (duration = 0).
+      CHECK(tr.set_target(1.0, 0, 1600000));
+      CHECK(!tr.animating);
+      CHECK(tr.current == 1.0);
+      CHECK(!tr.set_target(1.0, 250, 1605000));
+    }
+
+    // Dual-monitor WorkerW DWM live-wallpaper source crop math (with panel inset).
+    {
+      const RECT host_rc{-9, 0, 2039, 2616};
+      const RECT mon1{0, 0, 1920, 1080};
+      const RECT mon2{-9, 1080, 2039, 2616};
+      const RECT src1 = winome::compute_dwm_live_wallpaper_source_rect(
+          host_rc, mon1, 2048, 2616, 32);
+      CHECK(src1.left == 9);
+      CHECK(src1.top == 32);
+      CHECK(src1.right == 1929);
+      CHECK(src1.bottom == 1080);
+
+      const RECT src2 = winome::compute_dwm_live_wallpaper_source_rect(
+          host_rc, mon2, 2048, 2616, 32);
+      CHECK(src2.left == 0);
+      CHECK(src2.top == 1112);
+      CHECK(src2.right == 2048);
+      CHECK(src2.bottom == 2616);
+
+      // Proportional occlusion crop inside a workspace thumbnail pill's sub-source.
+      const RECT full_pill{100, 50, 300, 150};
+      const RECT top_half{100, 50, 300, 100};
+      const RECT sub1 = winome::remap_dwm_sub_source_rect(src1, full_pill, top_half);
+      CHECK(sub1.left == 9);
+      CHECK(sub1.top == 32);
+      CHECK(sub1.right == 1929);
+      CHECK(sub1.bottom == 556);
+    }
+
+    // Real end-to-end Stage B zero-copy GPU composition surface smoke test
+    // (runs on hardware GPU hosts; gracefully skips on headless software CI).
+    {
+      winome::DCompWallpaperLayer layer;
+      RECT rc{0, 0, 320, 180};
+      if (layer.ensure_created(rc)) {
+        HMODULE d3d_mod = LoadLibraryW(L"d3d11.dll");
+        HMODULE dcomp_mod = LoadLibraryW(L"dcomp.dll");
+        using CreateD3DFn = HRESULT(WINAPI*)(
+            IDXGIAdapter*, D3D_DRIVER_TYPE, HMODULE, UINT,
+            const D3D_FEATURE_LEVEL*, UINT, UINT,
+            ID3D11Device**, D3D_FEATURE_LEVEL*, ID3D11DeviceContext**);
+        using CreateSurfHandleFn = HRESULT(WINAPI*)(
+            DWORD, SECURITY_ATTRIBUTES*, HANDLE*);
+        auto create_d3d = d3d_mod
+            ? reinterpret_cast<CreateD3DFn>(reinterpret_cast<void*>(
+                  GetProcAddress(d3d_mod, "D3D11CreateDevice")))
+            : nullptr;
+        auto create_sh = dcomp_mod
+            ? reinterpret_cast<CreateSurfHandleFn>(reinterpret_cast<void*>(
+                  GetProcAddress(dcomp_mod, "DCompositionCreateSurfaceHandle")))
+            : nullptr;
+        if (create_d3d != nullptr && create_sh != nullptr) {
+          ID3D11Device* dev = nullptr;
+          ID3D11DeviceContext* ctx = nullptr;
+          const D3D_FEATURE_LEVEL fls[] = {
+              D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0,
+              D3D_FEATURE_LEVEL_10_1};
+          if (SUCCEEDED(create_d3d(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr,
+                                   D3D11_CREATE_DEVICE_BGRA_SUPPORT, fls, 3,
+                                   D3D11_SDK_VERSION, &dev, nullptr, &ctx)) &&
+              dev != nullptr) {
+            static const IID kIidDxgiDev = {
+                0x54ec77fa, 0x1377, 0x44e6,
+                {0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}};
+            static const IID kIidDxgiAdp = {
+                0x2411e7e1, 0x12ac, 0x4ccf,
+                {0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0}};
+            static const IID kIidDxgiFacMedia = {
+                0x41e7d1f2, 0xa591, 0x4f7b,
+                {0xa2, 0xe5, 0xfa, 0x9c, 0x84, 0x3e, 0x1c, 0x12}};
+            IDXGIDevice* dxgi_dev = nullptr;
+            IDXGIAdapter* adp = nullptr;
+            IDXGIFactoryMedia* fac_media = nullptr;
+            if (SUCCEEDED(dev->QueryInterface(
+                    kIidDxgiDev, reinterpret_cast<void**>(&dxgi_dev))) &&
+                dxgi_dev != nullptr &&
+                SUCCEEDED(dxgi_dev->GetParent(
+                    kIidDxgiAdp, reinterpret_cast<void**>(&adp))) &&
+                adp != nullptr &&
+                SUCCEEDED(adp->GetParent(
+                    kIidDxgiFacMedia, reinterpret_cast<void**>(&fac_media))) &&
+                fac_media != nullptr) {
+              HANDLE worker_h = nullptr;
+              CHECK(SUCCEEDED(create_sh(COMPOSITIONOBJECT_ALL_ACCESS, nullptr,
+                                        &worker_h)));
+              CHECK(worker_h != nullptr);
+              if (worker_h != nullptr) {
+                DXGI_SWAP_CHAIN_DESC1 scd{};
+                scd.Width = 320;
+                scd.Height = 180;
+                scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                scd.SampleDesc.Count = 1;
+                scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                scd.BufferCount = 2;
+                scd.Scaling = DXGI_SCALING_STRETCH;
+                scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+                scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+                IDXGISwapChain1* sc = nullptr;
+                HRESULT hr = fac_media->CreateSwapChainForCompositionSurfaceHandle(
+                    dev, worker_h, &scd, nullptr, &sc);
+                if (FAILED(hr) || sc == nullptr) {
+                  scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+                  hr = fac_media->CreateSwapChainForCompositionSurfaceHandle(
+                      dev, worker_h, &scd, nullptr, &sc);
+                }
+                CHECK(SUCCEEDED(hr) && sc != nullptr);
+                if (sc != nullptr) {
+                  CHECK(SUCCEEDED(sc->Present(0, 0)));
+                  HANDLE dup_h = nullptr;
+                  CHECK(DuplicateHandle(GetCurrentProcess(), worker_h,
+                                        GetCurrentProcess(), &dup_h, 0, FALSE,
+                                        DUPLICATE_SAME_ACCESS) != FALSE);
+                  CHECK(layer.set_live_gpu_surface(dup_h, 320, 180, 1));
+                  CHECK(layer.has_live_gpu_surface());
+
+                  winome::DCompCardDesc card{};
+                  card.left = 10.0f;
+                  card.top = 10.0f;
+                  card.right = 310.0f;
+                  card.bottom = 170.0f;
+                  card.radius_px = 24.0f;
+                  card.draw_x = 10.0f;
+                  card.draw_y = 10.0f;
+                  card.draw_w = 300.0f;
+                  card.draw_h = 160.0f;
+                  card.is_live = true;
+                  card.use_live_gpu_surface = true;
+                  CHECK(layer.update_cards({card}));
+                  layer.clear_live_gpu_surface();
+                  CHECK(!layer.has_live_gpu_surface());
+                  sc->Release();
+                }
+                CloseHandle(worker_h);
+              }
+            }
+            if (fac_media) fac_media->Release();
+            if (adp) adp->Release();
+            if (dxgi_dev) dxgi_dev->Release();
+            if (ctx) ctx->Release();
+            dev->Release();
+          }
+        }
+        // Native DWM live-wallpaper host + antialiased corner mask test (if a
+        // live wallpaper engine is active on the current desktop, test against
+        // its real WorkerW; otherwise skip cleanly).
+        {
+          RECT mon1{0, 0, 1920, 1080};
+          auto live_tgt = winome::live_wallpaper_detect_target(mon1);
+          if (live_tgt.active && live_tgt.capture_hwnd != nullptr) {
+            winome::DCompCardDesc lcard{};
+            lcard.left = 20.0f;
+            lcard.top = 20.0f;
+            lcard.right = 300.0f;
+            lcard.bottom = 160.0f;
+            lcard.radius_px = 24.0f;
+            lcard.backdrop_rgb = 0x222226u;
+            lcard.live_dwm_hwnd = live_tgt.capture_hwnd;
+            lcard.live_dwm_host_rect = live_tgt.host_rect;
+            lcard.live_dwm_monitor_rect = mon1;
+            lcard.live_dwm_panel_height = 32;
+            CHECK(layer.update_cards({lcard}));
+            CHECK(layer.has_live_dwm_wallpaper());
+            CHECK(layer.live_hwnd() != nullptr);
+            layer.clear_live_dwm_wallpaper();
+            CHECK(!layer.has_live_dwm_wallpaper());
+          }
+        }
+        layer.destroy();
+        winome::dcomp_wallpaper_shutdown();
+      }
+    }
+  }
+
+  // Test GDI-redirected top-panel presentation mirror sync decisions (immune
+  // to DWM/Intel MPO WS_EX_NOREDIRECTIONBITMAP plane dropouts on secondary monitors).
+  {
+    CHECK(winome::is_winome_shell_window_class(L"WINOME_PanelMirror"));
+
+    const winome::PanelMirrorRect sec_rect{-9, 1080, 2039, 1112};
+    const winome::PanelMirrorRect empty_rect{0, 0, 0, 0};
+
+    // Unpainted mirror must never show prematurely (zero startup flash).
+    auto p0 = winome::compute_panel_mirror_sync_plan(
+        true, false, sec_rect, false, true, sec_rect, true, false);
+    CHECK(!p0.should_show && !p0.should_hide && !p0.needs_set_window_pos);
+
+    // First painted frame while panel is visible -> show & place atomically.
+    auto p1 = winome::compute_panel_mirror_sync_plan(
+        true, false, sec_rect, false, false, empty_rect, false, true);
+    CHECK(p1.should_show && !p1.should_hide && p1.needs_set_window_pos);
+
+    // Steady-state visible, topmost, exact rect, directly above panel -> zero SWP churn.
+    auto p2 = winome::compute_panel_mirror_sync_plan(
+        true, false, sec_rect, true, true, sec_rect, true, true);
+    CHECK(!p2.should_show && !p2.should_hide && !p2.needs_set_window_pos);
+
+    // Panel moved/resized (e.g. display change) -> needs reposition.
+    const winome::PanelMirrorRect moved_rect{0, 1080, 2560, 1112};
+    auto p3 = winome::compute_panel_mirror_sync_plan(
+        true, false, moved_rect, true, true, sec_rect, true, true);
+    CHECK(!p3.should_show && !p3.should_hide && p3.needs_set_window_pos);
+
+    // Panel jumped above mirror (lost directly-above invariant) -> restack.
+    auto p4 = winome::compute_panel_mirror_sync_plan(
+        true, false, sec_rect, true, true, sec_rect, false, true);
+    CHECK(!p4.should_show && !p4.should_hide && p4.needs_set_window_pos);
+
+    // Fullscreen hide or DWM cloak -> hide mirror immediately.
+    auto p5 = winome::compute_panel_mirror_sync_plan(
+        false, false, sec_rect, true, true, sec_rect, true, true);
+    CHECK(!p5.should_show && p5.should_hide && !p5.needs_set_window_pos);
+
+    auto p6 = winome::compute_panel_mirror_sync_plan(
+        true, true, sec_rect, true, true, sec_rect, true, true);
+    CHECK(!p6.should_show && p6.should_hide && !p6.needs_set_window_pos);
+  }
+
+  // Test DWM MPO registry helper predicates and reg.exe argument builders.
+  {
+    CHECK(!winome::is_dwm_mpo_disabled_from_reg_value(false, REG_DWORD, 5u));
+    CHECK(!winome::is_dwm_mpo_disabled_from_reg_value(true, REG_SZ, 5u));
+    CHECK(!winome::is_dwm_mpo_disabled_from_reg_value(true, REG_DWORD, 0u));
+    CHECK(winome::is_dwm_mpo_disabled_from_reg_value(true, REG_DWORD, 5u));
+
+    const std::wstring add_args = winome::build_dwm_mpo_reg_exe_args(true);
+    CHECK(add_args.find(L"add ") == 0);
+    CHECK(add_args.find(L"OverlayTestMode") != std::wstring::npos);
+    CHECK(add_args.find(L"/d 5") != std::wstring::npos);
+    CHECK(add_args.find(L"/reg:64") != std::wstring::npos);
+
+    const std::wstring del_args = winome::build_dwm_mpo_reg_exe_args(false);
+    CHECK(del_args.find(L"delete ") == 0);
+    CHECK(del_args.find(L"OverlayTestMode") != std::wstring::npos);
+    CHECK(del_args.find(L"/reg:64") != std::wstring::npos);
   }
 
   if (g_failures == 0)

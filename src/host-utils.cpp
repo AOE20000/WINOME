@@ -270,6 +270,43 @@ bool create_process_deelevated(const std::wstring& exe_path,
   return ok;
 }
 
+bool launch_deelevated_best_effort(const std::wstring& file,
+                                   const std::wstring& params,
+                                   const std::wstring& working_dir,
+                                   int show_cmd) {
+  if (file.empty())
+    return false;
+  if (shell_execute_deelevated(file, params, working_dir, show_cmd))
+    return true;
+
+  if (is_explorer_or_shell_target(file)) {
+    wchar_t win_dir[MAX_PATH] = {};
+    const UINT n = GetWindowsDirectoryW(win_dir, MAX_PATH);
+    std::wstring explorer_exe =
+        (n > 0 && n < MAX_PATH) ? (std::wstring(win_dir, n) + L"\\explorer.exe")
+                                : L"C:\\Windows\\explorer.exe";
+    const std::wstring exp_args = build_explorer_deelevated_args(file, params);
+    if (create_process_deelevated(explorer_exe, exp_args, working_dir,
+                                  show_cmd)) {
+      return true;
+    }
+    return false;
+  }
+
+  // For direct .exe paths, fall back to Explorer's Medium-IL token via
+  // CreateProcessWithTokenW before callers fall back to elevated ShellExecute.
+  if (file.size() >= 4 &&
+      _wcsicmp(file.c_str() + file.size() - 4, L".exe") == 0) {
+    const DWORD attrs = GetFileAttributesW(file.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES &&
+        (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+      if (create_process_deelevated(file, params, working_dir, show_cmd))
+        return true;
+    }
+  }
+  return false;
+}
+
 bool set_process_dpi_aware() {
   HMODULE user32 = GetModuleHandleW(L"user32.dll");
   auto set_context = reinterpret_cast<SetDpiAwarenessContextFn>(
@@ -640,6 +677,82 @@ void sanitize_gdk_gl_backing_windows() {
     if (pid == self_pid)
       sanitize_single_gdk_gl_window(hwnd);
   }
+}
+
+bool query_dwm_mpo_disabled() {
+  HKEY hkey = nullptr;
+  if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                    L"SOFTWARE\\Microsoft\\Windows\\Dwm", 0,
+                    KEY_READ | KEY_WOW64_64KEY, &hkey) != ERROR_SUCCESS ||
+      hkey == nullptr) {
+    return false;
+  }
+  DWORD type = 0;
+  DWORD val = 0;
+  DWORD sz = sizeof(val);
+  const LSTATUS st = RegQueryValueExW(
+      hkey, L"OverlayTestMode", nullptr, &type,
+      reinterpret_cast<BYTE*>(&val), &sz);
+  RegCloseKey(hkey);
+  return is_dwm_mpo_disabled_from_reg_value(st == ERROR_SUCCESS, type, val);
+}
+
+bool apply_dwm_mpo_disabled(bool disable_mpo, HWND parent_hwnd) {
+  if (query_dwm_mpo_disabled() == disable_mpo)
+    return true;
+
+  // Fast path when already elevated: write directly without prompting UAC.
+  bool direct_ok = false;
+  if (disable_mpo) {
+    HKEY hkey = nullptr;
+    if (RegCreateKeyExW(HKEY_LOCAL_MACHINE,
+                        L"SOFTWARE\\Microsoft\\Windows\\Dwm", 0, nullptr, 0,
+                        KEY_SET_VALUE | KEY_WOW64_64KEY, nullptr, &hkey,
+                        nullptr) == ERROR_SUCCESS &&
+        hkey != nullptr) {
+      const DWORD val = 5u;
+      direct_ok = (RegSetValueExW(hkey, L"OverlayTestMode", 0, REG_DWORD,
+                                  reinterpret_cast<const BYTE*>(&val),
+                                  sizeof(val)) == ERROR_SUCCESS);
+      RegCloseKey(hkey);
+    }
+  } else {
+    HKEY hkey = nullptr;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+                      L"SOFTWARE\\Microsoft\\Windows\\Dwm", 0,
+                      KEY_SET_VALUE | KEY_WOW64_64KEY, &hkey) == ERROR_SUCCESS &&
+        hkey != nullptr) {
+      const LSTATUS st = RegDeleteValueW(hkey, L"OverlayTestMode");
+      direct_ok = (st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND);
+      RegCloseKey(hkey);
+    }
+  }
+  if (direct_ok)
+    return query_dwm_mpo_disabled() == disable_mpo;
+
+  // Medium-IL path: elevate System32\reg.exe explicitly (never search PATH).
+  wchar_t sys_dir[MAX_PATH] = {};
+  const UINT n = GetSystemDirectoryW(sys_dir, MAX_PATH);
+  if (n == 0 || n >= MAX_PATH)
+    return false;
+  const std::wstring reg_exe = std::wstring(sys_dir, n) + L"\\reg.exe";
+  const std::wstring args = build_dwm_mpo_reg_exe_args(disable_mpo);
+
+  SHELLEXECUTEINFOW sei{};
+  sei.cbSize = sizeof(sei);
+  sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+  sei.hwnd = parent_hwnd;
+  sei.lpVerb = L"runas";
+  sei.lpFile = reg_exe.c_str();
+  sei.lpParameters = args.c_str();
+  sei.nShow = SW_HIDE;
+  if (!ShellExecuteExW(&sei))
+    return false;
+  if (sei.hProcess != nullptr) {
+    WaitForSingleObject(sei.hProcess, 15000);
+    CloseHandle(sei.hProcess);
+  }
+  return query_dwm_mpo_disabled() == disable_mpo;
 }
 
 }  // namespace winome

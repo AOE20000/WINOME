@@ -925,15 +925,32 @@ bool exec_dev_op_inner(const DevOpRequest& req,
       return true;
     }
     if (op == "win.move") {
+      const bool was_zoomed = (IsZoomed(hwnd) != FALSE);
+      if (was_zoomed)
+        ShowWindow(hwnd, SW_RESTORE);
       RECT cur{};
       GetWindowRect(hwnd, &cur);
       const int x = arg_int(req.args, "x", cur.left);
       const int y = arg_int(req.args, "y", cur.top);
       const int w = arg_int(req.args, "w", cur.right - cur.left);
       const int h = arg_int(req.args, "h", cur.bottom - cur.top);
+      SetLastError(0);
       BOOL ok = SetWindowPos(hwnd, nullptr, x, y, w, h,
-                             SWP_NOZORDER | SWP_NOACTIVATE);
-      *out_data_json = std::string("{\"moved\":") + (ok ? "true" : "false") + "}";
+                             SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+      const DWORD gle = ok ? 0 : GetLastError();
+      RECT after{};
+      GetWindowRect(hwnd, &after);
+      char buf[160];
+      std::snprintf(buf, sizeof(buf),
+                    "{\"moved\":%s,\"restored\":%s,\"rect\":[%ld,%ld,%ld,%ld]}",
+                    ok ? "true" : "false",
+                    was_zoomed ? "true" : "false",
+                    after.left, after.top, after.right, after.bottom);
+      *out_data_json = buf;
+      if (!ok) {
+        *out_err = "SetWindowPos failed (gle=" +
+                   std::to_string(static_cast<unsigned long>(gle)) + ")";
+      }
       return ok != FALSE;
     }
     if (op == "win.state") {

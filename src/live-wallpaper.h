@@ -50,6 +50,16 @@ RECT compute_wgc_crop_rect(const RECT& host_rect,
                            int tex_w,
                            int tex_h);
 
+// Pure policy helper: whether live wallpaper capture should pause during
+// 250ms Overview animations. When Stage B zero-copy GPU surface sharing is
+// active on a DComp Overview layer, animations run purely on GPU with zero
+// CPU readback or Cairo contention, so live wallpapers play without pausing.
+inline bool should_pause_live_wallpaper_for_animation(
+    bool dcomp_layer_active,
+    bool zero_copy_gpu_active) {
+  return !(dcomp_layer_active && zero_copy_gpu_active);
+}
+
 // Probe Progman / WorkerW for a visible third-party wallpaper engine covering
 // @monitor_rect. Fast (<50us) and safe to call on the GTK main thread.
 LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect);
@@ -57,7 +67,9 @@ LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect);
 // Callback fired on the GTK main thread (low priority) whenever a fresh frame
 // arrives. Textures are owned by the caller for the duration of the callback;
 // call g_object_ref() if retaining them. @thumb_tex may be nullptr on
-// intermediate frames when only the full-resolution frame updated.
+// intermediate frames when only the full-resolution frame updated; @full_tex
+// may be nullptr when Stage B zero-copy GPU surface is active and only the
+// workspace-switcher thumbnail pill updated.
 #ifdef WINOME_NO_GLIB
 using LiveWallpaperRawFrameCb = void (*)(const uint8_t* full_bgrx,
                                          size_t full_bytes,
@@ -71,15 +83,39 @@ using LiveWallpaperRawFrameCb = void (*)(const uint8_t* full_bgrx,
                                          size_t thumb_stride,
                                          void* user_data);
 
+// Fired from the WGC worker thread whenever a zero-copy DirectComposition
+// surface handle is created or resized (after Frame 0 has already been
+// presented to the DXGI composition swapchain). @surface_handle belongs to the
+// worker process and stays open until session stop or subsequent resize.
+using LiveWallpaperGpuSurfaceCb = void (*)(HANDLE surface_handle,
+                                           int width,
+                                           int height,
+                                           uint64_t seq,
+                                           void* user_data);
+
 bool live_wallpaper_start_raw(const LiveWallpaperTarget& target,
                               const RECT& monitor_rect,
                               bool live_stream,
                               LiveWallpaperRawFrameCb on_raw_frame,
-                              void* user_data);
+                              void* user_data,
+                              bool prefer_gpu_surface = false,
+                              LiveWallpaperGpuSurfaceCb on_gpu_surface = nullptr);
 #else
 using LiveWallpaperFrameCb = void (*)(GdkTexture* full_tex,
                                       GdkTexture* thumb_tex,
                                       void* user_data);
+
+// Delivered on the GTK main thread when winome-worker establishes (or resizes)
+// a zero-copy DirectComposition GPU surface. @local_handle is already
+// duplicated into the shell process; the callback takes ownership and MUST
+// close it (e.g. inside DCompWallpaperLayer::set_live_gpu_surface()).
+// When @local_handle is nullptr, the GPU surface was torn down (worker restart
+// or fallback).
+using LiveWallpaperGpuHandleCb = void (*)(HANDLE local_handle,
+                                          int width,
+                                          int height,
+                                          uint64_t seq,
+                                          void* user_data);
 
 // Start (or restart if target/mode changed) capturing @target for @monitor_rect.
 // If @live_stream is false ("snapshot" mode), captures a single fresh frame and
@@ -88,7 +124,9 @@ bool live_wallpaper_start(const LiveWallpaperTarget& target,
                           const RECT& monitor_rect,
                           bool live_stream,
                           LiveWallpaperFrameCb on_frame,
-                          void* user_data);
+                          void* user_data,
+                          bool prefer_gpu_surface = false,
+                          LiveWallpaperGpuHandleCb on_gpu_handle = nullptr);
 #endif
 
 // Pause or resume frame readbacks while keeping the WGC session alive (used to

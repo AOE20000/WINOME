@@ -528,7 +528,7 @@ bool query_desktops_and_windows_batch(const std::vector<HWND>& hwnds,
 
   std::string resp;
   if (!ecache().client.request_sync("vd.query_batch", params, &resp, nullptr,
-                                    1800)) {
+                                    600)) {
     // Graceful degradation when explorer worker is restarting or tripped:
     // fall back to last known cached desktops (or a synthetic single desktop)
     // so Overview never collapses to desktops=0 active=-1.

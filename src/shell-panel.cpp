@@ -701,12 +701,297 @@ create_activities_button (GtkWidget **out_indicators)
 // placed exactly at ceil(sideWidth) and the sides clamped to their natural
 // widths.
 
+struct PanelMirrorHost {
+  HWND panel_hwnd = nullptr;
+  HWND mirror_hwnd = nullptr;
+  HDC mem_dc = nullptr;
+  HBITMAP dib = nullptr;
+  HGDIOBJ old_bmp = nullptr;
+  void *bits = nullptr;
+  cairo_surface_t *cairo_surf = nullptr;
+  int dib_w = 0;
+  int dib_h = 0;
+  bool has_painted_frame = false;
+  bool pinned = false;
+};
+
+static std::vector<PanelMirrorHost *> g_panel_mirrors;
+static constexpr const wchar_t *kPanelMirrorClassName = L"WINOME_PanelMirror";
+static bool g_panel_mirror_class_registered = false;
+
+static LRESULT CALLBACK
+panel_mirror_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+  if (msg == WM_NCHITTEST)
+    return HTTRANSPARENT;
+  if (msg == WM_MOUSEACTIVATE)
+    return MA_NOACTIVATE;
+  if (msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL) {
+    auto *m = reinterpret_cast<PanelMirrorHost *> (
+        GetWindowLongPtrW (hwnd, GWLP_USERDATA));
+    if (m != nullptr && m->panel_hwnd != nullptr && IsWindow (m->panel_hwnd))
+      return SendMessageW (m->panel_hwnd, msg, wParam, lParam);
+    return 0;
+  }
+  if (msg == WM_ERASEBKGND)
+    return 1;
+  if (msg == WM_CLOSE)
+    return 0;
+  if (msg == WM_SYSCOMMAND) {
+    if (winome::should_block_overlay_syscommand (wParam, true))
+      return 0;
+  }
+  if (msg == WM_PAINT) {
+    PAINTSTRUCT ps {};
+    HDC hdc = BeginPaint (hwnd, &ps);
+    auto *m = reinterpret_cast<PanelMirrorHost *> (
+        GetWindowLongPtrW (hwnd, GWLP_USERDATA));
+    if (hdc != nullptr && m != nullptr && m->mem_dc != nullptr &&
+        m->dib_w > 0 && m->dib_h > 0) {
+      const int pw = ps.rcPaint.right - ps.rcPaint.left;
+      const int ph = ps.rcPaint.bottom - ps.rcPaint.top;
+      if (pw > 0 && ph > 0) {
+        BitBlt (hdc, ps.rcPaint.left, ps.rcPaint.top, pw, ph,
+                m->mem_dc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+      }
+    }
+    EndPaint (hwnd, &ps);
+    return 0;
+  }
+  return DefWindowProcW (hwnd, msg, wParam, lParam);
+}
+
+static void
+panel_mirror_free_dib (PanelMirrorHost *m)
+{
+  if (m == nullptr)
+    return;
+  if (m->cairo_surf != nullptr) {
+    cairo_surface_destroy (m->cairo_surf);
+    m->cairo_surf = nullptr;
+  }
+  if (m->mem_dc != nullptr) {
+    if (m->old_bmp != nullptr) {
+      SelectObject (m->mem_dc, m->old_bmp);
+      m->old_bmp = nullptr;
+    }
+    DeleteDC (m->mem_dc);
+    m->mem_dc = nullptr;
+  }
+  if (m->dib != nullptr) {
+    DeleteObject (m->dib);
+    m->dib = nullptr;
+  }
+  m->bits = nullptr;
+  m->dib_w = 0;
+  m->dib_h = 0;
+}
+
+static bool
+panel_mirror_ensure_dib (PanelMirrorHost *m, int w, int h)
+{
+  if (m == nullptr || w <= 0 || h <= 0)
+    return false;
+  if (m->dib_w == w && m->dib_h == h && m->cairo_surf != nullptr &&
+      m->mem_dc != nullptr && m->dib != nullptr) {
+    return true;
+  }
+  panel_mirror_free_dib (m);
+  HDC screen_dc = GetDC (nullptr);
+  if (screen_dc == nullptr)
+    return false;
+  HDC mem_dc = CreateCompatibleDC (screen_dc);
+  ReleaseDC (nullptr, screen_dc);
+  if (mem_dc == nullptr)
+    return false;
+
+  BITMAPINFO bmi {};
+  bmi.bmiHeader.biSize = sizeof (BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = w;
+  bmi.bmiHeader.biHeight = -h;  // top-down 32-bit BGRX matching Cairo RGB24
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+
+  void *bits = nullptr;
+  HBITMAP dib = CreateDIBSection (mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (dib == nullptr || bits == nullptr) {
+    DeleteDC (mem_dc);
+    return false;
+  }
+  HGDIOBJ old_bmp = SelectObject (mem_dc, dib);
+  cairo_surface_t *surf = cairo_image_surface_create_for_data (
+      static_cast<unsigned char *> (bits), CAIRO_FORMAT_RGB24, w, h, w * 4);
+  if (surf == nullptr || cairo_surface_status (surf) != CAIRO_STATUS_SUCCESS) {
+    if (surf != nullptr)
+      cairo_surface_destroy (surf);
+    SelectObject (mem_dc, old_bmp);
+    DeleteObject (dib);
+    DeleteDC (mem_dc);
+    return false;
+  }
+
+  m->mem_dc = mem_dc;
+  m->dib = dib;
+  m->old_bmp = old_bmp;
+  m->bits = bits;
+  m->cairo_surf = surf;
+  m->dib_w = w;
+  m->dib_h = h;
+  return true;
+}
+
+static bool
+panel_mirror_ensure_hwnd (PanelMirrorHost *m, HWND panel_hwnd)
+{
+  if (m == nullptr || panel_hwnd == nullptr || !IsWindow (panel_hwnd))
+    return false;
+  m->panel_hwnd = panel_hwnd;
+  if (m->mirror_hwnd != nullptr && IsWindow (m->mirror_hwnd))
+    return true;
+
+  HINSTANCE inst = GetModuleHandleW (nullptr);
+  if (!g_panel_mirror_class_registered) {
+    WNDCLASSEXW wc {};
+    wc.cbSize = sizeof (wc);
+    wc.lpfnWndProc = panel_mirror_wndproc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW (nullptr, IDC_ARROW);
+    wc.lpszClassName = kPanelMirrorClassName;
+    if (RegisterClassExW (&wc) != 0 ||
+        GetLastError () == ERROR_CLASS_ALREADY_EXISTS) {
+      g_panel_mirror_class_registered = true;
+    }
+  }
+
+  // Intentionally omit WS_EX_NOREDIRECTIONBITMAP, WS_EX_LAYERED, AND
+  // WS_EX_TRANSPARENT so DWM treats the mirror as a 100% opaque GDI Plane-0
+  // window (preventing continuous flicker and permanent vanish on Intel MPO
+  // plane dropouts), while same-thread WM_NCHITTEST -> HTTRANSPARENT passes
+  // 100% of native GTK4 mouse/touch/DnD input straight through to the panel.
+  HWND hwnd = CreateWindowExW (
+      WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+      kPanelMirrorClassName, L"WINOME Panel Mirror",
+      WS_POPUP | WS_CLIPSIBLINGS,
+      0, 0, 1, 1,
+      nullptr, nullptr, inst, nullptr);
+  if (hwnd == nullptr)
+    return false;
+
+  SetWindowLongPtrW (hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR> (m));
+  BOOL disable_trans = TRUE;
+  DwmSetWindowAttribute (hwnd, DWMWA_TRANSITIONS_FORCEDISABLED,
+                         &disable_trans, sizeof (disable_trans));
+  BOOL excl_peek = TRUE;
+  DwmSetWindowAttribute (hwnd, DWMWA_EXCLUDED_FROM_PEEK,
+                         &excl_peek, sizeof (excl_peek));
+  m->mirror_hwnd = hwnd;
+  m->pinned = false;
+  winome::vd::pin_window_async (hwnd);
+  m->pinned = true;
+  return true;
+}
+
+static void
+panel_mirror_sync_geometry (PanelMirrorHost *m, bool force_blit)
+{
+  if (m == nullptr || m->panel_hwnd == nullptr || !IsWindow (m->panel_hwnd) ||
+      m->mirror_hwnd == nullptr || !IsWindow (m->mirror_hwnd)) {
+    return;
+  }
+
+  const bool panel_vis = IsWindowVisible (m->panel_hwnd) != FALSE;
+  BOOL panel_cloaked = FALSE;
+  DwmGetWindowAttribute (m->panel_hwnd, DWMWA_CLOAKED, &panel_cloaked,
+                         sizeof (panel_cloaked));
+  RECT pr {};
+  if (!GetWindowRect (m->panel_hwnd, &pr))
+    pr = RECT {0, 0, 0, 0};
+
+  const bool mirror_vis = IsWindowVisible (m->mirror_hwnd) != FALSE;
+  const bool mirror_topmost =
+      (GetWindowLongPtrW (m->mirror_hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+  RECT mr {};
+  if (!GetWindowRect (m->mirror_hwnd, &mr))
+    mr = RECT {0, 0, 0, 0};
+  const bool directly_above =
+      (GetWindow (m->panel_hwnd, GW_HWNDPREV) == m->mirror_hwnd);
+
+  const winome::PanelMirrorRect pm_pr {pr.left, pr.top, pr.right, pr.bottom};
+  const winome::PanelMirrorRect pm_mr {mr.left, mr.top, mr.right, mr.bottom};
+  const winome::PanelMirrorSyncPlan plan =
+      winome::compute_panel_mirror_sync_plan (
+          panel_vis, panel_cloaked != FALSE, pm_pr,
+          mirror_vis, mirror_topmost, pm_mr, directly_above,
+          m->has_painted_frame);
+
+  if (plan.should_hide) {
+    ShowWindow (m->mirror_hwnd, SW_HIDE);
+    return;
+  }
+  if (!plan.should_show && !mirror_vis)
+    return;
+
+  if (plan.needs_set_window_pos) {
+    const int pw = pr.right - pr.left;
+    const int ph = pr.bottom - pr.top;
+    UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    HWND insert_after = HWND_TOPMOST;
+    if (plan.should_show)
+      flags |= SWP_SHOWWINDOW;
+    if (directly_above && mirror_topmost) {
+      flags |= SWP_NOZORDER;
+    } else {
+      HWND prev = GetWindow (m->panel_hwnd, GW_HWNDPREV);
+      if (prev != nullptr && prev != m->mirror_hwnd &&
+          (GetWindowLongPtrW (prev, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
+        insert_after = prev;
+      }
+    }
+    SetWindowPos (m->mirror_hwnd, insert_after, pr.left, pr.top, pw, ph, flags);
+    if (plan.should_show)
+      force_blit = true;
+  }
+
+  if (force_blit && m->mem_dc != nullptr && m->dib_w > 0 && m->dib_h > 0 &&
+      IsWindowVisible (m->mirror_hwnd)) {
+    HDC wdc = GetDC (m->mirror_hwnd);
+    if (wdc != nullptr) {
+      BitBlt (wdc, 0, 0, m->dib_w, m->dib_h, m->mem_dc, 0, 0, SRCCOPY);
+      ReleaseDC (m->mirror_hwnd, wdc);
+      ValidateRect (m->mirror_hwnd, nullptr);
+    }
+  }
+}
+
+static void
+panel_mirror_destroy (PanelMirrorHost *m)
+{
+  if (m == nullptr)
+    return;
+  g_panel_mirrors.erase (
+      std::remove (g_panel_mirrors.begin (), g_panel_mirrors.end (), m),
+      g_panel_mirrors.end ());
+  if (m->mirror_hwnd != nullptr) {
+    if (IsWindow (m->mirror_hwnd)) {
+      SetWindowLongPtrW (m->mirror_hwnd, GWLP_USERDATA, 0);
+      DestroyWindow (m->mirror_hwnd);
+    }
+    m->mirror_hwnd = nullptr;
+  }
+  panel_mirror_free_dib (m);
+  delete m;
+}
+
 typedef struct {
   GtkWidget parent_instance;
   GtkWidget *start;
   GtkWidget *center;
   GtkWidget *end;
   double overview_progress;
+  winome::PanelOverviewTransition overview_anim;
+  guint overview_tick_id;
+  PanelMirrorHost *mirror;
 } WinomePanelLayout;
 
 typedef struct {
@@ -813,12 +1098,66 @@ winome_panel_layout_size_allocate (GtkWidget *widget,
 }
 
 static void
+panel_mirror_present_node (WinomePanelLayout *self,
+                           GtkWidget *widget,
+                           GskRenderNode *node,
+                           int logical_w,
+                           int logical_h)
+{
+  if (self == nullptr || widget == nullptr || node == nullptr ||
+      logical_w <= 0 || logical_h <= 0) {
+    return;
+  }
+  GtkWidget *root = GTK_WIDGET (gtk_widget_get_root (widget));
+  if (root == nullptr || !GTK_IS_NATIVE (root))
+    return;
+  GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (root));
+  if (surf == nullptr)
+    return;
+  HWND panel_hwnd = static_cast<HWND> (gdk_win32_surface_get_handle (surf));
+  if (panel_hwnd == nullptr || !IsWindow (panel_hwnd))
+    return;
+
+  RECT pr {};
+  if (!GetWindowRect (panel_hwnd, &pr))
+    return;
+  const int phys_w = pr.right - pr.left;
+  const int phys_h = pr.bottom - pr.top;
+  if (phys_w <= 0 || phys_h <= 0)
+    return;
+
+  if (self->mirror == nullptr) {
+    self->mirror = new PanelMirrorHost ();
+    g_panel_mirrors.push_back (self->mirror);
+  }
+  if (!panel_mirror_ensure_hwnd (self->mirror, panel_hwnd))
+    return;
+  if (!panel_mirror_ensure_dib (self->mirror, phys_w, phys_h))
+    return;
+
+  cairo_t *cr = cairo_create (self->mirror->cairo_surf);
+  if (cr != nullptr) {
+    const double sx = static_cast<double> (phys_w) / static_cast<double> (logical_w);
+    const double sy = static_cast<double> (phys_h) / static_cast<double> (logical_h);
+    if (std::fabs (sx - 1.0) > 1e-4 || std::fabs (sy - 1.0) > 1e-4)
+      cairo_scale (cr, sx, sy);
+    gsk_render_node_draw (node, cr);
+    cairo_destroy (cr);
+  }
+  cairo_surface_flush (self->mirror->cairo_surf);
+  GdiFlush ();
+  self->mirror->has_painted_frame = true;
+  panel_mirror_sync_geometry (self->mirror, true);
+}
+
+static void
 winome_panel_layout_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
 {
   WinomePanelLayout *self = WINOME_PANEL_LAYOUT (widget);
   const int w = gtk_widget_get_width (widget);
   const int h = gtk_widget_get_height (widget);
   if (w > 0 && h > 0) {
+    GtkSnapshot *sub = gtk_snapshot_new ();
     double r = 0.0, g = 0.0, b = 0.0;
     winome::compute_panel_overview_colors (self->overview_progress, 0.0, false,
                                            &r, &g, &b, nullptr);
@@ -827,7 +1166,15 @@ winome_panel_layout_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
                         static_cast<float> (h));
     GdkRGBA bg = {static_cast<float> (r), static_cast<float> (g),
                   static_cast<float> (b), 1.0f};
-    gtk_snapshot_append_color (snapshot, &bg, &rect);
+    gtk_snapshot_append_color (sub, &bg, &rect);
+    GTK_WIDGET_CLASS (winome_panel_layout_parent_class)->snapshot (widget, sub);
+    GskRenderNode *node = gtk_snapshot_free_to_node (sub);
+    if (node != nullptr) {
+      gtk_snapshot_append_node (snapshot, node);
+      panel_mirror_present_node (self, widget, node, w, h);
+      gsk_render_node_unref (node);
+    }
+    return;
   }
   GTK_WIDGET_CLASS (winome_panel_layout_parent_class)->snapshot (widget, snapshot);
 }
@@ -836,6 +1183,15 @@ static void
 winome_panel_layout_dispose (GObject *object)
 {
   WinomePanelLayout *self = WINOME_PANEL_LAYOUT (object);
+
+  if (self->overview_tick_id != 0) {
+    gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->overview_tick_id);
+    self->overview_tick_id = 0;
+  }
+  self->overview_anim.animating = false;
+
+  panel_mirror_destroy (self->mirror);
+  self->mirror = nullptr;
 
   g_clear_pointer (&self->start, gtk_widget_unparent);
   g_clear_pointer (&self->center, gtk_widget_unparent);
@@ -848,6 +1204,9 @@ static void
 winome_panel_layout_init (WinomePanelLayout *self)
 {
   self->overview_progress = 0.0;
+  self->overview_anim = winome::PanelOverviewTransition{};
+  self->overview_tick_id = 0;
+  self->mirror = nullptr;
 }
 
 static void
@@ -2102,10 +2461,14 @@ ensure_popover_mouse_hook (void)
 // When the Activities overview opens on a monitor it takes over that monitor:
 // close only open popovers hosted on that monitor (or all monitors in linked
 // mode), while overview.cpp drives each monitor's top bar backdrop (#000000
-// <-> #222226) and #panelActivities highlight independently per monitor.
+// Global panel registry so overview color transitions (#000000 <-> #222226)
+// and #panelActivities highlights run self-driven on each panel's own
+// GdkFrameClock independently per monitor, with zero overview.cpp throttling.
 static std::vector<GtkWidget *> g_registered_panels;
 static std::unordered_map<HMONITOR, double> g_panel_progress_by_mon;
 static double g_panel_overview_progress = 0.0;
+static guint g_panel_overview_backstop_id = 0;
+static HMONITOR g_panel_overview_backstop_mon = nullptr;
 
 static HMONITOR
 panel_popover_monitor (PanelPopover *pp)
@@ -2183,11 +2546,10 @@ on_vd_changed_keep_popovers_visible (int count,
 }
 
 static void
-apply_panel_overview_progress (GtkWidget *panel, double progress)
+sync_panel_visual_progress (GtkWidget *panel, double p)
 {
   if (panel == nullptr)
     return;
-  const double p = std::clamp (progress, 0.0, 1.0);
   GtkWidget *layout = static_cast<GtkWidget *> (
       g_object_get_data (G_OBJECT (panel), "panel-layout"));
   if (layout != nullptr) {
@@ -2203,14 +2565,137 @@ apply_panel_overview_progress (GtkWidget *panel, double progress)
     winome_activities_btn_set_overview_progress (act_btn, p);
 }
 
+static gboolean
+on_panel_overview_tick (GtkWidget *layout, GdkFrameClock *clock,
+                        gpointer user_data)
+{
+  GtkWidget *panel = static_cast<GtkWidget *> (user_data);
+  WinomePanelLayout *pl = WINOME_PANEL_LAYOUT (layout);
+  if (panel == nullptr || !pl->overview_anim.animating) {
+    pl->overview_tick_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  const gint64 now_us = (clock != nullptr) ? gdk_frame_clock_get_frame_time (clock)
+                                           : g_get_monotonic_time ();
+  gint64 half_frame_us = 8000;
+  if (clock != nullptr) {
+    gint64 refresh_us = 0;
+    gint64 pres_us = 0;
+    gdk_frame_clock_get_refresh_info (clock, now_us, &refresh_us, &pres_us);
+    if (refresh_us > 2000 && refresh_us < 50000)
+      half_frame_us = refresh_us / 2;
+  }
+  const bool more = pl->overview_anim.advance (now_us, half_frame_us);
+  sync_panel_visual_progress (panel, pl->overview_anim.current);
+  if (!more) {
+    pl->overview_tick_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+animate_panel_overview_widget (GtkWidget *panel, double target_progress,
+                               unsigned int duration_ms)
+{
+  if (panel == nullptr)
+    return;
+  GtkWidget *layout = static_cast<GtkWidget *> (
+      g_object_get_data (G_OBJECT (panel), "panel-layout"));
+  if (layout == nullptr)
+    return;
+  WinomePanelLayout *pl = WINOME_PANEL_LAYOUT (layout);
+  const double clamped = std::clamp (target_progress, 0.0, 1.0);
+  // If the panel is currently hidden/unmapped (e.g. fullscreen game hiding the
+  // top bar), snap immediately to the target so when it maps it renders at the
+  // exact Overview color without a stale-frame flash.
+  const unsigned int eff_dur =
+      gtk_widget_get_mapped (layout) ? duration_ms : 0u;
+  const bool changed = pl->overview_anim.set_target (
+      clamped, eff_dur, g_get_monotonic_time ());
+  if (!pl->overview_anim.animating) {
+    if (pl->overview_tick_id != 0) {
+      gtk_widget_remove_tick_callback (layout, pl->overview_tick_id);
+      pl->overview_tick_id = 0;
+    }
+    if (changed || std::fabs (pl->overview_progress - clamped) > 1e-4)
+      sync_panel_visual_progress (panel, pl->overview_anim.current);
+    return;
+  }
+  if (pl->overview_tick_id == 0) {
+    pl->overview_tick_id = gtk_widget_add_tick_callback (
+        layout, on_panel_overview_tick, panel, nullptr);
+  }
+}
+
+static gboolean
+on_panel_overview_open_backstop (gpointer user_data G_GNUC_UNUSED)
+{
+  g_panel_overview_backstop_id = 0;
+  if (!winome::overview_active ())
+    return G_SOURCE_REMOVE;
+  HMONITOR target = g_panel_overview_backstop_mon;
+  for (GtkWidget *panel : g_registered_panels) {
+    if (panel == nullptr)
+      continue;
+    if (target != nullptr && widget_monitor_handle (panel) != target)
+      continue;
+    GtkWidget *layout = static_cast<GtkWidget *> (
+        g_object_get_data (G_OBJECT (panel), "panel-layout"));
+    if (layout == nullptr)
+      continue;
+    WinomePanelLayout *pl = WINOME_PANEL_LAYOUT (layout);
+    // Only intervene if Overview became active without an explicit transition
+    // targeting 1.0 (e.g. a future code path bypassing start_state_transition).
+    if (pl->overview_anim.target < 0.5)
+      animate_panel_overview_widget (panel, 1.0, 250);
+  }
+  return G_SOURCE_REMOVE;
+}
+
 static void
 on_overview_state_changed (bool active, HMONITOR monitor,
                            void *user_data G_GNUC_UNUSED)
 {
   g_print ("[panel] overview state -> %d mon=%p\n", (int)active,
            static_cast<void *> (monitor));
-  if (active)
+  if (g_panel_overview_backstop_id != 0) {
+    g_source_remove (g_panel_overview_backstop_id);
+    g_panel_overview_backstop_id = 0;
+  }
+  if (active) {
     winome_shell_panel_close_popovers_for_monitor (monitor);
+    g_panel_overview_backstop_mon = monitor;
+    g_panel_overview_backstop_id = g_timeout_add (
+        140, on_panel_overview_open_backstop, nullptr);
+  } else {
+    // Self-healing close backstop: idempotent if start_state_transition already
+    // started fading to 0.0, and guarantees the panel never stays stuck gray.
+    winome_shell_panel_animate_overview_for_monitor (monitor, 0.0, 250);
+  }
+}
+
+static void
+on_panel_mapped_sync_overview (GtkWidget *panel, gpointer user_data G_GNUC_UNUSED)
+{
+  if (panel == nullptr)
+    return;
+  HMONITOR pmon = widget_monitor_handle (panel);
+  double want_p = g_panel_overview_progress;
+  if (pmon != nullptr) {
+    auto it = g_panel_progress_by_mon.find (pmon);
+    if (it != g_panel_progress_by_mon.end ())
+      want_p = it->second;
+  }
+  GtkWidget *layout = static_cast<GtkWidget *> (
+      g_object_get_data (G_OBJECT (panel), "panel-layout"));
+  if (layout == nullptr)
+    return;
+  WinomePanelLayout *pl = WINOME_PANEL_LAYOUT (layout);
+  if (!pl->overview_anim.animating &&
+      std::fabs (pl->overview_progress - want_p) > 1e-4) {
+    animate_panel_overview_widget (panel, want_p, 0);
+  }
 }
 
 // Register a panel window in the shared overview state tracker.
@@ -2220,6 +2705,8 @@ connect_overview_state (GtkWidget *panel)
   if (std::find (g_registered_panels.begin (), g_registered_panels.end (),
                  panel) == g_registered_panels.end ()) {
     g_registered_panels.push_back (panel);
+    g_signal_connect (panel, "map",
+                      G_CALLBACK (on_panel_mapped_sync_overview), nullptr);
   }
   if (!g_overview_hooked) {
     g_overview_hooked = TRUE;
@@ -2233,39 +2720,46 @@ connect_overview_state (GtkWidget *panel)
     auto it = g_panel_progress_by_mon.find (pmon);
     init_p = (it != g_panel_progress_by_mon.end ()) ? it->second : 0.0;
   }
-  apply_panel_overview_progress (panel, init_p);
+  animate_panel_overview_widget (panel, init_p, 0);
+}
+
+void
+winome_shell_panel_animate_overview_for_monitor (void *hmonitor,
+                                                 double target_progress,
+                                                 unsigned int duration_ms)
+{
+  const double p = std::clamp (target_progress, 0.0, 1.0);
+  if (hmonitor == nullptr) {
+    g_panel_overview_progress = p;
+    for (auto &kv : g_panel_progress_by_mon)
+      kv.second = p;
+    for (GtkWidget *panel : g_registered_panels) {
+      if (HMONITOR pmon = widget_monitor_handle (panel))
+        g_panel_progress_by_mon[pmon] = p;
+      animate_panel_overview_widget (panel, p, duration_ms);
+    }
+    return;
+  }
+  HMONITOR target = static_cast<HMONITOR> (hmonitor);
+  g_panel_progress_by_mon[target] = p;
+  for (GtkWidget *panel : g_registered_panels) {
+    HMONITOR pmon = widget_monitor_handle (panel);
+    if (pmon == target)
+      animate_panel_overview_widget (panel, p, duration_ms);
+  }
 }
 
 void
 winome_shell_panel_set_overview_progress (double progress)
 {
-  const double p = std::clamp (progress, 0.0, 1.0);
-  g_panel_overview_progress = p;
-  for (auto &kv : g_panel_progress_by_mon)
-    kv.second = p;
-  for (GtkWidget *panel : g_registered_panels) {
-    if (HMONITOR pmon = widget_monitor_handle (panel))
-      g_panel_progress_by_mon[pmon] = p;
-    apply_panel_overview_progress (panel, p);
-  }
+  winome_shell_panel_animate_overview_for_monitor (nullptr, progress, 0);
 }
 
 void
 winome_shell_panel_set_overview_progress_for_monitor (void *hmonitor,
                                                       double progress)
 {
-  if (hmonitor == nullptr) {
-    winome_shell_panel_set_overview_progress (progress);
-    return;
-  }
-  const double p = std::clamp (progress, 0.0, 1.0);
-  HMONITOR target = static_cast<HMONITOR> (hmonitor);
-  g_panel_progress_by_mon[target] = p;
-  for (GtkWidget *panel : g_registered_panels) {
-    HMONITOR pmon = widget_monitor_handle (panel);
-    if (pmon == target)
-      apply_panel_overview_progress (panel, p);
-  }
+  winome_shell_panel_animate_overview_for_monitor (hmonitor, progress, 0);
 }
 
 void
@@ -2437,8 +2931,52 @@ winome_shell_panel_queue_redraw_all (void)
       gtk_widget_queue_draw (child);
     if (GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (panel))) {
       HWND hwnd = static_cast<HWND> (gdk_win32_surface_get_handle (surf));
-      if (hwnd != nullptr && IsWindow (hwnd))
+      if (hwnd != nullptr && IsWindow (hwnd)) {
         InvalidateRect (hwnd, nullptr, FALSE);
+        winome_shell_panel_sync_mirror_for_hwnd (hwnd);
+      }
+    }
+  }
+}
+
+void *
+winome_shell_panel_mirror_hwnd_for_panel (void *panel_hwnd_ptr)
+{
+  HWND panel_hwnd = static_cast<HWND> (panel_hwnd_ptr);
+  if (panel_hwnd == nullptr)
+    return nullptr;
+  for (PanelMirrorHost *m : g_panel_mirrors) {
+    if (m != nullptr && m->panel_hwnd == panel_hwnd &&
+        m->mirror_hwnd != nullptr && IsWindow (m->mirror_hwnd)) {
+      return m->mirror_hwnd;
+    }
+  }
+  return nullptr;
+}
+
+bool
+winome_shell_panel_is_mirror_hwnd (void *hwnd_ptr)
+{
+  HWND hwnd = static_cast<HWND> (hwnd_ptr);
+  if (hwnd == nullptr)
+    return false;
+  for (PanelMirrorHost *m : g_panel_mirrors) {
+    if (m != nullptr && m->mirror_hwnd == hwnd)
+      return true;
+  }
+  return false;
+}
+
+void
+winome_shell_panel_sync_mirror_for_hwnd (void *panel_hwnd_ptr)
+{
+  HWND panel_hwnd = static_cast<HWND> (panel_hwnd_ptr);
+  if (panel_hwnd == nullptr)
+    return;
+  for (PanelMirrorHost *m : g_panel_mirrors) {
+    if (m != nullptr && m->panel_hwnd == panel_hwnd) {
+      panel_mirror_sync_geometry (m, false);
+      return;
     }
   }
 }
@@ -2506,16 +3044,25 @@ winome_shell_panel_inspect_json (void)
         ov_progress = WINOME_PANEL_LAYOUT (child)->overview_progress;
     }
 
-    char buf[384];
+    HWND mirror_h = static_cast<HWND> (
+        winome_shell_panel_mirror_hwnd_for_panel (hwnd));
+    const bool mirror_vis =
+        mirror_h != nullptr && IsWindow (mirror_h) != FALSE &&
+        IsWindowVisible (mirror_h) != FALSE;
+
+    char buf[448];
     std::snprintf (
         buf, sizeof (buf),
-        "{\"index\":%zu,\"hwnd\":\"0x%llX\",\"visible\":%s,\"mapped\":%s,"
+        "{\"index\":%zu,\"hwnd\":\"0x%llX\",\"mirror_hwnd\":\"0x%llX\","
+        "\"mirror_visible\":%s,\"visible\":%s,\"mapped\":%s,"
         "\"opacity\":%.3f,\"w\":%d,\"h\":%d,"
         "\"win32_visible\":%s,\"cloaked\":%s,\"topmost\":%s,"
         "\"exstyle\":\"0x%llX\",\"rect\":{\"x\":%ld,\"y\":%ld,\"w\":%ld,\"h\":%ld},"
         "\"overview_progress\":%.3f}",
         i,
         static_cast<unsigned long long> (reinterpret_cast<uintptr_t> (hwnd)),
+        static_cast<unsigned long long> (reinterpret_cast<uintptr_t> (mirror_h)),
+        mirror_vis ? "true" : "false",
         gtk_widget_get_visible (panel) ? "true" : "false",
         gtk_widget_get_mapped (panel) ? "true" : "false",
         gtk_widget_get_opacity (panel),

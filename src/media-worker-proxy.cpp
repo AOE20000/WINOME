@@ -45,10 +45,11 @@ struct MediaProxyState {
   std::string icon_shm_name;
   WorkerShmDoubleBuffer icon_shm_reader;
 
-  // Live wallpaper proxy state + double-buffered SHM readers.
+  // Live wallpaper proxy state + double-buffered SHM readers + Stage B GPU mailbox.
   std::mutex lw_mu;
   std::atomic<bool> lw_running{false};
   LiveWallpaperFrameCb lw_cb = nullptr;
+  LiveWallpaperGpuHandleCb lw_gpu_cb = nullptr;
   void* lw_ud = nullptr;
   std::string lw_full_shm_name;
   WorkerShmDoubleBuffer lw_full_reader;
@@ -60,6 +61,13 @@ struct MediaProxyState {
   std::string lw_pending_full_shm;
   std::string lw_pending_thumb_shm;
   uint64_t lw_pending_thumb_seq = 0;
+
+  std::atomic<bool> lw_gpu_idle_queued{false};
+  HANDLE lw_pending_gpu_handle = nullptr;
+  int lw_pending_gpu_w = 0;
+  int lw_pending_gpu_h = 0;
+  uint64_t lw_pending_gpu_seq = 0;
+  bool lw_pending_gpu_clear = false;
 };
 
 MediaProxyState& mstate() {
@@ -247,8 +255,7 @@ gboolean idle_deliver_live_frame(gpointer) {
         got_full = s.lw_full_reader.read(&full_f, &s.lw_full_last_seq, nullptr);
     }
 
-    if (got_full && !s.lw_pending_thumb_shm.empty() &&
-        s.lw_pending_thumb_seq > 0) {
+    if (!s.lw_pending_thumb_shm.empty() && s.lw_pending_thumb_seq > 0) {
       if (s.lw_thumb_shm_name != s.lw_pending_thumb_shm ||
           !s.lw_thumb_reader.is_open()) {
         s.lw_thumb_reader.close();
@@ -265,20 +272,24 @@ gboolean idle_deliver_live_frame(gpointer) {
     }
   }
 
-  if (!got_full || full_f.width == 0 || full_f.height == 0 ||
-      full_f.bytes.empty()) {
+  const bool valid_full =
+      (got_full && full_f.width > 0 && full_f.height > 0 && !full_f.bytes.empty());
+  const bool valid_thumb =
+      (got_thumb && thumb_f.width > 0 && thumb_f.height > 0 && !thumb_f.bytes.empty());
+  if (!valid_full && !valid_thumb)
     return G_SOURCE_REMOVE;
+
+  GdkTexture* full_tex = nullptr;
+  if (valid_full) {
+    GBytes* fb = g_bytes_new(full_f.bytes.data(), full_f.bytes.size());
+    full_tex = gdk_memory_texture_new(
+        static_cast<int>(full_f.width), static_cast<int>(full_f.height),
+        GDK_MEMORY_B8G8R8X8, fb, full_f.stride);
+    g_bytes_unref(fb);
   }
 
-  GBytes* fb = g_bytes_new(full_f.bytes.data(), full_f.bytes.size());
-  GdkTexture* full_tex = gdk_memory_texture_new(
-      static_cast<int>(full_f.width), static_cast<int>(full_f.height),
-      GDK_MEMORY_B8G8R8X8, fb, full_f.stride);
-  g_bytes_unref(fb);
-
   GdkTexture* thumb_tex = nullptr;
-  if (got_thumb && thumb_f.width > 0 && thumb_f.height > 0 &&
-      !thumb_f.bytes.empty()) {
+  if (valid_thumb) {
     GBytes* tb = g_bytes_new(thumb_f.bytes.data(), thumb_f.bytes.size());
     thumb_tex = gdk_memory_texture_new(
         static_cast<int>(thumb_f.width), static_cast<int>(thumb_f.height),
@@ -286,13 +297,109 @@ gboolean idle_deliver_live_frame(gpointer) {
     g_bytes_unref(tb);
   }
 
-  if (full_tex != nullptr) {
+  if (full_tex != nullptr || thumb_tex != nullptr)
     cb(full_tex, thumb_tex, ud);
+  if (full_tex != nullptr)
     g_object_unref(full_tex);
-  }
   if (thumb_tex != nullptr)
     g_object_unref(thumb_tex);
   return G_SOURCE_REMOVE;
+}
+
+gboolean idle_deliver_live_gpu(gpointer) {
+  auto& s = mstate();
+  s.lw_gpu_idle_queued.store(false, std::memory_order_release);
+
+  LiveWallpaperGpuHandleCb cb = nullptr;
+  void* ud = nullptr;
+  HANDLE local_h = nullptr;
+  int w = 0;
+  int h = 0;
+  uint64_t seq = 0;
+  bool clear = false;
+  bool running = false;
+  {
+    std::lock_guard<std::mutex> lk(s.lw_mu);
+    cb = s.lw_gpu_cb;
+    ud = s.lw_ud;
+    running = s.lw_running.load(std::memory_order_acquire);
+    local_h = s.lw_pending_gpu_handle;
+    s.lw_pending_gpu_handle = nullptr;
+    w = s.lw_pending_gpu_w;
+    h = s.lw_pending_gpu_h;
+    seq = s.lw_pending_gpu_seq;
+    clear = s.lw_pending_gpu_clear;
+    s.lw_pending_gpu_clear = false;
+  }
+
+  if (clear) {
+    if (local_h != nullptr)
+      CloseHandle(local_h);
+    if (cb != nullptr)
+      cb(nullptr, 0, 0, 0, ud);
+    return G_SOURCE_REMOVE;
+  }
+  if (!running || cb == nullptr) {
+    if (local_h != nullptr)
+      CloseHandle(local_h);
+    return G_SOURCE_REMOVE;
+  }
+  if (local_h != nullptr)
+    cb(local_h, w, h, seq, ud);
+  return G_SOURCE_REMOVE;
+}
+
+void apply_live_gpu_event(const std::string& data) {
+  uint64_t remote_h_u64 = 0;
+  uint64_t worker_pid_u64 = 0;
+  int64_t w = 0;
+  int64_t h = 0;
+  uint64_t seq = 0;
+  (void)worker_json_get_uint64(data, "handle", &remote_h_u64);
+  (void)worker_json_get_uint64(data, "worker_pid", &worker_pid_u64);
+  (void)worker_json_get_int64(data, "w", &w);
+  (void)worker_json_get_int64(data, "h", &h);
+  (void)worker_json_get_uint64(data, "seq", &seq);
+  if (remote_h_u64 == 0 || worker_pid_u64 == 0 || w <= 0 || h <= 0)
+    return;
+
+  auto& s = mstate();
+  if (!s.lw_running.load(std::memory_order_acquire))
+    return;
+
+  HANDLE wproc = OpenProcess(PROCESS_DUP_HANDLE, FALSE,
+                             static_cast<DWORD>(worker_pid_u64));
+  if (wproc == nullptr)
+    return;
+  HANDLE local_h = nullptr;
+  const BOOL dup_ok = DuplicateHandle(
+      wproc, reinterpret_cast<HANDLE>(static_cast<uintptr_t>(remote_h_u64)),
+      GetCurrentProcess(), &local_h, 0, FALSE, DUPLICATE_SAME_ACCESS);
+  CloseHandle(wproc);
+  if (!dup_ok || local_h == nullptr)
+    return;
+
+  {
+    std::lock_guard<std::mutex> lk(s.lw_mu);
+    if (!s.lw_running.load(std::memory_order_acquire) ||
+        s.lw_gpu_cb == nullptr) {
+      CloseHandle(local_h);
+      return;
+    }
+    if (s.lw_pending_gpu_handle != nullptr)
+      CloseHandle(s.lw_pending_gpu_handle);
+    s.lw_pending_gpu_handle = local_h;
+    s.lw_pending_gpu_w = static_cast<int>(w);
+    s.lw_pending_gpu_h = static_cast<int>(h);
+    s.lw_pending_gpu_seq = seq;
+    s.lw_pending_gpu_clear = false;
+  }
+  bool expected = false;
+  if (s.lw_gpu_idle_queued.compare_exchange_strong(expected, true,
+                                                   std::memory_order_acq_rel)) {
+    g_idle_add_full(G_PRIORITY_HIGH_IDLE, idle_deliver_live_gpu, nullptr,
+                    nullptr);
+  }
 }
 
 void apply_live_frame_event(const std::string& data) {
@@ -301,7 +408,7 @@ void apply_live_frame_event(const std::string& data) {
   (void)worker_json_get_string(data, "full_shm", &full_shm);
   (void)worker_json_get_string(data, "thumb_shm", &thumb_shm);
   (void)worker_json_get_uint64(data, "thumb_seq", &thumb_seq);
-  if (full_shm.empty())
+  if (full_shm.empty() && (thumb_shm.empty() || thumb_seq == 0))
     return;
 
   auto& s = mstate();
@@ -309,7 +416,8 @@ void apply_live_frame_event(const std::string& data) {
     std::lock_guard<std::mutex> lk(s.lw_mu);
     if (!s.lw_running.load(std::memory_order_acquire))
       return;
-    s.lw_pending_full_shm = std::move(full_shm);
+    if (!full_shm.empty())
+      s.lw_pending_full_shm = std::move(full_shm);
     if (!thumb_shm.empty() && thumb_seq > 0) {
       s.lw_pending_thumb_shm = std::move(thumb_shm);
       s.lw_pending_thumb_seq = thumb_seq;
@@ -327,6 +435,8 @@ void on_media_worker_event(const std::string& ev, const std::string& data) {
     apply_app_index_event(data);
   } else if (ev == "media.live_frame") {
     apply_live_frame_event(data);
+  } else if (ev == "media.live_gpu") {
+    apply_live_gpu_event(data);
   }
 }
 
@@ -342,13 +452,30 @@ void on_media_worker_state(WorkerState st, const std::string& detail) {
       s.icon_shm_reader.close();
       s.icon_shm_name.clear();
     }
+    bool notify_gpu_clear = false;
     {
       std::lock_guard<std::mutex> lk(s.lw_mu);
       s.lw_full_reader.close();
       s.lw_full_shm_name.clear();
       s.lw_thumb_reader.close();
       s.lw_thumb_shm_name.clear();
+      if (s.lw_pending_gpu_handle != nullptr) {
+        CloseHandle(s.lw_pending_gpu_handle);
+        s.lw_pending_gpu_handle = nullptr;
+      }
+      if (s.lw_gpu_cb != nullptr) {
+        s.lw_pending_gpu_clear = true;
+        notify_gpu_clear = true;
+      }
       s.lw_running.store(false, std::memory_order_release);
+    }
+    if (notify_gpu_clear) {
+      bool expected = false;
+      if (s.lw_gpu_idle_queued.compare_exchange_strong(
+              expected, true, std::memory_order_acq_rel)) {
+        g_idle_add_full(G_PRIORITY_HIGH_IDLE, idle_deliver_live_gpu, nullptr,
+                        nullptr);
+      }
     }
   }
 }
@@ -674,8 +801,11 @@ bool live_wallpaper_start(const LiveWallpaperTarget& target,
                           const RECT& monitor_rect,
                           bool live_stream,
                           LiveWallpaperFrameCb on_frame,
-                          void* user_data) {
-  if (!target.active || target.capture_hwnd == nullptr || on_frame == nullptr) {
+                          void* user_data,
+                          bool prefer_gpu_surface,
+                          LiveWallpaperGpuHandleCb on_gpu_handle) {
+  if (!target.active || target.capture_hwnd == nullptr ||
+      (on_frame == nullptr && on_gpu_handle == nullptr)) {
     live_wallpaper_stop();
     return false;
   }
@@ -684,18 +814,22 @@ bool live_wallpaper_start(const LiveWallpaperTarget& target,
   {
     std::lock_guard<std::mutex> lk(s.lw_mu);
     s.lw_cb = on_frame;
+    s.lw_gpu_cb = on_gpu_handle;
     s.lw_ud = user_data;
+    s.lw_pending_gpu_clear = false;
     s.lw_running.store(true, std::memory_order_release);
   }
 
-  char buf[512];
+  const bool want_gpu =
+      (live_stream && prefer_gpu_surface && on_gpu_handle != nullptr);
+  char buf[544];
   std::snprintf(
       buf, sizeof(buf),
       "{\"child_hwnd\":%llu,\"capture_hwnd\":%llu,"
       "\"hl\":%ld,\"ht\":%ld,\"hr\":%ld,\"hb\":%ld,"
       "\"cl\":%ld,\"ct\":%ld,\"cr\":%ld,\"cb\":%ld,"
       "\"ml\":%ld,\"mt\":%ld,\"mr\":%ld,\"mb\":%ld,"
-      "\"live_stream\":%s,",
+      "\"live_stream\":%s,\"prefer_gpu\":%s,",
       static_cast<unsigned long long>(
           reinterpret_cast<uintptr_t>(target.engine_child_hwnd)),
       static_cast<unsigned long long>(
@@ -704,7 +838,7 @@ bool live_wallpaper_start(const LiveWallpaperTarget& target,
       target.host_rect.bottom, target.child_rect.left, target.child_rect.top,
       target.child_rect.right, target.child_rect.bottom, monitor_rect.left,
       monitor_rect.top, monitor_rect.right, monitor_rect.bottom,
-      live_stream ? "true" : "false");
+      live_stream ? "true" : "false", want_gpu ? "true" : "false");
   const std::string params =
       std::string(buf) + "\"proc\":" +
       worker_json_escape(wide_to_utf8_m(target.process_name)) + "}";
@@ -722,7 +856,13 @@ void live_wallpaper_stop() {
     std::lock_guard<std::mutex> lk(s.lw_mu);
     s.lw_running.store(false, std::memory_order_release);
     s.lw_cb = nullptr;
+    s.lw_gpu_cb = nullptr;
     s.lw_ud = nullptr;
+    if (s.lw_pending_gpu_handle != nullptr) {
+      CloseHandle(s.lw_pending_gpu_handle);
+      s.lw_pending_gpu_handle = nullptr;
+    }
+    s.lw_pending_gpu_clear = false;
   }
   (void)s.client.send_async("media.lw_stop", "{}");
 }

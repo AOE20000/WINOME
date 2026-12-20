@@ -125,4 +125,9 @@ void overview_restore_focus_if_active();
 // already populated (e.g. right before startup Overview opens).
 void overview_prewarm_app_grid_now();
 
+// Startup readiness helpers so start_in_overview waits for wallpaper decode
+// and pre-realizes all connected monitor views before revealing Frame 0.
+bool overview_startup_wallpaper_ready();
+void overview_prewarm_startup_views_now();
+
 }  // namespace winome

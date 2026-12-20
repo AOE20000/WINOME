@@ -189,6 +189,8 @@ void app_icon_raw_clear (RawDecodedIcon &raw);
 GdkTexture *app_icon_texture_from_raw (const RawDecodedIcon &raw);
 #endif
 RawDecodedIcon app_icon_decode_entry_raw (const AppEntry &entry, int size);
+bool app_icon_decode_path_raw (const std::wstring &path, int size,
+                               RawDecodedIcon *out);
 
 #ifdef WINOME_NO_GLIB
 // Worker-side helpers: decode arbitrary file/shell path icons to raw BGRA and
@@ -222,6 +224,8 @@ GdkTexture *texture_from_hbitmap (HBITMAP bmp);
 GdkTexture *app_icon_cache_lookup (const std::string &cache_key, int size);
 void app_icon_cache_store (const std::string &cache_key, int size,
                            GdkTexture *texture);
+bool app_icon_is_neg_cached (const std::string &cache_key, int size);
+void app_icon_store_neg_cache (const std::string &cache_key, int size);
 void app_icon_cache_clear (void);
 void app_icon_neg_cache_clear (void);
 void app_icon_cache_trim (size_t max_keep);

@@ -38,8 +38,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cwchar>
+#include <memory>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 #include <wchar.h>
 
@@ -144,6 +146,7 @@ struct WinomeDash {
   DashWorkspaceDropCb ws_drop_cb = nullptr;
   void *ws_drop_data = nullptr;
   guint notify_changed_timer = 0;
+  uint64_t icon_load_gen = 0;
 
   GdkRGBA pill_color;
   GdkRGBA pill_border_color;
@@ -686,17 +689,24 @@ launch_new_window_for_app (WinomeDash *self, const std::string &app_id,
   bool launched = app_index_launch_id (app_id, as_admin, target_mon);
   if (!launched && !exe_path.empty ()) {
     watch_launched_window_for_monitor (target_mon);
-    SHELLEXECUTEINFOW sei {};
-    sei.cbSize = sizeof (sei);
-    sei.fMask = SEE_MASK_FLAG_NO_UI;
-    if (target_mon != nullptr) {
-      sei.fMask |= SEE_MASK_HMONITOR;
-      sei.hMonitor = target_mon;
+    if (should_deelevate_launch (is_process_elevated (), as_admin,
+                                 get_config ().deelevate_launched_apps)) {
+      launched =
+          launch_deelevated_best_effort (exe_path, L"", L"", SW_SHOWNORMAL);
     }
-    sei.lpVerb = as_admin ? L"runas" : L"open";
-    sei.lpFile = exe_path.c_str ();
-    sei.nShow = SW_SHOWNORMAL;
-    launched = ShellExecuteExW (&sei) != FALSE;
+    if (!launched) {
+      SHELLEXECUTEINFOW sei {};
+      sei.cbSize = sizeof (sei);
+      sei.fMask = SEE_MASK_FLAG_NO_UI;
+      if (target_mon != nullptr) {
+        sei.fMask |= SEE_MASK_HMONITOR;
+        sei.hMonitor = target_mon;
+      }
+      sei.lpVerb = as_admin ? L"runas" : L"open";
+      sei.lpFile = exe_path.c_str ();
+      sei.nShow = SW_SHOWNORMAL;
+      launched = ShellExecuteExW (&sei) != FALSE;
+    }
   }
   if (launched)
     dismiss_overview_from_dash (self, reason);
@@ -914,9 +924,18 @@ on_dash_menu_location (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
       GetFileAttributesW (exe_path.c_str ()) != INVALID_FILE_ATTRIBUTES) {
     overview_discard_restore_focus ();
     std::wstring args = L"/select,\"" + exe_path + L"\"";
-    HINSTANCE h = ShellExecuteW (nullptr, L"open", L"explorer.exe",
-                                 args.c_str (), nullptr, SW_SHOWNORMAL);
-    if (reinterpret_cast<intptr_t> (h) > 32)
+    bool opened = false;
+    if (should_deelevate_launch (is_process_elevated (), false,
+                                 get_config ().deelevate_launched_apps)) {
+      opened = launch_deelevated_best_effort (L"explorer.exe", args, L"",
+                                              SW_SHOWNORMAL);
+    }
+    if (!opened) {
+      HINSTANCE h = ShellExecuteW (nullptr, L"open", L"explorer.exe",
+                                   args.c_str (), nullptr, SW_SHOWNORMAL);
+      opened = reinterpret_cast<intptr_t> (h) > 32;
+    }
+    if (opened)
       dismiss_overview_from_dash (self, "dash-open-location");
   }
 }
@@ -1762,25 +1781,30 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
                                           GSK_SCALING_FILTER_LINEAR,
                                           &icon_rect);
     } else if (i == (int)self->apps.size ()) {
-      // Show Apps: view-app-grid-symbolic as a crisp 3x3 dot grid.
+      // Show Apps: view-app-grid-symbolic as a crisp 3x3 dot grid in a single
+      // bounded Cairo node (avoiding 9 per-dot GskRoundedClipNode allocations
+      // on every full-redraw animation frame).
       double pad = self->icon_size * 0.16;
       double grid = self->icon_size - 2 * pad;
       double dot_r = grid / 8.5;
       double step = grid / 3.0;
       double x0 = r.x + kTilePad + pad, y0 = r.y + kTilePad + pad;
+      graphene_rect_t dots_bounds;
+      graphene_rect_init (&dots_bounds, (float)x0, (float)y0, (float)grid,
+                          (float)grid);
+      cairo_t *cr = gtk_snapshot_append_cairo (snapshot, &dots_bounds);
+      cairo_set_source_rgba (cr, self->fg_color.red, self->fg_color.green,
+                             self->fg_color.blue, self->fg_color.alpha);
       for (int dy = 0; dy < 3; ++dy) {
         for (int dx = 0; dx < 3; ++dx) {
-          graphene_rect_t dot;
-          graphene_rect_init (&dot, x0 + dx * step + step / 2 - dot_r,
-                              y0 + dy * step + step / 2 - dot_r,
-                              2 * dot_r, 2 * dot_r);
-          GskRoundedRect rr;
-          gsk_rounded_rect_init_from_rect (&rr, &dot, (float)dot_r);
-          gtk_snapshot_push_rounded_clip (snapshot, &rr);
-          gtk_snapshot_append_color (snapshot, &self->fg_color, &dot);
-          gtk_snapshot_pop (snapshot);
+          cairo_new_sub_path (cr);
+          cairo_arc (cr, x0 + dx * step + step * 0.5,
+                     y0 + dy * step + step * 0.5, dot_r, 0.0,
+                     2.0 * 3.14159265358979323846);
         }
       }
+      cairo_fill (cr);
+      cairo_destroy (cr);
     }
 
     // Running dot: centered cleanly in the bottom padding BELOW the tile
@@ -1941,6 +1965,7 @@ winome_dash_dispose (GObject *object)
   }
   self->label_showing = false;
   ++self->label_anim_gen;
+  ++self->icon_load_gen;
   if (self->label != nullptr) {
     GtkWidget *lbl = self->label;
     g_object_remove_weak_pointer (G_OBJECT (lbl),
@@ -2275,6 +2300,74 @@ overview_dash_has_open_menu (GtkWidget *dash)
   return self->active_menu != nullptr && gtk_widget_get_visible (self->active_menu);
 }
 
+struct DashAsyncIconJob {
+  size_t app_index = 0;
+  std::string cache_key;
+  int icon_px = 0;
+  bool from_running = false;
+  bool has_entry = false;
+  bool fallback_path = false;
+  AppEntry entry;
+  std::wstring exe_path;
+  std::wstring relaunch_icon;
+  std::wstring aumid;
+  RawDecodedIcon decoded;
+};
+
+struct DashAsyncIconBatch {
+  GWeakRef dash_ref{};
+  uint64_t gen = 0;
+  std::vector<DashAsyncIconJob> jobs;
+};
+
+static gboolean
+apply_async_dash_icons_idle (gpointer user_data)
+{
+  auto *holder = static_cast<std::shared_ptr<DashAsyncIconBatch> *> (user_data);
+  std::shared_ptr<DashAsyncIconBatch> batch = std::move (*holder);
+  delete holder;
+  if (!batch)
+    return G_SOURCE_REMOVE;
+
+  WinomeDash *self =
+      static_cast<WinomeDash *> (g_weak_ref_get (&batch->dash_ref));
+  g_weak_ref_clear (&batch->dash_ref);
+
+  bool need_redraw = false;
+  for (DashAsyncIconJob &job : batch->jobs) {
+    GdkTexture *tex = nullptr;
+    if (job.decoded.bytes != nullptr) {
+      tex = app_icon_texture_from_raw (job.decoded);
+      app_icon_raw_clear (job.decoded);
+    }
+    if (tex != nullptr) {
+      if (!job.cache_key.empty ())
+        app_icon_cache_store (job.cache_key, job.icon_px, tex);
+      if (job.has_entry && !job.entry.id.empty () &&
+          job.entry.id != job.cache_key) {
+        app_icon_cache_store (job.entry.id, job.icon_px, tex);
+      }
+      if (self != nullptr && self->icon_load_gen == batch->gen &&
+          job.app_index < self->apps.size () &&
+          self->apps[job.app_index].id == job.cache_key) {
+        g_clear_object (&self->apps[job.app_index].icon);
+        self->apps[job.app_index].icon = GDK_TEXTURE (g_object_ref (tex));
+        need_redraw = true;
+      }
+      g_object_unref (tex);
+    } else if (!job.cache_key.empty ()) {
+      app_icon_store_neg_cache (job.cache_key, job.icon_px);
+    }
+  }
+
+  if (self != nullptr) {
+    if (need_redraw)
+      gtk_widget_queue_draw (GTK_WIDGET (self));
+    g_object_unref (self);
+  }
+  return G_SOURCE_REMOVE;
+}
+
 void
 overview_dash_repopulate (
     GtkWidget *dash, HMONITOR monitor, int max_height, int active_desktop,
@@ -2283,6 +2376,7 @@ overview_dash_repopulate (
   if (dash == nullptr)
     return;
   WinomeDash *self = WINOME_DASH (dash);
+  ++self->icon_load_gen;
   cancel_dash_internal_drag (self, false);
   overview_dash_external_drag_cancel (dash);
   overview_dash_close_menu (dash);
@@ -2373,6 +2467,8 @@ overview_dash_repopulate (
   struct RunningGroup {
     std::string id;
     std::wstring exe;
+    std::wstring relaunch_icon;
+    std::wstring aumid;
     std::string name;
     bool is_pwa = false;
     std::vector<HWND> windows;
@@ -2406,6 +2502,8 @@ overview_dash_repopulate (
       RunningGroup g;
       g.id = id;
       g.exe = exe;
+      g.relaunch_icon = props.relaunch_icon;
+      g.aumid = props.aumid;
       g.is_pwa = pwa;
       if (pwa && !props.relaunch_name.empty () && props.relaunch_name[0] != L'@') {
         g.name = utf8 (props.relaunch_name);
@@ -2414,6 +2512,11 @@ overview_dash_repopulate (
       }
       running.push_back (std::move (g));
       idx = running.size () - 1;
+    } else {
+      if (running[idx].relaunch_icon.empty () && !props.relaunch_icon.empty ())
+        running[idx].relaunch_icon = props.relaunch_icon;
+      if (running[idx].aumid.empty () && !props.aumid.empty ())
+        running[idx].aumid = props.aumid;
     }
     running[idx].windows.push_back (hwnd);
     running[idx].window_desktops.push_back (we.desktop_index);
@@ -2439,6 +2542,8 @@ overview_dash_repopulate (
   struct DashCandidate {
     DashApp app;
     AppEntry entry;
+    std::wstring relaunch_icon;
+    std::wstring aumid;
     bool has_entry = false;
     bool from_running = false;
     bool fallback_path = false;
@@ -2500,6 +2605,8 @@ overview_dash_repopulate (
     if (ridx != SIZE_MAX) {
       running_consumed[ridx] = true;
       cand.app.exe_path = running[ridx].exe;
+      cand.relaunch_icon = running[ridx].relaunch_icon;
+      cand.aumid = running[ridx].aumid;
       cand.app.windows = std::move (running[ridx].windows);
       cand.app.window_desktops = std::move (running[ridx].window_desktops);
       cand.app.name = cand.has_entry ? cand.entry.name : running[ridx].name;
@@ -2527,6 +2634,8 @@ overview_dash_repopulate (
     DashCandidate cand;
     cand.app.id = g.id;
     cand.app.exe_path = g.exe;
+    cand.relaunch_icon = g.relaunch_icon;
+    cand.aumid = g.aumid;
     cand.app.name = g.name;
     cand.app.windows = std::move (g.windows);
     cand.app.window_desktops = std::move (g.window_desktops);
@@ -2592,16 +2701,34 @@ overview_dash_repopulate (
   int super_scale = std::max (scale, 2);
   int icon_px = std::clamp (self->icon_size * super_scale, 96, 256);
 
+  std::vector<DashAsyncIconJob> pending_icon_jobs;
   auto finalize_candidate = [&] (DashCandidate &cand) {
-    if (cand.from_running) {
-      cand.app.icon = app_icon_for_window (cand.app.windows[0],
-                                           cand.app.exe_path, icon_px,
-                                           cand.app.id);
-    } else if (cand.has_entry) {
-      cand.app.icon = app_icon_for_entry (cand.entry, icon_px);
-    } else if (cand.fallback_path) {
-      cand.app.icon = app_icon_for_path (cand.app.exe_path, icon_px,
-                                         cand.app.id);
+    // Non-blocking RAM LRU lookup first so Overview open / live refresh never
+    // blocks the GTK main thread on a 2s media-worker RPC when decoding icons.
+    const std::string cache_key =
+        !cand.app.id.empty () ? cand.app.id : app_wide_to_utf8 (cand.app.exe_path);
+    GdkTexture *cached =
+        !cache_key.empty () ? app_icon_cache_lookup (cache_key, icon_px) : nullptr;
+    if (cached == nullptr && cand.has_entry && !cand.entry.id.empty () &&
+        cand.entry.id != cache_key) {
+      cached = app_icon_cache_lookup (cand.entry.id, icon_px);
+    }
+    if (cached != nullptr) {
+      cand.app.icon = cached;
+    } else if (!cache_key.empty () && !app_icon_is_neg_cached (cache_key, icon_px)) {
+      DashAsyncIconJob job;
+      job.app_index = self->apps.size ();
+      job.cache_key = cache_key;
+      job.icon_px = icon_px;
+      job.from_running = cand.from_running;
+      job.has_entry = cand.has_entry;
+      job.fallback_path = cand.fallback_path;
+      if (cand.has_entry)
+        job.entry = cand.entry;
+      job.exe_path = cand.app.exe_path;
+      job.relaunch_icon = cand.relaunch_icon;
+      job.aumid = cand.aumid;
+      pending_icon_jobs.push_back (std::move (job));
     }
     if (cfg.show_app_unread_badges) {
       int cnt = notifications_unread_count_for_app (cand.app.id, cand.app.name);
@@ -2629,6 +2756,55 @@ overview_dash_repopulate (
   self->pinned_count = keep_pinned;
   for (int i = 0; i < keep_running; ++i)
     finalize_candidate (running_cands[i]);
+
+  if (!pending_icon_jobs.empty ()) {
+    auto batch = std::make_shared<DashAsyncIconBatch> ();
+    g_weak_ref_init (&batch->dash_ref, self);
+    batch->gen = self->icon_load_gen;
+    batch->jobs = std::move (pending_icon_jobs);
+    std::thread ([batch] () {
+      for (DashAsyncIconJob &job : batch->jobs) {
+        bool ok = false;
+        if (job.from_running) {
+          if (!job.relaunch_icon.empty ()) {
+            const std::wstring icon_path =
+                parse_relaunch_icon_path (job.relaunch_icon);
+            if (!icon_path.empty () &&
+                GetFileAttributesW (icon_path.c_str ()) !=
+                    INVALID_FILE_ATTRIBUTES) {
+              ok = app_icon_decode_path_raw (icon_path, job.icon_px,
+                                             &job.decoded);
+            }
+          }
+          if (!ok && !job.aumid.empty ()) {
+            AppEntry matched;
+            if (app_index_find_by_id (app_wide_to_utf8 (job.aumid), &matched)) {
+              job.decoded = app_icon_decode_entry_raw (matched, job.icon_px);
+              ok = (job.decoded.bytes != nullptr);
+            }
+          }
+          if (!ok && job.has_entry) {
+            job.decoded = app_icon_decode_entry_raw (job.entry, job.icon_px);
+            ok = (job.decoded.bytes != nullptr);
+          }
+          if (!ok && !job.exe_path.empty ()) {
+            ok = app_icon_decode_path_raw (job.exe_path, job.icon_px,
+                                           &job.decoded);
+          }
+        } else if (job.has_entry) {
+          job.decoded = app_icon_decode_entry_raw (job.entry, job.icon_px);
+          ok = (job.decoded.bytes != nullptr);
+        } else if (job.fallback_path && !job.exe_path.empty ()) {
+          ok = app_icon_decode_path_raw (job.exe_path, job.icon_px,
+                                         &job.decoded);
+        }
+        (void)ok;
+      }
+      auto *holder = new std::shared_ptr<DashAsyncIconBatch> (batch);
+      g_idle_add_full (G_PRIORITY_DEFAULT_IDLE, apply_async_dash_icons_idle,
+                       holder, nullptr);
+    }).detach ();
+  }
 
   const int prev_pill_w = self->pill_w;
   const int prev_pill_h = self->pill_h;

@@ -1093,7 +1093,7 @@ const std::vector<PanelDescriptor>& registered_panels() {
       // Hardware
       {"display", "Displays", "显示器",
        "preferences-desktop-display-symbolic",
-       "display monitor resolution scale refresh night light cast 显示器 分辨率 缩放 刷新率 夜灯 投放",
+       "display monitor resolution scale refresh night light cast mpo overlay flicker 显示器 分辨率 缩放 刷新率 夜灯 投放 闪烁 叠加平面",
        "ms-settings:display", PanelSection::Hardware, true,
        &create_display_panel},
       {"sound", "Sound", "声音",

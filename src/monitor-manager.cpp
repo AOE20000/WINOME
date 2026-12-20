@@ -763,7 +763,9 @@ bool sync_windows_os_primary_display(const std::wstring& target_device) {
 gboolean os_primary_recover_cb1(gpointer G_GNUC_UNUSED data) {
   g_mm.os_primary_recover_id1 = 0;
   monitor_manager_sync();
-  if (g_mm.cbs.on_os_primary_display_changed != nullptr)
+  if (g_mm.cbs.on_os_primary_settle != nullptr)
+    g_mm.cbs.on_os_primary_settle();
+  else if (g_mm.cbs.on_os_primary_display_changed != nullptr)
     g_mm.cbs.on_os_primary_display_changed();
   return G_SOURCE_REMOVE;
 }
@@ -771,7 +773,9 @@ gboolean os_primary_recover_cb1(gpointer G_GNUC_UNUSED data) {
 gboolean os_primary_recover_cb2(gpointer G_GNUC_UNUSED data) {
   g_mm.os_primary_recover_id2 = 0;
   monitor_manager_sync();
-  if (g_mm.cbs.on_os_primary_display_changed != nullptr)
+  if (g_mm.cbs.on_os_primary_settle != nullptr)
+    g_mm.cbs.on_os_primary_settle();
+  else if (g_mm.cbs.on_os_primary_display_changed != nullptr)
     g_mm.cbs.on_os_primary_display_changed();
   return G_SOURCE_REMOVE;
 }
@@ -809,7 +813,9 @@ bool monitor_manager_set_shell_primary_monitor(HMONITOR mon,
           target_dev.c_str(), static_cast<void*>(mon),
           already_os_primary ? 1 : 0, want_os_sync ? 1 : 0);
 
+  bool did_os_primary_sync = false;
   if (want_os_sync && sync_windows_os_primary_display(target_dev)) {
+    did_os_primary_sync = true;
     mon = monitor_manager_primary_monitor();
     monitor_manager_sync();
     if (g_mm.cbs.on_os_primary_display_changed != nullptr)
@@ -823,7 +829,7 @@ bool monitor_manager_set_shell_primary_monitor(HMONITOR mon,
     }
   }
 
-  if (g_mm.cbs.on_shell_primary_changed != nullptr)
+  if (!did_os_primary_sync && g_mm.cbs.on_shell_primary_changed != nullptr)
     g_mm.cbs.on_shell_primary_changed(mon);
   return true;
 }

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -759,8 +760,19 @@ bool plugin_allows_slot_locked(const PluginManifest& m, const std::string& slot)
 std::mutex g_mu;
 std::vector<PluginRecord> g_plugins;
 std::string g_current_wallpaper_path_utf8;
+std::string g_last_emitted_wp_event_path;
+int64_t g_last_emitted_wp_event_ms = 0;
+struct PendingWallpaperEvent {
+  bool valid = false;
+  std::string monitor_id;
+  std::string path_utf8;
+  uint32_t color_rgb = 0;
+};
+PendingWallpaperEvent g_pending_wp_event;
+guint g_wp_debounce_timer = 0;
 PluginHostCallbacks g_cbs {};
 std::atomic<uint64_t> g_epoch{1};
+std::atomic<DWORD> g_host_main_tid{0};
 bool g_initialized = false;
 bool g_shutting_down = false;
 std::mutex g_worker_mu;
@@ -786,38 +798,83 @@ bool is_dev_allowed_in_config(const std::string& id) {
   return std::find(allowed.begin(), allowed.end(), id) != allowed.end();
 }
 
-void set_dev_allowed_in_config(const std::string& id, bool allow) {
-  WinomeConfig cfg = get_config();
-  auto it = std::find(cfg.dev_allowed_plugins.begin(),
-                      cfg.dev_allowed_plugins.end(), id);
-  if (allow) {
-    if (it == cfg.dev_allowed_plugins.end()) {
-      cfg.dev_allowed_plugins.push_back(id);
-      update_config(cfg);
-    }
-  } else {
-    if (it != cfg.dev_allowed_plugins.end()) {
-      cfg.dev_allowed_plugins.erase(it);
-      update_config(cfg);
-    }
+template <typename Fn>
+void run_on_host_main_sync(Fn&& fn, int timeout_ms = 2500) {
+  const DWORD main_tid = g_host_main_tid.load(std::memory_order_acquire);
+  if (main_tid == 0 || GetCurrentThreadId() == main_tid ||
+      g_main_context_is_owner(g_main_context_default())) {
+    fn();
+    return;
   }
+  struct SyncBox {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+    Fn func;
+    explicit SyncBox(Fn&& f) : func(std::forward<Fn>(f)) {}
+  };
+  auto box = std::make_shared<SyncBox>(std::forward<Fn>(fn));
+  auto* holder = new std::shared_ptr<SyncBox>(box);
+  g_main_context_invoke_full(
+      g_main_context_default(), G_PRIORITY_HIGH_IDLE,
+      +[](gpointer ud) -> gboolean {
+        auto* ptr = static_cast<std::shared_ptr<SyncBox>*>(ud);
+        auto b = *ptr;
+        delete ptr;
+        if (b) {
+          b->func();
+          std::lock_guard<std::mutex> lk(b->mu);
+          b->done = true;
+          b->cv.notify_all();
+        }
+        return G_SOURCE_REMOVE;
+      },
+      holder, nullptr);
+  std::unique_lock<std::mutex> lk(box->mu);
+  box->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                   [&] { return box->done; });
+}
+
+void set_dev_allowed_in_config(const std::string& id, bool allow) {
+  // Never call update_config() on the IPC thread or while holding g_mu:
+  // ConfigListeners directly mutate GTK4/Pango widgets and must execute on
+  // the GTK main thread.
+  run_on_host_main_sync([id, allow]() {
+    WinomeConfig cfg = get_config();
+    auto it = std::find(cfg.dev_allowed_plugins.begin(),
+                        cfg.dev_allowed_plugins.end(), id);
+    if (allow) {
+      if (it == cfg.dev_allowed_plugins.end()) {
+        cfg.dev_allowed_plugins.push_back(id);
+        update_config(cfg);
+      }
+    } else {
+      if (it != cfg.dev_allowed_plugins.end()) {
+        cfg.dev_allowed_plugins.erase(it);
+        update_config(cfg);
+      }
+    }
+  });
 }
 
 void set_disabled_in_config(const std::string& id, bool disabled) {
-  WinomeConfig cfg = get_config();
-  auto it = std::find(cfg.disabled_plugins.begin(),
-                      cfg.disabled_plugins.end(), id);
-  if (disabled) {
-    if (it == cfg.disabled_plugins.end()) {
-      cfg.disabled_plugins.push_back(id);
-      update_config(cfg);
+  // Marshal update_config() to the GTK main thread (and never hold g_mu).
+  run_on_host_main_sync([id, disabled]() {
+    WinomeConfig cfg = get_config();
+    auto it = std::find(cfg.disabled_plugins.begin(),
+                        cfg.disabled_plugins.end(), id);
+    if (disabled) {
+      if (it == cfg.disabled_plugins.end()) {
+        cfg.disabled_plugins.push_back(id);
+        update_config(cfg);
+      }
+    } else {
+      if (it != cfg.disabled_plugins.end()) {
+        cfg.disabled_plugins.erase(it);
+        update_config(cfg);
+      }
     }
-  } else {
-    if (it != cfg.disabled_plugins.end()) {
-      cfg.disabled_plugins.erase(it);
-      update_config(cfg);
-    }
-  }
+  });
 }
 
 std::string make_slot_key(const std::string& plugin_id,
@@ -2428,6 +2485,7 @@ void plugin_host_init(const PluginHostCallbacks& cbs) {
   {
     std::lock_guard<std::mutex> lock(g_mu);
     g_shutting_down = false;
+    g_host_main_tid.store(GetCurrentThreadId(), std::memory_order_release);
     g_epoch.fetch_add(1);
     g_cbs = cbs;
     g_initialized = true;
@@ -2469,6 +2527,11 @@ void plugin_host_shutdown() {
     }
     g_plugins.clear();
     g_initialized = false;
+    g_pending_wp_event = PendingWallpaperEvent{};
+    if (g_wp_debounce_timer != 0) {
+      g_source_remove(g_wp_debounce_timer);
+      g_wp_debounce_timer = 0;
+    }
   }
 
   for (auto& run : to_stop) {
@@ -2564,6 +2627,45 @@ bool plugin_host_reload(std::string* out_err) {
   return true;
 }
 
+void dispatch_async_stop_and_cleanup(std::string plugin_id,
+                                     uint64_t expected_gen,
+                                     std::shared_ptr<PluginRun> to_stop,
+                                     bool only_if_dev_revoked) {
+  {
+    std::lock_guard<std::mutex> wlock(g_worker_mu);
+    ++g_active_workers;
+  }
+  std::thread([plugin_id = std::move(plugin_id), expected_gen,
+               to_stop = std::move(to_stop), only_if_dev_revoked]() {
+    ActiveWorkerGuard worker_guard;
+    if (to_stop)
+      stop_run_blocking(to_stop);
+
+    bool should_clean = true;
+    {
+      std::lock_guard<std::mutex> lock(g_mu);
+      if (g_shutting_down) {
+        should_clean = false;
+      } else if (expected_gen != 0) {
+        for (const auto& rec : g_plugins) {
+          if (rec.manifest.id == plugin_id) {
+            if (rec.generation != expected_gen)
+              should_clean = false;
+            break;
+          }
+        }
+      }
+    }
+    if (should_clean && only_if_dev_revoked && is_dev_allowed_in_config(plugin_id))
+      should_clean = false;
+
+    if (should_clean) {
+      dev_style_remove_by_prefix("plugin:" + plugin_id + ":");
+      dev_modules_on_plugin_stopped(plugin_id);
+    }
+  }).detach();
+}
+
 bool plugin_host_action(const std::string& op,
                         const std::string& plugin_id,
                         std::string* out_err) {
@@ -2583,6 +2685,9 @@ bool plugin_host_action(const std::string& op,
   std::vector<std::string> qs_clear;
   bool need_start = false;
   bool ok = true;
+  int config_disable_delta = 0;  // +1 => disable, -1 => enable
+  int config_dev_delta = 0;      // +1 => allow,   -1 => revoke
+  uint64_t stopped_gen = 0;
 
   {
     std::lock_guard<std::mutex> lock(g_mu);
@@ -2608,6 +2713,7 @@ bool plugin_host_action(const std::string& op,
       }
     } else if (op == "stop") {
       rec->generation += 1;
+      stopped_gen = rec->generation;
       to_stop = std::move(rec->current_run);
       rec->current_run.reset();
       rec->pid = 0;
@@ -2618,8 +2724,9 @@ bool plugin_host_action(const std::string& op,
       rec->owned_search_items.clear();
       rec->owned_context_actions.clear();
     } else if (op == "disable") {
-      set_disabled_in_config(plugin_id, true);
+      config_disable_delta = +1;
       rec->generation += 1;
+      stopped_gen = rec->generation;
       to_stop = std::move(rec->current_run);
       rec->current_run.reset();
       rec->pid = 0;
@@ -2630,7 +2737,7 @@ bool plugin_host_action(const std::string& op,
       rec->owned_search_items.clear();
       rec->owned_context_actions.clear();
     } else if (op == "enable") {
-      set_disabled_in_config(plugin_id, false);
+      config_disable_delta = -1;
       rec->crash_tracker.reset();
       rec->crash_count = 0;
       rec->last_error.clear();
@@ -2639,6 +2746,7 @@ bool plugin_host_action(const std::string& op,
         rec->last_error = "safe mode active";
       } else {
         rec->generation += 1;
+        stopped_gen = rec->generation;
         to_stop = std::move(rec->current_run);
         rec->current_run.reset();
         tb_clear.swap(rec->owned_topbar_keys);
@@ -2667,6 +2775,7 @@ bool plugin_host_action(const std::string& op,
         return false;
       }
       rec->generation += 1;
+      stopped_gen = rec->generation;
       to_stop = std::move(rec->current_run);
       rec->current_run.reset();
       rec->pid = 0;
@@ -2677,28 +2786,39 @@ bool plugin_host_action(const std::string& op,
       rec->owned_context_actions.clear();
       need_start = true;
     } else if (op == "dev_allow") {
-      set_dev_allowed_in_config(plugin_id, true);
+      config_dev_delta = +1;
       if (rec->current_run &&
           (rec->state == PluginState::Running || rec->state == PluginState::Starting)) {
         rec->current_run->write_line(
             "{\"type\":\"event\",\"event\":\"dev.permission_changed\",\"dev_allowed\":true}");
       }
-      schedule_plugins_changed();
-      return true;
     } else if (op == "dev_revoke") {
-      set_dev_allowed_in_config(plugin_id, false);
+      config_dev_delta = -1;
       if (rec->current_run &&
           (rec->state == PluginState::Running || rec->state == PluginState::Starting)) {
         rec->current_run->write_line(
             "{\"type\":\"event\",\"event\":\"dev.permission_changed\",\"dev_allowed\":false}");
       }
-      // Defer cleanup outside g_mu below.
     } else {
       if (out_err) *out_err = "unsupported plugin op: " + op;
       return false;
     }
   }
 
+  // Persist config mutations OUTSIDE g_mu and marshaled onto the GTK main thread.
+  if (config_disable_delta > 0)
+    set_disabled_in_config(plugin_id, true);
+  else if (config_disable_delta < 0)
+    set_disabled_in_config(plugin_id, false);
+  if (config_dev_delta > 0)
+    set_dev_allowed_in_config(plugin_id, true);
+  else if (config_dev_delta < 0)
+    set_dev_allowed_in_config(plugin_id, false);
+
+  if (op == "dev_allow") {
+    schedule_plugins_changed();
+    return true;
+  }
   if (op == "dev_revoke") {
     dev_style_remove_by_prefix("plugin:" + plugin_id + ":");
     dev_modules_on_plugin_stopped(plugin_id);
@@ -2711,6 +2831,13 @@ bool plugin_host_action(const std::string& op,
     if (!sent && out_err)
       *out_err = "failed writing ping to plugin stdin";
     return sent;
+  }
+
+  if (op == "disable") {
+    emit_clear_slots_async(plugin_id, tb_clear, qs_clear);
+    dispatch_async_stop_and_cleanup(plugin_id, stopped_gen, std::move(to_stop), false);
+    schedule_plugins_changed();
+    return true;
   }
 
   if (to_stop) {
@@ -2899,13 +3026,15 @@ void plugin_host_set_wallpaper_context(const std::string& path_utf8) {
   g_current_wallpaper_path_utf8 = path_utf8;
 }
 
-void plugin_host_emit_wallpaper_changed(const std::string& monitor_id,
-                                        const std::string& path_utf8,
-                                        uint32_t color_rgb) {
+void emit_wallpaper_changed_now(const std::string& monitor_id,
+                                const std::string& path_utf8,
+                                uint32_t color_rgb) {
   std::vector<std::shared_ptr<PluginRun>> targets;
   {
     std::lock_guard<std::mutex> lock(g_mu);
     g_current_wallpaper_path_utf8 = path_utf8;
+    g_last_emitted_wp_event_path = path_utf8;
+    g_last_emitted_wp_event_ms = monotonic_ms();
     for (const auto& p : g_plugins) {
       if (p.current_run &&
           (plugin_has_capability(p.manifest, "shell.events") ||
@@ -2929,6 +3058,72 @@ void plugin_host_emit_wallpaper_changed(const std::string& monitor_id,
       run->write_line(msg);
   }
   dev_modules_fire_trigger("wallpaper_changed");
+}
+
+void plugin_host_emit_wallpaper_changed(const std::string& monitor_id,
+                                        const std::string& path_utf8,
+                                        uint32_t color_rgb) {
+  bool emit_now = false;
+  bool schedule_trailing = false;
+  uint64_t epoch = 0;
+  {
+    std::lock_guard<std::mutex> lock(g_mu);
+    g_current_wallpaper_path_utf8 = path_utf8;
+    const int64_t now = monotonic_ms();
+    const int64_t elapsed =
+        g_last_emitted_wp_event_ms > 0 ? (now - g_last_emitted_wp_event_ms) : -1;
+    if (!should_throttle_wallpaper_event(g_last_emitted_wp_event_path,
+                                         path_utf8, elapsed)) {
+      g_pending_wp_event = PendingWallpaperEvent{};
+      if (g_wp_debounce_timer != 0) {
+        g_source_remove(g_wp_debounce_timer);
+        g_wp_debounce_timer = 0;
+      }
+      emit_now = true;
+    } else if (_stricmp(g_last_emitted_wp_event_path.c_str(),
+                        path_utf8.c_str()) != 0) {
+      // Different path arrived during a burst (e.g. CachedImage ->
+      // TranscodedWallpaper): coalesce and deliver the final settled path
+      // once the burst subsides.
+      g_pending_wp_event = PendingWallpaperEvent{true, monitor_id, path_utf8, color_rgb};
+      if (g_wp_debounce_timer == 0 && !g_shutting_down) {
+        epoch = g_epoch.load();
+        schedule_trailing = true;
+      }
+    }
+  }
+  if (emit_now) {
+    emit_wallpaper_changed_now(monitor_id, path_utf8, color_rgb);
+    return;
+  }
+  if (schedule_trailing) {
+    const guint tid = g_timeout_add(
+        1200,
+        +[](gpointer ud) -> gboolean {
+          const auto ep = reinterpret_cast<uintptr_t>(ud);
+          PendingWallpaperEvent ev{};
+          {
+            std::lock_guard<std::mutex> lock(g_mu);
+            g_wp_debounce_timer = 0;
+            if (ep != static_cast<uintptr_t>(g_epoch.load()) ||
+                g_shutting_down || !g_pending_wp_event.valid) {
+              g_pending_wp_event = PendingWallpaperEvent{};
+              return G_SOURCE_REMOVE;
+            }
+            ev = std::move(g_pending_wp_event);
+            g_pending_wp_event = PendingWallpaperEvent{};
+          }
+          emit_wallpaper_changed_now(ev.monitor_id, ev.path_utf8, ev.color_rgb);
+          return G_SOURCE_REMOVE;
+        },
+        reinterpret_cast<gpointer>(static_cast<uintptr_t>(epoch)));
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (g_shutting_down) {
+      g_source_remove(tid);
+    } else {
+      g_wp_debounce_timer = tid;
+    }
+  }
 }
 
 void plugin_host_emit_monitors_changed(int count,

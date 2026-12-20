@@ -808,6 +808,7 @@ position_panel (GtkWidget *panel)
   mm_cbs.on_display_changed = [] (const RECT &primary_rect) {
     g_primary_monitor = primary_rect;
     save_recovery_workarea (g_primary_monitor);
+    winome::reset_workarea_assert_guard ();
     winome::invalidate_brightness_cache ();
     winome::hot_corner_refresh_bounds ();
     winome::evaluate_fullscreen_state ();
@@ -878,6 +879,7 @@ position_panel (GtkWidget *panel)
       g_primary_monitor = os_mi.rcMonitor;
       save_recovery_workarea (g_primary_monitor);
     }
+    winome::reset_workarea_assert_guard ();
     winome::reassert_panel_workarea_now ();
     winome::hot_corner_refresh_bounds ();
     winome::evaluate_fullscreen_state ();
@@ -888,6 +890,23 @@ position_panel (GtkWidget *panel)
         static_cast<int> (g_primary_monitor.bottom - g_primary_monitor.top),
         winome_shell_panel_height ());
     winome::overview_reposition ();
+    g_timeout_add (250, pin_shell_windows, nullptr);
+  };
+  mm_cbs.on_os_primary_settle = [] () {
+    // Lightweight follow-up settle pass (350ms/950ms after OS primary switch):
+    // re-suppresses recreated Shell_TrayWnd and reasserts workarea/pinning
+    // without triggering redundant Overview rebuilds or VD batch RPC storms.
+    winome::NativeTaskbar::on_explorer_restarted ();
+    HMONITOR os_pri = winome::monitor_manager_os_primary_monitor ();
+    MONITORINFO os_mi {};
+    os_mi.cbSize = sizeof (os_mi);
+    if (os_pri != nullptr && GetMonitorInfoW (os_pri, &os_mi)) {
+      g_primary_monitor = os_mi.rcMonitor;
+      save_recovery_workarea (g_primary_monitor);
+    }
+    winome::reassert_panel_workarea_now ();
+    winome::hot_corner_refresh_bounds ();
+    winome::evaluate_fullscreen_state ();
     g_timeout_add (250, pin_shell_windows, nullptr);
   };
   winome::monitor_manager_init (hwnd, mm_cbs);
@@ -920,24 +939,30 @@ static gboolean
 idle_open_overview_startup (gpointer G_GNUC_UNUSED data)
 {
   g_startup_overview_idle = 0;
-  if (g_startup_overview_gate_start_us == 0)
+  const bool first_poll = (g_startup_overview_gate_start_us == 0);
+  if (first_poll) {
     g_startup_overview_gate_start_us = g_get_monotonic_time ();
+    // Pre-create & realize all monitor Overview views and start wallpaper /
+    // Dash icon decode BEFORE opening so startup never opens half-empty.
+    winome::overview_prewarm_startup_views_now ();
+  }
   const int64_t elapsed_ms =
       (g_get_monotonic_time () - g_startup_overview_gate_start_us) / 1000;
   const bool vd_ready = winome::vd::cached_snapshot ().valid;
   const bool app_ready = winome::app_index_revision () > 0;
+  const bool wp_ready = winome::overview_startup_wallpaper_ready ();
   if (winome::should_wait_for_startup_overview_ready (
-          vd_ready, app_ready, elapsed_ms, 800)) {
+          vd_ready, app_ready, elapsed_ms, 1200, wp_ready)) {
     g_startup_overview_idle =
         g_timeout_add (25, idle_open_overview_startup, nullptr);
     return G_SOURCE_REMOVE;
   }
-  g_print ("[boot] startup overview ready wait=%lldms vd=%d app_rev=%llu\n",
+  g_print ("[boot] startup overview ready wait=%lldms vd=%d app_rev=%llu wp=%d\n",
            static_cast<long long> (elapsed_ms),
            vd_ready ? 1 : 0,
-           static_cast<unsigned long long> (winome::app_index_revision ()));
-  if (app_ready)
-    winome::overview_prewarm_app_grid_now ();
+           static_cast<unsigned long long> (winome::app_index_revision ()),
+           wp_ready ? 1 : 0);
+  winome::overview_prewarm_startup_views_now ();
   winome::open_overview ("startup");
   return G_SOURCE_REMOVE;
 }
@@ -969,6 +994,7 @@ idle_on_explorer_restarted (gpointer G_GNUC_UNUSED data)
 {
   g_print ("[shell] TaskbarCreated received; re-suppressing taskbar & recovering VD\n");
   winome::NativeTaskbar::on_explorer_restarted ();
+  winome::reset_workarea_assert_guard ();
   winome::reassert_panel_workarea_now ();
   winome::vd::reset_circuit_breaker ();
   winome::ws::on_vd_availability_changed ();
@@ -2500,16 +2526,19 @@ main (int argc, char **argv)
       g_setenv ("GSK_DEBUG", gsk_dbg.c_str (), TRUE);
   }
 
+  if (g_getenv ("GTK_A11Y") == nullptr)
+    g_setenv ("GTK_A11Y", "none", FALSE);
+
   // Install our isolated FreeType/Fontconfig PangoFontMap as the default
   // BEFORE g_application_run() -> gtk_init(), so GTK4 does not initialize the
   // default PangoCairoWin32FontMap (which crawls C:\Windows\Fonts, adding ~5s
   // and ~300-430MB to startup).
   (void)winome::bundled_font_map ();
 
-  GtkApplication *app;
-
-  app = gtk_application_new ("org.winome.Shell",
-                             G_APPLICATION_NON_UNIQUE);
+  // Pass null application_id with G_APPLICATION_NON_UNIQUE to skip GLib's
+  // Win32 GDBus autolaunch (gdbus.exe fails under High IL and stalls gtk_init
+  // by ~2s); Local\WINOME_Shell_SingleInstance already enforces single instance.
+  GtkApplication *app = gtk_application_new (nullptr, G_APPLICATION_NON_UNIQUE);
 
   g_signal_connect (app, "activate",
                     G_CALLBACK (on_activate), NULL);

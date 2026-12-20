@@ -110,6 +110,98 @@ compute_panel_overview_colors (double overview_progress,
   }
 }
 
+// Self-contained, deterministic state machine for the top panel's Overview
+// color transition (#000000 <-> #222226) and #panelActivities pill fade.
+// Owned directly by WinomePanelLayout so overview.cpp only declares target
+// state at transition boundaries — eliminating per-frame push coupling,
+// secondary-monitor cadence skips, and mid-flight reversal jumps forever.
+struct PanelOverviewTransition {
+  double current = 0.0;
+  double from = 0.0;
+  double target = 0.0;
+  int64_t start_us = 0;
+  int64_t duration_us = 0;
+  bool animating = false;
+  bool needs_anchor = false;
+
+  // Declare a new target progress [0..1] over @duration_ms (0 = immediate snap).
+  // Idempotent if already settled at or smoothly animating toward @next_target.
+  // Reversals mid-flight start seamlessly from @current with proportionally
+  // scaled duration so rapid Win-key toggling never jumps or feels sluggish.
+  bool set_target (double next_target, unsigned int duration_ms, int64_t now_us) {
+    const double t = std::clamp (next_target, 0.0, 1.0);
+    if (duration_ms == 0) {
+      const bool changed = animating || std::fabs (current - t) > 1e-4 ||
+                           std::fabs (target - t) > 1e-4;
+      current = t;
+      from = t;
+      target = t;
+      start_us = now_us;
+      duration_us = 0;
+      animating = false;
+      needs_anchor = false;
+      return changed;
+    }
+    if (animating && std::fabs (target - t) <= 1e-4)
+      return false;
+    if (!animating && std::fabs (current - t) <= 1e-4) {
+      target = t;
+      from = t;
+      return false;
+    }
+    const double dist = std::fabs (t - current);
+    const double scaled_ms = std::clamp (
+        static_cast<double> (duration_ms) * dist, 16.0,
+        static_cast<double> (duration_ms));
+    from = current;
+    target = t;
+    start_us = now_us;
+    duration_us = static_cast<int64_t> (std::llround (scaled_ms * 1000.0));
+    animating = true;
+    needs_anchor = true;
+    return true;
+  }
+
+  // Advance to @frame_time_us (with optional @half_frame_us anchor lead on the
+  // first frame so cold setup latency never eats the start of the fade).
+  // Matches overview.cpp's easing curves: ease_out_sine on open, ease_out_quad
+  // on close. Returns true while more frames are needed.
+  bool advance (int64_t frame_time_us, int64_t half_frame_us = 8000) {
+    if (!animating)
+      return false;
+    if (needs_anchor) {
+      needs_anchor = false;
+      start_us = frame_time_us - std::clamp<int64_t> (half_frame_us, 1000, 8000);
+    }
+    if (duration_us <= 0) {
+      current = target;
+      from = target;
+      animating = false;
+      return false;
+    }
+    const double raw_t = static_cast<double> (frame_time_us - start_us) /
+                         static_cast<double> (duration_us);
+    if (raw_t >= 1.0) {
+      current = target;
+      from = target;
+      animating = false;
+      return false;
+    }
+    const double cl = std::clamp (raw_t, 0.0, 1.0);
+    double eased = cl;
+    if (target > from) {
+      // ease_out_sine: sin(t * pi/2) — matches Overview HIDDEN -> WINDOW_PICKER
+      eased = std::sin (cl * 1.5707963267948966);
+    } else {
+      // ease_out_quad: 1 - (1-t)^2 — matches Overview -> HIDDEN
+      const double inv = 1.0 - cl;
+      eased = 1.0 - inv * inv;
+    }
+    current = std::clamp (from + (target - from) * eased, 0.0, 1.0);
+    return true;
+  }
+};
+
 // Decide whether overview.cpp's anim_tick should push a new panel overview
 // progress sample on this frame.
 // - On non-blocking composition renderers (default GskCairoRenderer +
@@ -340,7 +432,7 @@ winome_shell_build_accent_override_css (uint32_t rgb)
       ".quick-toggle-has-menu .quick-toggle-menu-button:checked:focus,\n"
       ".quick-slider .slider-bin:focus,\n"
       ".modal-dialog .modal-dialog-button-box .modal-dialog-button:focus {\n"
-      "  box-shadow: inset 0 0 0 2px rgba(%d, %d, %d, 0.80) !important;\n"
+      "  box-shadow: inset 0 0 0 2px rgba(%d, %d, %d, 0.80);\n"
       "}\n"
       ".winome-menu-row.active {\n"
       "  background-color: rgba(%d, %d, %d, 0.22);\n"
@@ -373,12 +465,16 @@ winome_shell_build_accent_override_css (uint32_t rgb)
   return css;
 }
 
-// Lockstep panel overview backdrop (#000000 <-> #222226) and #panelActivities
-// highlight transition driven directly by overview.cpp's anim_tick [0..1].
-void winome_shell_panel_set_overview_progress (double progress);
+// Declaratively transition a monitor's top panel (#000000 <-> #222226 and
+// #panelActivities pill highlight) toward @target_progress [0..1] over
+// @duration_ms on the panel's own GdkFrameClock (0 = immediate snap).
+// Pass hmonitor == nullptr to target all monitors.
+void winome_shell_panel_animate_overview_for_monitor (void *hmonitor,
+                                                      double target_progress,
+                                                      unsigned int duration_ms);
 
-// Per-monitor variant: updates only the panel hosted on @hmonitor (or all
-// panels when @hmonitor == nullptr).
+// Immediate-snap compatibility helpers (equivalent to duration_ms = 0).
+void winome_shell_panel_set_overview_progress (double progress);
 void winome_shell_panel_set_overview_progress_for_monitor (void *hmonitor,
                                                            double progress);
 
@@ -415,8 +511,67 @@ void winome_shell_panel_set_unhide_painted_cb (WinomePanelUnhidePaintedCb cb);
 void winome_shell_panel_mark_unhide_redraw (void *hwnd);
 bool winome_shell_panel_has_pending_unhide_paint (void *hmonitor);
 
+namespace winome {
+
+struct PanelMirrorRect {
+  long left = 0;
+  long top = 0;
+  long right = 0;
+  long bottom = 0;
+};
+
+// Pure helper computing whether a top panel's GDI-redirected presentation
+// mirror window needs to show, hide, or reposition/restack relative to its
+// underlying GTK4 panel HWND (unit-tested in winome-tests).
+struct PanelMirrorSyncPlan {
+  bool should_show = false;
+  bool should_hide = false;
+  bool needs_set_window_pos = false;
+};
+
+inline PanelMirrorSyncPlan
+compute_panel_mirror_sync_plan (bool panel_visible,
+                                bool panel_cloaked,
+                                const PanelMirrorRect &panel_rect,
+                                bool mirror_visible,
+                                bool mirror_topmost,
+                                const PanelMirrorRect &mirror_rect,
+                                bool mirror_directly_above_panel,
+                                bool has_painted_frame)
+{
+  PanelMirrorSyncPlan plan {};
+  const bool valid_rect =
+      panel_rect.right > panel_rect.left && panel_rect.bottom > panel_rect.top;
+  const bool want_visible =
+      panel_visible && !panel_cloaked && valid_rect && has_painted_frame;
+  if (!want_visible) {
+    plan.should_hide = mirror_visible;
+    return plan;
+  }
+  const bool rect_changed =
+      mirror_rect.left != panel_rect.left ||
+      mirror_rect.top != panel_rect.top ||
+      mirror_rect.right != panel_rect.right ||
+      mirror_rect.bottom != panel_rect.bottom;
+  plan.should_show = !mirror_visible;
+  plan.needs_set_window_pos =
+      !mirror_visible || !mirror_topmost || !mirror_directly_above_panel ||
+      rect_changed;
+  return plan;
+}
+
+}  // namespace winome
+
 // Inspect registered panel HWNDs, Win32/DWM visibility state, and open popovers.
 std::string winome_shell_panel_inspect_json (void);
+
+// GDI-redirected (non-WS_EX_NOREDIRECTIONBITMAP) presentation mirror helpers
+// paired with each GTK4 panel HWND so Intel/DWM MPO plane dropouts on
+// secondary monitors can never vanish or flicker the top bar while preserving
+// 100% pass-through GTK4 input, hover, popovers, and Overview color fades.
+void *winome_shell_panel_mirror_hwnd_for_panel (void *panel_hwnd);
+bool winome_shell_panel_is_mirror_hwnd (void *hwnd);
+void winome_shell_panel_sync_mirror_for_hwnd (void *panel_hwnd);
 
 // Format a compact GNOME-style top-bar input method indicator label (#10)
 // from a Win32 LANGID and IME open status (unit-tested in winome-tests).

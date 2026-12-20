@@ -123,6 +123,11 @@ void overview_thumbs_repopulate (GtkWidget *thumbs, int count, int active,
 // rebuilding pill geometry or triggering resize churn.
 void overview_thumbs_set_wallpaper (GtkWidget *thumbs, GdkTexture *wallpaper);
 
+// Notify the thumbnails row whether native DWM live-wallpaper thumbnails fill
+// the pill interiors directly (suppresses static-wallpaper paint underneath and
+// frames the 1px pill border cleanly outside the pill rect).
+void overview_thumbs_set_live_dwm_active (GtkWidget *thumbs, bool active);
+
 // Update per-desktop wallpaper textures and solid fallback colors (0x00RRGGBB)
 // for each pill without rebuilding pill geometry. Passing an empty vector
 // clears per-desktop overrides and falls back to the shared wallpaper.

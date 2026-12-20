@@ -16,13 +16,16 @@
 #include <zlib.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace winome::settings {
@@ -345,8 +348,12 @@ struct ExtensionsPanelState {
   std::string modules_dir_utf8;
   guint settle_timer_id = 0;
   int settle_retries = 0;
+  std::shared_ptr<std::atomic<bool>> alive =
+      std::make_shared<std::atomic<bool>>(true);
 
   ~ExtensionsPanelState() {
+    if (alive)
+      alive->store(false, std::memory_order_release);
     if (settle_timer_id != 0) {
       g_source_remove(settle_timer_id);
       settle_timer_id = 0;
@@ -356,6 +363,80 @@ struct ExtensionsPanelState {
 
 void rebuild_extensions_list(ExtensionsPanelState* st);
 void rebuild_dev_modules_list(ExtensionsPanelState* st);
+
+// Run plugin lifecycle IPC off the Settings GTK main thread so a slow stop,
+// restart, or IPC timeout never stalls the Settings window.
+void run_plugin_action_async(ExtensionsPanelState* st,
+                             GtkWidget* trigger_widget,
+                             std::string op,
+                             std::string plugin_id,
+                             std::string ok_toast,
+                             std::string err_prefix,
+                             bool rebuild_dev_modules) {
+  if (st == nullptr || st->ctx == nullptr)
+    return;
+  if (trigger_widget != nullptr)
+    gtk_widget_set_sensitive(trigger_widget, FALSE);
+
+  auto alive = st->alive;
+  WinomeConfig cfg_copy = st->ctx->config;
+  std::thread([st, alive = std::move(alive), cfg_copy = std::move(cfg_copy),
+               op = std::move(op), plugin_id = std::move(plugin_id),
+               ok_toast = std::move(ok_toast),
+               err_prefix = std::move(err_prefix),
+               rebuild_dev_modules]() mutable {
+    bool via_ipc = false;
+    std::string err;
+    const bool ok =
+        request_plugin_action(&cfg_copy, op, plugin_id, &via_ipc, &err);
+
+    struct DonePayload {
+      ExtensionsPanelState* st;
+      std::shared_ptr<std::atomic<bool>> alive;
+      std::vector<std::string> disabled_plugins;
+      std::vector<std::string> dev_allowed_plugins;
+      bool ok;
+      std::string ok_toast;
+      std::string err_prefix;
+      std::string err;
+      bool rebuild_dev_modules;
+    };
+    auto* done = new DonePayload{
+        st,
+        std::move(alive),
+        std::move(cfg_copy.disabled_plugins),
+        std::move(cfg_copy.dev_allowed_plugins),
+        ok,
+        std::move(ok_toast),
+        std::move(err_prefix),
+        std::move(err),
+        rebuild_dev_modules,
+    };
+    g_idle_add(
+        +[](gpointer ud) -> gboolean {
+          std::unique_ptr<DonePayload> d(static_cast<DonePayload*>(ud));
+          if (!d || !d->alive || !d->alive->load(std::memory_order_acquire) ||
+              d->st == nullptr || d->st->ctx == nullptr) {
+            return G_SOURCE_REMOVE;
+          }
+          if (d->ok) {
+            d->st->ctx->config.disabled_plugins = std::move(d->disabled_plugins);
+            d->st->ctx->config.dev_allowed_plugins =
+                std::move(d->dev_allowed_plugins);
+          }
+          if (d->st->ctx->show_toast) {
+            d->st->ctx->show_toast(d->ok ? d->ok_toast
+                                         : (d->err_prefix + d->err));
+          }
+          d->st->settle_retries = 0;
+          rebuild_extensions_list(d->st);
+          if (d->rebuild_dev_modules)
+            rebuild_dev_modules_list(d->st);
+          return G_SOURCE_REMOVE;
+        },
+        done);
+  }).detach();
+}
 
 gboolean on_starting_settle_timer(gpointer ud) {
   auto* st = static_cast<ExtensionsPanelState*>(ud);
@@ -759,7 +840,9 @@ void perform_uninstall_confirmed(ExtensionsPanelState* st,
                                  const std::string& dir_utf8) {
   bool via_ipc = false;
   std::string err;
-  // Stop & disable first so child process releases file handles.
+  // Stop synchronously first so child processes release file handles before
+  // directory removal, then persist disabled state.
+  request_plugin_action(&st->ctx->config, "stop", plugin_id, &via_ipc, &err);
   request_plugin_action(&st->ctx->config, "disable", plugin_id, &via_ipc, &err);
 
   if (!dir_utf8.empty()) {
@@ -962,23 +1045,15 @@ void rebuild_extensions_list(ExtensionsPanelState* st) {
           if (g_object_get_data(obj, "winome-syncing") != nullptr)
             return;
           auto* c = static_cast<ActionCtx*>(ud);
-          if (!c)
+          if (!c || !c->st || !c->st->ctx)
             return;
           const bool on = gtk_switch_get_active(GTK_SWITCH(obj)) != FALSE;
-          bool via_ipc = false;
-          std::string err;
-          const bool ok = request_plugin_action(
-              &c->st->ctx->config, on ? "enable" : "disable", c->plugin_id,
-              &via_ipc, &err);
-          if (c->st->ctx->show_toast) {
-            c->st->ctx->show_toast(
-                ok ? (on ? c->st->ctx->tr("Extension enabled", "已启用扩展")
-                         : c->st->ctx->tr("Extension disabled", "已禁用扩展"))
-                   : (std::string(c->st->ctx->tr("Action failed: ", "操作失败：")) +
-                      err));
-          }
-          c->st->settle_retries = 0;
-          rebuild_extensions_list(c->st);
+          run_plugin_action_async(
+              c->st, GTK_WIDGET(obj), on ? "enable" : "disable", c->plugin_id,
+              on ? c->st->ctx->tr("Extension enabled", "已启用扩展")
+                 : c->st->ctx->tr("Extension disabled", "已禁用扩展"),
+              c->st->ctx->tr("Action failed: ", "操作失败："),
+              /*rebuild_dev_modules=*/true);
         }),
         sw_ctx, [](gpointer p, GClosure*) { delete static_cast<ActionCtx*>(p); },
         static_cast<GConnectFlags>(0));
@@ -1058,24 +1133,17 @@ void rebuild_extensions_list(ExtensionsPanelState* st) {
             if (g_object_get_data(obj, "winome-syncing") != nullptr)
               return;
             auto* c = static_cast<ActionCtx*>(ud);
-            if (!c) return;
+            if (!c || !c->st || !c->st->ctx) return;
             const bool allow =
                 adw_switch_row_get_active(ADW_SWITCH_ROW(obj)) != FALSE;
-            bool via_ipc = false;
-            std::string err;
-            const bool ok = request_plugin_action(
-                &c->st->ctx->config, allow ? "dev_allow" : "dev_revoke",
-                c->plugin_id, &via_ipc, &err);
-            if (c->st->ctx->show_toast) {
-              c->st->ctx->show_toast(
-                  ok ? (allow ? c->st->ctx->tr("DEV access enabled for this extension",
-                                               "已允许此扩展使用 DEV 接口")
-                              : c->st->ctx->tr("DEV access turned off",
-                                               "已关闭此扩展的 DEV 接口权限"))
-                     : err);
-            }
-            rebuild_extensions_list(c->st);
-            rebuild_dev_modules_list(c->st);
+            run_plugin_action_async(
+                c->st, GTK_WIDGET(obj), allow ? "dev_allow" : "dev_revoke",
+                c->plugin_id,
+                allow ? c->st->ctx->tr("DEV access enabled for this extension",
+                                       "已允许此扩展使用 DEV 接口")
+                      : c->st->ctx->tr("DEV access turned off",
+                                       "已关闭此扩展的 DEV 接口权限"),
+                "", /*rebuild_dev_modules=*/true);
           }),
           dctx, [](gpointer p, GClosure*) { delete static_cast<ActionCtx*>(p); },
           static_cast<GConnectFlags>(0));
@@ -1105,20 +1173,13 @@ void rebuild_extensions_list(ExtensionsPanelState* st) {
           new ActionCtx{st, tripped ? "reset" : "restart", entry.id, ""};
       g_signal_connect_data(
           restart_btn, "clicked",
-          G_CALLBACK(+[](GtkButton*, gpointer ud) {
+          G_CALLBACK(+[](GtkButton* btn, gpointer ud) {
             auto* c = static_cast<ActionCtx*>(ud);
-            if (!c) return;
-            bool via_ipc = false;
-            std::string err;
-            const bool ok = request_plugin_action(
-                &c->st->ctx->config, c->op, c->plugin_id, &via_ipc, &err);
-            if (c->st->ctx->show_toast) {
-              c->st->ctx->show_toast(
-                  ok ? c->st->ctx->tr("Extension restarted", "扩展已重启")
-                     : err);
-            }
-            c->st->settle_retries = 0;
-            rebuild_extensions_list(c->st);
+            if (!c || !c->st || !c->st->ctx) return;
+            run_plugin_action_async(
+                c->st, GTK_WIDGET(btn), c->op, c->plugin_id,
+                c->st->ctx->tr("Extension restarted", "扩展已重启"), "",
+                /*rebuild_dev_modules=*/false);
           }),
           rctx, [](gpointer p, GClosure*) { delete static_cast<ActionCtx*>(p); },
           static_cast<GConnectFlags>(0));

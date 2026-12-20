@@ -83,6 +83,18 @@ struct WorkareaAssertGuard {
   int sustained_count = 0;
   int consecutive_backoff_count = 0;
   bool pending_after_defer = false;
+  RECT last_desired{};
+  bool has_last_desired = false;
+
+  void note_topology_or_shell_reset() {
+    burst_window_start_ms = -1;
+    burst_count = 0;
+    sustained_window_start_ms = -1;
+    sustained_count = 0;
+    backoff_until_ms = 0;
+    consecutive_backoff_count = 0;
+    pending_after_defer = false;
+  }
 
   void note_resume_or_unlock(int64_t now_ms) {
     resume_quiet_until_ms = std::max(resume_quiet_until_ms,
@@ -118,6 +130,16 @@ struct WorkareaAssertGuard {
         desired.bottom <= desired.top) {
       return WorkareaAssertAction::SkipInvalidMonitor;
     }
+
+    // A change in desired workarea geometry (e.g. primary monitor switch or
+    // resolution change: 1920x1080 <-> 2048x1536) is a legitimate topology
+    // transition, not a ping-pong storm against the previous monitor rect.
+    if (has_last_desired && !rects_equal(last_desired, desired)) {
+      note_topology_or_shell_reset();
+      last_apply_ms = -1;
+    }
+    last_desired = desired;
+    has_last_desired = true;
 
     if (rects_equal(desired, current)) {
       const bool stable =
@@ -522,6 +544,10 @@ void reassert_panel_workarea_now(void);
 // workarea re-assertions use a wider coalescing window and stricter backoff
 // while the display driver & DWM MPO planes settle.
 void note_workarea_resume_or_unlock(void);
+
+// Clear workarea backoff/burst counters on legitimate display topology or
+// Explorer TaskbarCreated resets without discarding the post-wake quiet window.
+void reset_workarea_assert_guard(void);
 
 // Coalesce delay (ms) for incoming WM_SETTINGCHANGE(SPI_SETWORKAREA) events.
 int workarea_coalesce_delay_ms(void);

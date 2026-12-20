@@ -673,8 +673,12 @@ LRESULT CALLBACK panel_subclass_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
       SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
     }
   }
-  return orig != nullptr ? CallWindowProcW(orig, hwnd, msg, wParam, lParam)
-                         : DefWindowProcW(hwnd, msg, wParam, lParam);
+  const LRESULT res = orig != nullptr
+                          ? CallWindowProcW(orig, hwnd, msg, wParam, lParam)
+                          : DefWindowProcW(hwnd, msg, wParam, lParam);
+  if (msg == WM_SHOWWINDOW || msg == WM_WINDOWPOSCHANGED)
+    winome_shell_panel_sync_mirror_for_hwnd(hwnd);
+  return res;
 }
 
 void attach_panel_subclass(HWND hwnd) {
@@ -1468,6 +1472,7 @@ void evaluate_fullscreen_state_impl(bool immediate_hide) {
               ov_open ? 1 : 0);
       if (want_hide) {
         ShowWindow(entry.hwnd, SW_HIDE);
+        winome_shell_panel_sync_mirror_for_hwnd(entry.hwnd);
       } else {
         BOOL uncloaked = FALSE;
         DwmSetWindowAttribute(entry.hwnd, DWMWA_CLOAK, &uncloaked,
@@ -1488,6 +1493,7 @@ void evaluate_fullscreen_state_impl(bool immediate_hide) {
           }
         }
         ShowWindow(entry.hwnd, SW_SHOWNOACTIVATE);
+        winome_shell_panel_sync_mirror_for_hwnd(entry.hwnd);
         // Never call synchronous RedrawWindow(RDW_UPDATENOW) here: it forces a
         // blocking WM_PAINT right in the middle of Overview opening. Queue an
         // async GTK/DComp redraw and only schedule delayed workarea/redraw
@@ -1650,6 +1656,7 @@ void prehide_panel_for_fullscreen_target(HWND target_hwnd,
       if (!entry.hidden) {
         entry.hidden = true;
         ShowWindow(entry.hwnd, SW_HIDE);
+        winome_shell_panel_sync_mirror_for_hwnd(entry.hwnd);
         g_print("[fs] panel pre-hide primary=%d fs_mon=%p target=%p\n",
                 entry.is_primary ? 1 : 0, static_cast<void*>(fs_mon),
                 static_cast<void*>(target_hwnd));
@@ -1722,6 +1729,11 @@ void reassert_panel_workarea_now(void) {
 
 void note_workarea_resume_or_unlock(void) {
   g_workarea_guard.note_resume_or_unlock(monotonic_ms());
+}
+
+void reset_workarea_assert_guard(void) {
+  g_workarea_guard.note_topology_or_shell_reset();
+  cancel_workarea_retry();
 }
 
 int workarea_coalesce_delay_ms(void) {

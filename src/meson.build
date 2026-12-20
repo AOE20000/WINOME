@@ -11,6 +11,7 @@ winome_sources = files(
   'overview-trigger.cpp',
   'media-worker-proxy.cpp',
   'wallpaper-resolver.cpp',
+  'dcomp-wallpaper-layer.cpp',
   'overview.cpp',
   'overview-layout.cpp',
   'overview-dash.cpp',

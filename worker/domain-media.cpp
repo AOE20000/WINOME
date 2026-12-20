@@ -270,6 +270,7 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
       int64_t cl = 0, ct = 0, cr = 0, cb = 0;
       int64_t ml = 0, mt = 0, mr = 0, mb = 0;
       bool live_stream = true;
+      bool prefer_gpu = false;
       std::string proc_name;
       (void)worker_json_get_uint64(params_json, "child_hwnd", &child_h);
       (void)worker_json_get_uint64(params_json, "capture_hwnd", &cap_h);
@@ -286,6 +287,7 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
       (void)worker_json_get_int64(params_json, "mr", &mr);
       (void)worker_json_get_int64(params_json, "mb", &mb);
       (void)worker_json_get_bool(params_json, "live_stream", &live_stream);
+      (void)worker_json_get_bool(params_json, "prefer_gpu", &prefer_gpu);
       (void)worker_json_get_string(params_json, "proc", &proc_name);
 
       tgt.active = (cap_h != 0);
@@ -300,8 +302,9 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
       const RECT mon_rc{static_cast<LONG>(ml), static_cast<LONG>(mt),
                         static_cast<LONG>(mr), static_cast<LONG>(mb)};
 
-      const bool ok = live_wallpaper_start_raw(tgt, mon_rc, live_stream,
-                                               on_live_raw_frame_cb, this);
+      const bool ok = live_wallpaper_start_raw(
+          tgt, mon_rc, live_stream, on_live_raw_frame_cb, this, prefer_gpu,
+          prefer_gpu ? on_live_gpu_surface_cb : nullptr);
       *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
       return true;
     }
@@ -411,6 +414,29 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
         2500);
   }
 
+  static void on_live_gpu_surface_cb(HANDLE surface_handle,
+                                     int width,
+                                     int height,
+                                     uint64_t seq,
+                                     void* ud) {
+    auto* self = static_cast<MediaDomainHandler*>(ud);
+    if (self == nullptr || surface_handle == nullptr || width <= 0 ||
+        height <= 0 || self->stop_flag_.load(std::memory_order_acquire) ||
+        self->pipe_ == nullptr || !self->pipe_->is_open()) {
+      return;
+    }
+    char buf[256];
+    std::snprintf(
+        buf, sizeof(buf),
+        "{\"type\":\"event\",\"event\":\"media.live_gpu\",\"data\":{"
+        "\"handle\":%llu,\"worker_pid\":%lu,\"w\":%d,\"h\":%d,\"seq\":%llu}}",
+        static_cast<unsigned long long>(
+            reinterpret_cast<uintptr_t>(surface_handle)),
+        static_cast<unsigned long>(GetCurrentProcessId()), width, height,
+        static_cast<unsigned long long>(seq));
+    self->pipe_->write_frame(buf, 500);
+  }
+
   static void on_live_raw_frame_cb(const uint8_t* full_bgrx,
                                    size_t full_bytes,
                                    int full_w,
@@ -427,34 +453,42 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
         self->pipe_ == nullptr || !self->pipe_->is_open()) {
       return;
     }
+    const bool has_full =
+        (full_bgrx != nullptr && full_bytes > 0 && full_w > 0 && full_h > 0);
+    const bool has_thumb =
+        (thumb_bgrx != nullptr && thumb_bytes > 0 && thumb_w > 0 && thumb_h > 0);
+    if (!has_full && !has_thumb)
+      return;
+
     uint64_t full_seq = 0;
     uint64_t thumb_seq = 0;
     std::string full_name;
     std::string thumb_name;
     {
       std::lock_guard<std::mutex> lk(self->shm_mu_);
-      if (!self->lw_full_shm_.is_open() ||
-          self->lw_full_shm_.slot_capacity() < full_bytes) {
-        const uint32_t cap = std::max<uint32_t>(
-            static_cast<uint32_t>(full_bytes), 4u * 1024u * 1024u);
-        ++self->lw_full_epoch_;
-        const std::wstring name_w = worker_shm_name(
-            self->parent_pid_, "media",
-            "lw_full_" + std::to_string(self->lw_full_epoch_),
-            self->generation_);
-        if (!self->lw_full_shm_.create(name_w, cap))
+      if (has_full) {
+        if (!self->lw_full_shm_.is_open() ||
+            self->lw_full_shm_.slot_capacity() < full_bytes) {
+          const uint32_t cap = std::max<uint32_t>(
+              static_cast<uint32_t>(full_bytes), 4u * 1024u * 1024u);
+          ++self->lw_full_epoch_;
+          const std::wstring name_w = worker_shm_name(
+              self->parent_pid_, "media",
+              "lw_full_" + std::to_string(self->lw_full_epoch_),
+              self->generation_);
+          if (!self->lw_full_shm_.create(name_w, cap))
+            return;
+          self->lw_full_shm_name_utf8_ = wide_to_utf8_local(name_w);
+        }
+        if (!self->lw_full_shm_.write(
+                static_cast<uint32_t>(full_w), static_cast<uint32_t>(full_h),
+                static_cast<uint32_t>(full_stride), WorkerPixelFormat::Bgrx8,
+                full_bgrx, static_cast<uint32_t>(full_bytes), 0, &full_seq)) {
           return;
-        self->lw_full_shm_name_utf8_ = wide_to_utf8_local(name_w);
+        }
+        full_name = self->lw_full_shm_name_utf8_;
       }
-      if (!self->lw_full_shm_.write(
-              static_cast<uint32_t>(full_w), static_cast<uint32_t>(full_h),
-              static_cast<uint32_t>(full_stride), WorkerPixelFormat::Bgrx8,
-              full_bgrx, static_cast<uint32_t>(full_bytes), 0, &full_seq)) {
-        return;
-      }
-      full_name = self->lw_full_shm_name_utf8_;
-      if (thumb_bgrx != nullptr && thumb_bytes > 0 && thumb_w > 0 &&
-          thumb_h > 0 && self->lw_thumb_shm_.is_open() &&
+      if (has_thumb && self->lw_thumb_shm_.is_open() &&
           thumb_bytes <= self->lw_thumb_shm_.slot_capacity()) {
         if (self->lw_thumb_shm_.write(
                 static_cast<uint32_t>(thumb_w), static_cast<uint32_t>(thumb_h),
@@ -465,6 +499,8 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
         }
       }
     }
+    if (full_name.empty() && thumb_name.empty())
+      return;
 
     const std::string frame =
         "{\"type\":\"event\",\"event\":\"media.live_frame\",\"data\":{"
