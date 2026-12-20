@@ -20,11 +20,30 @@ constexpr wchar_t kSecondaryTaskbarClass[] = L"Shell_SecondaryTrayWnd";
 constexpr DWORD kRehideIntervalMs = 1500;
 constexpr int kClassBuffer = 256;
 
+// Find Explorer's real primary Shell_TrayWnd, always skipping any self-hosted
+// Shell_TrayWnd window owned by the current process (tray-host.cpp).
+HWND find_explorer_primary_taskbar() {
+  const DWORD self_pid = GetCurrentProcessId();
+  HWND cur = nullptr;
+  while ((cur = FindWindowExW(nullptr, cur, kPrimaryTaskbarClass, nullptr)) !=
+         nullptr) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(cur, &pid);
+    if (pid != 0 && pid != self_pid && GetWindowTextLengthW(cur) == 0)
+      return cur;
+  }
+  return nullptr;
+}
+
 // EnumWindows callback: collects every top-level window whose class is one of
 // the taskbar classes and whose title is empty (the tray window has no title
 // text; a titled window with the same class is a different shell surface).
 BOOL CALLBACK collect_taskbar(HWND hwnd, LPARAM lparam) {
   auto* out = reinterpret_cast<std::vector<HWND>*>(lparam);
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == 0 || pid == GetCurrentProcessId())
+    return TRUE;
   wchar_t cls[kClassBuffer] = {0};
   if (GetClassNameW(hwnd, cls, kClassBuffer) == 0)
     return TRUE;
@@ -223,9 +242,24 @@ void NativeTaskbar::suppress_visible_taskbar(HWND hwnd, bool count_rapid,
   }
 
   if (action == TaskbarRehideAction::CloakOnly) {
-    if (!is_taskbar_cloaked(hwnd)) {
+    bool cloaked_ok = is_taskbar_cloaked(hwnd);
+    if (!cloaked_ok) {
       BOOL cloak = TRUE;
-      DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+      cloaked_ok = SUCCEEDED(
+          DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak)));
+    }
+    // Windows 10/11 returns E_ACCESSDENIED for cross-process DWMWA_CLOAK on
+    // Shell_TrayWnd / Shell_SecondaryTrayWnd (pitfalls #55). Never leave a
+    // visible taskbar permanently exposed when Cloak failed: fall back to a
+    // gentle rate-limited ShowWindowAsync(SW_HIDE).
+    if (!cloaked_ok && IsWindowVisible(hwnd)) {
+      static std::atomic<uint64_t> last_fallback_hide_ms{0};
+      uint64_t prev = last_fallback_hide_ms.load(std::memory_order_acquire);
+      if (now_ms >= prev + 250 &&
+          last_fallback_hide_ms.compare_exchange_strong(
+              prev, now_ms, std::memory_order_acq_rel)) {
+        ShowWindowAsync(hwnd, SW_HIDE);
+      }
     }
     if (allow_autohide) {
       if (allow_sync_appbar) {
@@ -271,7 +305,7 @@ void NativeTaskbar::request_rehide_async(HWND specific_hwnd, bool burst,
       if (IsWindow(specific_hwnd) && IsWindowVisible(specific_hwnd))
         ShowWindowAsync(specific_hwnd, SW_HIDE);
     } else {
-      HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+      HWND primary = find_explorer_primary_taskbar();
       if (primary != nullptr && IsWindowVisible(primary))
         ShowWindowAsync(primary, SW_HIDE);
       if (GetSystemMetrics(SM_CMONITORS) > 1) {
@@ -304,9 +338,17 @@ void NativeTaskbar::rehide_now(HWND specific_hwnd, bool count_rapid) {
       if (IsWindow(specific_hwnd) && IsWindowVisible(specific_hwnd))
         ShowWindowAsync(specific_hwnd, SW_HIDE);
     } else {
-      HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+      HWND primary = find_explorer_primary_taskbar();
       if (primary != nullptr && IsWindowVisible(primary))
         ShowWindowAsync(primary, SW_HIDE);
+      if (GetSystemMetrics(SM_CMONITORS) > 1) {
+        HWND sec = nullptr;
+        while ((sec = FindWindowExW(nullptr, sec, kSecondaryTaskbarClass,
+                                    nullptr)) != nullptr) {
+          if (GetWindowTextLengthW(sec) == 0 && IsWindowVisible(sec))
+            ShowWindowAsync(sec, SW_HIDE);
+        }
+      }
     }
     return;
   }
@@ -390,7 +432,7 @@ void NativeTaskbar::suspend_keeper_ms(DWORD ms) {
 }
 
 void NativeTaskbar::set_primary_cloaked(bool cloaked) {
-  HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr);
+  HWND primary = find_explorer_primary_taskbar();
   if (primary != nullptr) {
     const bool effective_cloak =
         cloaked || cloak_fallback_active_.load(std::memory_order_acquire);
@@ -470,14 +512,14 @@ void NativeTaskbar::keeper_loop() {
     const int burst_left = burst_passes_pending_.load(std::memory_order_acquire);
     bool suspended_with_visible_tray = false;
     if (suspended) {
-      HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+      HWND primary = find_explorer_primary_taskbar();
       if (primary != nullptr && IsWindowVisible(primary))
         suspended_with_visible_tray = true;
     } else if (app_menu_only) {
       // An app's tray context menu is open (not the Windows overflow flyout):
       // hide any stray visible taskbar via non-disruptive SW_HIDE without
       // calling ABM_SETSTATE or disturbing menu focus.
-      HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+      HWND primary = find_explorer_primary_taskbar();
       if (primary != nullptr && IsWindowVisible(primary))
         ShowWindowAsync(primary, SW_HIDE);
       if (GetSystemMetrics(SM_CMONITORS) > 1) {
@@ -499,7 +541,7 @@ void NativeTaskbar::keeper_loop() {
       } else {
         // Fast direct FindWindowExW lookup for primary and every secondary
         // taskbar so multi-monitor secondary taskbars never wait 6s to re-hide.
-        HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+        HWND primary = find_explorer_primary_taskbar();
         if (primary != nullptr && IsWindowVisible(primary) &&
             (!cloak_fallback || !is_taskbar_cloaked(primary))) {
           suppress_visible_taskbar(primary, true, true);
@@ -516,7 +558,7 @@ void NativeTaskbar::keeper_loop() {
         }
       }
       if (primary_cloaked_.load(std::memory_order_acquire)) {
-        HWND primary = FindWindowW(kPrimaryTaskbarClass, nullptr);
+        HWND primary = find_explorer_primary_taskbar();
         // Wait briefly for Explorer to finish SW_HIDE before uncloaking so
         // Shell_TrayWnd never flashes onscreen for a frame.
         for (int w = 0; w < 8 && primary != nullptr && IsWindowVisible(primary);

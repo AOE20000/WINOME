@@ -5,6 +5,8 @@
 #include "app-grid.h"
 #include "app-grid-layout.h"
 #include "app-index.h"
+#include "appbar-worker.h"
+#include "tray-host.h"
 #include "background-apps.h"
 #include "config.h"
 #include "crash-dialog.h"
@@ -3434,6 +3436,280 @@ void test_workarea_clamp_guard_and_fullscreen_hysteresis() {
     CHECK(r1.effective_fullscreen_mon == nullptr);
     CHECK(r1.schedule_hide_timer);
     CHECK(r1.hide_delay_ms == 80);
+  }
+
+  // Stage 1: Per-monitor DPI physical height scaling (matches GTK4 Win32 scale).
+  {
+    CHECK(winome::compute_panel_scale_for_dpi(96) == 1);
+    CHECK(winome::compute_panel_scale_for_dpi(120) == 1);
+    CHECK(winome::compute_panel_scale_for_dpi(144) == 1);
+    CHECK(winome::compute_panel_scale_for_dpi(192) == 2);
+    CHECK(winome::compute_panel_scale_for_dpi(288) == 3);
+    CHECK(winome::compute_panel_scale_for_dpi(0) == 1);
+    CHECK(winome::compute_panel_physical_height_for_dpi(32, 96) == 32);
+    CHECK(winome::compute_panel_physical_height_for_dpi(32, 192) == 64);
+    CHECK(winome::compute_panel_physical_height_for_dpi(32, 288) == 96);
+    CHECK(winome::clamp_panel_height_for_monitor(RECT{0, 0, 3840, 2160}, 96, 32) == 96);
+  }
+
+  // Stage 1: frame_overhang & incremental maximized refit (WinRust placement.rs).
+  {
+    const RECT old_w{0, 0, 1920, 1032};
+    const RECT new_w{0, 32, 1920, 1080};
+    LONG fx = 0, fy = 0;
+    // Standard WS_THICKFRAME window overhanging old_w by 8px keeps (8, 8).
+    winome::compute_maximized_frame_overhang(
+        RECT{-8, -8, 1928, 1040}, old_w, 8, 8, true, &fx, &fy);
+    CHECK(fx == 8 && fy == 8);
+    // Frameless / custom-inset window sitting inside old_w gets (0, 0).
+    winome::compute_maximized_frame_overhang(
+        RECT{0, 0, 1920, 1032}, old_w, 8, 8, true, &fx, &fy);
+    CHECK(fx == 0 && fy == 0);
+    // Non-thickframe window gets (0, 0) even if touching outside.
+    winome::compute_maximized_frame_overhang(
+        RECT{-8, -8, 1928, 1040}, old_w, 8, 8, false, &fx, &fy);
+    CHECK(fx == 0 && fy == 0);
+
+    // Incremental refit: top bar takes 32px, hidden taskbar releases bottom 48px.
+    const RECT refit = winome::compute_incremental_maximized_refit_rect(
+        RECT{-8, -8, 1928, 1040}, old_w, new_w, 8, 8, false);
+    CHECK(refit.left == -8 && refit.top == 24 && refit.right == 1928 &&
+          refit.bottom == 1088);
+
+    // refit_all=true right after WM_DISPLAYCHANGE aligns all 4 edges.
+    const RECT refit_all = winome::compute_incremental_maximized_refit_rect(
+        RECT{100, 100, 1800, 900}, new_w, new_w, 8, 8, true);
+    CHECK(refit_all.left == -8 && refit_all.top == 24 &&
+          refit_all.right == 1928 && refit_all.bottom == 1088);
+
+    // Captionless F11 fullscreen window (WS_THICKFRAME | WS_MAXIMIZEBOX, no
+    // WS_CAPTION) covering the monitor must ALWAYS be skipped by refit.
+    CHECK(winome::is_zoomed_fullscreen_skip_refit(
+        mon, mon, WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MAXIMIZE));
+    // Standard WS_CAPTION maximized window touching monitor top is NOT skipped.
+    CHECK(!winome::is_zoomed_fullscreen_skip_refit(
+        mon, mon, WS_OVERLAPPEDWINDOW | WS_MAXIMIZE));
+    // Non-covering captionless window is NOT skipped.
+    CHECK(!winome::is_zoomed_fullscreen_skip_refit(
+        RECT{0, 32, 1920, 1080}, mon, WS_THICKFRAME | WS_MAXIMIZEBOX));
+  }
+
+  // Stage 1: fit_normal (rcNormalPosition workspace clamp, WinRust #268).
+  {
+    const RECT work_top{0, 32, 1920, 1080};
+    const RECT ws = winome::compute_workspace_rect_for_placement(work_top, mon);
+    CHECK(ws.left == 0 && ws.top == 0 && ws.right == 1920 && ws.bottom == 1048);
+
+    RECT clamped{};
+    // Window whose saved normal position was full 1920x1080 (spills past bottom
+    // of 1048 workspace height) gets shrunk into [0, 0, 1920, 1048].
+    CHECK(winome::clamp_normal_placement_rect(
+        RECT{0, 0, 1920, 1080}, work_top, mon, &clamped));
+    CHECK(clamped.left == 0 && clamped.top == 0 && clamped.right == 1920 &&
+          clamped.bottom == 1048);
+
+    // Window positioned off the top/left edge (-12, -20) gets pushed inside.
+    CHECK(winome::clamp_normal_placement_rect(
+        RECT{-12, -20, 800, 600}, work_top, mon, &clamped));
+    CHECK(clamped.left == 0 && clamped.top == 0 && clamped.right == 812 &&
+          clamped.bottom == 620);
+
+    // Already inside workspace -> unchanged (returns false).
+    CHECK(!winome::clamp_normal_placement_rect(
+        RECT{100, 100, 900, 700}, work_top, mon, &clamped));
+  }
+
+  // Stage 1: fit_restored (oversized restored window clamp, WinRust #268).
+  {
+    const RECT work_top{0, 32, 1920, 1080};
+    RECT target{};
+    // Framed window stuck at monitor + 16px border (1936 x 1096) -> clamp to work.
+    CHECK(winome::compute_oversized_restored_clamp(
+        RECT{-8, -8, 1928, 1088}, mon, work_top, true, &target));
+    CHECK(target.left == 0 && target.top == 32 && target.right == 1920 &&
+          target.bottom == 1080);
+    // Unframed window -> untouched.
+    CHECK(!winome::compute_oversized_restored_clamp(
+        RECT{-8, -8, 1928, 1088}, mon, work_top, false, &target));
+    // Normal restored window -> untouched.
+    CHECK(!winome::compute_oversized_restored_clamp(
+        RECT{100, 100, 1100, 800}, mon, work_top, true, &target));
+    // Multi-monitor spanning window (much larger than mon+32) -> untouched.
+    CHECK(!winome::compute_oversized_restored_clamp(
+        RECT{0, 0, 3000, 1096}, mon, work_top, true, &target));
+  }
+
+  // Stage 1: Secondary monitor workarea reclaims hidden taskbar bottom strip
+  // and multi-monitor drift detector catches secondary-only loss (#601).
+  {
+    const RECT sec_mon{1920, 0, 3840, 1080};
+    const RECT sec_with_bottom_tb{1920, 0, 3840, 1032};
+    const RECT sec_reclaimed = winome::compute_desired_secondary_workarea_rect(
+        sec_mon, sec_with_bottom_tb, 32, false);
+    CHECK(sec_reclaimed.left == 1920 && sec_reclaimed.top == 32 &&
+          sec_reclaimed.right == 3840 && sec_reclaimed.bottom == 1080);
+    const RECT sec_preserved = winome::compute_desired_secondary_workarea_rect(
+        sec_mon, sec_with_bottom_tb, 32, true);
+    CHECK(sec_preserved.left == 1920 && sec_preserved.top == 32 &&
+          sec_preserved.right == 3840 && sec_preserved.bottom == 1032);
+
+    winome::MonitorWorkareaCheck checks[2] = {
+        {RECT{0, 32, 1920, 1080}, RECT{0, 32, 1920, 1080}, false},
+        {RECT{1920, 32, 3840, 1080}, RECT{1920, 0, 3840, 1080}, false},
+    };
+    CHECK(winome::has_any_monitor_workarea_drifted(checks, 2));
+    checks[1].current_work = RECT{1920, 32, 3840, 1080};
+    CHECK(!winome::has_any_monitor_workarea_drifted(checks, 2));
+  }
+
+  // Stage 2: AppBar sane_edge & deduplication state (WinRust #106 & LAST_APPBAR).
+  {
+    CHECK(winome::sanitize_appbar_edge_offset(0, 1080) == 0);
+    CHECK(winome::sanitize_appbar_edge_offset(40, 1080) == 40);
+    CHECK(winome::sanitize_appbar_edge_offset(270, 1080) == 270);
+    CHECK(winome::sanitize_appbar_edge_offset(271, 1080) == 0);  // > mon_h/4
+    CHECK(winome::sanitize_appbar_edge_offset(-10, 1080) == 0);
+
+    // Corrupt Explorer ABM_QUERYPOS reply pushing top bar to middle of screen.
+    const RECT sane_band = winome::compute_appbar_top_band(
+        mon, RECT{0, 540, 1920, 572}, 32);
+    CHECK(sane_band.left == 0 && sane_band.top == 0 &&
+          sane_band.right == 1920 && sane_band.bottom == 32);
+
+    // Valid small offset (e.g. another 30px top AppBar) preserved cleanly.
+    const RECT stacked_band = winome::compute_appbar_top_band(
+        mon, RECT{0, 30, 1920, 62}, 32);
+    CHECK(stacked_band.left == 0 && stacked_band.top == 30 &&
+          stacked_band.right == 1920 && stacked_band.bottom == 62);
+
+    winome::AppBarDedupState dedup;
+    CHECK(dedup.should_send_setpos(ABE_TOP, sane_band));
+    CHECK(!dedup.should_send_setpos(ABE_TOP, sane_band));  // deduplicated
+    CHECK(dedup.should_send_setpos(ABE_TOP, stacked_band));
+    dedup.registered = true;
+    dedup.reset_for_explorer_restart();
+    CHECK(!dedup.registered);
+    CHECK(dedup.should_send_setpos(ABE_TOP, stacked_band));
+  }
+
+  // Self-hosted Shell_TrayWnd protocol helpers (WinRust tray.rs / tray_icon.rs).
+  {
+    // Blinking icon frame rules (#622).
+    CHECK(winome::classify_tray_icon_frame(true, true, false) ==
+          winome::TrayIconFrameAction::Clear);
+    CHECK(winome::classify_tray_icon_frame(false, true, false) ==
+          winome::TrayIconFrameAction::Keep);
+    CHECK(winome::classify_tray_icon_frame(true, false, true) ==
+          winome::TrayIconFrameAction::Show);
+    CHECK(winome::classify_tray_icon_frame(true, false, false) ==
+          winome::TrayIconFrameAction::Keep);
+
+    // Built-in Explorer volume/network/power GUID filter.
+    std::array<uint8_t, 16> vol_guid = {0x73, 0xAE, 0x20, 0x78, 0xE3, 0x23,
+                                        0x29, 0x42, 0x82, 0xC1, 0xE4, 0x1C,
+                                        0xB6, 0x7D, 0x5B, 0x9C};
+    std::array<uint8_t, 16> net_guid = vol_guid;
+    net_guid[0] = 0x74;
+    std::array<uint8_t, 16> pwr_guid = vol_guid;
+    pwr_guid[0] = 0x75;
+    std::array<uint8_t, 16> other_guid = vol_guid;
+    other_guid[0] = 0x76;
+    CHECK(winome::is_explorer_builtin_tray_guid(vol_guid));
+    CHECK(winome::is_explorer_builtin_tray_guid(net_guid));
+    CHECK(winome::is_explorer_builtin_tray_guid(pwr_guid));
+    CHECK(!winome::is_explorer_builtin_tray_guid(other_guid));
+
+    // WM_COPYDATA (dwData=1) strict length check & parsing.
+    std::vector<uint8_t> short_buf(100, 0);
+    winome::ParsedTrayCopyData parsed{};
+    CHECK(!winome::parse_tray_copydata(short_buf.data(), short_buf.size(), &parsed));
+
+    std::vector<uint8_t> buf(winome::kTrayCopyDataMinSize, 0);
+    auto write_u32 = [&](size_t off, uint32_t v) {
+      buf[off + 0] = static_cast<uint8_t>(v & 0xFFu);
+      buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+      buf[off + 2] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+      buf[off + 3] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+    };
+    write_u32(4, winome::kTrayNimAdd);
+    write_u32(12, 0x00123456u);
+    write_u32(16, 42u);
+    write_u32(20, winome::kTrayNifMessage | winome::kTrayNifIcon |
+                      winome::kTrayNifTip | winome::kTrayNifState |
+                      winome::kTrayNifGuid);
+    write_u32(24, WM_APP + 7);
+    write_u32(28, 0x00ABCDEFu);
+    const wchar_t* sample_tip = L"WeChat";
+    for (size_t i = 0; sample_tip[i] != L'\0'; ++i) {
+      buf[32 + i * 2] = static_cast<uint8_t>(sample_tip[i] & 0xFF);
+      buf[32 + i * 2 + 1] = static_cast<uint8_t>((sample_tip[i] >> 8) & 0xFF);
+    }
+    write_u32(288, 1u);
+    write_u32(292, 1u);
+    write_u32(808, 4u);
+    std::memcpy(buf.data() + 944, other_guid.data(), 16);
+
+    CHECK(winome::parse_tray_copydata(buf.data(), buf.size(), &parsed));
+    CHECK(parsed.op == winome::kTrayNimAdd);
+    CHECK(parsed.hwnd == 0x00123456u);
+    CHECK(parsed.uid == 42u);
+    CHECK(parsed.callback_msg == WM_APP + 7);
+    CHECK(parsed.raw_hicon == 0x00ABCDEFu);
+    CHECK(parsed.tip_wide == L"WeChat");
+    CHECK(parsed.state == 1u && parsed.state_mask == 1u);
+    CHECK(parsed.version == 4u);
+    CHECK(parsed.has_guid && parsed.guid == other_guid);
+
+    // WM_COPYDATA (dwData=3) Shell_NotifyIconGetRect parsing & packing.
+    std::vector<uint8_t> qbuf(40, 0);
+    qbuf[4] = 1;  // op=1 (left/top)
+    qbuf[16] = 0x56; qbuf[17] = 0x34; qbuf[18] = 0x12;
+    qbuf[20] = 42;
+    winome::ParsedIconRectQuery rq{};
+    CHECK(winome::parse_icon_rect_query(qbuf.data(), qbuf.size(), &rq));
+    CHECK(rq.op == 1 && rq.hwnd == 0x00123456u && rq.uid == 42u && !rq.has_guid);
+    LRESULT packed_pos = 0;
+    LRESULT packed_sz = 0;
+    CHECK(winome::pack_icon_rect_lresult(1, RECT{1600, 4, 1624, 28}, &packed_pos));
+    CHECK(winome::pack_icon_rect_lresult(2, RECT{1600, 4, 1624, 28}, &packed_sz));
+    CHECK((static_cast<uint32_t>(packed_pos) & 0xFFFFu) == 1600u);
+    CHECK(((static_cast<uint32_t>(packed_pos) >> 16) & 0xFFFFu) == 4u);
+    CHECK((static_cast<uint32_t>(packed_sz) & 0xFFFFu) == 24u);
+    CHECK(((static_cast<uint32_t>(packed_sz) >> 16) & 0xFFFFu) == 24u);
+
+    // WM_COPYDATA (dwData=0) AppBar request parsing (x64 & WoW64).
+    std::vector<uint8_t> ab64(0x40, 0);
+    ab64[0x28] = ABM_GETTASKBARPOS;
+    ab64[0x30] = 0x78; ab64[0x31] = 0x56;
+    ab64[0x38] = 0x34; ab64[0x39] = 0x12;
+    winome::ParsedAppBarRequest abr{};
+    CHECK(winome::parse_appbar_copydata(ab64.data(), ab64.size(), &abr));
+    CHECK(abr.dw_message == ABM_GETTASKBARPOS && abr.shared_handle == 0x5678u &&
+          abr.pid == 0x1234u);
+
+    // Click message builder (v4 right click + v3 double left click).
+    const auto rmsgs = winome::build_tray_host_click_messages(
+        WM_APP + 1, 9, 4, true, false, 1500, 20);
+    CHECK(rmsgs.size() == 3);
+    CHECK((rmsgs[0].wparam & 0xFFFFu) == 1500u);
+    CHECK(((rmsgs[0].wparam >> 16) & 0xFFFFu) == 20u);
+    CHECK((rmsgs[2].lparam & 0xFFFFu) == WM_CONTEXTMENU);
+    CHECK(((rmsgs[2].lparam >> 16) & 0xFFFFu) == 9u);
+
+    const auto dmsgs = winome::build_tray_host_click_messages(
+        WM_APP + 1, 9, 3, false, true, 1500, 20);
+    CHECK(dmsgs.size() == 4);
+    CHECK(dmsgs[2].lparam == 0x0400);  // NIN_SELECT
+    CHECK(dmsgs[3].lparam == WM_LBUTTONDBLCLK);
+
+    // ITaskbarList TaskbandHWND skip-set (DeleteTab / AddTab).
+    winome::TrayTaskbandSkipSet skips;
+    auto alive_fn = [](uintptr_t h) { return h == 0x1001u || h == 0x1002u; };
+    CHECK(skips.apply(2, 0x1001u, alive_fn));
+    CHECK(skips.contains(0x1001u));
+    CHECK(!skips.apply(2, 0x1001u, alive_fn));
+    CHECK(skips.apply(1, 0x1001u, alive_fn));
+    CHECK(!skips.contains(0x1001u));
   }
 }
 

@@ -34,6 +34,7 @@
 #include "run-dialog.h"
 #include "settings-window.h"
 #include "systray.h"
+#include "tray-host.h"
 #include "overview-secondary.h"
 #include "overview-trigger.h"
 #include "overview.h"
@@ -3829,6 +3830,14 @@ clear_box_children (GtkWidget *box)
 static GtkWidget *
 make_tray_image (const winome::TrayIconEntry &item, int px)
 {
+  // WeChat/WeCom blinking off-frame (hIcon == 0): draw an empty transparent
+  // placeholder of identical size so the icon genuinely blinks rather than
+  // flashing a generic fallback icon.
+  if (item.blink_blank) {
+    GtkWidget *blank = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_widget_set_size_request (blank, px, px);
+    return blank;
+  }
   GtkWidget *img = nullptr;
   GdkTexture *tex = winome::systray_create_texture (item);
   if (tex != nullptr) {
@@ -3843,6 +3852,35 @@ make_tray_image (const winome::TrayIconEntry &item, int px)
 }
 
 static void
+update_tray_host_anchor_from_widget (GtkWidget *widget, const POINT &fallback_pt)
+{
+  RECT anchor{fallback_pt.x - 12, fallback_pt.y - 12, fallback_pt.x + 12,
+              fallback_pt.y + 12};
+  if (widget != nullptr) {
+    GtkWidget *root = GTK_WIDGET (gtk_widget_get_root (widget));
+    if (root != nullptr) {
+      GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (root));
+      HWND hwnd = surf != nullptr
+                      ? static_cast<HWND> (gdk_win32_surface_get_handle (surf))
+                      : nullptr;
+      RECT wr{};
+      graphene_rect_t b{};
+      if (hwnd != nullptr && GetWindowRect (hwnd, &wr) &&
+          gtk_widget_compute_bounds (widget, root, &b)) {
+        const int scale = std::max (1, gdk_surface_get_scale_factor (surf));
+        anchor.left = wr.left + static_cast<LONG> (std::lround (b.origin.x * scale));
+        anchor.top = wr.top + static_cast<LONG> (std::lround (b.origin.y * scale));
+        anchor.right =
+            anchor.left + static_cast<LONG> (std::lround (b.size.width * scale));
+        anchor.bottom =
+            anchor.top + static_cast<LONG> (std::lround (b.size.height * scale));
+      }
+    }
+  }
+  winome::tray_host_set_anchor_rect (anchor);
+}
+
+static void
 on_tray_item_clicked (GtkButton *button, gpointer G_GNUC_UNUSED data)
 {
   TrayRowPayload *payload = static_cast<TrayRowPayload *> (
@@ -3850,10 +3888,11 @@ on_tray_item_clicked (GtkButton *button, gpointer G_GNUC_UNUSED data)
   if (payload == nullptr)
     return;
   g_print ("[tray] click id=%llu\n", static_cast<unsigned long long> (payload->id));
-  winome_shell_panel_close_popovers_immediate ();
-  AllowSetForegroundWindow (ASFW_ANY);
   POINT pt{};
   GetCursorPos (&pt);
+  update_tray_host_anchor_from_widget (GTK_WIDGET (button), pt);
+  winome_shell_panel_close_popovers_immediate ();
+  AllowSetForegroundWindow (ASFW_ANY);
   winome::systray_activate_item (payload->id, false, pt.x, pt.y);
 }
 
@@ -3871,10 +3910,11 @@ on_tray_item_right_click (GtkGestureClick *gesture,
   if (payload == nullptr)
     return;
   g_print ("[tray] rclick id=%llu\n", static_cast<unsigned long long> (payload->id));
-  winome_shell_panel_close_popovers_immediate ();
-  AllowSetForegroundWindow (ASFW_ANY);
   POINT pt{};
   GetCursorPos (&pt);
+  update_tray_host_anchor_from_widget (button, pt);
+  winome_shell_panel_close_popovers_immediate ();
+  AllowSetForegroundWindow (ASFW_ANY);
   winome::systray_activate_item (payload->id, true, pt.x, pt.y);
 }
 

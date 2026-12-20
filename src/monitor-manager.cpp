@@ -5,7 +5,9 @@
 #include "monitor-manager.h"
 
 #include "config.h"
+#include "fullscreen-watcher.h"
 #include "host-utils.h"
+#include "native-taskbar.h"
 
 #include <dwmapi.h>
 #include <gdk/win32/gdkwin32.h>
@@ -45,6 +47,7 @@ struct SecondaryPanelSlot {
   GtkWidget* window = nullptr;
   HWND hwnd = nullptr;
   RECT rect{};
+  WorkareaAssertGuard workarea_guard{};
 };
 
 // GUID_CONSOLE_DISPLAY_STATE {6FE69556-704A-47A0-8F24-C28D936FDA47}
@@ -179,10 +182,26 @@ int resolved_panel_height() {
   return 32;
 }
 
+int resolved_physical_panel_height(HMONITOR mon, const RECT& mon_rect) {
+  const int logical_h = resolved_panel_height();
+  UINT dx = 96;
+  UINT dy = 96;
+  if (mon != nullptr)
+    query_monitor_dpi(mon, &dx, &dy);
+  const int scaled = compute_panel_physical_height_for_dpi(logical_h, dy);
+  return clamp_panel_height_for_monitor(mon_rect, scaled, 32);
+}
+
 bool is_monitor_panel_hidden(HMONITOR mon) {
   return mon != nullptr &&
          g_mm.cbs.is_panel_hidden_for_monitor != nullptr &&
          g_mm.cbs.is_panel_hidden_for_monitor(mon);
+}
+
+bool is_monitor_bg_fullscreen(HMONITOR mon) {
+  return mon != nullptr &&
+         g_mm.cbs.has_background_fullscreen_for_monitor != nullptr &&
+         g_mm.cbs.has_background_fullscreen_for_monitor(mon);
 }
 
 void on_secondary_window_destroyed(GtkWidget* widget,
@@ -206,7 +225,23 @@ void restore_secondary_monitor_workarea(const RECT& mon_rect) {
   SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore, SPIF_SENDCHANGE);
 }
 
-void apply_secondary_monitor_workarea(HMONITOR hmon, const RECT& mon_rect,
+bool has_visible_secondary_taskbar_on_monitor(HMONITOR hmon) {
+  if (hmon == nullptr)
+    return false;
+  HWND sec = nullptr;
+  while ((sec = FindWindowExW(nullptr, sec, L"Shell_SecondaryTrayWnd",
+                              nullptr)) != nullptr) {
+    if (GetWindowTextLengthW(sec) == 0 && IsWindowVisible(sec) != FALSE &&
+        MonitorFromWindow(sec, MONITOR_DEFAULTTONULL) == hmon) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void apply_secondary_monitor_workarea(SecondaryPanelSlot* slot,
+                                      HMONITOR hmon,
+                                      const RECT& mon_rect,
                                       int panel_h) {
   if (hmon == nullptr || panel_h <= 0 ||
       mon_rect.right <= mon_rect.left || mon_rect.bottom <= mon_rect.top) {
@@ -219,23 +254,45 @@ void apply_secondary_monitor_workarea(HMONITOR hmon, const RECT& mon_rect,
   if (!GetMonitorInfoW(hmon, &mi) || (mi.dwFlags & MONITORINFOF_PRIMARY) != 0)
     return;
   const RECT mrc = mi.rcMonitor;
-  const LONG clamped_h = std::min<LONG>(
-      panel_h, std::max<LONG>((mrc.bottom - mrc.top) / 4, 1));
-  RECT want = mi.rcWork;
-  if (want.left < mrc.left || want.right > mrc.right ||
-      want.top < mrc.top || want.bottom > mrc.bottom ||
-      want.right <= want.left || want.bottom <= want.top) {
-    want = mrc;
-  }
-  const LONG target_top = mrc.top + clamped_h;
-  if (want.top == target_top && want.left == mrc.left && want.right == mrc.right)
+  const int phys_h = resolved_physical_panel_height(hmon, mrc);
+  if (phys_h <= 0)
     return;
-  want.left = mrc.left;
-  want.right = mrc.right;
-  want.top = target_top;
-  if (want.bottom <= want.top)
-    want.bottom = mrc.bottom;
-  SystemParametersInfoW(SPI_SETWORKAREA, 0, &want, 0);
+  const bool preserve_external_edges =
+      NativeTaskbar::is_cloak_fallback_active() ||
+      (slot != nullptr && slot->workarea_guard.consecutive_backoff_count > 0) ||
+      has_visible_secondary_taskbar_on_monitor(hmon);
+  RECT want = compute_desired_secondary_workarea_rect(
+      mrc, mi.rcWork, phys_h, preserve_external_edges);
+  const int64_t now_ms = g_get_monotonic_time() / 1000;
+  // O(1) fast path: when workarea already matches, never enumerate desktop
+  // windows for DWM background-fullscreen checks.
+  if (WorkareaAssertGuard::rects_equal(mi.rcWork, want)) {
+    if (slot != nullptr) {
+      slot->workarea_guard.evaluate(now_ms, want, mi.rcWork, true, false, false,
+                                    false);
+    }
+    return;
+  }
+  if (NativeTaskbar::is_rehide_contending())
+    return;
+  const bool bg_fs = is_monitor_bg_fullscreen(hmon);
+  if (bg_fs)
+    return;
+  if (slot != nullptr) {
+    const WorkareaAssertAction act = slot->workarea_guard.evaluate(
+        now_ms, want, mi.rcWork, true, false, false, bg_fs);
+    if (act != WorkareaAssertAction::Apply)
+      return;
+  }
+  const RECT old_work = mi.rcWork;
+  if (SystemParametersInfoW(SPI_SETWORKAREA, 0, &want, 0)) {
+    g_print("[workarea-sec] applied (%ld,%ld,%ld,%ld) prev=(%ld,%ld,%ld,%ld) h=%d\n",
+            want.left, want.top, want.right, want.bottom,
+            old_work.left, old_work.top, old_work.right, old_work.bottom,
+            phys_h);
+    if (g_mm.cbs.refit_windows_for_monitor != nullptr)
+      g_mm.cbs.refit_windows_for_monitor(hmon, &old_work);
+  }
 }
 
 void destroy_secondary_slot(SecondaryPanelSlot* slot) {
@@ -286,21 +343,23 @@ void on_secondary_realize(GtkWidget* widget, gpointer user_data) {
   if (hwnd == nullptr)
     return;
 
+  SecondaryPanelSlot* matched_slot = nullptr;
   HMONITOR slot_mon = nullptr;
   for (auto& slot : g_mm.secondary_panels) {
     if (slot.window == widget) {
       slot.hwnd = hwnd;
       slot_mon = slot.hmonitor;
+      matched_slot = &slot;
       break;
     }
   }
   if (slot_mon == nullptr)
     slot_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
 
-  const int panel_h = resolved_panel_height();
+  const int panel_h = resolved_physical_panel_height(slot_mon, *target_rect);
   position_panel_hwnd(hwnd, *target_rect, panel_h, true,
                       !is_monitor_panel_hidden(slot_mon));
-  apply_secondary_monitor_workarea(slot_mon, *target_rect, panel_h);
+  apply_secondary_monitor_workarea(matched_slot, slot_mon, *target_rect, panel_h);
   if (g_mm.cbs.pin_window != nullptr)
     g_mm.cbs.pin_window(hwnd);
   if (g_mm.cbs.register_panel != nullptr)
@@ -904,13 +963,15 @@ void monitor_manager_sync() {
 
   // Re-position primary panel and primary monitor work area.
   const MonitorDescriptor& primary = monitors.front();
+  const int primary_phys_h =
+      resolved_physical_panel_height(primary.hmonitor, primary.monitor_rect);
   if (g_mm.primary_panel != nullptr && IsWindow(g_mm.primary_panel)) {
-    position_panel_hwnd(g_mm.primary_panel, primary.monitor_rect, panel_h, true,
-                        !is_monitor_panel_hidden(primary.hmonitor));
+    position_panel_hwnd(g_mm.primary_panel, primary.monitor_rect, primary_phys_h,
+                        true, !is_monitor_panel_hidden(primary.hmonitor));
     if (g_mm.cbs.on_workarea_changed != nullptr) {
       g_mm.cbs.on_workarea_changed();
     } else {
-      RECT work = compute_panel_work_area(primary.monitor_rect, panel_h);
+      RECT work = compute_panel_work_area(primary.monitor_rect, primary_phys_h);
       SystemParametersInfoW(SPI_SETWORKAREA, 0, &work, 0);
     }
   }
@@ -952,11 +1013,14 @@ void monitor_manager_sync() {
   for (const auto& mon : secondaries) {
     bool found = false;
     const bool mon_hidden = is_monitor_panel_hidden(mon.hmonitor);
+    const int sec_phys_h =
+        resolved_physical_panel_height(mon.hmonitor, mon.monitor_rect);
     for (auto& slot : g_mm.secondary_panels) {
       if (slot.hmonitor == mon.hmonitor) {
         slot.rect = mon.monitor_rect;
         if (slot.hwnd != nullptr)
-          position_panel_hwnd(slot.hwnd, mon.monitor_rect, panel_h, true, !mon_hidden);
+          position_panel_hwnd(slot.hwnd, mon.monitor_rect, sec_phys_h, true,
+                              !mon_hidden);
         found = true;
         break;
       }
@@ -986,10 +1050,11 @@ void monitor_manager_sync() {
         if (surf != nullptr) {
           HWND sec_hwnd = static_cast<HWND>(gdk_win32_surface_get_handle(surf));
           if (sec_hwnd != nullptr) {
-            position_panel_hwnd(sec_hwnd, mon.monitor_rect, panel_h, true,
+            position_panel_hwnd(sec_hwnd, mon.monitor_rect, sec_phys_h, true,
                                 !mon_hidden);
-            apply_secondary_monitor_workarea(mon.hmonitor, mon.monitor_rect,
-                                             panel_h);
+            apply_secondary_monitor_workarea(&g_mm.secondary_panels.back(),
+                                             mon.hmonitor, mon.monitor_rect,
+                                             sec_phys_h);
           }
         }
       }
@@ -1002,10 +1067,64 @@ void monitor_manager_apply_secondary_workareas() {
   if (!g_mm.initialized || !get_config().multi_monitor_panels)
     return;
   const int panel_h = resolved_panel_height();
-  for (const auto& slot : g_mm.secondary_panels) {
+  for (auto& slot : g_mm.secondary_panels) {
     if (slot.hmonitor != nullptr && slot.hwnd != nullptr && IsWindow(slot.hwnd))
-      apply_secondary_monitor_workarea(slot.hmonitor, slot.rect, panel_h);
+      apply_secondary_monitor_workarea(&slot, slot.hmonitor, slot.rect, panel_h);
   }
+}
+
+void monitor_manager_reset_secondary_workarea_guards() {
+  for (auto& slot : g_mm.secondary_panels)
+    slot.workarea_guard.note_topology_or_shell_reset();
+}
+
+bool monitor_manager_any_secondary_workarea_drifted() {
+  if (!g_mm.initialized || !get_config().multi_monitor_panels)
+    return false;
+  const int64_t now_ms = g_get_monotonic_time() / 1000;
+  for (const auto& slot : g_mm.secondary_panels) {
+    if (slot.hmonitor == nullptr || slot.hwnd == nullptr || !IsWindow(slot.hwnd))
+      continue;
+    if (is_monitor_panel_hidden(slot.hmonitor))
+      continue;
+    if (now_ms < slot.workarea_guard.backoff_until_ms)
+      continue;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(slot.hmonitor, &mi) ||
+        (mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
+      continue;
+    }
+    const int phys_h = resolved_physical_panel_height(slot.hmonitor, mi.rcMonitor);
+    if (phys_h <= 0)
+      continue;
+    const bool preserve_external_edges =
+        NativeTaskbar::is_cloak_fallback_active() ||
+        slot.workarea_guard.consecutive_backoff_count > 0 ||
+        has_visible_secondary_taskbar_on_monitor(slot.hmonitor);
+    const RECT want = compute_desired_secondary_workarea_rect(
+        mi.rcMonitor, mi.rcWork, phys_h, preserve_external_edges);
+    // O(1) equality check FIRST: never scan DWM windows when unchanged.
+    if (WorkareaAssertGuard::rects_equal(mi.rcWork, want))
+      continue;
+    if (is_monitor_bg_fullscreen(slot.hmonitor))
+      continue;
+    return true;
+  }
+  return false;
+}
+
+UINT monitor_manager_dpi_for_monitor(HMONITOR mon) {
+  UINT dx = 96;
+  UINT dy = 96;
+  if (mon != nullptr)
+    query_monitor_dpi(mon, &dx, &dy);
+  return dy;
+}
+
+int monitor_manager_panel_physical_height(HMONITOR mon, int logical_h) {
+  return compute_panel_physical_height_for_dpi(
+      logical_h, monitor_manager_dpi_for_monitor(mon));
 }
 
 std::vector<RECT> monitor_manager_secondary_workarea_rects() {

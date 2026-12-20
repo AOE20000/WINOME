@@ -156,6 +156,34 @@ std::string bstr_to_utf8_and_free(BSTR bstr) {
   return out;
 }
 
+// Locate Explorer's real Shell_TrayWnd (always skipping WINOME's self-hosted
+// Shell_TrayWnd receiver when running inside winome-worker.exe).
+HWND find_explorer_shell_tray_wnd() {
+  HWND cur = nullptr;
+  while ((cur = FindWindowExW(nullptr, cur, L"Shell_TrayWnd", nullptr)) !=
+         nullptr) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(cur, &pid);
+    if (pid == 0)
+      continue;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc == nullptr)
+      continue;
+    wchar_t path[MAX_PATH] = {};
+    DWORD len = MAX_PATH;
+    bool is_exp = false;
+    if (QueryFullProcessImageNameW(proc, 0, path, &len) != 0 && len > 0) {
+      const wchar_t* base = wcsrchr(path, L'\\');
+      base = (base != nullptr) ? (base + 1) : path;
+      is_exp = (_wcsicmp(base, L"explorer.exe") == 0);
+    }
+    CloseHandle(proc);
+    if (is_exp)
+      return cur;
+  }
+  return nullptr;
+}
+
 uint64_t fnv1a_hash(const void* data, size_t len, uint64_t seed = 14695981039346656037ULL) {
   const auto* p = static_cast<const uint8_t*>(data);
   uint64_t h = seed;
@@ -287,7 +315,7 @@ void collect_classic_toolbars(std::vector<ClassicToolbarTarget>* out_bars) {
         reinterpret_cast<LPARAM>(&ctx));
   };
 
-  if (HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+  if (HWND tray = find_explorer_shell_tray_wnd()) {
     HWND notify = FindWindowExW(tray, nullptr, L"TrayNotifyWnd", nullptr);
     if (notify != nullptr)
       find_descendant_toolbar(notify, TraySurface::ClassicToolbar, out_bars);
@@ -1273,7 +1301,7 @@ bool toggle_native_overflow_impl(IUIAutomation* uia,
     return true;
   }
 
-  HWND shell_tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+  HWND shell_tray = find_explorer_shell_tray_wnd();
   if (shell_tray == nullptr) {
     g_print("[systray] toggle_native_overflow: Shell_TrayWnd not found\n");
     NativeTaskbar::suspend_keeper_ms(0);
@@ -1534,7 +1562,7 @@ void activate_uia_item_impl(IUIAutomation* uia, const PendingUiaAction& act) {
           std::lock_guard<std::mutex> shell_lock(g_tray.shell_tray_mu);
           restore_shell_tray_if_hidden(opened_tray, tray_st);
         } else {
-          if (HWND st_hwnd = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+          if (HWND st_hwnd = find_explorer_shell_tray_wnd()) {
             if (IsWindowVisible(st_hwnd))
               ShowWindowAsync(st_hwnd, SW_HIDE);
           }
@@ -1561,7 +1589,7 @@ void activate_uia_item_impl(IUIAutomation* uia, const PendingUiaAction& act) {
     return;
   }
 
-  HWND shell_tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+  HWND shell_tray = find_explorer_shell_tray_wnd();
   if (shell_tray != nullptr) {
     bool hit = false;
     bool used_hidden_fast_path = false;
@@ -1672,7 +1700,7 @@ std::vector<TrayIconEntry> collect_tray_snapshot(
                     &items, &probes);
     }
 
-    if (HWND shell_tray = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+    if (HWND shell_tray = find_explorer_shell_tray_wnd()) {
       const size_t before = items.size();
       scan_uia_root(uia, shell_tray, TraySurface::ShellTray, false, &items,
                     &probes);
@@ -2207,7 +2235,7 @@ std::string systray_debug_inspect_json() {
   };
 
   std::string out = "{";
-  HWND shell_tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+  HWND shell_tray = find_explorer_shell_tray_wnd();
   HWND xo = FindWindowW(L"TopLevelWindowForOverflowXamlIsland", nullptr);
   HWND co = FindWindowW(L"NotifyIconOverflowWindow", nullptr);
 

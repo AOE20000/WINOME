@@ -337,8 +337,38 @@ void worker_perf_set_pipe(WorkerPipeChannel* pipe) {
 
 // --- NativeTaskbar minimal shims used by systray.cpp inside explorer worker --
 
+namespace {
+
+HWND find_explorer_shell_tray_in_worker() {
+  HWND cur = nullptr;
+  while ((cur = FindWindowExW(nullptr, cur, L"Shell_TrayWnd", nullptr)) !=
+         nullptr) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(cur, &pid);
+    if (pid == 0)
+      continue;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc == nullptr)
+      continue;
+    wchar_t path[MAX_PATH] = {};
+    DWORD len = MAX_PATH;
+    bool is_exp = false;
+    if (QueryFullProcessImageNameW(proc, 0, path, &len) != 0 && len > 0) {
+      const wchar_t* base = wcsrchr(path, L'\\');
+      base = (base != nullptr) ? (base + 1) : path;
+      is_exp = (_wcsicmp(base, L"explorer.exe") == 0);
+    }
+    CloseHandle(proc);
+    if (is_exp)
+      return cur;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
 void NativeTaskbar::set_primary_cloaked(bool cloaked) {
-  if (HWND primary = FindWindowW(L"Shell_TrayWnd", nullptr)) {
+  if (HWND primary = find_explorer_shell_tray_in_worker()) {
     BOOL val = cloaked ? TRUE : FALSE;
     DwmSetWindowAttribute(primary, DWMWA_CLOAK, &val, sizeof(val));
   }

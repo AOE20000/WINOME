@@ -38,6 +38,7 @@ struct TrayIconEntry {
   int icon_width = 0;
   int icon_height = 0;
   std::vector<uint8_t> rgba_pixels;
+  bool blink_blank = false;
 };
 
 using SystrayChangedCallback = void (*)(void* user_data);

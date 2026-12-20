@@ -3,6 +3,7 @@
 // Event-driven per-monitor fullscreen detection & lock-screen panel hiding.
 
 #include "fullscreen-watcher.h"
+#include "appbar-worker.h"
 #include "config.h"
 #include "host-utils.h"
 #include "hot-corner.h"
@@ -22,6 +23,15 @@
 #endif
 #ifndef EVENT_OBJECT_UNCLOAKED
 #define EVENT_OBJECT_UNCLOAKED 0x8018
+#endif
+#ifndef SM_CXPADDEDBORDER
+#define SM_CXPADDEDBORDER 92
+#endif
+#ifndef WPF_ASYNCWINDOWPLACEMENT
+#define WPF_ASYNCWINDOWPLACEMENT 0x0004
+#endif
+#ifndef SW_SHOWNA
+#define SW_SHOWNA 8
 #endif
 
 #include <algorithm>
@@ -183,8 +193,13 @@ volatile LONG g_expected_panel_height = 32;
 WorkareaAssertGuard g_workarea_guard;
 MaximizedRefitGuard g_refit_guard;
 bool g_bg_fs_defer_logged = false;
+bool g_appbar_needs_sync = true;
+RECT g_last_appbar_mon{};
+int g_last_appbar_h = 0;
+int64_t g_last_display_change_ms = 0;
 guint g_workarea_retry_id = 0;
 guint g_workarea_settle_eval_id = 0;
+guint g_workarea_drift_tick_source = 0;
 guint g_unhide_debounce_id = 0;
 guint g_hide_debounce_id = 0;
 guint g_drag_trailing_eval_id = 0;
@@ -580,7 +595,15 @@ void schedule_panel_redraw_followup(int delay_ms) {
       nullptr);
 }
 
-bool rect_matches_any_monitor_panel_band(const RECT& r, int raw_expected_h) {
+int resolve_physical_panel_height_for_monitor(HMONITOR mon,
+                                              const RECT& mon_rect) {
+  const int raw_logical = static_cast<int>(
+      InterlockedCompareExchange(&g_expected_panel_height, 0, 0));
+  const int scaled = monitor_manager_panel_physical_height(mon, raw_logical);
+  return clamp_panel_height_for_monitor(mon_rect, scaled, 32);
+}
+
+bool rect_matches_any_monitor_panel_band(const RECT& r) {
   const int w = r.right - r.left;
   const int h = r.bottom - r.top;
   if (w <= 0 || h <= 0)
@@ -592,7 +615,7 @@ bool rect_matches_any_monitor_panel_band(const RECT& r, int raw_expected_h) {
   if (mon == nullptr || !GetMonitorInfoW(mon, &mi))
     return false;
   const int canonical_h =
-      clamp_panel_height_for_monitor(mi.rcMonitor, raw_expected_h, 32);
+      resolve_physical_panel_height_for_monitor(mon, mi.rcMonitor);
   if (canonical_h <= 0)
     return false;
   const RECT expected = compute_primary_panel_rect(mi.rcMonitor, canonical_h);
@@ -622,8 +645,6 @@ LRESULT CALLBACK panel_subclass_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
     wp->flags |= SWP_NOACTIVATE | SWP_NOOWNERZORDER;
     if ((wp->flags & SWP_HIDEWINDOW) == 0 && !IsIconic(hwnd) &&
         (IsWindowVisible(hwnd) || (wp->flags & SWP_SHOWWINDOW) != 0)) {
-      const int raw_expected = static_cast<int>(
-          InterlockedCompareExchange(&g_expected_panel_height, 0, 0));
       RECT cur_rect{};
       const bool has_cur_rect = GetWindowRect(hwnd, &cur_rect) != FALSE;
       RECT eff_rect{};
@@ -631,33 +652,35 @@ LRESULT CALLBACK panel_subclass_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
           cur_rect, has_cur_rect, wp->x, wp->y, wp->cx, wp->cy, wp->flags,
           &eff_rect);
       const bool valid_other_mon =
-          has_eff_rect &&
-          rect_matches_any_monitor_panel_band(eff_rect, raw_expected);
+          has_eff_rect && rect_matches_any_monitor_panel_band(eff_rect);
       HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
       MONITORINFO mi{};
       mi.cbSize = sizeof(mi);
       RECT want{};
-      if (mon != nullptr && GetMonitorInfoW(mon, &mi) &&
-          compute_panel_band_clamp(eff_rect, mi.rcMonitor, raw_expected,
-                                   has_eff_rect, valid_other_mon, &want)) {
-        const int want_w = want.right - want.left;
-        const int want_h = want.bottom - want.top;
-        const bool need_move =
-            !has_cur_rect || (wp->flags & SWP_NOMOVE) == 0 ||
-            cur_rect.left != want.left || cur_rect.top != want.top;
-        const bool need_size =
-            !has_cur_rect || (wp->flags & SWP_NOSIZE) == 0 ||
-            (cur_rect.right - cur_rect.left) != want_w ||
-            (cur_rect.bottom - cur_rect.top) != want_h;
-        if (need_move) {
-          wp->x = want.left;
-          wp->y = want.top;
-          wp->flags &= ~SWP_NOMOVE;
-        }
-        if (need_size) {
-          wp->cx = want_w;
-          wp->cy = want_h;
-          wp->flags &= ~SWP_NOSIZE;
+      if (mon != nullptr && GetMonitorInfoW(mon, &mi)) {
+        const int mon_expected_h =
+            resolve_physical_panel_height_for_monitor(mon, mi.rcMonitor);
+        if (compute_panel_band_clamp(eff_rect, mi.rcMonitor, mon_expected_h,
+                                     has_eff_rect, valid_other_mon, &want)) {
+          const int want_w = want.right - want.left;
+          const int want_h = want.bottom - want.top;
+          const bool need_move =
+              !has_cur_rect || (wp->flags & SWP_NOMOVE) == 0 ||
+              cur_rect.left != want.left || cur_rect.top != want.top;
+          const bool need_size =
+              !has_cur_rect || (wp->flags & SWP_NOSIZE) == 0 ||
+              (cur_rect.right - cur_rect.left) != want_w ||
+              (cur_rect.bottom - cur_rect.top) != want_h;
+          if (need_move) {
+            wp->x = want.left;
+            wp->y = want.top;
+            wp->flags &= ~SWP_NOMOVE;
+          }
+          if (need_size) {
+            wp->cx = want_w;
+            wp->cy = want_h;
+            wp->flags &= ~SWP_NOSIZE;
+          }
         }
       }
     }
@@ -707,7 +730,9 @@ void detach_panel_subclass(HWND hwnd) {
 
 // Forward declarations for internal helpers used across sections.
 void refit_maximized_windows_for_monitor(HMONITOR target_mon,
-                                         bool bypass_rate_limit = true);
+                                         bool bypass_rate_limit = true,
+                                         const RECT* prev_work = nullptr);
+void notify_app_windows_workarea_changed(HMONITOR target_mon);
 void evaluate_fullscreen_state_impl(bool immediate_hide);
 bool is_desktop_window(HWND hwnd);
 
@@ -809,12 +834,25 @@ bool apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
     return false;
   }
 
-  const int raw_expected =
-      static_cast<int>(InterlockedCompareExchange(&g_expected_panel_height, 0, 0));
   const int canonical_h =
-      clamp_panel_height_for_monitor(mi.rcMonitor, raw_expected, 32);
+      resolve_physical_panel_height_for_monitor(primary_mon, mi.rcMonitor);
   if (canonical_h <= 0)
     return false;
+
+  // Register / update official ABE_TOP AppBar on dedicated background thread
+  // ONLY on startup, topology/DPI change, or panel height change — never on
+  // routine Explorer workarea drift (which would make Explorer re-carve its
+  // hidden taskbar edge).
+  const bool appbar_topology_changed =
+      g_appbar_needs_sync ||
+      !WorkareaAssertGuard::rects_equal(g_last_appbar_mon, mi.rcMonitor) ||
+      g_last_appbar_h != canonical_h;
+  if (appbar_topology_changed && !bg_fs_present) {
+    g_appbar_needs_sync = false;
+    g_last_appbar_mon = mi.rcMonitor;
+    g_last_appbar_h = canonical_h;
+    appbar_worker_sync_top_bar_async(mi.rcMonitor, canonical_h);
+  }
 
   bool touched_panel_or_workarea = false;
   const RECT expected_panel =
@@ -875,8 +913,9 @@ bool apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
         if (!bg_fs_present &&
             (current.top != want_work.top || current.bottom != want_work.bottom ||
              current.left != want_work.left || current.right != want_work.right)) {
+          notify_app_windows_workarea_changed(primary_mon);
           g_refit_guard.note_workarea_changed();
-          refit_maximized_windows_for_monitor(primary_mon, true);
+          refit_maximized_windows_for_monitor(primary_mon, true, &current);
         }
         if (g_workarea_guard.in_settle_grace(now_ms)) {
           schedule_workarea_settle_eval(
@@ -885,7 +924,6 @@ bool apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
       } else {
         g_print("[workarea] SPI_SETWORKAREA failed gle=%lu\n", GetLastError());
       }
-      monitor_manager_apply_secondary_workareas();
       break;
     case WorkareaAssertAction::DeferBackgroundFullscreen:
       cancel_workarea_retry();
@@ -917,8 +955,7 @@ bool apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
       g_bg_fs_defer_logged = false;
       cancel_workarea_retry();
       if (!bg_fs_present && !panel_hidden)
-        refit_maximized_windows_for_monitor(primary_mon, false);
-      monitor_manager_apply_secondary_workareas();
+        refit_maximized_windows_for_monitor(primary_mon, false, nullptr);
       break;
     case WorkareaAssertAction::SkipHidden:
     case WorkareaAssertAction::SkipInvalidMonitor:
@@ -1086,9 +1123,94 @@ void detect_fullscreen_monitors(bool* all_locked,
   }
 }
 
+int query_system_metric_for_dpi(int metric, UINT dpi) {
+  using GetSystemMetricsForDpiFn = int(WINAPI*)(int, UINT);
+  static bool probed = false;
+  static GetSystemMetricsForDpiFn fn = nullptr;
+  if (!probed) {
+    probed = true;
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 != nullptr) {
+      fn = reinterpret_cast<GetSystemMetricsForDpiFn>(
+          reinterpret_cast<void*>(GetProcAddress(user32, "GetSystemMetricsForDpi")));
+    }
+  }
+  if (fn != nullptr && dpi >= 48)
+    return fn(metric, dpi);
+  return GetSystemMetrics(metric);
+}
+
+// Asynchronously notify top-level user application windows on @target_mon of a
+// workarea change without ever poking Shell_TrayWnd, Shell_SecondaryTrayWnd, or
+// explorer.exe shell infrastructure windows (preserving pitfalls #15 ping-pong
+// immunity and avoiding system-wide DWM/Explorer storms).
+void notify_app_windows_workarea_changed(HMONITOR target_mon) {
+  static int64_t s_last_notify_ms = 0;
+  const int64_t now_ms = monotonic_ms();
+  if (s_last_notify_ms > 0 && (now_ms - s_last_notify_ms) < 250)
+    return;
+  s_last_notify_ms = now_ms;
+
+  const DWORD self_pid = GetCurrentProcessId();
+  int guard = 0;
+  for (HWND cur = GetTopWindow(nullptr); cur != nullptr && guard < 2048;
+       cur = GetWindow(cur, GW_HWNDNEXT), ++guard) {
+    if (IsHungAppWindow(cur))
+      continue;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(cur, &pid);
+    if (pid == 0 || pid == self_pid)
+      continue;
+    const LONG_PTR style = GetWindowLongPtrW(cur, GWL_STYLE);
+    const LONG_PTR ex_style = GetWindowLongPtrW(cur, GWL_EXSTYLE);
+    if ((style & WS_CHILD) != 0 ||
+        (ex_style &
+         (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT)) != 0) {
+      continue;
+    }
+    if (is_desktop_window(cur))
+      continue;
+    wchar_t cls[64] = {0};
+    const int cls_len = GetClassNameW(cur, cls, 64);
+    if (cls_len > 0 && is_system_zorder_overlay_class(cls))
+      continue;
+    // Never poke explorer.exe's hidden shell/tray/frame infrastructure windows;
+    // only notify genuine File Explorer windows (CabinetWClass).
+    if (belongs_to_process_pid(pid, L"explorer.exe") &&
+        (cls_len <= 0 || wcscmp(cls, L"CabinetWClass") != 0)) {
+      continue;
+    }
+    if (target_mon != nullptr &&
+        MonitorFromWindow(cur, MONITOR_DEFAULTTONULL) != target_mon) {
+      continue;
+    }
+    PostMessageW(cur, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
+  }
+}
+
+void fit_normal_placement_for_window(HWND cur, const MONITORINFO& mi) {
+  // Only adjust rcNormalPosition for the currently foreground maximized window
+  // while preserving SW_SHOWMAXIMIZED + WPF_ASYNCWINDOWPLACEMENT so we never
+  // steal focus and never risk un-maximizing a Win11 window with SW_SHOWNA.
+  if (cur != GetForegroundWindow())
+    return;
+  WINDOWPLACEMENT wp{};
+  wp.length = sizeof(wp);
+  if (!GetWindowPlacement(cur, &wp) || wp.showCmd != SW_SHOWMAXIMIZED)
+    return;
+  RECT clamped{};
+  if (clamp_normal_placement_rect(wp.rcNormalPosition, mi.rcWork, mi.rcMonitor,
+                                  &clamped)) {
+    wp.rcNormalPosition = clamped;
+    wp.flags |= WPF_ASYNCWINDOWPLACEMENT;
+    SetWindowPlacement(cur, &wp);
+  }
+}
+
 void refit_maximized_windows_for_monitor(HMONITOR target_mon,
-                                         bool bypass_rate_limit) {
-  if (target_mon == nullptr || panel_hidden_for_monitor(target_mon))
+                                         bool bypass_rate_limit,
+                                         const RECT* prev_work) {
+  if (target_mon == nullptr || panel_hidden_or_hiding_for_monitor(target_mon))
     return;
 
   MONITORINFO mi{};
@@ -1098,11 +1220,20 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
 
   const DWORD self_pid = GetCurrentProcessId();
   const int64_t now_ms = monotonic_ms();
+  const bool refit_all =
+      g_last_display_change_ms > 0 && (now_ms - g_last_display_change_ms) < 2500;
+  const UINT mon_dpi = monitor_manager_dpi_for_monitor(target_mon);
+  const LONG pad_border = query_system_metric_for_dpi(SM_CXPADDEDBORDER, mon_dpi);
+  const LONG sys_fx =
+      query_system_metric_for_dpi(SM_CXFRAME, mon_dpi) + pad_border;
+  const LONG sys_fy =
+      query_system_metric_for_dpi(SM_CYFRAME, mon_dpi) + pad_border;
   int refitted = 0;
+  int restored_clamped = 0;
   int guard = 0;
   for (HWND cur = GetTopWindow(nullptr); cur != nullptr && guard < 2048;
        cur = GetWindow(cur, GW_HWNDNEXT), ++guard) {
-    if (!IsWindowVisible(cur) || IsIconic(cur) || !IsZoomed(cur))
+    if (!IsWindowVisible(cur) || IsIconic(cur) || IsHungAppWindow(cur))
       continue;
 
     DWORD pid = 0;
@@ -1127,9 +1258,6 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
       continue;
     }
 
-    if (!has_standard_maximized_frame_style(style))
-      continue;
-
     if (winome::is_overview_default_blacklisted_hwnd(cur, true))
       continue;
 
@@ -1137,35 +1265,82 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
       continue;
 
     RECT raw_rc{};
-    RECT frame_rc{};
-    if (!GetWindowRect(cur, &raw_rc) || !get_window_frame_bounds(cur, &frame_rc))
+    if (!GetWindowRect(cur, &raw_rc))
       continue;
 
-    if (!should_refit_maximized_window_to_workarea(
-            frame_rc, mi.rcMonitor, mi.rcWork, true, true)) {
+    if (!IsZoomed(cur)) {
+      // Restored framed window that inherited maximized full-monitor +
+      // invisible border size (WinRust fit_restored, #268): shrink cleanly
+      // back into mi.rcWork.
+      const bool framed = (style & (WS_CAPTION | WS_THICKFRAME)) ==
+                          (WS_CAPTION | WS_THICKFRAME);
+      RECT target_restored{};
+      if (compute_oversized_restored_clamp(raw_rc, mi.rcMonitor, mi.rcWork,
+                                           framed, &target_restored) &&
+          g_refit_guard.allow_refit(cur, now_ms, bypass_rate_limit)) {
+        SetWindowPos(cur, nullptr, target_restored.left, target_restored.top,
+                     target_restored.right - target_restored.left,
+                     target_restored.bottom - target_restored.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                         SWP_ASYNCWINDOWPOS);
+        ++restored_clamped;
+      }
       continue;
     }
 
-    if (!g_refit_guard.allow_refit(cur, now_ms, bypass_rate_limit))
+    if (!has_standard_maximized_frame_style(style))
       continue;
 
-    const RECT target_raw =
-        compute_maximized_refit_raw_rect(raw_rc, frame_rc, mi.rcWork);
-    // Notify the maximized app directly (never HWND_BROADCAST / Shell_TrayWnd)
-    // and asynchronously refit its frame to the updated work area without
-    // stealing focus or altering Z-order.
-    SendNotifyMessageW(cur, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
-    SetWindowPos(cur, nullptr, target_raw.left, target_raw.top,
-                 target_raw.right - target_raw.left,
-                 target_raw.bottom - target_raw.top,
-                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
-                     SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
-    ++refitted;
+    RECT frame_rc{};
+    if (!get_window_frame_bounds(cur, &frame_rc))
+      frame_rc = raw_rc;
+
+    // Never resize captionless fullscreen windows (e.g. Chrome/Edge/Electron
+    // F11 fullscreen that retain WS_THICKFRAME | WS_MAXIMIZEBOX + WS_MAXIMIZE).
+    if (is_zoomed_fullscreen_skip_refit(frame_rc, mi.rcMonitor, style))
+      continue;
+
+    RECT target_raw = raw_rc;
+    bool need_resize = false;
+    if (prev_work != nullptr) {
+      LONG fx = 0;
+      LONG fy = 0;
+      compute_maximized_frame_overhang(raw_rc, *prev_work, sys_fx, sys_fy,
+                                       (style & WS_THICKFRAME) != 0, &fx, &fy);
+      target_raw = compute_incremental_maximized_refit_rect(
+          raw_rc, *prev_work, mi.rcWork, fx, fy, refit_all);
+      need_resize = !WorkareaAssertGuard::rects_equal(raw_rc, target_raw) &&
+                    target_raw.right > target_raw.left &&
+                    target_raw.bottom > target_raw.top;
+    } else if (should_refit_maximized_window_to_workarea(
+                   frame_rc, mi.rcMonitor, mi.rcWork, true, true)) {
+      target_raw = compute_maximized_refit_raw_rect(raw_rc, frame_rc, mi.rcWork);
+      need_resize = !WorkareaAssertGuard::rects_equal(raw_rc, target_raw) &&
+                    target_raw.right > target_raw.left &&
+                    target_raw.bottom > target_raw.top;
+    }
+
+    if (need_resize &&
+        g_refit_guard.allow_refit(cur, now_ms, bypass_rate_limit)) {
+      // Async resize without SWP_FRAMECHANGED (avoids WM_NCCALCSIZE flicker)
+      // and without stealing focus or altering Z-order.
+      SetWindowPos(cur, nullptr, target_raw.left, target_raw.top,
+                   target_raw.right - target_raw.left,
+                   target_raw.bottom - target_raw.top,
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                       SWP_ASYNCWINDOWPOS);
+      ++refitted;
+    }
+
+    // Clamp foreground maximized window's rcNormalPosition on actual workarea
+    // transitions so un-maximizing later never lands under the top panel.
+    if (prev_work != nullptr)
+      fit_normal_placement_for_window(cur, mi);
   }
-  if (refitted > 0) {
-    g_print("[workarea] refitted %d maximized window(s) to (%ld,%ld,%ld,%ld)\n",
-            refitted, mi.rcWork.left, mi.rcWork.top, mi.rcWork.right,
-            mi.rcWork.bottom);
+  if (refitted > 0 || restored_clamped > 0) {
+    g_print("[workarea] refitted %d maximized, %d oversized-restored window(s) to (%ld,%ld,%ld,%ld)\n",
+            refitted, restored_clamped, mi.rcWork.left, mi.rcWork.top,
+            mi.rcWork.right, mi.rcWork.bottom);
   }
 }
 
@@ -1206,6 +1381,11 @@ void reassert_primary_workarea_and_styles() {
       strip_panel_resize_styles(entry.hwnd);
     }
   }
+  // Always maintain secondary monitor workareas independently of primary
+  // monitor fullscreen/backoff state (each secondary checks its own fullscreen
+  // and background-fullscreen guards).
+  if (!ov_blocking)
+    monitor_manager_apply_secondary_workareas();
   if (primary_visible && !ov_blocking) {
     // Avoid poking DWM's DComp topmost stack on idle maintenance ticks or
     // Explorer workarea jitter regardless of whether a fullscreen game is in
@@ -1329,6 +1509,52 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
   }
   if (event == EVENT_SYSTEM_FOREGROUND)
     schedule_fg_plugin_emit();
+}
+
+gboolean workarea_drift_tick(gpointer G_GNUC_UNUSED user_data) {
+  if (g_session_locked || fullscreen_watcher_is_game_quiet_active() ||
+      is_overview_blocking_workarea() || is_in_move_size()) {
+    return G_SOURCE_CONTINUE;
+  }
+
+  bool drifted = false;
+  if (!primary_panel_hidden_or_hiding()) {
+    HMONITOR primary_mon =
+        MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (primary_mon != nullptr && GetMonitorInfoW(primary_mon, &mi) != FALSE &&
+        (mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
+      const int canonical_h =
+          resolve_physical_panel_height_for_monitor(primary_mon, mi.rcMonitor);
+      if (canonical_h > 0) {
+        const bool preserve_external_edges =
+            NativeTaskbar::is_cloak_fallback_active() ||
+            g_workarea_guard.consecutive_backoff_count > 0;
+        const RECT want = compute_desired_workarea_rect(
+            mi.rcMonitor, mi.rcWork, canonical_h, preserve_external_edges);
+        if (!WorkareaAssertGuard::rects_equal(mi.rcWork, want))
+          drifted = true;
+      }
+    }
+  }
+  if (!drifted && monitor_manager_any_secondary_workarea_drifted())
+    drifted = true;
+
+  if (drifted)
+    reassert_primary_workarea_and_styles();
+  return G_SOURCE_CONTINUE;
+}
+
+void on_appbar_pos_changed() {
+  if (g_session_locked || fullscreen_watcher_is_game_quiet_active() ||
+      is_overview_blocking_workarea()) {
+    return;
+  }
+  // Never re-send ABM_SETPOS on ABN_POSCHANGED: schedule a lightweight
+  // SPI_SETWORKAREA drift check instead (WinRust fix_work_area_drift).
+  if (g_workarea_retry_id == 0)
+    schedule_workarea_retry(120);
 }
 
 gboolean maintenance_tick(gpointer G_GNUC_UNUSED user_data) {
@@ -1479,11 +1705,9 @@ void evaluate_fullscreen_state_impl(bool immediate_hide) {
                               sizeof(uncloaked));
         MONITORINFO pmi{};
         pmi.cbSize = sizeof(pmi);
-        const int raw_expected = static_cast<int>(
-            InterlockedCompareExchange(&g_expected_panel_height, 0, 0));
         if (pmon != nullptr && GetMonitorInfoW(pmon, &pmi)) {
           const int canonical_h =
-              clamp_panel_height_for_monitor(pmi.rcMonitor, raw_expected, 32);
+              resolve_physical_panel_height_for_monitor(pmon, pmi.rcMonitor);
           if (canonical_h > 0) {
             const RECT want =
                 compute_primary_panel_rect(pmi.rcMonitor, canonical_h);
@@ -1569,8 +1793,12 @@ void evaluate_fullscreen_state_impl(bool immediate_hide) {
 }  // namespace
 
 void set_expected_panel_height(int height) {
-  if (height > 0)
-    InterlockedExchange(&g_expected_panel_height, static_cast<LONG>(height));
+  if (height > 0) {
+    const LONG prev = InterlockedExchange(&g_expected_panel_height,
+                                          static_cast<LONG>(height));
+    if (prev != static_cast<LONG>(height))
+      g_appbar_needs_sync = true;
+  }
 }
 
 void evaluate_fullscreen_state(void) {
@@ -1727,12 +1955,56 @@ void reassert_panel_workarea_now(void) {
   reassert_primary_workarea_and_styles();
 }
 
+void notify_workarea_explorer_restarted(void) {
+  g_workarea_guard.note_topology_or_shell_reset();
+  monitor_manager_reset_secondary_workarea_guards();
+  cancel_workarea_retry();
+  g_last_display_change_ms = monotonic_ms();
+  g_appbar_needs_sync = false;
+  HMONITOR primary_mon =
+      MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (primary_mon != nullptr && GetMonitorInfoW(primary_mon, &mi) != FALSE &&
+      (mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
+    const int canonical_h =
+        resolve_physical_panel_height_for_monitor(primary_mon, mi.rcMonitor);
+    if (canonical_h > 0) {
+      g_last_appbar_mon = mi.rcMonitor;
+      g_last_appbar_h = canonical_h;
+      appbar_worker_on_explorer_restarted_async(mi.rcMonitor, canonical_h);
+    } else {
+      g_appbar_needs_sync = true;
+    }
+  } else {
+    g_appbar_needs_sync = true;
+  }
+  reassert_primary_workarea_and_styles();
+}
+
+void refit_windows_for_monitor(HMONITOR target_mon,
+                               bool bypass_rate_limit,
+                               const RECT* prev_work) {
+  if (target_mon == nullptr)
+    return;
+  if (prev_work != nullptr)
+    notify_app_windows_workarea_changed(target_mon);
+  refit_maximized_windows_for_monitor(target_mon, bypass_rate_limit, prev_work);
+}
+
+bool monitor_has_background_fullscreen(HMONITOR target_mon) {
+  return has_background_fullscreen_window_on_monitor(target_mon);
+}
+
 void note_workarea_resume_or_unlock(void) {
   g_workarea_guard.note_resume_or_unlock(monotonic_ms());
 }
 
 void reset_workarea_assert_guard(void) {
   g_workarea_guard.note_topology_or_shell_reset();
+  monitor_manager_reset_secondary_workarea_guards();
+  g_last_display_change_ms = monotonic_ms();
+  g_appbar_needs_sync = true;
   cancel_workarea_retry();
 }
 
@@ -1756,6 +2028,17 @@ bool panel_hidden_for_monitor(HMONITOR mon) {
   for (const auto& entry : g_panels) {
     if (MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST) == mon)
       return entry.hidden;
+  }
+  return false;
+}
+
+bool panel_hidden_or_hiding_for_monitor(HMONITOR mon) {
+  if (g_session_locked)
+    return true;
+  for (const auto& entry : g_panels) {
+    if (MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST) == mon) {
+      return entry.hidden || entry.hysteresis.pending_hide_deadline_ms >= 0;
+    }
   }
   return false;
 }
@@ -1806,6 +2089,15 @@ void start_fullscreen_watcher(HWND primary_panel_hwnd) {
         fg_win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
   }
 
+  // Start dedicated background AppBar worker before initial workarea
+  // reservation so ABM_NEW/ABM_QUERYPOS/ABM_SETPOS never touch GTK UI thread.
+  AppBarWorkerCallbacks ab_cbs{};
+  ab_cbs.on_pos_changed = on_appbar_pos_changed;
+  g_appbar_needs_sync = true;
+  g_last_appbar_mon = RECT{};
+  g_last_appbar_h = 0;
+  appbar_worker_start(ab_cbs);
+
   // Evaluate Z-order fullscreen state FIRST (with immediate hide) so a
   // pre-existing fullscreen window hides the panel immediately before
   // SPI_SETWORKAREA is asserted or settle-grace suppresses zoomed checks.
@@ -1816,13 +2108,16 @@ void start_fullscreen_watcher(HWND primary_panel_hwnd) {
       HMONITOR pmon =
           MonitorFromWindow(primary_panel_hwnd, MONITOR_DEFAULTTONEAREST);
       if (pmon != nullptr)
-        refit_maximized_windows_for_monitor(pmon);
+        refit_maximized_windows_for_monitor(pmon, true, nullptr);
     }
   }
-  // Low-frequency 10s safety backstop (foreground, location, minimize, lock,
-  // and SPI_SETWORKAREA events drive immediate transitions with zero 600ms churn).
+  // Low-frequency 10s maintenance backstop + ultra-lightweight 2s workarea
+  // drift patrol (GetMonitorInfoW equality check only; zero side effects when
+  // unchanged; catches secondary-monitor strip resets promptly).
   if (g_tick_source == 0)
     g_tick_source = g_timeout_add(10000, maintenance_tick, nullptr);
+  if (g_workarea_drift_tick_source == 0)
+    g_workarea_drift_tick_source = g_timeout_add(2000, workarea_drift_tick, nullptr);
 }
 
 void stop_fullscreen_watcher(void) {
@@ -1837,6 +2132,11 @@ void stop_fullscreen_watcher(void) {
   g_pid_name_cache.clear();
   safe_remove_source(&g_fg_plugin_emit_timer);
   safe_remove_source(&g_tick_source);
+  safe_remove_source(&g_workarea_drift_tick_source);
+  appbar_worker_stop();
+  g_appbar_needs_sync = true;
+  g_last_appbar_mon = RECT{};
+  g_last_appbar_h = 0;
   if (g_fg_hook != nullptr) {
     UnhookWinEvent(g_fg_hook);
     g_fg_hook = nullptr;

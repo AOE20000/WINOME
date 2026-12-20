@@ -11,6 +11,7 @@
 #include "native-taskbar.h"
 #include "perf-metrics.h"
 #include "systray.h"
+#include "tray-host.h"
 #include "virtual-desktop.h"
 #include "worker-protocol.h"
 #include "worker-shm.h"
@@ -866,15 +867,35 @@ void probe_now_async(void) {
 
 // --- systray.h proxy implementation ------------------------------------------
 
+namespace {
+
+void on_tray_host_changed_bridge(void* /*ud*/) {
+  queue_tray_listeners();
+}
+
+}  // namespace
+
 void systray_init() {
   explorer_worker_init();
+  tray_host_init();
+  tray_host_add_listener(on_tray_host_changed_bridge, nullptr);
+  queue_tray_listeners();
 }
 
 void systray_shutdown() {
-  // Managed by explorer_worker_shutdown().
+  tray_host_remove_listener(on_tray_host_changed_bridge, nullptr);
+  // Do not broadcast TaskbarCreated yet here: main.cpp broadcasts it right
+  // after NativeTaskbar::restore() so Explorer catches every icon cleanly.
+  tray_host_shutdown(false);
 }
 
 void systray_refresh_async(bool force) {
+  if (tray_host_is_active()) {
+    if (!force && fullscreen_watcher_is_game_quiet_active())
+      return;
+    tray_host_refresh_async(force);
+    return;
+  }
   if (!force && fullscreen_watcher_is_game_quiet_active())
     return;
   if (force)
@@ -884,6 +905,8 @@ void systray_refresh_async(bool force) {
 }
 
 std::vector<TrayIconEntry> systray_get_items() {
+  if (tray_host_is_active())
+    return tray_host_get_items();
   auto& c = ecache();
   std::lock_guard<std::mutex> lk(c.mu);
   return c.tray_items;
@@ -893,9 +916,13 @@ void systray_activate_item(uint64_t id,
                            bool right_click,
                            int screen_x,
                            int screen_y) {
-  // Shell_TrayWnd items (both left-click and right-click) use the hidden UIA
-  // fast path without showing Shell_TrayWnd; only pre-suspend NativeTaskbar
-  // when opening the native overflow flyout.
+  if (tray_host_is_active()) {
+    // Self-hosted Shell_TrayWnd fast path: 0ms native PostMessageW directly to
+    // the app callback window without ever waking Explorer's hidden taskbar.
+    tray_host_activate_item(id, right_click, screen_x, screen_y);
+    return;
+  }
+  // Legacy UIA fallback path (only used if TrayHost failed to initialize).
   bool may_show_shell_tray = false;
   {
     auto& c = ecache();
@@ -971,6 +998,8 @@ GdkTexture* systray_create_texture(const TrayIconEntry& entry) {
 }
 
 std::string systray_debug_inspect_json() {
+  if (tray_host_is_active())
+    return tray_host_debug_inspect_json();
   std::string resp;
   if (!ecache().client.request_sync("systray.inspect", "{}", &resp, nullptr,
                                     1800)) {

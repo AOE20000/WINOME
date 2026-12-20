@@ -30,6 +30,8 @@ struct MonitorRuntimeCallbacks {
   void (*register_panel)(HWND hwnd) = nullptr;
   void (*unregister_panel)(HWND hwnd) = nullptr;
   bool (*is_panel_hidden_for_monitor)(HMONITOR mon) = nullptr;
+  bool (*has_background_fullscreen_for_monitor)(HMONITOR mon) = nullptr;
+  void (*refit_windows_for_monitor)(HMONITOR mon, const RECT* prev_work) = nullptr;
   void (*pin_window)(HWND hwnd) = nullptr;
   void (*on_session_lock_changed)(bool locked) = nullptr;
   void (*on_display_changed)(const RECT& primary_monitor_rect) = nullptr;
@@ -274,6 +276,19 @@ void monitor_manager_sync();
 
 // Reserve top-panel work area on all active visible secondary panel monitors.
 void monitor_manager_apply_secondary_workareas();
+
+// Returns true when any active visible secondary monitor's rcWork differs from
+// its expected top-panel reserved strip.
+bool monitor_manager_any_secondary_workarea_drifted();
+
+// Resolve effective vertical DPI (96, 120, 144, 192...) for @mon.
+UINT monitor_manager_dpi_for_monitor(HMONITOR mon);
+
+// Resolve physical pixel height for a top panel on @mon given @logical_h.
+int monitor_manager_panel_physical_height(HMONITOR mon, int logical_h);
+
+// Reset per-secondary-monitor workarea backoff guards on topology/Explorer reset.
+void monitor_manager_reset_secondary_workarea_guards();
 
 // Full monitor RECTs of secondary monitors whose work area WINOME reserved
 // (used by recovery.dat and clean/crash shutdown restoration).

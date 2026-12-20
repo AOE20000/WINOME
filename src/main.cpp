@@ -23,6 +23,8 @@
 #include <vector>
 
 #include "config.h"
+#include "appbar-worker.h"
+#include "tray-host.h"
 #include "app-index.h"
 #include "crash-dialog.h"
 #include "debug-runtime.h"
@@ -186,7 +188,17 @@ has_recovery_file (void)
 static bool
 is_native_taskbar_docked_top (void)
 {
-  HWND primary = FindWindowW (L"Shell_TrayWnd", nullptr);
+  const DWORD self_pid = GetCurrentProcessId ();
+  HWND primary = nullptr;
+  HWND cur = nullptr;
+  while ((cur = FindWindowExW (nullptr, cur, L"Shell_TrayWnd", nullptr)) != nullptr) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId (cur, &pid);
+    if (pid != 0 && pid != self_pid) {
+      primary = cur;
+      break;
+    }
+  }
   if (primary == nullptr || !IsWindow (primary) || !IsWindowVisible (primary))
     return false;
   APPBARDATA abd {};
@@ -281,6 +293,9 @@ apply_recovery_keep_or_clear (bool force_taskbar_restore, bool clear_files,
   if (recovered || force_taskbar_restore) {
     taskbar_visible = winome::NativeTaskbar::force_restore_all (
         override_saved_state_always_on_top ? ABS_ALWAYSONTOP : desired_state);
+    // Notify all tray apps so they migrate their icons back to Explorer's
+    // restored taskbar after a crash or recovery.
+    winome::tray_host_broadcast_taskbar_created ();
   }
   verify_and_clear_lingering_top_workarea (g_primary_monitor);
   winome::restore_suppressed_shell_windows ();
@@ -302,6 +317,8 @@ apply_and_clear_recovery (bool force_taskbar_restore,
 static void
 restore_environment_emergency (void)
 {
+  winome::appbar_worker_stop ();
+  winome::tray_host_shutdown (false);
   if (g_primary_monitor.right > g_primary_monitor.left)
     SystemParametersInfoW (SPI_SETWORKAREA, 0, &g_primary_monitor, SPIF_SENDCHANGE);
   for (RECT extra : winome::monitor_manager_secondary_workarea_rects ()) {
@@ -309,6 +326,7 @@ restore_environment_emergency (void)
       SystemParametersInfoW (SPI_SETWORKAREA, 0, &extra, SPIF_SENDCHANGE);
   }
   winome::NativeTaskbar::restore ();
+  winome::tray_host_broadcast_taskbar_created ();
   winome::restore_suppressed_shell_windows ();
   clear_recovery_file ();
   clear_crash_state_file ();
@@ -746,12 +764,17 @@ position_panel (GtkWidget *panel)
     return;
 
   int width = mi.rcMonitor.right - mi.rcMonitor.left;
-  int height = winome_shell_panel_height ();
+  int height = winome::clamp_panel_height_for_monitor (
+      mi.rcMonitor,
+      winome::monitor_manager_panel_physical_height (
+          monitor, winome_shell_panel_height ()),
+      32);
 
   SetWindowPos (hwnd, HWND_TOPMOST,
                 mi.rcMonitor.left, mi.rcMonitor.top,
                 width, height,
                 SWP_SHOWWINDOW | SWP_NOACTIVATE);
+  winome::tray_host_set_panel_hwnd (hwnd);
 
   // The panel is shell chrome: keep it out of Alt-Tab and the taskbar, and
   // never steal focus from pre-existing fullscreen apps during startup.
@@ -794,7 +817,12 @@ position_panel (GtkWidget *panel)
   };
   mm_cbs.register_panel = winome::register_panel_window;
   mm_cbs.unregister_panel = winome::unregister_panel_window;
-  mm_cbs.is_panel_hidden_for_monitor = winome::panel_hidden_for_monitor;
+  mm_cbs.is_panel_hidden_for_monitor = winome::panel_hidden_or_hiding_for_monitor;
+  mm_cbs.has_background_fullscreen_for_monitor =
+      winome::monitor_has_background_fullscreen;
+  mm_cbs.refit_windows_for_monitor = [] (HMONITOR mon, const RECT *prev) {
+    winome::refit_windows_for_monitor (mon, false, prev);
+  };
   mm_cbs.pin_window = [] (HWND w) { winome::vd::pin_window_async (w); };
   mm_cbs.on_session_lock_changed = [] (bool locked) {
     winome::set_session_locked (locked);
@@ -994,8 +1022,7 @@ idle_on_explorer_restarted (gpointer G_GNUC_UNUSED data)
 {
   g_print ("[shell] TaskbarCreated received; re-suppressing taskbar & recovering VD\n");
   winome::NativeTaskbar::on_explorer_restarted ();
-  winome::reset_workarea_assert_guard ();
-  winome::reassert_panel_workarea_now ();
+  winome::notify_workarea_explorer_restarted ();
   winome::vd::reset_circuit_breaker ();
   winome::ws::on_vd_availability_changed ();
   g_timeout_add (1000, pin_shell_windows, nullptr);
@@ -1006,7 +1033,9 @@ static LRESULT CALLBACK
 control_wnd_proc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
   if (g_msg_taskbar_created != 0 && msg == g_msg_taskbar_created) {
-    g_idle_add (idle_on_explorer_restarted, nullptr);
+    // Ignore TaskbarCreated broadcasts originated by our own TrayHost::announce().
+    if (!winome::tray_host_is_recent_self_announce ())
+      g_idle_add (idle_on_explorer_restarted, nullptr);
     return 0;
   }
   switch (msg) {
@@ -2126,9 +2155,11 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   if (g_primary_monitor.right > g_primary_monitor.left)
     SystemParametersInfoW (SPI_SETWORKAREA, 0, &g_primary_monitor, SPIF_SENDCHANGE);
 
-  // Restore the native taskbar on exit (only if we hid it), then verify
-  // Explorer did not preserve a stale top panel-strip reservation.
+  // Restore the native taskbar on exit (only if we hid it), broadcast
+  // TaskbarCreated so all tray apps migrate seamlessly back to Explorer, and
+  // verify Explorer did not preserve a stale top panel-strip reservation.
   winome::NativeTaskbar::restore ();
+  winome::tray_host_broadcast_taskbar_created ();
   verify_and_clear_lingering_top_workarea (g_primary_monitor);
   clear_recovery_file ();
   clear_crash_state_file ();

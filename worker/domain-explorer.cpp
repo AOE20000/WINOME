@@ -80,16 +80,19 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
       vd::add_change_listener(on_vd_changed_cb, this);
     });
 
-    systray_add_listener(on_systray_changed_cb, this);
-    systray_init();
+    // Systray UIA probing is now lazy (only initialized if legacy overflow or
+    // explicit worker systray ops are requested) because winome.exe hosts its
+    // own Shell_TrayWnd receiver and keeps Explorer's taskbar completely asleep.
   }
 
   void stop() override {
     if (stop_flag_.exchange(true, std::memory_order_acq_rel))
       return;
 
-    systray_remove_listener(on_systray_changed_cb, this);
-    systray_shutdown();
+    if (systray_started_.exchange(false, std::memory_order_acq_rel)) {
+      systray_remove_listener(on_systray_changed_cb, this);
+      systray_shutdown();
+    }
 
     worker_deferred_run_sync([this]() {
       vd::remove_change_listener(on_vd_changed_cb, this);
@@ -273,8 +276,9 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
       return true;
     }
 
-    // --- System Tray ops -----------------------------------------------------
+    // --- System Tray ops (lazy fallback when explicitly requested) -----------
     if (op == "systray.refresh") {
+      ensure_systray_started();
       bool force = false;
       (void)worker_json_get_bool(params_json, "force", &force);
       systray_refresh_async(force);
@@ -282,6 +286,7 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
       return true;
     }
     if (op == "systray.activate") {
+      ensure_systray_started();
       uint64_t id = 0;
       bool right_click = false;
       int64_t sx = 0, sy = 0;
@@ -295,11 +300,13 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
       return true;
     }
     if (op == "systray.toggle_overflow") {
+      ensure_systray_started();
       systray_toggle_native_overflow();
       *out_data_json = "{\"ok\":true}";
       return true;
     }
     if (op == "systray.inspect") {
+      ensure_systray_started();
       const std::string raw = systray_debug_inspect_json();
       *out_data_json = "{\"json\":" + worker_json_escape(raw) + "}";
       return true;
@@ -466,10 +473,18 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
         1500);
   }
 
+  void ensure_systray_started() {
+    if (!systray_started_.exchange(true, std::memory_order_acq_rel)) {
+      systray_add_listener(on_systray_changed_cb, this);
+      systray_init();
+    }
+  }
+
   DWORD parent_pid_ = 0;
   uint64_t generation_ = 0;
   WorkerPipeChannel* pipe_ = nullptr;
   std::atomic<bool> stop_flag_{false};
+  std::atomic<bool> systray_started_{false};
 
   std::mutex shm_mu_;
   std::mutex vd_cache_mu_;

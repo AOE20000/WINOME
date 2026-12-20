@@ -21,13 +21,29 @@ inline int clamp_panel_height_for_monitor(const RECT& monitor_rect,
   if (mon_w <= 0 || mon_h <= 4)
     return 0;
 
-  const int max_h = std::min(96, std::max(1, mon_h / 4));
+  const int max_h = std::min(128, std::max(1, mon_h / 4));
   const int min_h = std::min(20, max_h);
   if (candidate_height >= min_h && candidate_height <= max_h)
     return candidate_height;
 
   const int fb = (fallback_height > 0) ? fallback_height : 32;
   return std::clamp(fb, min_h, max_h);
+}
+
+// Compute GTK4 Win32 integer surface scale factor from effective monitor DPI
+// (96..191 -> 1, 192..287 -> 2, 288..383 -> 3, clamped to [1, 4]).
+inline int compute_panel_scale_for_dpi(UINT dpi_y) {
+  if (dpi_y < 96)
+    return 1;
+  return std::clamp(static_cast<int>(dpi_y / 96), 1, 4);
+}
+
+// Scale logical CSS panel height to physical device pixels matching GTK4 Win32
+// integer surface scaling on the target monitor.
+inline int compute_panel_physical_height_for_dpi(int logical_height,
+                                                 UINT dpi_y) {
+  const int base = (logical_height > 0) ? logical_height : 32;
+  return base * compute_panel_scale_for_dpi(dpi_y);
 }
 
 // Expected top-panel HWND rect on @monitor_rect for @panel_height.
@@ -274,6 +290,40 @@ inline RECT compute_desired_workarea_rect(const RECT& monitor_rect,
   }
   want.top = top_reserved;
   return want;
+}
+
+// Compute the desired secondary-monitor workarea rect for a GNOME top bar.
+// Reclaims Explorer's hidden secondary taskbar edge back to @monitor_rect
+// unless @preserve_external_edges is true (e.g. CloakOnly fallback).
+inline RECT compute_desired_secondary_workarea_rect(const RECT& monitor_rect,
+                                                    const RECT& current_workarea,
+                                                    int panel_height,
+                                                    bool preserve_external_edges) {
+  return compute_desired_workarea_rect(monitor_rect, current_workarea,
+                                       panel_height, preserve_external_edges);
+}
+
+// Pure multi-monitor drift predicate: returns true if the primary monitor or
+// any active secondary monitor's current rcWork differs from its expected strip.
+struct MonitorWorkareaCheck {
+  RECT expected_work{};
+  RECT current_work{};
+  bool skip = false;
+};
+
+inline bool has_any_monitor_workarea_drifted(const MonitorWorkareaCheck* items,
+                                             size_t count) {
+  if (items == nullptr || count == 0)
+    return false;
+  for (size_t i = 0; i < count; ++i) {
+    if (items[i].skip)
+      continue;
+    if (!WorkareaAssertGuard::rects_equal(items[i].expected_work,
+                                          items[i].current_work)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 // Pure helper: after restoring the native taskbar on exit or crash recovery,
@@ -540,6 +590,20 @@ void notify_show_desktop_hint_async(void);
 // Immediately re-assert panel workarea & toolwindow style (e.g. SPI_SETWORKAREA).
 void reassert_panel_workarea_now(void);
 
+// Notify workarea subsystem that Explorer restarted (TaskbarCreated): resets
+// backoff guards and schedules asynchronous ABM_NEW / ABM_SETPOS re-registration.
+void notify_workarea_explorer_restarted(void);
+
+// Refit maximized windows, clamp maximized rcNormalPosition, and shrink
+// oversized restored windows on @target_mon (safe to call for secondary monitors).
+void refit_windows_for_monitor(HMONITOR target_mon,
+                               bool bypass_rate_limit = true,
+                               const RECT* prev_work = nullptr);
+
+// Returns true if an unminimized borderless/exclusive fullscreen window is
+// currently sitting behind desktop apps on @target_mon (Optimus/MPO guard).
+bool monitor_has_background_fullscreen(HMONITOR target_mon);
+
 // Record a display-on / sleep-resume / workstation-unlock transition so
 // workarea re-assertions use a wider coalescing window and stricter backoff
 // while the display driver & DWM MPO planes settle.
@@ -557,6 +621,9 @@ bool panel_hidden(void);
 
 // True while the panel covering @mon is hidden.
 bool panel_hidden_for_monitor(HMONITOR mon);
+
+// True while the panel covering @mon is hidden OR pending enter-fullscreen hide.
+bool panel_hidden_or_hiding_for_monitor(HMONITOR mon);
 
 // Pure helper: decide whether a pending panel HWND rect requires clamping to
 // @expected_mon_rect's top bar band given @raw_expected_h (returning TRUE and
@@ -749,6 +816,29 @@ inline bool resolve_monitor_fullscreen_from_zorder(
              target_mon, items, count) != static_cast<size_t>(-1);
 }
 
+// Pure predicate: decide whether a zoomed window is actually a borderless
+// fullscreen window (e.g. Chromium/Electron F11 fullscreen with WS_THICKFRAME
+// + WS_MAXIMIZEBOX but without WS_CAPTION) that must never be resized by
+// workarea refit logic.
+inline bool is_zoomed_fullscreen_skip_refit(const RECT& frame_rect,
+                                            const RECT& monitor_rect,
+                                            LONG_PTR style,
+                                            int tolerance_px = 2) {
+  const bool has_caption = (style & WS_CAPTION) == WS_CAPTION;
+  if (has_caption)
+    return false;
+  if (monitor_rect.right <= monitor_rect.left ||
+      monitor_rect.bottom <= monitor_rect.top ||
+      frame_rect.right <= frame_rect.left ||
+      frame_rect.bottom <= frame_rect.top) {
+    return false;
+  }
+  return frame_rect.left <= monitor_rect.left + tolerance_px &&
+         frame_rect.top <= monitor_rect.top + tolerance_px &&
+         frame_rect.right >= monitor_rect.right - tolerance_px &&
+         frame_rect.bottom >= monitor_rect.bottom - tolerance_px;
+}
+
 // Decide whether a pre-existing maximized standard window on a monitor whose
 // work area was updated by WINOME needs a targeted refit so it stops sliding
 // under the top panel (or leaving a stale taskbar gap at the bottom) without
@@ -807,6 +897,132 @@ inline RECT compute_maximized_refit_raw_rect(const RECT& raw_rect,
       work_rect.right + pad_r,
       work_rect.bottom + pad_b,
   };
+}
+
+// Compute resize-border overhang for a maximized window (WinRust frame_overhang):
+// standard WS_THICKFRAME windows extend past the work area by
+// SM_C{X,Y}FRAME + SM_CXPADDEDBORDER, while frameless or custom-inset windows
+// sit flush inside @old_work and get (0, 0) overhang.
+inline void compute_maximized_frame_overhang(const RECT& win_rect,
+                                             const RECT& old_work,
+                                             LONG sys_fx,
+                                             LONG sys_fy,
+                                             bool has_thickframe,
+                                             LONG* out_fx,
+                                             LONG* out_fy) {
+  LONG fx = 0;
+  LONG fy = 0;
+  if (has_thickframe &&
+      !(win_rect.left >= old_work.left && win_rect.top >= old_work.top &&
+        win_rect.right <= old_work.right &&
+        win_rect.bottom <= old_work.bottom)) {
+    fx = std::max<LONG>(0, sys_fx);
+    fy = std::max<LONG>(0, sys_fy);
+  }
+  if (out_fx != nullptr)
+    *out_fx = fx;
+  if (out_fy != nullptr)
+    *out_fy = fy;
+}
+
+// Compute target rectangle for an already-maximized window when work area moves
+// from @old_work to @want_work: trims edges that now overhang @want_work and
+// expands edges that @want_work released (or all 4 edges when @refit_all is
+// true right after WM_DISPLAYCHANGE).
+inline RECT compute_incremental_maximized_refit_rect(const RECT& win_rect,
+                                                     const RECT& old_work,
+                                                     const RECT& want_work,
+                                                     LONG fx,
+                                                     LONG fy,
+                                                     bool refit_all) {
+  const LONG wl = want_work.left - fx;
+  const LONG wt = want_work.top - fy;
+  const LONG wr = want_work.right + fx;
+  const LONG wb = want_work.bottom + fy;
+  RECT out{};
+  out.left = (win_rect.left < wl ||
+              (win_rect.left > wl && (want_work.left < old_work.left || refit_all)))
+                 ? wl
+                 : win_rect.left;
+  out.top = (win_rect.top < wt ||
+             (win_rect.top > wt && (want_work.top < old_work.top || refit_all)))
+                ? wt
+                : win_rect.top;
+  out.right = (win_rect.right > wr ||
+               (win_rect.right < wr && (want_work.right > old_work.right || refit_all)))
+                  ? wr
+                  : win_rect.right;
+  out.bottom = (win_rect.bottom > wb ||
+                (win_rect.bottom < wb && (want_work.bottom > old_work.bottom || refit_all)))
+                   ? wb
+                   : win_rect.bottom;
+  return out;
+}
+
+// Convert @work_rect on @monitor_rect into Win32 WINDOWPLACEMENT workspace
+// coordinates (shifted by what top/left bars reserve).
+inline RECT compute_workspace_rect_for_placement(const RECT& work_rect,
+                                                 const RECT& monitor_rect) {
+  const LONG dx = work_rect.left - monitor_rect.left;
+  const LONG dy = work_rect.top - monitor_rect.top;
+  return RECT{
+      work_rect.left - dx,
+      work_rect.top - dy,
+      work_rect.right - dx,
+      work_rect.bottom - dy,
+  };
+}
+
+// Clamp a maximized window's WINDOWPLACEMENT::rcNormalPosition into the
+// monitor's workspace coordinates so un-maximizing later never lands under the
+// top bar. Returns true and writes *out_clamped only if the rect changed.
+inline bool clamp_normal_placement_rect(const RECT& normal_rc,
+                                        const RECT& work_rect,
+                                        const RECT& monitor_rect,
+                                        RECT* out_clamped) {
+  if (out_clamped == nullptr || work_rect.right <= work_rect.left ||
+      work_rect.bottom <= work_rect.top ||
+      normal_rc.right <= normal_rc.left || normal_rc.bottom <= normal_rc.top) {
+    return false;
+  }
+  const RECT ws = compute_workspace_rect_for_placement(work_rect, monitor_rect);
+  const LONG max_w = ws.right - ws.left;
+  const LONG max_h = ws.bottom - ws.top;
+  if (max_w <= 0 || max_h <= 0)
+    return false;
+  const LONG nw = std::min(normal_rc.right - normal_rc.left, max_w);
+  const LONG nh = std::min(normal_rc.bottom - normal_rc.top, max_h);
+  const LONG x = std::clamp(normal_rc.left, ws.left, ws.right - nw);
+  const LONG y = std::clamp(normal_rc.top, ws.top, ws.bottom - nh);
+  const RECT clamped{x, y, x + nw, y + nh};
+  if (WorkareaAssertGuard::rects_equal(normal_rc, clamped))
+    return false;
+  *out_clamped = clamped;
+  return true;
+}
+
+// Detect a framed restored window that inherited maximized full-monitor +
+// invisible resize-border dimensions (mw+8..mw+32 by mh+8..mh+32) and clamp it
+// back into @work_rect. Leaves normal windows and multi-monitor windows alone.
+inline bool compute_oversized_restored_clamp(const RECT& win_rect,
+                                             const RECT& monitor_rect,
+                                             const RECT& work_rect,
+                                             bool has_caption_and_thickframe,
+                                             RECT* out_target) {
+  if (!has_caption_and_thickframe || out_target == nullptr ||
+      monitor_rect.right <= monitor_rect.left ||
+      monitor_rect.bottom <= monitor_rect.top ||
+      work_rect.right <= work_rect.left || work_rect.bottom <= work_rect.top) {
+    return false;
+  }
+  const LONG ww = win_rect.right - win_rect.left;
+  const LONG wh = win_rect.bottom - win_rect.top;
+  const LONG mw = monitor_rect.right - monitor_rect.left;
+  const LONG mh = monitor_rect.bottom - monitor_rect.top;
+  if (ww < mw + 8 || wh < mh + 8 || ww > mw + 32 || wh > mh + 32)
+    return false;
+  *out_target = work_rect;
+  return true;
 }
 
 // Per-HWND rate limiter for maximized-window workarea refits on SkipUnchanged
