@@ -3727,6 +3727,11 @@ struct OverviewView {
   HWND m_press_slot_hwnd = nullptr;
   int m_press_slot_ws = -1;
   bool m_drag_thumbs_revealed = false;
+  int m_drag_last_sample_px = 0;
+  int m_drag_last_sample_py = 0;
+  gint64 m_drag_last_sample_us = 0;
+  double m_drag_vx_px_s = 0.0;
+  double m_drag_vy_px_s = 0.0;
 
   // Win32 WM_POINTER (PT_TOUCH) gesture tracker (#39): handles touchscreen
   // swipes directly at the HWND level even when GTK4 Win32 synthesizes mouse
@@ -8410,12 +8415,18 @@ reset_drag_state (void)
   m_press_slot_hwnd = nullptr;
   m_press_slot_ws = -1;
   m_drag_thumbs_revealed = false;
+  m_drag_last_sample_us = 0;
+  m_drag_vx_px_s = 0.0;
+  m_drag_vy_px_s = 0.0;
   if (m_drag_drop_ws_peek != -1) {
     m_drag_drop_ws_peek = -1;
     redraw_ws_bg ();
   }
-  if (m_thumbs != nullptr)
+  if (m_thumbs != nullptr) {
     overview_thumbs_set_drop_target (m_thumbs, -1);
+    overview_thumbs_set_remote_drop_target (m_thumbs, -1);
+    overview_thumbs_set_remote_targets (m_thumbs, {});
+  }
   if (m_dash != nullptr && GTK_IS_WIDGET (m_dash) && !m_folder_dialog_open)
     gtk_widget_set_opacity (m_dash, 1.0);
 }
@@ -8661,6 +8672,84 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
     set_hover (-1, true);
     promote_slot_thumb_to_top (m_slots[m_drag_slot]);
     m_drag_scale_start_us = g_get_monotonic_time ();
+    m_drag_last_sample_px = m_drag_cur_px;
+    m_drag_last_sample_py = m_drag_cur_py;
+    m_drag_last_sample_us = m_drag_scale_start_us;
+    m_drag_vx_px_s = 0.0;
+    m_drag_vy_px_s = 0.0;
+
+    // Populate other monitors' workspace thumbnails on the thumbnail strip with
+    // smooth expand animation so touch/mouse users can drop windows across
+    // displays directly from the current screen (Item 29).
+    if (m_thumbs != nullptr) {
+      const auto monitors = enumerate_monitors ();
+      const HMONITOR self_mon = resolve_monitor ();
+      std::vector<RemoteMonitorThumbTarget> remote_targets;
+      int mon_num = 0;
+      for (const auto &mi : monitors) {
+        ++mon_num;
+        if (mi.hmonitor == nullptr || mi.hmonitor == self_mon)
+          continue;
+        const int ws_cnt = std::max (1, ws::count_for_monitor (mi.hmonitor));
+        GdkTexture *remote_wp = active_wallpaper_thumb_texture ();
+        for (const auto &up : g_views) {
+          if (up && up->m_monitor == mi.hmonitor &&
+              up->active_wallpaper_thumb_texture () != nullptr) {
+            remote_wp = up->active_wallpaper_thumb_texture ();
+            break;
+          }
+        }
+        const int max_per_mon = std::min (ws_cnt, 3);
+        for (int w = 0; w < max_per_mon; ++w) {
+          RemoteMonitorThumbTarget rt;
+          rt.monitor = mi.hmonitor;
+          rt.workspace_index = w;
+          rt.badge_label =
+              std::to_string (mon_num) + "·" + std::to_string (w + 1);
+          rt.wallpaper = remote_wp;
+          remote_targets.push_back (std::move (rt));
+        }
+      }
+      if (!remote_targets.empty ()) {
+        if (!m_thumbs_has_pills && !m_desktops.empty ()) {
+          const int wa_h = static_cast<int> (std::max<LONG> (m_bg_full.bottom - m_bg_full.top, 1));
+          const int mw = static_cast<int> (std::max<LONG> (m_bg_full.right - m_bg_full.left, 1));
+          const int box_h = static_cast<int> (wa_h * kMaxThumbnailScale) / scale;
+          const double panel_ratio =
+              (m_panel_height > 0 && wa_h > 0)
+                  ? (static_cast<double> (m_panel_height) / static_cast<double> (wa_h))
+                  : 0.0;
+          overview_thumbs_repopulate (
+              m_thumbs, static_cast<int> (m_desktops.size ()), m_desktop_active,
+              box_h, static_cast<double> (mw) / scale, static_cast<double> (mw),
+              static_cast<double> (wa_h), active_wallpaper_thumb_texture (),
+              ws::can_manage_workspaces (), true, panel_ratio);
+          m_thumbs_has_pills = overview_thumbs_get_height (m_thumbs) > 0;
+          m_drag_thumbs_revealed = m_thumbs_has_pills;
+          if (m_thumbs_has_pills) {
+            const int tw_px = overview_thumbs_get_width (m_thumbs) * scale;
+            const int th_px = overview_thumbs_get_height (m_thumbs) * scale;
+            const int tx = std::max (0, (mw - tw_px) / 2);
+            const int ty = m_search_rect.bottom + 8 * scale;
+            m_thumbs_rect = RECT{tx, ty, tx + tw_px, ty + th_px};
+            gtk_fixed_move (GTK_FIXED (m_root), m_thumbs, tx / scale, ty / scale);
+            gtk_widget_set_opacity (m_thumbs, 1.0);
+            gtk_widget_set_visible (m_thumbs, TRUE);
+          }
+        }
+        overview_thumbs_set_remote_targets (m_thumbs, remote_targets);
+        if (m_thumbs_has_pills) {
+          const int mw = static_cast<int> (std::max<LONG> (m_bg_full.right - m_bg_full.left, 1));
+          const int tw_px = overview_thumbs_get_width (m_thumbs) * scale;
+          const int tx = std::max (0, (mw - tw_px) / 2);
+          m_thumbs_rect.left = tx;
+          m_thumbs_rect.right = tx + tw_px;
+          gtk_fixed_move (GTK_FIXED (m_root), m_thumbs, tx / scale,
+                          m_thumbs_rect.top / scale);
+        }
+      }
+    }
+
     // Apply initial drag transform immediately instead of waiting an extra
     // frame for the tick callback so window dragging responds on frame 0.
     update_dragged_slot_transform (m_drag_scale_start_us);
@@ -8668,8 +8757,29 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
       m_drag_tick_source = gtk_widget_add_tick_callback (
           m_window, drag_scale_tick_cb, this, nullptr);
     }
-  } else if (m_drag_tick_source == 0) {
-    update_dragged_slot_transform (g_get_monotonic_time ());
+  } else {
+    const gint64 now_us = g_get_monotonic_time ();
+    const double dt_s =
+        static_cast<double> (now_us - m_drag_last_sample_us) / 1000000.0;
+    if (dt_s >= 0.004 && dt_s <= 0.25) {
+      const double inst_vx =
+          static_cast<double> (m_drag_cur_px - m_drag_last_sample_px) / dt_s;
+      const double inst_vy =
+          static_cast<double> (m_drag_cur_py - m_drag_last_sample_py) / dt_s;
+      m_drag_vx_px_s = m_drag_vx_px_s * 0.45 + inst_vx * 0.55;
+      m_drag_vy_px_s = m_drag_vy_px_s * 0.45 + inst_vy * 0.55;
+      m_drag_last_sample_px = m_drag_cur_px;
+      m_drag_last_sample_py = m_drag_cur_py;
+      m_drag_last_sample_us = now_us;
+    } else if (dt_s > 0.25) {
+      m_drag_vx_px_s = 0.0;
+      m_drag_vy_px_s = 0.0;
+      m_drag_last_sample_px = m_drag_cur_px;
+      m_drag_last_sample_py = m_drag_cur_py;
+      m_drag_last_sample_us = now_us;
+    }
+    if (m_drag_tick_source == 0)
+      update_dragged_slot_transform (now_us);
   }
 
   POINT screen_pt{};
@@ -8694,8 +8804,17 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
   int peek_ws = -1;
   resolve_drag_drop_workspace (m_drag_cur_px, m_drag_cur_py, scale, &thumb_pill,
                                &peek_ws);
-  if (m_thumbs != nullptr)
-    overview_thumbs_set_drop_target (m_thumbs, thumb_pill);
+  int remote_pill = -1;
+  if (m_thumbs != nullptr && m_thumbs_has_pills) {
+    const double lx =
+        static_cast<double> (m_drag_cur_px - m_thumbs_rect.left) / scale;
+    const double ly =
+        static_cast<double> (m_drag_cur_py - m_thumbs_rect.top) / scale;
+    remote_pill = overview_thumbs_remote_drop_target_at (m_thumbs, lx, ly);
+    overview_thumbs_set_drop_target (m_thumbs,
+                                     remote_pill >= 0 ? -1 : thumb_pill);
+    overview_thumbs_set_remote_drop_target (m_thumbs, remote_pill);
+  }
   if (m_drag_drop_ws_peek != peek_ws) {
     m_drag_drop_ws_peek = peek_ws;
     redraw_ws_bg ();
@@ -8723,18 +8842,43 @@ on_drag_end (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
   const int end_px = m_drag_start_px + (int)(dx * scale);
   const int end_py = m_drag_start_py + (int)(dy * scale);
 
+  const double release_vx = m_drag_vx_px_s;
+  const double release_vy = m_drag_vy_px_s;
+  const gint64 last_sample_us = m_drag_last_sample_us;
+  HMONITOR remote_thumb_mon = nullptr;
+  int remote_thumb_ws = -1;
+  if (was_drag && m_thumbs != nullptr && m_thumbs_has_pills) {
+    const double lx =
+        static_cast<double> (end_px - m_thumbs_rect.left) / scale;
+    const double ly =
+        static_cast<double> (end_py - m_thumbs_rect.top) / scale;
+    overview_thumbs_remote_drop_target_at (m_thumbs, lx, ly,
+                                           &remote_thumb_mon, &remote_thumb_ws);
+  }
+
   m_drag_active = false;
   m_drag_slot = -1;
   m_drag_hwnd = nullptr;
   m_press_slot_hwnd = nullptr;
   m_press_slot_ws = -1;
+  m_drag_vx_px_s = 0.0;
+  m_drag_vy_px_s = 0.0;
+  m_drag_last_sample_us = 0;
 
   if (m_drag_drop_ws_peek != -1) {
     m_drag_drop_ws_peek = -1;
     redraw_ws_bg ();
   }
-  if (m_thumbs != nullptr)
+  if (m_thumbs != nullptr) {
     overview_thumbs_set_drop_target (m_thumbs, -1);
+    overview_thumbs_set_remote_drop_target (m_thumbs, -1);
+    overview_thumbs_set_remote_targets (m_thumbs, {});
+    if (m_drag_thumbs_revealed) {
+      m_drag_thumbs_revealed = false;
+      m_thumbs_has_pills = false;
+      gtk_widget_set_visible (m_thumbs, FALSE);
+    }
+  }
   clear_external_drop_highlight_all (this);
 
   if (was_drag && m_dash != nullptr && !m_folder_dialog_open) {
@@ -8756,7 +8900,13 @@ on_drag_end (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
       have_cursor ? MonitorFromPoint (screen_pt, MONITOR_DEFAULTTONULL)
                   : nullptr;
 
-  if (drop_mon != nullptr && drop_mon != src_mon &&
+  if (remote_thumb_mon != nullptr && remote_thumb_ws >= 0 &&
+      target_hwnd != nullptr && IsWindow (target_hwnd)) {
+    g_suppress_ws_change_rebuild = true;
+    moved = ws::transfer_window_to_monitor_workspace (
+        target_hwnd, remote_thumb_mon, remote_thumb_ws, screen_pt, false);
+    g_suppress_ws_change_rebuild = false;
+  } else if (drop_mon != nullptr && drop_mon != src_mon &&
       target_hwnd != nullptr && IsWindow (target_hwnd)) {
     g_suppress_ws_change_rebuild = true;
     HMONITOR dst_mon = nullptr;
@@ -8789,6 +8939,31 @@ on_drag_end (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
         int n = ws::count_for_monitor (src_mon);
         if (n > 0)
           moved = ws::move_window_to_workspace (target_hwnd, src_mon, n - 1);
+      }
+    }
+
+    // Flick-to-monitor inertia ("向另一屏幕方向甩出窗口", Item 29): if the user
+    // released with high directional velocity toward another display, transfer
+    // the window directly onto that monitor's active workspace.
+    if (!moved && target_hwnd != nullptr && IsWindow (target_hwnd) &&
+        last_sample_us > 0 && (m_drag_end_us - last_sample_us) < 160000) {
+      const auto monitors = enumerate_monitors ();
+      if (monitors.size () > 1) {
+        std::vector<FlickMonitorCandidate> cands;
+        cands.reserve (monitors.size ());
+        for (const auto &mi : monitors) {
+          if (mi.hmonitor != nullptr && mi.hmonitor != src_mon)
+            cands.push_back (FlickMonitorCandidate{mi.hmonitor, mi.monitor_rect});
+        }
+        HMONITOR flick_mon = resolve_flick_target_monitor (
+            m_mon_rect, cands, release_vx, release_vy, scale);
+        if (flick_mon != nullptr) {
+          g_suppress_ws_change_rebuild = true;
+          moved = ws::transfer_window_to_monitor_workspace (
+              target_hwnd, flick_mon, ws::active_for_monitor (flick_mon),
+              screen_pt, false);
+          g_suppress_ws_change_rebuild = false;
+        }
       }
     }
   }
@@ -11170,10 +11345,17 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
     if (use_rounded)
       gsk_rounded_rect_init_from_rect (&clip, &rect, (float)v->m_bg_radius);
 
-    if (settled && use_rounded) {
-      const GdkRGBA shadow_rgba = {0.0f, 0.0f, 0.0f, 0.2f};
+    // Continuous workspace card shadow (Item 23): smoothly interpolate shadow
+    // alpha with corner-radius progress during animations instead of popping in
+    // abruptly only on the settled final frame.
+    if (use_rounded) {
+      const double denom = std::max (v->m_radius_picker, 1.0);
+      const float frac = static_cast<float> (
+          std::clamp (v->m_bg_radius / denom, 0.0, 1.0));
+      const GdkRGBA shadow_rgba = {0.0f, 0.0f, 0.0f, 0.20f * frac};
       gtk_snapshot_append_outset_shadow (snapshot, &clip, &shadow_rgba,
-                                         0.0f, 4.0f, 4.0f, 16.0f);
+                                         0.0f, 4.0f * frac, 4.0f * frac,
+                                         16.0f * frac);
     }
 
     bool painted_tex = false;

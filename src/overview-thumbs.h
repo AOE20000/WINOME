@@ -17,6 +17,7 @@
 
 #include <gtk/gtk.h>
 
+#include <string>
 #include <vector>
 
 namespace winome {
@@ -171,6 +172,27 @@ void overview_thumbs_set_drop_target (GtkWidget *thumbs, int target_index);
 // 0..count-1 for an existing desktop, @count for the '+' new-desktop pill,
 // or -1 on miss.
 int overview_thumbs_drop_target_at (GtkWidget *thumbs, double x, double y);
+
+// Remote-monitor workspace thumbnail dynamically appended during a window drag
+// so touch/mouse users can drop a window directly onto another screen's
+// workspace without moving the pointer across displays (Item 29).
+struct RemoteMonitorThumbTarget {
+  HMONITOR monitor = nullptr;
+  int workspace_index = 0;
+  std::string badge_label;  // e.g. "2·1"
+  GdkTexture *wallpaper = nullptr;
+};
+
+void overview_thumbs_set_remote_targets (
+    GtkWidget *thumbs,
+    const std::vector<RemoteMonitorThumbTarget> &targets);
+void overview_thumbs_set_remote_drop_target (GtkWidget *thumbs,
+                                             int remote_index);
+int overview_thumbs_remote_drop_target_at (GtkWidget *thumbs,
+                                           double x,
+                                           double y,
+                                           HMONITOR *out_mon = nullptr,
+                                           int *out_ws = nullptr);
 
 // Click callback: fired with the pill index.
 void overview_thumbs_set_click_cb (GtkWidget *thumbs,

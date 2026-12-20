@@ -9456,6 +9456,28 @@ int main() {
           "quicksettings");
   }
 
+  // Stage 5 tests: flick-to-monitor inertia resolver (#29).
+  {
+    const RECT mon1{0, 0, 1920, 1080};
+    const RECT mon2_below{-9, 1080, 2039, 2616};
+    const RECT mon3_right{1920, 0, 3840, 1080};
+    HMONITOR h2 = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x2002));
+    HMONITOR h3 = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x3003));
+    std::vector<winome::FlickMonitorCandidate> cands = {
+        {h2, mon2_below},
+        {h3, mon3_right},
+    };
+    // Fast downward flick -> picks bottom monitor.
+    CHECK(winome::resolve_flick_target_monitor(mon1, cands, 50.0, 1400.0, 1) == h2);
+    // Fast rightward flick -> picks right monitor.
+    CHECK(winome::resolve_flick_target_monitor(mon1, cands, 1500.0, 100.0, 1) == h3);
+    // Fast upward/leftward flick (no monitor in that direction) -> nullptr.
+    CHECK(winome::resolve_flick_target_monitor(mon1, cands, -1500.0, -400.0, 1) == nullptr);
+    // Slow drag release below DPI-scaled speed threshold -> nullptr.
+    CHECK(winome::resolve_flick_target_monitor(mon1, cands, 400.0, 0.0, 1) == nullptr);
+    CHECK(winome::resolve_flick_target_monitor(mon1, cands, 1200.0, 0.0, 2) == nullptr);
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

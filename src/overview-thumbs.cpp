@@ -46,6 +46,14 @@ struct WinomeThumbs {
   std::vector<ThumbRect> pills;
   bool has_add_pill = false;
   ThumbRect add_pill{};
+  std::vector<RemoteMonitorThumbTarget> remote_targets;
+  std::vector<ThumbRect> remote_pills;
+  double remote_expand = 0.0;       // 0..1 smooth expand/collapse animation
+  double remote_expand_from = 0.0;
+  double remote_expand_to = 0.0;
+  gint64 remote_anim_start_us = 0;
+  guint remote_anim_source = 0;
+  int remote_drop_target = -1;
   bool can_manage = false;
   int active = -1;
   int hover_index = -1;     // 0..pills.size()-1, or pills.size() for '+'
@@ -290,6 +298,104 @@ winome_thumbs_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
     gtk_snapshot_append_border (snapshot, &outline, widths, colors);
   }
 
+  // Dynamically appended remote-monitor workspace pills during window drag
+  // (Item 29: smooth expand/collapse alpha + width slide-in).
+  if (!self->remote_pills.empty () && self->remote_expand > 0.01) {
+    const float alpha = static_cast<float> (std::clamp (self->remote_expand, 0.0, 1.0));
+    gtk_snapshot_push_opacity (snapshot, alpha);
+    const ThumbRect &first_r = self->remote_pills.front ();
+    const double div_x = first_r.x - self->spacing * 0.65;
+    graphene_rect_t div_rc;
+    graphene_rect_init (&div_rc, static_cast<float> (div_x),
+                        static_cast<float> (first_r.y + 4.0), 1.5f,
+                        static_cast<float> (std::max (first_r.h - 8.0, 4.0)));
+    GdkRGBA div_col = {1.0f, 1.0f, 1.0f, 0.28f};
+    gtk_snapshot_append_color (snapshot, &div_col, &div_rc);
+
+    for (size_t ri = 0; ri < self->remote_pills.size () &&
+                        ri < self->remote_targets.size ();
+         ++ri) {
+      const ThumbRect &rp = self->remote_pills[ri];
+      const auto &rt = self->remote_targets[ri];
+      graphene_rect_t rrc;
+      graphene_rect_init (&rrc, static_cast<float> (rp.x),
+                          static_cast<float> (rp.y), static_cast<float> (rp.w),
+                          static_cast<float> (rp.h));
+      GskRoundedRect rclip;
+      gsk_rounded_rect_init_from_rect (&rclip, &rrc,
+                                       static_cast<float> (self->thumb_radius));
+      gtk_snapshot_push_rounded_clip (snapshot, &rclip);
+
+      if (rt.wallpaper != nullptr) {
+        double tw = gdk_texture_get_width (rt.wallpaper);
+        double th = gdk_texture_get_height (rt.wallpaper);
+        if (tw > 0 && th > 0 && rp.w > 0 && rp.h > 0) {
+          WallpaperDrawRect wr = compute_workarea_wallpaper_draw_rect (
+              rp.x, rp.y, rp.w, rp.h, tw, th, self->panel_top_ratio);
+          graphene_rect_t tex_rc;
+          graphene_rect_init (&tex_rc, (float)wr.x, (float)wr.y, (float)wr.w,
+                              (float)wr.h);
+          gtk_snapshot_append_scaled_texture (snapshot, rt.wallpaper,
+                                              GSK_SCALING_FILTER_LINEAR, &tex_rc);
+        }
+      } else {
+        GdkRGBA bg = {0.20f, 0.22f, 0.27f, 0.94f};
+        gtk_snapshot_append_color (snapshot, &bg, &rrc);
+      }
+
+      // Subtle dark scrim + bottom-left monitor/workspace badge ("2·1").
+      GdkRGBA scrim = {0.0f, 0.0f, 0.0f,
+                       (static_cast<int> (ri) == self->remote_drop_target) ? 0.14f : 0.30f};
+      gtk_snapshot_append_color (snapshot, &scrim, &rrc);
+
+      if (!rt.badge_label.empty ()) {
+        PangoLayout *lay =
+            gtk_widget_create_pango_layout (widget, rt.badge_label.c_str ());
+        PangoFontDescription *fd = pango_font_description_from_string ("Sans Bold 9");
+        pango_layout_set_font_description (lay, fd);
+        int lw = 0, lh = 0;
+        pango_layout_get_pixel_size (lay, &lw, &lh);
+        const float bx = static_cast<float> (rp.x + (rp.w - lw) * 0.5);
+        const float by = static_cast<float> (rp.y + (rp.h - lh) * 0.5);
+        graphene_rect_t pill_bg;
+        graphene_rect_init (&pill_bg, bx - 6.0f, by - 2.0f,
+                            static_cast<float> (lw + 12),
+                            static_cast<float> (lh + 4));
+        GskRoundedRect badge_clip;
+        gsk_rounded_rect_init_from_rect (&badge_clip, &pill_bg, 6.0f);
+        gtk_snapshot_push_rounded_clip (snapshot, &badge_clip);
+        GdkRGBA bbg = {0.08f, 0.09f, 0.11f, 0.78f};
+        gtk_snapshot_append_color (snapshot, &bbg, &pill_bg);
+        gtk_snapshot_pop (snapshot);
+        graphene_point_t pt = GRAPHENE_POINT_INIT (bx, by);
+        gtk_snapshot_save (snapshot);
+        gtk_snapshot_translate (snapshot, &pt);
+        GdkRGBA fg = {1.0f, 1.0f, 1.0f, 0.96f};
+        gtk_snapshot_append_layout (snapshot, lay, &fg);
+        gtk_snapshot_restore (snapshot);
+        pango_font_description_free (fd);
+        g_object_unref (lay);
+      }
+
+      gtk_snapshot_pop (snapshot);
+
+      // Subtle border, or bright accent highlight when drop-hovered.
+      const bool is_drop = (static_cast<int> (ri) == self->remote_drop_target);
+      float bw = is_drop ? 2.5f : 1.0f;
+      float widths[4] = {bw, bw, bw, bw};
+      GdkRGBA bc = is_drop ? self->indicator_color
+                           : GdkRGBA{1.0f, 1.0f, 1.0f, 0.25f};
+      if (is_drop) {
+        GdkRGBA active_accent{};
+        if (winome_shell_active_accent_rgba (&active_accent))
+          bc = active_accent;
+      }
+      GdkRGBA bcols[4] = {bc, bc, bc, bc};
+      gtk_snapshot_append_border (snapshot, &rclip, widths, bcols);
+    }
+    gtk_snapshot_pop (snapshot);
+  }
+
   if (has_transform)
     gtk_snapshot_restore (snapshot);
 }
@@ -313,6 +419,8 @@ winome_thumbs_measure (GtkWidget *widget, GtkOrientation orientation,
       right = std::max (right, pill.x + pill.w);
     if (self->has_add_pill)
       right = std::max (right, self->add_pill.x + self->add_pill.w);
+    for (const ThumbRect &rp : self->remote_pills)
+      right = std::max (right, rp.x + rp.w);
     w = (int)(right + self->padding + 0.5);
     h = (int)(self->pills[0].h + 2 * self->padding + 0.5);
   }
@@ -383,9 +491,75 @@ clear_pill_wallpapers (WinomeThumbs *self)
 }
 
 static void
+clear_remote_targets (WinomeThumbs *self)
+{
+  for (auto &rt : self->remote_targets)
+    g_clear_object (&rt.wallpaper);
+  self->remote_targets.clear ();
+  self->remote_pills.clear ();
+  self->remote_drop_target = -1;
+}
+
+static void
+layout_remote_pills (WinomeThumbs *self)
+{
+  self->remote_pills.clear ();
+  if (self->pills.empty () || self->remote_targets.empty () ||
+      self->remote_expand <= 0.005) {
+    return;
+  }
+  const double thumb_w = self->pills[0].w;
+  const double thumb_h = self->pills[0].h;
+  const double y = self->pills[0].y;
+  double base_right = self->pills.back ().x + self->pills.back ().w;
+  if (self->has_add_pill)
+    base_right = std::max (base_right, self->add_pill.x + self->add_pill.w);
+  double x = base_right + self->spacing * 1.4;
+  const double w_eff = std::max (4.0, thumb_w * self->remote_expand);
+  for (size_t i = 0; i < self->remote_targets.size (); ++i) {
+    self->remote_pills.push_back (ThumbRect{x, y, w_eff, thumb_h});
+    x += w_eff + self->spacing * self->remote_expand;
+  }
+}
+
+static gboolean
+remote_expand_tick (GtkWidget *widget, GdkFrameClock *, gpointer user_data)
+{
+  auto *self = WINOME_THUMBS (user_data);
+  if (self == nullptr)
+    return G_SOURCE_REMOVE;
+  const gint64 elapsed_us = g_get_monotonic_time () - self->remote_anim_start_us;
+  constexpr double kDurUs = 180000.0;
+  double t = std::clamp (static_cast<double> (elapsed_us) / kDurUs, 0.0, 1.0);
+  const double eased = 1.0 - (1.0 - t) * (1.0 - t);
+  self->remote_expand =
+      self->remote_expand_from +
+      (self->remote_expand_to - self->remote_expand_from) * eased;
+  layout_remote_pills (self);
+  gtk_widget_queue_resize (widget);
+  gtk_widget_queue_draw (widget);
+  if (t >= 1.0) {
+    self->remote_expand = self->remote_expand_to;
+    self->remote_anim_source = 0;
+    if (self->remote_expand <= 0.005)
+      clear_remote_targets (self);
+    layout_remote_pills (self);
+    gtk_widget_queue_resize (widget);
+    gtk_widget_queue_draw (widget);
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+static void
 winome_thumbs_dispose (GObject *object)
 {
   WinomeThumbs *self = WINOME_THUMBS (object);
+  if (self->remote_anim_source != 0) {
+    gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->remote_anim_source);
+    self->remote_anim_source = 0;
+  }
+  clear_remote_targets (self);
   g_clear_object (&self->wallpaper);
   clear_pill_wallpapers (self);
   G_OBJECT_CLASS (winome_thumbs_parent_class)->dispose (object);
@@ -396,8 +570,11 @@ winome_thumbs_finalize (GObject *object)
 {
   WinomeThumbs *self = WINOME_THUMBS (object);
   using ThumbVecT = std::vector<ThumbRect>;
+  using RemoteVecT = std::vector<RemoteMonitorThumbTarget>;
   using TexVecT = std::vector<GdkTexture *>;
   using ColorVecT = std::vector<uint32_t>;
+  self->remote_pills.~ThumbVecT ();
+  self->remote_targets.~RemoteVecT ();
   self->pills.~ThumbVecT ();
   self->pill_wallpapers.~TexVecT ();
   self->pill_colors.~ColorVecT ();
@@ -420,11 +597,19 @@ winome_thumbs_init (WinomeThumbs *self)
   // g_object_new zero-fills C structs without running C++ constructors or
   // default member initializers.
   new (&self->pills) std::vector<ThumbRect> ();
+  new (&self->remote_targets) std::vector<RemoteMonitorThumbTarget> ();
+  new (&self->remote_pills) std::vector<ThumbRect> ();
   new (&self->pill_wallpapers) std::vector<GdkTexture *> ();
   new (&self->pill_colors) std::vector<uint32_t> ();
   self->active = -1;
   self->hover_index = -1;
   self->drop_target = -1;
+  self->remote_drop_target = -1;
+  self->remote_expand = 0.0;
+  self->remote_expand_from = 0.0;
+  self->remote_expand_to = 0.0;
+  self->remote_anim_start_us = 0;
+  self->remote_anim_source = 0;
   self->indicator_value = -1.0;
   self->anim_scale = 1.0;
   self->anim_translate_y = 0.0;
@@ -537,11 +722,101 @@ overview_thumbs_repopulate (GtkWidget *thumbs, int count, int active,
   }
   g_set_object (&self->wallpaper, wallpaper);
 
+  layout_remote_pills (self);
+
   const int new_w = overview_thumbs_get_width (thumbs);
   const int new_h = overview_thumbs_get_height (thumbs);
   if (new_w != old_w || new_h != old_h)
     gtk_widget_queue_resize (thumbs);
   gtk_widget_queue_draw (thumbs);
+}
+
+void
+overview_thumbs_set_remote_targets (
+    GtkWidget *thumbs,
+    const std::vector<RemoteMonitorThumbTarget> &targets)
+{
+  if (thumbs == nullptr)
+    return;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  if (targets.empty ()) {
+    if (self->remote_targets.empty () && self->remote_expand <= 0.005)
+      return;
+    self->remote_drop_target = -1;
+    self->remote_expand_from = self->remote_expand;
+    self->remote_expand_to = 0.0;
+    self->remote_anim_start_us = g_get_monotonic_time ();
+    if (self->remote_anim_source == 0) {
+      self->remote_anim_source =
+          gtk_widget_add_tick_callback (thumbs, remote_expand_tick, self, nullptr);
+    }
+    return;
+  }
+
+  for (auto &rt : self->remote_targets)
+    g_clear_object (&rt.wallpaper);
+  self->remote_targets = targets;
+  for (auto &rt : self->remote_targets) {
+    if (rt.wallpaper != nullptr)
+      g_object_ref (rt.wallpaper);
+  }
+  self->remote_drop_target = -1;
+  self->remote_expand_from = self->remote_expand;
+  self->remote_expand_to = 1.0;
+  self->remote_anim_start_us = g_get_monotonic_time ();
+  if (self->remote_anim_source == 0) {
+    self->remote_anim_source =
+        gtk_widget_add_tick_callback (thumbs, remote_expand_tick, self, nullptr);
+  }
+  layout_remote_pills (self);
+  gtk_widget_queue_resize (thumbs);
+  gtk_widget_queue_draw (thumbs);
+}
+
+void
+overview_thumbs_set_remote_drop_target (GtkWidget *thumbs, int remote_index)
+{
+  if (thumbs == nullptr)
+    return;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  if (self->remote_drop_target != remote_index) {
+    self->remote_drop_target = remote_index;
+    gtk_widget_queue_draw (thumbs);
+  }
+}
+
+int
+overview_thumbs_remote_drop_target_at (GtkWidget *thumbs,
+                                       double x,
+                                       double y,
+                                       HMONITOR *out_mon,
+                                       int *out_ws)
+{
+  if (thumbs == nullptr)
+    return -1;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  if (self->remote_pills.empty () || self->remote_expand < 0.25)
+    return -1;
+  const double v_top = self->remote_pills[0].y - self->padding - 6.0;
+  const double v_bot =
+      self->remote_pills[0].y + self->remote_pills[0].h + self->padding + 6.0;
+  if (y < v_top || y > v_bot)
+    return -1;
+  for (size_t i = 0; i < self->remote_pills.size () &&
+                     i < self->remote_targets.size ();
+       ++i) {
+    const ThumbRect &rp = self->remote_pills[i];
+    const double left = rp.x - self->spacing * 0.5;
+    const double right = rp.x + rp.w + self->spacing * 0.5;
+    if (x >= left && x <= right) {
+      if (out_mon != nullptr)
+        *out_mon = self->remote_targets[i].monitor;
+      if (out_ws != nullptr)
+        *out_ws = self->remote_targets[i].workspace_index;
+      return static_cast<int> (i);
+    }
+  }
+  return -1;
 }
 
 void
@@ -599,6 +874,8 @@ overview_thumbs_get_width (GtkWidget *thumbs)
     right = std::max (right, pill.x + pill.w);
   if (self->has_add_pill)
     right = std::max (right, self->add_pill.x + self->add_pill.w);
+  for (const ThumbRect &rp : self->remote_pills)
+    right = std::max (right, rp.x + rp.w);
   return (int)(right + self->padding + 0.5);
 }
 

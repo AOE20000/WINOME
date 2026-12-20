@@ -162,6 +162,11 @@ using DashWorkspaceDropCb = bool (*) (const std::string &app_id,
                                       double root_x, double root_y, bool commit,
                                       void *user_data);
 
+// Track HSHELL_FLASH (0x8006) window attention state so non-Toast Win32 apps
+// (e.g. WeChat, WeCom, QQ) display an attention badge on the Dash (#22).
+void note_window_flash (HWND hwnd, bool flashing);
+bool is_window_flashing (HWND hwnd);
+
 // Create the dash. @root_fixed is the overview root GtkFixed; the floating
 // hover label is added there so it can extend above the dash allocation.
 GtkWidget *overview_dash_new (GtkWidget *root_fixed);

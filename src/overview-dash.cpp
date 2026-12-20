@@ -39,15 +39,20 @@
 #include <cmath>
 #include <cwchar>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 #include <wchar.h>
 
 namespace winome {
 
 namespace {
+
+std::mutex g_flash_mu;
+std::unordered_set<HWND> g_flashing_hwnds;
 
 // dash.js baseIconSizes
 constexpr int kBaseIconSizes[] = {16, 22, 24, 32, 48, 64};
@@ -2100,6 +2105,27 @@ pinned_fallback_label (const std::string &id)
 
 // Exported for the overview window-preview hover chrome (windowPreview.js
 // shows the window's application icon at ICON_SIZE 64 logical px on hover).
+void
+note_window_flash (HWND hwnd, bool flashing)
+{
+  if (hwnd == nullptr)
+    return;
+  std::lock_guard<std::mutex> lk (g_flash_mu);
+  if (flashing)
+    g_flashing_hwnds.insert (hwnd);
+  else
+    g_flashing_hwnds.erase (hwnd);
+}
+
+bool
+is_window_flashing (HWND hwnd)
+{
+  if (hwnd == nullptr)
+    return false;
+  std::lock_guard<std::mutex> lk (g_flash_mu);
+  return g_flashing_hwnds.count (hwnd) > 0;
+}
+
 GdkTexture *
 winome_window_app_icon (HWND hwnd, int size)
 {
@@ -2775,6 +2801,12 @@ overview_dash_repopulate (
     }
     if (cfg.show_app_unread_badges) {
       int cnt = notifications_unread_count_for_app (cand.app.id, cand.app.name);
+      for (HWND hw : cand.app.windows) {
+        if (IsWindow (hw) && is_window_flashing (hw)) {
+          cnt = std::max (cnt, 1);
+          break;
+        }
+      }
       if (cfg.parse_title_unread_badges && !cand.app.windows.empty ()) {
         int title_max = 0;
         for (HWND hw : cand.app.windows) {

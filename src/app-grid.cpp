@@ -993,9 +993,9 @@ show_tile_context_menu (GtkWidget *tile, WinomeAppGrid *self,
   install_bundled_fonts (popover);
   gtk_widget_add_css_class (popover, "winome-context-popover");
   gtk_widget_set_parent (popover, tile);
-  gtk_popover_set_has_arrow (GTK_POPOVER (popover), FALSE);
-  gtk_popover_set_position (GTK_POPOVER (popover), GTK_POS_RIGHT);
-  gtk_popover_set_offset (GTK_POPOVER (popover), 6, 0);
+  gtk_popover_set_has_arrow (GTK_POPOVER (popover), TRUE);
+  gtk_popover_set_position (GTK_POPOVER (popover), GTK_POS_BOTTOM);
+  gtk_popover_set_offset (GTK_POPOVER (popover), 0, 4);
   gtk_popover_set_autohide (GTK_POPOVER (popover), TRUE);
 
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
@@ -1181,9 +1181,9 @@ show_folder_context_menu (GtkWidget *tile, WinomeAppGrid *self,
   install_bundled_fonts (popover);
   gtk_widget_add_css_class (popover, "winome-context-popover");
   gtk_widget_set_parent (popover, tile);
-  gtk_popover_set_has_arrow (GTK_POPOVER (popover), FALSE);
-  gtk_popover_set_position (GTK_POPOVER (popover), GTK_POS_RIGHT);
-  gtk_popover_set_offset (GTK_POPOVER (popover), 6, 0);
+  gtk_popover_set_has_arrow (GTK_POPOVER (popover), TRUE);
+  gtk_popover_set_position (GTK_POPOVER (popover), GTK_POS_BOTTOM);
+  gtk_popover_set_offset (GTK_POPOVER (popover), 0, 4);
   gtk_popover_set_autohide (GTK_POPOVER (popover), TRUE);
 
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
@@ -2555,8 +2555,38 @@ close_folder_dialog (WinomeAppGrid *self)
   self->folder_editing_name = false;
   self->folder_last_scroll_us = 0;
   self->folder_scroll_accum = 0.0;
-  gtk_widget_set_visible (win, FALSE);
-  gtk_window_destroy (GTK_WINDOW (win));
+  // Smooth 130ms fade-out close transition matching GNOME AppFolderDialog
+  // instead of an abrupt synchronous disappearance (#8).
+  if (gtk_widget_get_visible (win) && gtk_widget_get_mapped (win)) {
+    gtk_widget_set_can_target (win, FALSE);
+    struct FolderCloseAnim {
+      gint64 start_us = 0;
+      double start_opacity = 1.0;
+    };
+    auto *anim = new FolderCloseAnim{g_get_monotonic_time (),
+                                     gtk_widget_get_opacity (win)};
+    gtk_widget_add_tick_callback (
+        win,
+        +[] (GtkWidget *w, GdkFrameClock *, gpointer ud) -> gboolean {
+          auto *a = static_cast<FolderCloseAnim *> (ud);
+          const double t = std::clamp (
+              static_cast<double> (g_get_monotonic_time () - a->start_us) /
+                  130000.0,
+              0.0, 1.0);
+          gtk_widget_set_opacity (w, a->start_opacity * (1.0 - t));
+          if (t >= 1.0) {
+            gtk_widget_set_visible (w, FALSE);
+            gtk_window_destroy (GTK_WINDOW (w));
+            return G_SOURCE_REMOVE;
+          }
+          return G_SOURCE_CONTINUE;
+        },
+        anim,
+        +[] (gpointer p) { delete static_cast<FolderCloseAnim *> (p); });
+  } else {
+    gtk_widget_set_visible (win, FALSE);
+    gtk_window_destroy (GTK_WINDOW (win));
+  }
 
   if (self->content_box != nullptr) {
     gtk_widget_set_opacity (self->content_box, 1.0);

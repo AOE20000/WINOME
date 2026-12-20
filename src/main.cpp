@@ -42,6 +42,7 @@
 #include "overview-trigger.h"
 #include "overview.h"
 #include "perf-metrics.h"
+#include "overview-dash.h"
 #include "plugin-host.h"
 #include "plugin-ui-gtk.h"
 #include "quick-settings.h"
@@ -950,6 +951,30 @@ constexpr UINT WINOME_CMD_OPEN_SETTINGS = WM_APP + 104;
 
 static HWND g_control_hwnd = nullptr;
 static UINT g_msg_taskbar_created = 0;
+static UINT g_msg_shellhook = 0;
+static guint g_resume_warmup_timer = 0;
+
+static gboolean
+idle_post_resume_warmup (gpointer G_GNUC_UNUSED data)
+{
+  g_resume_warmup_timer = 0;
+  // Async post-resume / post-unlock warmup (#14/#32): bring paged-out workers
+  // and caches warm in the background so the user's first click stays instant.
+  (void)winome::cache_medium_il_token_from_explorer ();
+  winome::overview_validate_wallpaper_async ();
+  winome::background_apps_refresh_async (true);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_post_resume_warmup (void)
+{
+  if (g_resume_warmup_timer != 0)
+    g_source_remove (g_resume_warmup_timer);
+  g_resume_warmup_timer =
+      g_timeout_add_full (G_PRIORITY_LOW, 1500, idle_post_resume_warmup,
+                          nullptr, nullptr);
+}
 static guint g_deferred_plugins_idle = 0;
 static guint g_startup_overview_idle = 0;
 static gint64 g_startup_overview_gate_start_us = 0;
@@ -1038,6 +1063,17 @@ control_wnd_proc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
       g_idle_add (idle_on_explorer_restarted, nullptr);
     return 0;
   }
+  if (g_msg_shellhook != 0 && msg == g_msg_shellhook) {
+    // HSHELL_FLASH (0x8006) / HSHELL_WINDOWACTIVATED (4) / RUDEAPPACTIVATED (0x8004)
+    // track Win32 attention flashing for non-Toast apps (WeChat/WeCom/QQ, #22).
+    HWND target = reinterpret_cast<HWND> (lParam);
+    if (wParam == 0x8006u) {
+      winome::note_window_flash (target, true);
+    } else if (wParam == 4u || wParam == 0x8004u || wParam == 2u) {
+      winome::note_window_flash (target, false);
+    }
+    return 0;
+  }
   switch (msg) {
   case WINOME_CMD_SHOW_OVERVIEW:
     g_idle_add (idle_open_overview, nullptr);
@@ -1052,11 +1088,27 @@ control_wnd_proc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     g_idle_add (idle_open_settings, nullptr);
     return 0;
   case WM_POWERBROADCAST:
-    if ((wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) &&
-        winome::get_config ().auto_time_sync) {
-      winome::trigger_windows_time_resync_async ();
+    if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND) {
+      if (winome::get_config ().auto_time_sync)
+        winome::trigger_windows_time_resync_async ();
+      g_idle_add (
+          +[] (gpointer) -> gboolean {
+            schedule_post_resume_warmup ();
+            return G_SOURCE_REMOVE;
+          },
+          nullptr);
     }
     return TRUE;
+  case WM_WTSSESSION_CHANGE:
+    if (wParam == WTS_SESSION_UNLOCK) {
+      g_idle_add (
+          +[] (gpointer) -> gboolean {
+            schedule_post_resume_warmup ();
+            return G_SOURCE_REMOVE;
+          },
+          nullptr);
+    }
+    return 0;
   case WM_QUERYENDSESSION:
     return TRUE;
   case WM_ENDSESSION:
@@ -1089,16 +1141,19 @@ create_control_window (void)
   // IPC and broadcast session-end messages (WM_QUERYENDSESSION/WM_ENDSESSION)
   // reach the window reliably.
   g_msg_taskbar_created = RegisterWindowMessageW (L"TaskbarCreated");
+  g_msg_shellhook = RegisterWindowMessageW (L"SHELLHOOK");
   g_control_hwnd = CreateWindowExW (0, kControlWindowClass, L"WINOME Control",
                                     WS_POPUP, 0, 0, 0, 0,
                                     nullptr, nullptr, inst, nullptr);
   if (g_control_hwnd != nullptr) {
+    (void)RegisterShellHookWindow (g_control_hwnd);
     const UINT allowed_msgs[] = {
         WINOME_CMD_SHOW_OVERVIEW,
         WINOME_CMD_RELOAD_CONFIG,
         WINOME_CMD_QUIT,
         WINOME_CMD_OPEN_SETTINGS,
         g_msg_taskbar_created,
+        g_msg_shellhook,
     };
     for (UINT m : allowed_msgs) {
       if (m != 0)
@@ -1110,7 +1165,12 @@ create_control_window (void)
 static void
 destroy_control_window (void)
 {
+  if (g_resume_warmup_timer != 0) {
+    g_source_remove (g_resume_warmup_timer);
+    g_resume_warmup_timer = 0;
+  }
   if (g_control_hwnd != nullptr) {
+    DeregisterShellHookWindow (g_control_hwnd);
     DestroyWindow (g_control_hwnd);
     g_control_hwnd = nullptr;
   }

@@ -472,4 +472,56 @@ inline bool should_show_overview_workspace_thumbs(bool multi_workspace,
   return desktop_count > threshold;
 }
 
+struct FlickMonitorCandidate {
+  HMONITOR monitor = nullptr;
+  RECT rect{};
+};
+
+// Resolve an inertia flick-to-monitor window drag gesture ("向另一屏幕方向甩出窗口",
+// Item 29): given the source monitor rect, candidate target monitors, and the
+// pointer release velocity (@vx_px_s, @vy_px_s in physical pixels/sec), return
+// the best aligned adjacent monitor or nullptr when velocity is below threshold
+// or no monitor lies within the ~50-degree flick cone.
+inline HMONITOR resolve_flick_target_monitor(
+    const RECT& src_rect,
+    const std::vector<FlickMonitorCandidate>& others,
+    double vx_px_s,
+    double vy_px_s,
+    int scale) {
+  const double s = static_cast<double>(std::max(scale, 1));
+  const double speed = std::hypot(vx_px_s, vy_px_s);
+  const double min_speed = 900.0 * s;
+  if (speed < min_speed || others.empty())
+    return nullptr;
+
+  const double nvx = vx_px_s / speed;
+  const double nvy = vy_px_s / speed;
+  const double src_cx = 0.5 * (src_rect.left + src_rect.right);
+  const double src_cy = 0.5 * (src_rect.top + src_rect.bottom);
+
+  HMONITOR best = nullptr;
+  double best_score = -1.0;
+  for (const auto& cand : others) {
+    if (cand.monitor == nullptr)
+      continue;
+    const double dst_cx = 0.5 * (cand.rect.left + cand.rect.right);
+    const double dst_cy = 0.5 * (cand.rect.top + cand.rect.bottom);
+    const double dx = dst_cx - src_cx;
+    const double dy = dst_cy - src_cy;
+    const double dist = std::hypot(dx, dy);
+    if (dist < 1.0)
+      continue;
+    const double cos_align = (dx * nvx + dy * nvy) / dist;
+    if (cos_align < 0.65)
+      continue;
+    // Prefer higher directional alignment and nearer adjacent monitors.
+    const double score = cos_align - (dist / (10000.0 * s));
+    if (score > best_score) {
+      best_score = score;
+      best = cand.monitor;
+    }
+  }
+  return best;
+}
+
 }  // namespace winome
