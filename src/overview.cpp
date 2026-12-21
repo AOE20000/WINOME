@@ -5256,7 +5256,7 @@ destroy_previews (void)
   m_scale_anims.clear ();
   m_hover_index = -1;
   m_last_hovered_slot = -1;
-  reset_drag_state ();
+  reset_drag_state (false);
 }
 
 void
@@ -6523,7 +6523,7 @@ place_overview_locked (bool opening, int switch_dir = 0,
   m_last_internal_switch_to = -1;
   if (m_drag_active || m_drag_slot >= 0 || m_drag_thumbs_revealed ||
       m_drag_ws_shrink_source != 0)
-    reset_drag_state ();
+    reset_drag_state (false);
   g_print ("[ov] desktops=%zu active=%d\n", m_desktops.size (),
            m_desktop_active);
   ensure_view_wallpapers_loaded (mi.rcMonitor);
@@ -7794,7 +7794,7 @@ switch_workspace_animated (int to, bool is_internal = false,
   // new workspace instead of freezing for up to 250ms waiting for settle!
   if (m_anim.source != 0) {
     set_hover (-1, true);
-    reset_drag_state ();
+    reset_drag_state (false);
     m_anim.from_state = m_target_state;
     m_anim.bg_from = m_bg_cur;
     m_ws_anim_from_boxes =
@@ -7888,7 +7888,7 @@ start_state_transition (ControlsState to_state, guint duration_ms)
   cancel_settle_hover ();
   cancel_post_hide_workarea ();
   set_hover (-1, true, false);
-  reset_drag_state ();
+  reset_drag_state (false);
 
   m_opening_in_progress = false;
   m_anim_includes_ws_switch = false;
@@ -8248,7 +8248,7 @@ finish_hide (void)
     if (g_focused_view == nullptr)
       g_pending_shift_app_grid.store (false, std::memory_order_release);
   }
-  reset_drag_state ();
+  reset_drag_state (false);
   m_drag_end_us = 0;
   m_press_slot_hwnd = nullptr;
   m_press_slot_ws = -1;
@@ -8638,9 +8638,9 @@ drag_ws_shrink_tick (GtkWidget *widget G_GNUC_UNUSED,
 }
 
 void
-reset_drag_state (void)
+reset_drag_state (bool restore_visuals = true)
 {
-  stop_drag_ws_shrink_anim (true);
+  stop_drag_ws_shrink_anim (restore_visuals);
   if (m_drag_tick_source != 0 && m_window != nullptr) {
     gtk_widget_remove_tick_callback (m_window, m_drag_tick_source);
     m_drag_tick_source = 0;
@@ -8649,7 +8649,7 @@ reset_drag_state (void)
     gtk_widget_remove_tick_callback (m_window, m_drag_snapback_source);
     m_drag_snapback_source = 0;
   }
-  if (m_drag_snapback_slot >= 0 &&
+  if (restore_visuals && m_drag_snapback_slot >= 0 &&
       m_drag_snapback_slot < static_cast<int> (m_slots.size ())) {
     SlotEntry &s = m_slots[static_cast<size_t> (m_drag_snapback_slot)];
     apply_thumb_rect (s, s.rect, 255);
@@ -8666,7 +8666,8 @@ reset_drag_state (void)
   m_drag_vy_px_s = 0.0;
   if (m_drag_drop_ws_peek != -1) {
     m_drag_drop_ws_peek = -1;
-    redraw_ws_bg ();
+    if (restore_visuals)
+      redraw_ws_bg ();
   }
   if (m_thumbs != nullptr) {
     overview_thumbs_set_drop_target (m_thumbs, -1);
@@ -9190,6 +9191,7 @@ on_drag_end (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
     const int tgt = resolve_drag_drop_workspace (end_px, end_py, scale,
                                                  &thumb_pill, &peek_ws);
     if (tgt >= 0 && target_hwnd != nullptr && IsWindow (target_hwnd)) {
+      g_suppress_ws_change_rebuild = true;
       if (tgt < (int)m_desktops.size () && tgt != m_desktop_active) {
         moved = ws::move_window_to_workspace (target_hwnd, src_mon, tgt);
       } else if (tgt == (int)m_desktops.size () && ws::create_workspace (src_mon)) {
@@ -9197,6 +9199,7 @@ on_drag_end (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
         if (n > 0)
           moved = ws::move_window_to_workspace (target_hwnd, src_mon, n - 1);
       }
+      g_suppress_ws_change_rebuild = false;
     }
 
     // Flick-to-monitor inertia ("向另一屏幕方向甩出窗口", Item 29): if the user
@@ -9226,7 +9229,7 @@ on_drag_end (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
   }
 
   if (moved) {
-    reset_drag_state ();
+    reset_drag_state (false);
     overview_refresh_all_open ();
     // Explorer may finish committing the moved window's desktop GUID a few
     // dozen ms asynchronously; run a lightweight follow-up dash refresh so
