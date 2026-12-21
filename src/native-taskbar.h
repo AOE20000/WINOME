@@ -15,12 +15,18 @@
 namespace winome {
 
 // Pure helper: ABM_SETSTATE(ABS_AUTOHIDE) is global to the shell taskbar, so
-// only the primary Shell_TrayWnd should ever send it, and only when not already
-// autohide and not blocked by another auto-hide AppBar on the same screen edge.
-inline bool should_send_taskbar_autohide_state(bool is_primary,
-                                               bool already_autohide,
-                                               bool edge_occupied_by_other) {
-  return is_primary && !already_autohide && !edge_occupied_by_other;
+// only the primary Shell_TrayWnd should ever send it, and only when Explorer
+// actually responded (not timed out through TrayHost), we have not already
+// applied autohide to this Explorer PID, it is not already autohide, and no
+// other auto-hide AppBar occupies that edge on any monitor.
+inline bool should_send_taskbar_autohide_state(
+    bool is_primary,
+    bool already_autohide,
+    bool edge_occupied_by_other,
+    bool explorer_responsive = true,
+    bool already_applied_for_pid = false) {
+  return is_primary && explorer_responsive && !already_applied_for_pid &&
+         !already_autohide && !edge_occupied_by_other;
 }
 
 enum class TaskbarRehideAction {
@@ -182,6 +188,7 @@ class NativeTaskbar {
   static inline std::atomic_bool primary_cloaked_{false};
   static inline std::atomic_bool cloak_fallback_active_{false};
   static inline std::atomic_int burst_passes_pending_{0};
+  static inline std::atomic<DWORD> autohide_applied_pid_{0};
 
   // Keeper thread lifecycle: the thread waits on stop_event_ and rehide_event_,
   // waking immediately on async re-hide requests or every kRehideIntervalMs to

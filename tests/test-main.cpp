@@ -5407,6 +5407,8 @@ int main() {
   CHECK(!winome::should_send_taskbar_autohide_state(false, false, false));
   CHECK(!winome::should_send_taskbar_autohide_state(true, true, false));
   CHECK(!winome::should_send_taskbar_autohide_state(true, false, true));
+  CHECK(!winome::should_send_taskbar_autohide_state(true, false, false, false, false));
+  CHECK(!winome::should_send_taskbar_autohide_state(true, false, false, true, true));
 
   // Overlay style hardening preserves non-frame bits and clears min/max/thickframe.
   const LONG_PTR stripped = winome::strip_overlay_minimize_styles(

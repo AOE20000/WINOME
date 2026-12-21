@@ -834,6 +834,7 @@ position_panel (GtkWidget *panel)
     g_primary_monitor = primary_rect;
     save_recovery_workarea (g_primary_monitor);
     winome::reset_workarea_assert_guard ();
+    winome::NativeTaskbar::request_rehide_async (nullptr, true, false);
     winome::invalidate_brightness_cache ();
     winome::hot_corner_refresh_bounds ();
     winome::evaluate_fullscreen_state ();
@@ -872,6 +873,7 @@ position_panel (GtkWidget *panel)
         6000,
         [] (gpointer G_GNUC_UNUSED) -> gboolean {
           g_theme_wallpaper_late_check_timer = 0;
+          winome::NativeTaskbar::request_rehide_async (nullptr, false, false);
           winome::overview_validate_wallpaper_async ();
           return G_SOURCE_REMOVE;
         },
@@ -897,7 +899,10 @@ position_panel (GtkWidget *panel)
   };
   mm_cbs.on_os_primary_display_changed = [] () {
     g_print ("[shell] OS primary display changed; re-suppressing taskbar & reasserting workarea\n");
-    winome::NativeTaskbar::on_explorer_restarted ();
+    // Explorer did NOT restart — only the primary display migrated. Use
+    // request_rehide_async (not on_explorer_restarted) so we clip/re-hide
+    // without re-firing ABM_SETSTATE(ABS_AUTOHIDE) during display migration.
+    winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
     HMONITOR os_pri = winome::monitor_manager_os_primary_monitor ();
     MONITORINFO os_mi {};
     os_mi.cbSize = sizeof (os_mi);
