@@ -90,6 +90,8 @@ struct WinomeThumbs {
   void (*add_cb) (void *data) = nullptr;
   void (*remove_cb) (int index, void *data) = nullptr;
   void *manage_data = nullptr;
+  void (*size_changed_cb) (void *data) = nullptr;
+  void *size_changed_data = nullptr;
 };
 
 struct WinomeThumbsClass {
@@ -522,6 +524,13 @@ layout_remote_pills (WinomeThumbs *self)
   }
 }
 
+static void
+notify_size_changed (WinomeThumbs *self)
+{
+  if (self != nullptr && self->size_changed_cb != nullptr)
+    self->size_changed_cb (self->size_changed_data);
+}
+
 static gboolean
 remote_expand_tick (GtkWidget *widget, GdkFrameClock *, gpointer user_data)
 {
@@ -546,8 +555,10 @@ remote_expand_tick (GtkWidget *widget, GdkFrameClock *, gpointer user_data)
     layout_remote_pills (self);
     gtk_widget_queue_resize (widget);
     gtk_widget_queue_draw (widget);
+    notify_size_changed (self);
     return G_SOURCE_REMOVE;
   }
+  notify_size_changed (self);
   return G_SOURCE_CONTINUE;
 }
 
@@ -620,6 +631,8 @@ winome_thumbs_init (WinomeThumbs *self)
   self->indicator_width = kIndicatorWidthFallback;
   self->indicator_radius = kIndicatorRadiusFallback;
   self->live_dwm_active = false;
+  self->size_changed_cb = nullptr;
+  self->size_changed_data = nullptr;
   gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
   GtkEventController *motion = gtk_event_controller_motion_new ();
   g_signal_connect (motion, "enter", G_CALLBACK (winome_thumbs_motion), self);
@@ -722,6 +735,21 @@ overview_thumbs_repopulate (GtkWidget *thumbs, int count, int active,
   }
   g_set_object (&self->wallpaper, wallpaper);
 
+  // Normal (non-drag) repopulation must never inherit stale remote-monitor
+  // drag pills from a previous drag, or compute_geometry() will center the
+  // strip for a wider multi-monitor layout and leave local pills off-center.
+  if (!force_show &&
+      (!self->remote_targets.empty () || self->remote_expand > 0.005 ||
+       self->remote_anim_source != 0)) {
+    if (self->remote_anim_source != 0) {
+      gtk_widget_remove_tick_callback (thumbs, self->remote_anim_source);
+      self->remote_anim_source = 0;
+    }
+    self->remote_expand = 0.0;
+    self->remote_expand_from = 0.0;
+    self->remote_expand_to = 0.0;
+    clear_remote_targets (self);
+  }
   layout_remote_pills (self);
 
   const int new_w = overview_thumbs_get_width (thumbs);
@@ -729,6 +757,41 @@ overview_thumbs_repopulate (GtkWidget *thumbs, int count, int active,
   if (new_w != old_w || new_h != old_h)
     gtk_widget_queue_resize (thumbs);
   gtk_widget_queue_draw (thumbs);
+}
+
+void
+overview_thumbs_clear_remote_targets_immediate (GtkWidget *thumbs)
+{
+  if (thumbs == nullptr)
+    return;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  const int old_w = overview_thumbs_get_width (thumbs);
+  if (self->remote_anim_source != 0) {
+    gtk_widget_remove_tick_callback (thumbs, self->remote_anim_source);
+    self->remote_anim_source = 0;
+  }
+  self->remote_expand = 0.0;
+  self->remote_expand_from = 0.0;
+  self->remote_expand_to = 0.0;
+  clear_remote_targets (self);
+  const int new_w = overview_thumbs_get_width (thumbs);
+  if (new_w != old_w) {
+    gtk_widget_queue_resize (thumbs);
+    notify_size_changed (self);
+  }
+  gtk_widget_queue_draw (thumbs);
+}
+
+void
+overview_thumbs_set_size_changed_cb (GtkWidget *thumbs,
+                                     void (*cb) (void *data),
+                                     void *data)
+{
+  if (thumbs == nullptr)
+    return;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  self->size_changed_cb = cb;
+  self->size_changed_data = data;
 }
 
 void

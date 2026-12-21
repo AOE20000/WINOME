@@ -9478,6 +9478,48 @@ int main() {
     CHECK(winome::resolve_flick_target_monitor(mon1, cands, 1200.0, 0.0, 2) == nullptr);
   }
 
+  // Regression tests: dual-monitor centered thumbnail shift + zero mini-preview
+  // drift, single background-apps Step-3 button escalation, and color-coded
+  // tray attention detection.
+  {
+    // 1. Centered thumbnail strip shift & round-trip delta-X at 1x and 2x DPI.
+    const auto init_1x = winome::compute_centered_thumbs_shift(1920, 420, 1, 0, false);
+    CHECK(init_1x.new_x_logical == 750);
+    CHECK(init_1x.new_x_phys == 750);
+    CHECK(init_1x.delta_x_phys == 0);
+    const auto exp_1x = winome::compute_centered_thumbs_shift(1920, 720, 1, init_1x.new_x_phys, true);
+    CHECK(exp_1x.new_x_logical == 600);
+    CHECK(exp_1x.delta_x_phys == -150);
+    const auto col_1x = winome::compute_centered_thumbs_shift(1920, 420, 1, exp_1x.new_x_phys, true);
+    CHECK(col_1x.new_x_phys == init_1x.new_x_phys);
+    CHECK(exp_1x.delta_x_phys + col_1x.delta_x_phys == 0);
+
+    const auto init_2x = winome::compute_centered_thumbs_shift(3840, 421, 2, 0, false);
+    const auto exp_2x = winome::compute_centered_thumbs_shift(3840, 720, 2, init_2x.new_x_phys, true);
+    const auto col_2x = winome::compute_centered_thumbs_shift(3840, 421, 2, exp_2x.new_x_phys, true);
+    CHECK(col_2x.new_x_phys == init_2x.new_x_phys);
+    CHECK(exp_2x.delta_x_phys + col_2x.delta_x_phys == 0);
+
+    // 2. Background apps single close button escalates to Step-3 ONLY when
+    //    Steps 1-2 failed (not merely on moved_to_foreground).
+    winome::BackgroundAppEntry bg_ok{};
+    bg_ok.moved_to_foreground = false;
+    bg_ok.close_failed = false;
+    CHECK(!winome::should_use_force_kill_button(bg_ok));
+    bg_ok.moved_to_foreground = true;
+    CHECK(!winome::should_use_force_kill_button(bg_ok));
+    bg_ok.close_failed = true;
+    CHECK(winome::should_use_force_kill_button(bg_ok));
+
+    // 3. Tray blinking attention: transparent bitmap detection + hold window.
+    CHECK(winome::is_tray_rgba_fully_transparent({0, 0, 0, 0, 255, 10, 20, 0}));
+    CHECK(!winome::is_tray_rgba_fully_transparent({0, 0, 0, 0, 255, 10, 20, 1}));
+    CHECK(!winome::is_tray_rgba_fully_transparent({}));
+    CHECK(winome::is_tray_attention_active(5000, 4999));
+    CHECK(!winome::is_tray_attention_active(5000, 5000));
+    CHECK(!winome::is_tray_attention_active(0, 0));
+  }
+
   if (g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return g_failures == 0 ? 0 : 1;

@@ -4348,6 +4348,8 @@ make_background_app_item_row (const winome::BackgroundAppEntry &entry)
   GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 10);
   gtk_widget_add_css_class (row, "popup-menu-item");
   gtk_widget_add_css_class (row, "background-app-item");
+  if (entry.attention)
+    gtk_widget_add_css_class (row, "tray-attention");
   gtk_widget_set_tooltip_text (
       row, entry.tooltip.empty () ? entry.title.c_str () : entry.tooltip.c_str ());
 
@@ -4463,27 +4465,31 @@ make_background_app_item_row (const winome::BackgroundAppEntry &entry)
   }
 
   if (entry.kind == winome::BackgroundAppKind::BackgroundApp || entry.pid != 0) {
-    GtkWidget *quit_btn = gtk_button_new_from_icon_name ("window-close-symbolic");
-    gtk_widget_add_css_class (quit_btn, "icon-button");
-    gtk_widget_add_css_class (quit_btn, "bg-app-action-btn");
-    gtk_widget_set_focus_on_click (quit_btn, FALSE);
-    gtk_widget_set_tooltip_text (quit_btn, tr ("Quit App", "退出应用"));
-    g_signal_connect (quit_btn, "clicked",
-                      G_CALLBACK (on_bg_app_quit_clicked), row);
-    gtk_box_append (GTK_BOX (actions_box), quit_btn);
-
-    if (entry.close_failed || entry.moved_to_foreground) {
+    if (winome::should_use_force_kill_button (entry)) {
       GtkWidget *kill_btn =
           gtk_button_new_from_icon_name ("process-stop-symbolic");
       gtk_widget_add_css_class (kill_btn, "icon-button");
       gtk_widget_add_css_class (kill_btn, "bg-app-action-btn");
+      gtk_widget_add_css_class (kill_btn, "bg-app-force-kill-btn");
       gtk_widget_add_css_class (kill_btn, "destructive-action");
       gtk_widget_set_focus_on_click (kill_btn, FALSE);
       gtk_widget_set_tooltip_text (
-          kill_btn, tr ("Force Kill Process Tree", "立即强制结束进程树"));
+          kill_btn,
+          tr ("Force Kill Process Tree (normal close failed)",
+              "强制结束进程树（常规关闭未生效）"));
       g_signal_connect (kill_btn, "clicked",
                         G_CALLBACK (on_bg_app_force_kill_tree_clicked), row);
       gtk_box_append (GTK_BOX (actions_box), kill_btn);
+    } else {
+      GtkWidget *quit_btn =
+          gtk_button_new_from_icon_name ("window-close-symbolic");
+      gtk_widget_add_css_class (quit_btn, "icon-button");
+      gtk_widget_add_css_class (quit_btn, "bg-app-action-btn");
+      gtk_widget_set_focus_on_click (quit_btn, FALSE);
+      gtk_widget_set_tooltip_text (quit_btn, tr ("Quit App", "退出应用"));
+      g_signal_connect (quit_btn, "clicked",
+                        G_CALLBACK (on_bg_app_quit_clicked), row);
+      gtk_box_append (GTK_BOX (actions_box), quit_btn);
     }
   }
 
@@ -4506,7 +4512,8 @@ compute_bg_menu_digest (const std::vector<winome::BackgroundAppEntry> &entries,
     out += ':';
     out += e.detail;
     out += e.moved_to_foreground ? ":F" : ":B";
-    out += e.close_failed ? "X;" : "O;";
+    out += e.close_failed ? "X" : "O";
+    out += e.attention ? "A;" : "-;";
   }
   return out;
 }

@@ -54,6 +54,8 @@ struct HostedIcon {
   bool hidden = false;
   bool has_icon = false;
   bool blink_blank = false;
+  bool attention_active = false;
+  uint64_t attention_until_ms = 0;
   HICON hicon = nullptr;
   int icon_w = 0;
   int icon_h = 0;
@@ -96,6 +98,7 @@ struct TrayHostState {
   std::atomic<bool> stopping{false};
   std::atomic<bool> active{false};
   std::atomic<bool> idle_notify_queued{false};
+  std::atomic<bool> attention_timer_queued{false};
   std::atomic<uint64_t> last_self_announce_ms{0};
 
   HANDLE ready_event = nullptr;
@@ -346,6 +349,55 @@ void queue_tray_listeners(const std::shared_ptr<TrayHostState>& st) {
           expected, true, std::memory_order_acq_rel)) {
     auto* holder = new std::shared_ptr<TrayHostState>(st);
     g_idle_add(idle_notify_listeners_cb, holder);
+  }
+}
+
+gboolean attention_expiry_timer_cb(gpointer user_data) {
+  auto* holder = static_cast<std::shared_ptr<TrayHostState>*>(user_data);
+  if (holder == nullptr)
+    return G_SOURCE_REMOVE;
+  std::shared_ptr<TrayHostState> st = *holder;
+  if (st == nullptr || st->stopping.load(std::memory_order_acquire)) {
+    if (st != nullptr)
+      st->attention_timer_queued.store(false, std::memory_order_release);
+    delete holder;
+    return G_SOURCE_REMOVE;
+  }
+  const uint64_t now_ms = GetTickCount64();
+  bool any_still_active = false;
+  bool any_expired = false;
+  {
+    std::lock_guard<std::mutex> lk(st->data_mu);
+    for (auto& ic : st->icons) {
+      if (!ic.attention_active)
+        continue;
+      if (is_tray_attention_active(ic.attention_until_ms, now_ms)) {
+        any_still_active = true;
+      } else {
+        ic.attention_active = false;
+        ic.attention_until_ms = 0;
+        ic.blink_blank = false;
+        any_expired = true;
+      }
+    }
+  }
+  if (any_expired)
+    queue_tray_listeners(st);
+  if (any_still_active)
+    return G_SOURCE_CONTINUE;
+  st->attention_timer_queued.store(false, std::memory_order_release);
+  delete holder;
+  return G_SOURCE_REMOVE;
+}
+
+void queue_attention_expiry_check(const std::shared_ptr<TrayHostState>& st) {
+  if (st == nullptr || st->stopping.load(std::memory_order_acquire))
+    return;
+  bool expected = false;
+  if (st->attention_timer_queued.compare_exchange_strong(
+          expected, true, std::memory_order_acq_rel)) {
+    auto* holder = new std::shared_ptr<TrayHostState>(st);
+    g_timeout_add(1000, attention_expiry_timer_cb, holder);
   }
 }
 
@@ -660,33 +712,52 @@ bool handle_tray_copydata(const std::shared_ptr<TrayHostState>& st,
       if ((parsed.flags & kTrayNifMessage) != 0)
         ic.cb_msg = parsed.callback_msg;
 
+      bool need_expiry_timer = false;
       if ((parsed.flags & kTrayNifIcon) != 0) {
+        const uint64_t now_ms = GetTickCount64();
         const TrayIconFrameAction act = classify_tray_icon_frame(
             ic.has_icon, raw_icon_null, copied_icon != nullptr);
-        if (act == TrayIconFrameAction::Clear) {
-          if (ic.hicon != nullptr) {
-            DestroyIcon(ic.hicon);
-            ic.hicon = nullptr;
-          }
-          ic.has_icon = false;
+        const bool is_blank_frame =
+            (act == TrayIconFrameAction::Clear) ||
+            (act == TrayIconFrameAction::Show && ic.has_icon &&
+             is_tray_rgba_fully_transparent(new_rgba));
+        if (is_blank_frame) {
+          // Preserve the last valid icon pixels so blinking apps (WeChat /
+          // WeCom / QQ) never flash invisible; instead highlight them by color
+          // while unread notifications keep blinking.
           ic.blink_blank = true;
-          ic.icon_w = 0;
-          ic.icon_h = 0;
-          ic.rgba_pixels.clear();
-          changed = true;
+          ic.attention_until_ms = now_ms + kTrayAttentionHoldMs;
+          if (!ic.attention_active) {
+            ic.attention_active = true;
+            changed = true;
+          }
+          need_expiry_timer = true;
         } else if (act == TrayIconFrameAction::Show) {
+          const bool pixels_changed = !ic.has_icon || ic.icon_w != new_w ||
+                                      ic.icon_h != new_h ||
+                                      ic.rgba_pixels != new_rgba;
           if (ic.hicon != nullptr)
             DestroyIcon(ic.hicon);
           ic.hicon = copied_icon;
           copied_icon = nullptr;
           ic.has_icon = true;
-          ic.blink_blank = false;
           ic.icon_w = new_w;
           ic.icon_h = new_h;
           ic.rgba_pixels = std::move(new_rgba);
-          changed = true;
+          if (!is_tray_attention_active(ic.attention_until_ms, now_ms)) {
+            if (ic.attention_active || ic.blink_blank) {
+              ic.attention_active = false;
+              ic.attention_until_ms = 0;
+              ic.blink_blank = false;
+              changed = true;
+            }
+          }
+          if (pixels_changed)
+            changed = true;
         }
       }
+      if (need_expiry_timer)
+        queue_attention_expiry_check(st);
 
       if ((parsed.flags & kTrayNifTip) != 0) {
         const std::string tip = wide_to_utf8_local(parsed.tip_wide);
@@ -1270,6 +1341,7 @@ std::vector<TrayIconEntry> tray_host_get_items() {
   if (st == nullptr)
     return out;
   std::lock_guard<std::mutex> lk(st->data_mu);
+  const uint64_t now_ms = GetTickCount64();
   out.reserve(st->icons.size());
   for (const auto& ic : st->icons) {
     if (ic.hidden)
@@ -1290,6 +1362,8 @@ std::vector<TrayIconEntry> tray_host_get_items() {
     e.icon_height = ic.icon_h;
     e.rgba_pixels = ic.rgba_pixels;
     e.blink_blank = ic.blink_blank;
+    e.attention = ic.attention_active &&
+                  is_tray_attention_active(ic.attention_until_ms, now_ms);
     out.push_back(std::move(e));
   }
   return out;
@@ -1312,14 +1386,21 @@ void tray_host_activate_item(uint64_t id,
   uint32_t cb_msg = 0;
   uint32_t ver = 0;
   bool is_double = false;
+  bool cleared_attention = false;
   {
     std::lock_guard<std::mutex> lk(st->data_mu);
-    for (const auto& ic : st->icons) {
+    for (auto& ic : st->icons) {
       if (ic.id == id) {
         target = ic.hwnd;
         uid = ic.uid;
         cb_msg = ic.cb_msg;
         ver = ic.version;
+        if (ic.attention_active || ic.blink_blank) {
+          ic.attention_active = false;
+          ic.attention_until_ms = 0;
+          ic.blink_blank = false;
+          cleared_attention = true;
+        }
         break;
       }
     }
@@ -1347,6 +1428,8 @@ void tray_host_activate_item(uint64_t id,
       st->last_click_tick = 0;
     }
   }
+  if (cleared_attention)
+    queue_tray_listeners(st);
 
   if (target == nullptr || cb_msg == 0 || !IsWindow(target))
     return;

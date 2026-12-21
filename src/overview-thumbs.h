@@ -183,9 +183,40 @@ struct RemoteMonitorThumbTarget {
   GdkTexture *wallpaper = nullptr;
 };
 
+struct CenteredThumbsShift {
+  int new_x_logical = 0;
+  int new_x_phys = 0;
+  int delta_x_phys = 0;
+};
+
+// Pure helper (unit-tested in winome-tests): compute logical-aligned centered
+// thumbnail strip position and exact physical X delta so DWM mini-window
+// previews shift pixel-for-pixel in lockstep whenever remote-monitor pills
+// expand or collapse during window dragging.
+inline CenteredThumbsShift
+compute_centered_thumbs_shift (int monitor_w_phys, int thumbs_w_logical,
+                               int scale, int prev_x_phys, bool had_prev)
+{
+  const int safe_scale = (scale > 0) ? scale : 1;
+  const int mw_logical =
+      (monitor_w_phys > 0) ? (monitor_w_phys / safe_scale) : 0;
+  const int new_x_log =
+      (mw_logical > thumbs_w_logical) ? (mw_logical - thumbs_w_logical) / 2 : 0;
+  const int new_x_px = new_x_log * safe_scale;
+  CenteredThumbsShift out;
+  out.new_x_logical = new_x_log;
+  out.new_x_phys = new_x_px;
+  out.delta_x_phys = had_prev ? (new_x_px - prev_x_phys) : 0;
+  return out;
+}
+
 void overview_thumbs_set_remote_targets (
     GtkWidget *thumbs,
     const std::vector<RemoteMonitorThumbTarget> &targets);
+void overview_thumbs_clear_remote_targets_immediate (GtkWidget *thumbs);
+void overview_thumbs_set_size_changed_cb (GtkWidget *thumbs,
+                                          void (*cb) (void *data),
+                                          void *data);
 void overview_thumbs_set_remote_drop_target (GtkWidget *thumbs,
                                              int remote_index);
 int overview_thumbs_remote_drop_target_at (GtkWidget *thumbs,

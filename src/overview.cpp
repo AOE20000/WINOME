@@ -461,6 +461,8 @@ struct SlotEntry {
   RECT pending_rect{};
   BYTE pending_opacity = 255;
   bool has_pending_dwm = false;
+  RECT drag_ws_from{};
+  RECT drag_ws_to{};
 };
 
 struct MiniSlot {
@@ -3727,6 +3729,13 @@ struct OverviewView {
   HWND m_press_slot_hwnd = nullptr;
   int m_press_slot_ws = -1;
   bool m_drag_thumbs_revealed = false;
+  guint m_drag_ws_shrink_source = 0;
+  gint64 m_drag_ws_shrink_start_us = 0;
+  bool m_drag_ws_restoring = false;
+  std::vector<RECT> m_drag_ws_from_boxes;
+  std::vector<RECT> m_drag_ws_to_boxes;
+  double m_drag_thumbs_op_from = 0.0;
+  double m_drag_thumbs_op_to = 0.0;
   int m_drag_last_sample_px = 0;
   int m_drag_last_sample_py = 0;
   gint64 m_drag_last_sample_us = 0;
@@ -3760,6 +3769,7 @@ struct OverviewView {
   int m_desktop_active = -1;
   bool m_pending_desktop_sync = false;
   int m_pending_desktop_target = -1;
+  bool m_pending_post_anim_rebuild = false;
   int m_pending_open_ws_delta = 0;
   double m_ws_scroll_accum = 0.0;
   guint m_ws_commit_timer = 0;
@@ -4602,6 +4612,12 @@ struct OverviewView {
   }
   static gboolean drag_snapback_tick_cb (GtkWidget *w, GdkFrameClock *c, gpointer ud) {
     return static_cast<OverviewView *> (ud)->drag_snapback_tick (w, c, nullptr);
+  }
+  static gboolean drag_ws_shrink_tick_cb (GtkWidget *w, GdkFrameClock *c, gpointer ud) {
+    return static_cast<OverviewView *> (ud)->drag_ws_shrink_tick (w, c);
+  }
+  static void on_thumbs_size_changed_cb (void *ud) {
+    static_cast<OverviewView *> (ud)->recenter_thumbs_and_shift_minis ();
   }
   static gboolean focus_verify_static_cb (gpointer ud) {
     return static_cast<OverviewView *> (ud)->focus_verify_cb (nullptr);
@@ -6189,6 +6205,7 @@ sync_app_grid_visible (bool visible)
 void
 position_widgets (const PlacedGeometry &geo, bool opening, LONG switch_off_x = 0)
 {
+  (void)switch_off_x;
   gtk_widget_set_size_request (m_search, geo.search_w, geo.search_h);
   gtk_fixed_move (GTK_FIXED (m_root), m_search, geo.search_x, geo.search_y);
 
@@ -6208,23 +6225,13 @@ position_widgets (const PlacedGeometry &geo, bool opening, LONG switch_off_x = 0
   }
 
   // The background starts at the full work area (radius 0) when opening —
-  // the open animation shrinks it into the target box — and sits at the
-  // settled (or slide-in start) box on relayout.
+  // the open animation shrinks it into the target box. For relayouts, let
+  // place_overview_locked apply the final boxes AFTER deciding whether to
+  // animate from prev_ws_cur_boxes so DComp never flashes the settled state
+  // before replaying a relayout transition.
   if (opening) {
     m_bg_radius = 0.0;
     apply_ws_boxes (m_ws_full_boxes);
-  } else {
-    const std::vector<RECT> &target_boxes =
-        m_app_grid_mode ? m_ws_grid_boxes : m_ws_picker_boxes;
-    m_bg_radius = m_app_grid_mode ? m_radius_grid : m_radius_picker;
-    if (switch_off_x == 0) {
-      apply_ws_boxes (target_boxes);
-    } else {
-      std::vector<RECT> shifted = target_boxes;
-      for (RECT &r : shifted)
-        r = translate_rect_x (r, switch_off_x);
-      apply_ws_boxes (shifted);
-    }
   }
 
   if (m_dash != nullptr && m_show_dash)
@@ -6514,7 +6521,8 @@ place_overview_locked (bool opening, int switch_dir = 0,
   m_last_internal_switch_us = 0;
   m_last_internal_switch_from = -1;
   m_last_internal_switch_to = -1;
-  if (m_drag_active || m_drag_slot >= 0 || m_drag_thumbs_revealed)
+  if (m_drag_active || m_drag_slot >= 0 || m_drag_thumbs_revealed ||
+      m_drag_ws_shrink_source != 0)
     reset_drag_state ();
   g_print ("[ov] desktops=%zu active=%d\n", m_desktops.size (),
            m_desktop_active);
@@ -6948,11 +6956,23 @@ cancel_pending_place_idles (void)
   }
 }
 
+bool
+is_open_animating () const
+{
+  return m_pending_reveal || m_opening_in_progress ||
+         (m_anim.source != 0 && m_anim.from_state == ControlsState::HIDDEN &&
+          m_target_state != ControlsState::HIDDEN);
+}
+
 gboolean
 overview_place_idle (gpointer user_data)
 {
   (void)user_data;
   m_place_idle_source = 0;
+  if (is_open_animating ()) {
+    m_pending_post_anim_rebuild = true;
+    return G_SOURCE_REMOVE;
+  }
   place_overview_locked (false);
   return G_SOURCE_REMOVE;
 }
@@ -7338,6 +7358,11 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
         mark_ws_switch_settled_for_live_watch ();
       }
       apply_pending_desktop_sync_if_any ();
+      if (m_pending_post_anim_rebuild && m_anim.source == 0 &&
+          m_switch_source == 0) {
+        m_pending_post_anim_rebuild = false;
+        rebuild_now ();
+      }
       recheck_overview_search_focus_on_settle ("app-grid");
       return G_SOURCE_REMOVE;
     }
@@ -7378,6 +7403,11 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
       apply_pending_desktop_sync_if_any ();
     else
       schedule_settle_hover (140);
+    if (m_pending_post_anim_rebuild && m_anim.source == 0 &&
+        m_switch_source == 0) {
+      m_pending_post_anim_rebuild = false;
+      rebuild_now ();
+    }
     if (m_anim.source == 0 && m_switch_source == 0 && !m_search_mode)
       if (g_live_wallpaper_owner == this) live_wallpaper_set_paused (false);
     recheck_overview_search_focus_on_settle ("picker");
@@ -8054,6 +8084,7 @@ finish_hide (void)
   const bool was_cloaked_before_hide = m_cloaked_for_open;
   m_pending_reveal = false;
   m_opening_in_progress = false;
+  m_pending_post_anim_rebuild = false;
   m_anim_includes_ws_switch = false;
   m_overview_painted_for_open = false;
   m_uncloak_on_after_paint = false;
@@ -8393,8 +8424,222 @@ schedule_delayed_rebuild (guint delay_ms, HWND close_target = nullptr)
 }
 
 void
+recenter_thumbs_and_shift_minis ()
+{
+  if (m_thumbs == nullptr || m_root == nullptr || m_window == nullptr ||
+      !m_thumbs_has_pills)
+    return;
+  const int scale = std::max (gtk_widget_get_scale_factor (m_window), 1);
+  const int mw = static_cast<int> (
+      std::max<LONG> (m_bg_full.right - m_bg_full.left, 1));
+  const int tw_log = overview_thumbs_get_width (m_thumbs);
+  const int th_log = overview_thumbs_get_height (m_thumbs);
+  if (tw_log <= 0 || th_log <= 0)
+    return;
+  const bool had_prev = (m_thumbs_rect.right > m_thumbs_rect.left);
+  const CenteredThumbsShift shift = compute_centered_thumbs_shift (
+      mw, tw_log, scale, m_thumbs_rect.left, had_prev);
+  const int ty_px = m_thumbs_rect.top;
+  m_thumbs_rect.left = shift.new_x_phys;
+  m_thumbs_rect.right = shift.new_x_phys + tw_log * scale;
+  m_thumbs_rect.bottom = ty_px + th_log * scale;
+  gtk_fixed_move (GTK_FIXED (m_root), m_thumbs, shift.new_x_logical,
+                  ty_px / scale);
+  if (shift.delta_x_phys != 0 && !m_mini_slots.empty ()) {
+    for (MiniSlot &m : m_mini_slots)
+      OffsetRect (&m.rect, shift.delta_x_phys, 0);
+    sync_mini_previews_visibility (m_mini_target_opacity);
+  }
+}
+
+void
+stop_drag_ws_shrink_anim (bool snap_restore_hide)
+{
+  if (m_drag_ws_shrink_source != 0 && m_window != nullptr) {
+    gtk_widget_remove_tick_callback (m_window, m_drag_ws_shrink_source);
+    m_drag_ws_shrink_source = 0;
+  }
+  const bool was_restoring = m_drag_ws_restoring;
+  m_drag_ws_restoring = false;
+  if (snap_restore_hide && (was_restoring || m_drag_thumbs_revealed)) {
+    m_drag_thumbs_revealed = false;
+    m_thumbs_has_pills = false;
+    if (m_thumbs != nullptr) {
+      overview_thumbs_clear_remote_targets_immediate (m_thumbs);
+      gtk_widget_set_opacity (m_thumbs, 0.0);
+      gtk_widget_set_visible (m_thumbs, FALSE);
+    }
+    destroy_mini_previews ();
+    m_thumbs_rect = {0, 0, 0, 0};
+    if (!m_ws_picker_boxes.empty () && !m_app_grid_mode && !m_search_mode)
+      apply_ws_boxes (m_ws_picker_boxes, false);
+    for (size_t i = 0; i < m_slots.size (); ++i) {
+      if (static_cast<int> (i) == m_drag_slot)
+        continue;
+      apply_thumb_rect (m_slots[i], m_slots[i].picker_rect,
+                        m_slots[i].current_opacity, false);
+    }
+  }
+}
+
+void
+start_drag_ws_shrink_anim (bool reveal)
+{
+  if (m_window == nullptr || m_ws_picker_boxes.empty ())
+    return;
+  if (m_drag_ws_shrink_source != 0) {
+    gtk_widget_remove_tick_callback (m_window, m_drag_ws_shrink_source);
+    m_drag_ws_shrink_source = 0;
+  }
+  const int scale = std::max (gtk_widget_get_scale_factor (m_window), 1);
+  const int mw = static_cast<int> (
+      std::max<LONG> (m_bg_full.right - m_bg_full.left, 1));
+  const int wa_h = static_cast<int> (
+      std::max<LONG> (m_bg_full.bottom - m_bg_full.top, 1));
+  const int ws_count = static_cast<int> (m_ws_picker_boxes.size ());
+  const int active_ws = std::clamp (m_desktop_active, 0, std::max (ws_count - 1, 0));
+
+  m_drag_ws_from_boxes =
+      (m_ws_cur_boxes.size () == m_ws_picker_boxes.size ())
+          ? m_ws_cur_boxes
+          : m_ws_picker_boxes;
+  m_drag_ws_to_boxes.resize (static_cast<size_t> (ws_count));
+
+  if (reveal) {
+    const int spacing = static_cast<int> (wa_h * kVerticalSpacingRatio + 0.5);
+    const int thumb_adjust = static_cast<int> (spacing * kThumbnailsAdjustTop + 0.5);
+    const int thumb_adjust_bottom =
+        static_cast<int> (spacing * kThumbnailsAdjustBottom + 0.5);
+    const int thumbs_h =
+        (m_thumbs != nullptr) ? (overview_thumbs_get_height (m_thumbs) * scale) : 0;
+    const int avail_bottom = m_dash_top - spacing;
+    const int box_top =
+        m_search_rect.bottom + thumb_adjust + thumbs_h + thumb_adjust_bottom;
+    const int avail_picker_h = std::max (avail_bottom - box_top, 72);
+    const double wa_aspect = static_cast<double> (mw) / static_cast<double> (wa_h);
+    int picker_ws_h = avail_picker_h;
+    int picker_ws_w = static_cast<int> (picker_ws_h * wa_aspect + 0.5);
+    if (picker_ws_w > mw) {
+      picker_ws_w = mw;
+      picker_ws_h =
+          std::clamp (static_cast<int> (mw / wa_aspect + 0.5), 72, avail_picker_h);
+    }
+    const int picker_ws_x = (mw - picker_ws_w) / 2;
+    const int picker_ws_y = box_top + (avail_picker_h - picker_ws_h) / 2;
+    const RECT shrunk_base = {picker_ws_x, picker_ws_y,
+                              picker_ws_x + picker_ws_w,
+                              picker_ws_y + picker_ws_h};
+    for (int d = 0; d < ws_count; ++d) {
+      m_drag_ws_to_boxes[static_cast<size_t> (d)] = picker_box_for_desktop (
+          d, static_cast<double> (active_ws), shrunk_base, mw, scale);
+    }
+    for (SlotEntry &s : m_slots) {
+      s.drag_ws_from = s.current;
+      const int d = std::clamp (s.desktop_index, 0, ws_count - 1);
+      const RECT &src_ws = m_ws_picker_boxes[static_cast<size_t> (d)];
+      const RECT &dst_ws = m_drag_ws_to_boxes[static_cast<size_t> (d)];
+      const double sw = std::max<double> (src_ws.right - src_ws.left, 1.0);
+      const double sh = std::max<double> (src_ws.bottom - src_ws.top, 1.0);
+      const double dw = std::max<double> (dst_ws.right - dst_ws.left, 1.0);
+      const double dh = std::max<double> (dst_ws.bottom - dst_ws.top, 1.0);
+      s.drag_ws_to.left = static_cast<LONG> (std::lround (
+          dst_ws.left + (s.picker_rect.left - src_ws.left) * (dw / sw)));
+      s.drag_ws_to.top = static_cast<LONG> (std::lround (
+          dst_ws.top + (s.picker_rect.top - src_ws.top) * (dh / sh)));
+      s.drag_ws_to.right = static_cast<LONG> (std::lround (
+          dst_ws.left + (s.picker_rect.right - src_ws.left) * (dw / sw)));
+      s.drag_ws_to.bottom = static_cast<LONG> (std::lround (
+          dst_ws.top + (s.picker_rect.bottom - src_ws.top) * (dh / sh)));
+    }
+    m_drag_thumbs_op_from =
+        (m_thumbs != nullptr) ? gtk_widget_get_opacity (m_thumbs) : 0.0;
+    m_drag_thumbs_op_to = 1.0;
+    m_drag_ws_restoring = false;
+  } else {
+    m_drag_ws_to_boxes = m_ws_picker_boxes;
+    for (SlotEntry &s : m_slots) {
+      s.drag_ws_from = s.current;
+      s.drag_ws_to = s.picker_rect;
+    }
+    m_drag_thumbs_op_from =
+        (m_thumbs != nullptr) ? gtk_widget_get_opacity (m_thumbs) : 0.0;
+    m_drag_thumbs_op_to = 0.0;
+    m_drag_ws_restoring = true;
+  }
+
+  m_drag_ws_shrink_start_us = g_get_monotonic_time ();
+  m_drag_ws_shrink_source = gtk_widget_add_tick_callback (
+      m_window, drag_ws_shrink_tick_cb, this, nullptr);
+}
+
+gboolean
+drag_ws_shrink_tick (GtkWidget *widget G_GNUC_UNUSED,
+                     GdkFrameClock *clock G_GNUC_UNUSED)
+{
+  if (m_window == nullptr || m_drag_ws_from_boxes.empty () ||
+      m_drag_ws_from_boxes.size () != m_drag_ws_to_boxes.size ()) {
+    m_drag_ws_shrink_source = 0;
+    m_drag_ws_restoring = false;
+    return G_SOURCE_REMOVE;
+  }
+  const gint64 now_us = g_get_monotonic_time ();
+  constexpr double kDurUs = 180000.0;
+  const double t = std::clamp (
+      static_cast<double> (now_us - m_drag_ws_shrink_start_us) / kDurUs, 0.0,
+      1.0);
+  const double e = ease_out_quad (t);
+
+  std::vector<RECT> cur_boxes (m_drag_ws_to_boxes.size ());
+  for (size_t i = 0; i < cur_boxes.size (); ++i)
+    cur_boxes[i] = lerp_rect (m_drag_ws_from_boxes[i], m_drag_ws_to_boxes[i], e);
+  apply_ws_boxes (cur_boxes, false);
+
+  for (size_t i = 0; i < m_slots.size (); ++i) {
+    if ((m_drag_active && static_cast<int> (i) == m_drag_slot) ||
+        (m_drag_snapback_source != 0 &&
+         static_cast<int> (i) == m_drag_snapback_slot)) {
+      continue;
+    }
+    SlotEntry &s = m_slots[i];
+    const RECT r = lerp_rect (s.drag_ws_from, s.drag_ws_to, e);
+    apply_thumb_rect (s, r, s.current_opacity, false);
+  }
+
+  const double op = std::clamp (
+      m_drag_thumbs_op_from + (m_drag_thumbs_op_to - m_drag_thumbs_op_from) * e,
+      0.0, 1.0);
+  if (m_thumbs != nullptr)
+    gtk_widget_set_opacity (m_thumbs, op);
+  set_mini_opacity (static_cast<BYTE> (std::lround (op * 255.0)));
+
+  if (t >= 1.0) {
+    m_drag_ws_shrink_source = 0;
+    if (m_drag_ws_restoring) {
+      m_drag_ws_restoring = false;
+      m_drag_thumbs_revealed = false;
+      m_thumbs_has_pills = false;
+      if (m_thumbs != nullptr) {
+        overview_thumbs_clear_remote_targets_immediate (m_thumbs);
+        gtk_widget_set_opacity (m_thumbs, 0.0);
+        gtk_widget_set_visible (m_thumbs, FALSE);
+      }
+      destroy_mini_previews ();
+      m_thumbs_rect = {0, 0, 0, 0};
+      apply_ws_boxes (m_ws_picker_boxes, false);
+    } else {
+      if (m_thumbs != nullptr)
+        gtk_widget_set_opacity (m_thumbs, 1.0);
+      set_mini_opacity (255);
+    }
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+void
 reset_drag_state (void)
 {
+  stop_drag_ws_shrink_anim (true);
   if (m_drag_tick_source != 0 && m_window != nullptr) {
     gtk_widget_remove_tick_callback (m_window, m_drag_tick_source);
     m_drag_tick_source = 0;
@@ -8425,7 +8670,7 @@ reset_drag_state (void)
   if (m_thumbs != nullptr) {
     overview_thumbs_set_drop_target (m_thumbs, -1);
     overview_thumbs_set_remote_drop_target (m_thumbs, -1);
-    overview_thumbs_set_remote_targets (m_thumbs, {});
+    overview_thumbs_clear_remote_targets_immediate (m_thumbs);
   }
   if (m_dash != nullptr && GTK_IS_WIDGET (m_dash) && !m_folder_dialog_open)
     gtk_widget_set_opacity (m_dash, 1.0);
@@ -8678,9 +8923,10 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
     m_drag_vx_px_s = 0.0;
     m_drag_vy_px_s = 0.0;
 
-    // Populate other monitors' workspace thumbnails on the thumbnail strip with
-    // smooth expand animation so touch/mouse users can drop windows across
-    // displays directly from the current screen (Item 29).
+    // Reveal hidden workspace thumbnails (e.g. 2 dynamic workspaces) with a
+    // smooth workspace shrink animation + mini-window preview fade-in, and
+    // dynamically append other monitors' workspace pills with live centering
+    // and pixel-locked mini-preview shifting (Item 29).
     if (m_thumbs != nullptr) {
       const auto monitors = enumerate_monitors ();
       const HMONITOR self_mon = resolve_monitor ();
@@ -8710,43 +8956,55 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
           remote_targets.push_back (std::move (rt));
         }
       }
-      if (!remote_targets.empty ()) {
-        if (!m_thumbs_has_pills && !m_desktops.empty ()) {
-          const int wa_h = static_cast<int> (std::max<LONG> (m_bg_full.bottom - m_bg_full.top, 1));
-          const int mw = static_cast<int> (std::max<LONG> (m_bg_full.right - m_bg_full.left, 1));
-          const int box_h = static_cast<int> (wa_h * kMaxThumbnailScale) / scale;
-          const double panel_ratio =
-              (m_panel_height > 0 && wa_h > 0)
-                  ? (static_cast<double> (m_panel_height) / static_cast<double> (wa_h))
-                  : 0.0;
-          overview_thumbs_repopulate (
-              m_thumbs, static_cast<int> (m_desktops.size ()), m_desktop_active,
-              box_h, static_cast<double> (mw) / scale, static_cast<double> (mw),
-              static_cast<double> (wa_h), active_wallpaper_thumb_texture (),
-              ws::can_manage_workspaces (), true, panel_ratio);
-          m_thumbs_has_pills = overview_thumbs_get_height (m_thumbs) > 0;
-          m_drag_thumbs_revealed = m_thumbs_has_pills;
-          if (m_thumbs_has_pills) {
-            const int tw_px = overview_thumbs_get_width (m_thumbs) * scale;
-            const int th_px = overview_thumbs_get_height (m_thumbs) * scale;
-            const int tx = std::max (0, (mw - tw_px) / 2);
-            const int ty = m_search_rect.bottom + 8 * scale;
-            m_thumbs_rect = RECT{tx, ty, tx + tw_px, ty + th_px};
-            gtk_fixed_move (GTK_FIXED (m_root), m_thumbs, tx / scale, ty / scale);
-            gtk_widget_set_opacity (m_thumbs, 1.0);
-            gtk_widget_set_visible (m_thumbs, TRUE);
-          }
-        }
-        overview_thumbs_set_remote_targets (m_thumbs, remote_targets);
+      const bool should_reveal_thumbs =
+          !m_thumbs_has_pills && !m_desktops.empty () &&
+          (ws::can_manage_workspaces () || !remote_targets.empty ());
+      if (should_reveal_thumbs) {
+        const int wa_h = static_cast<int> (
+            std::max<LONG> (m_bg_full.bottom - m_bg_full.top, 1));
+        const int mw = static_cast<int> (
+            std::max<LONG> (m_bg_full.right - m_bg_full.left, 1));
+        const int box_h = static_cast<int> (wa_h * kMaxThumbnailScale) / scale;
+        const double panel_ratio =
+            (m_panel_height > 0 && wa_h > 0)
+                ? (static_cast<double> (m_panel_height) / static_cast<double> (wa_h))
+                : 0.0;
+        overview_thumbs_repopulate (
+            m_thumbs, static_cast<int> (m_desktops.size ()), m_desktop_active,
+            box_h, static_cast<double> (mw) / scale, static_cast<double> (mw),
+            static_cast<double> (wa_h), active_wallpaper_thumb_texture (),
+            ws::can_manage_workspaces (), true, panel_ratio);
+        sync_thumbs_wallpapers ();
+        m_thumbs_has_pills = overview_thumbs_get_height (m_thumbs) > 0;
+        m_drag_thumbs_revealed = m_thumbs_has_pills;
         if (m_thumbs_has_pills) {
-          const int mw = static_cast<int> (std::max<LONG> (m_bg_full.right - m_bg_full.left, 1));
-          const int tw_px = overview_thumbs_get_width (m_thumbs) * scale;
-          const int tx = std::max (0, (mw - tw_px) / 2);
-          m_thumbs_rect.left = tx;
-          m_thumbs_rect.right = tx + tw_px;
-          gtk_fixed_move (GTK_FIXED (m_root), m_thumbs, tx / scale,
-                          m_thumbs_rect.top / scale);
+          const int spacing = static_cast<int> (wa_h * kVerticalSpacingRatio + 0.5);
+          const int thumb_adjust =
+              static_cast<int> (spacing * kThumbnailsAdjustTop + 0.5);
+          const int tw_log = overview_thumbs_get_width (m_thumbs);
+          const int th_log = overview_thumbs_get_height (m_thumbs);
+          const CenteredThumbsShift shift =
+              compute_centered_thumbs_shift (mw, tw_log, scale, 0, false);
+          const int ty_log = (m_search_rect.bottom + thumb_adjust) / scale;
+          m_thumbs_rect = RECT{shift.new_x_phys, ty_log * scale,
+                               shift.new_x_phys + tw_log * scale,
+                               (ty_log + th_log) * scale};
+          gtk_fixed_move (GTK_FIXED (m_root), m_thumbs, shift.new_x_logical,
+                          ty_log);
+          gtk_widget_set_opacity (m_thumbs, 0.0);
+          gtk_widget_set_visible (m_thumbs, TRUE);
+          create_mini_previews (self_mon, resolve_monitor_rect (),
+                                shift.new_x_logical, ty_log, 0);
+          if (m_drag_slot >= 0 &&
+              m_drag_slot < static_cast<int> (m_slots.size ())) {
+            promote_slot_thumb_to_top (m_slots[static_cast<size_t> (m_drag_slot)]);
+          }
+          start_drag_ws_shrink_anim (true);
         }
+      }
+      if (!remote_targets.empty () && m_thumbs_has_pills) {
+        overview_thumbs_set_remote_targets (m_thumbs, remote_targets);
+        recenter_thumbs_and_shift_minis ();
       }
     }
 
@@ -8872,12 +9130,6 @@ on_drag_end (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
   if (m_thumbs != nullptr) {
     overview_thumbs_set_drop_target (m_thumbs, -1);
     overview_thumbs_set_remote_drop_target (m_thumbs, -1);
-    overview_thumbs_set_remote_targets (m_thumbs, {});
-    if (m_drag_thumbs_revealed) {
-      m_drag_thumbs_revealed = false;
-      m_thumbs_has_pills = false;
-      gtk_widget_set_visible (m_thumbs, FALSE);
-    }
   }
   clear_external_drop_highlight_all (this);
 
@@ -8977,6 +9229,15 @@ on_drag_end (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
     schedule_dash_resync (120);
     return;
   }
+
+  // Collapse any dynamically appended remote-monitor pills smoothly (with
+  // live re-centering + mini-preview shift) and, if the entire thumbnail strip
+  // was revealed only for this drag, smoothly expand workspaces back up while
+  // fading out the strip.
+  if (m_thumbs != nullptr)
+    overview_thumbs_set_remote_targets (m_thumbs, {});
+  if (m_drag_thumbs_revealed)
+    start_drag_ws_shrink_anim (false);
 
   // dnd.js _cancelDrag: smoothly animate the dragged preview back to its slot
   // over SNAP_BACK_ANIMATION_TIME (250ms EASE_OUT_QUAD) instead of rebuilding.
@@ -9574,6 +9835,8 @@ on_overview_map (GtkWidget *widget, gpointer user_data)
     g_source_remove (g_idle_trim_timer);
     g_idle_trim_timer = 0;
   }
+  if (m_placed)
+    return;
   // G_PRIORITY_HIGH_IDLE (100) sorts BEFORE the frame clock's repaint source
   // (G_PRIORITY_REDRAW 120): the placement runs before the first post-map
   // paint, so the first frame is the placed overview, not a dark flash.
@@ -9879,6 +10142,10 @@ rebuild_now (const SharedOpenSnapshot *shared_snap = nullptr)
     return;
   if (m_target_state == ControlsState::HIDDEN)
     return;
+  if (is_open_animating ()) {
+    m_pending_post_anim_rebuild = true;
+    return;
+  }
   place_overview_locked (false, 0, shared_snap);
 }
 
@@ -10546,6 +10813,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     overview_thumbs_set_click_cb (m_thumbs, on_thumb_clicked_cb, this);
     overview_thumbs_set_manage_cbs (m_thumbs, on_thumb_add_desktop_cb,
                                     on_thumb_remove_desktop_cb, this);
+    overview_thumbs_set_size_changed_cb (m_thumbs, on_thumbs_size_changed_cb,
+                                         this);
     gtk_fixed_put (GTK_FIXED (m_root), m_thumbs, 0, 0);
     gtk_widget_set_visible (m_thumbs, FALSE);
 
@@ -10734,8 +11003,10 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     const bool opening_from_hidden =
         !gtk_widget_get_visible (m_window) ||
         m_target_state == ControlsState::HIDDEN;
-    if (opening_from_hidden)
+    if (opening_from_hidden) {
       g_pending_activate_hwnd = nullptr;
+      m_pending_post_anim_rebuild = false;
+    }
     m_open_perf_pending = opening_from_hidden;
     m_open_perf_show_us = opening_from_hidden ? g_get_monotonic_time () : 0;
     m_open_perf_trans_us = 0;
@@ -10893,7 +11164,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
         arm_uncloak_after_paint ();
       ensure_overview_visible_on_active_desktop (-1);
       schedule_vd_cloak_guard (60);
-      if (m_place_idle_source == 0) {
+      if (m_place_idle_source == 0 && !is_open_animating ()) {
         m_place_idle_source = g_idle_add_full (
             G_PRIORITY_HIGH_IDLE, overview_place_idle_cb, this, nullptr);
       }
@@ -10908,6 +11179,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
   {
     g_print ("[ov] hide mon=%p\n", static_cast<void *> (m_monitor));
     m_opening_in_progress = false;
+    m_pending_post_anim_rebuild = false;
     m_pending_open_ws_delta = 0;
     flush_pending_ws_commit (false, nullptr);
     m_overview_painted_for_open = false;

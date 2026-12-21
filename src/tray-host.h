@@ -55,6 +55,28 @@ inline TrayIconFrameAction classify_tray_icon_frame(bool had_icon,
   return copy_ok ? TrayIconFrameAction::Show : TrayIconFrameAction::Keep;
 }
 
+// Duration to keep a tray icon's color attention highlight steady after a
+// blank/transparent blink frame (WeChat/WeCom/QQ alternate every ~400-1000ms).
+constexpr uint64_t kTrayAttentionHoldMs = 3200;
+
+// Returns true when an RGBA8888 tray icon bitmap is completely transparent
+// (some apps such as QQ blink by alternating a transparent icon rather than
+// passing hIcon == 0).
+inline bool is_tray_rgba_fully_transparent(const std::vector<uint8_t>& rgba) {
+  if (rgba.size() < 4 || (rgba.size() % 4) != 0)
+    return false;
+  for (size_t i = 3; i < rgba.size(); i += 4) {
+    if (rgba[i] != 0)
+      return false;
+  }
+  return true;
+}
+
+inline bool is_tray_attention_active(uint64_t attention_until_ms,
+                                     uint64_t now_ms) {
+  return attention_until_ms != 0 && now_ms < attention_until_ms;
+}
+
 // Returns true for Explorer's built-in volume, network, and power GUIDs
 // ({7820AE73/74/75-23E3-4229-82C1-E41CB67D5B9C}), which WINOME draws itself in
 // Quick Settings; keeps Safely Remove Hardware, Printer Queue, Microphone, etc.

@@ -110,6 +110,7 @@ std::string compute_snapshot_digest(
     digest += '|';
     digest += item.moved_to_foreground ? 'F' : 'B';
     digest += item.close_failed ? 'X' : 'O';
+    digest += item.attention ? 'A' : '-';
     digest += '\n';
   }
   return digest;
@@ -537,6 +538,7 @@ std::vector<BackgroundAppEntry> merge_background_and_tray_apps(
     entry.icon_height = item.icon_height;
     entry.rgba_pixels = item.rgba_pixels;
     entry.fallback_icon_name = tray_fallback_icon_name(item.title, item.app_hint);
+    entry.attention = item.attention;
 
     if (!owner_exe.empty()) {
       auto app_it = exe_to_app.find(owner_exe);
@@ -892,6 +894,8 @@ void background_apps_quit_async(const BackgroundAppEntry& entry,
 
     bool any_remained_alive = false;
     if (!ctx.pids.empty()) {
+      const std::vector<uint32_t> pre_tree =
+          collect_process_tree_bottom_up(pids, snapshot_process_tree_nodes());
       EnumWindows(collect_pid_top_windows_cb, reinterpret_cast<LPARAM>(&ctx));
       for (HWND hw : ctx.hwnds) {
         if (IsWindow(hw))
@@ -925,6 +929,17 @@ void background_apps_quit_async(const BackgroundAppEntry& entry,
         if (is_process_still_alive(pid)) {
           any_remained_alive = true;
           break;
+        }
+      }
+      if (!any_remained_alive) {
+        const DWORD self_pid = GetCurrentProcessId();
+        for (uint32_t tree_pid : pre_tree) {
+          if (tree_pid == 0 || tree_pid == self_pid)
+            continue;
+          if (is_process_still_alive(static_cast<DWORD>(tree_pid))) {
+            any_remained_alive = true;
+            break;
+          }
         }
       }
     }

@@ -40,6 +40,7 @@ struct BackgroundAppEntry {
   std::string fallback_icon_name;
   bool moved_to_foreground = false;  // retained briefly after leaving background
   bool close_failed = false;         // standard close did not terminate all PIDs
+  bool attention = false;            // tray item actively blinking/requesting attention
 };
 
 struct ProcessTreeNode {
@@ -91,6 +92,13 @@ void background_apps_quit_async(const BackgroundAppEntry& entry,
 void background_apps_force_kill_tree_async(const BackgroundAppEntry& entry,
                                            void (*on_done)(void*) = nullptr,
                                            void* user_data = nullptr);
+
+// Single close button escalation: normal Steps 1-2 close by default; replace
+// the single button in-place with color-coded Step-3 force-kill-tree ONLY
+// after Steps 1-2 failed for that app.
+inline bool should_use_force_kill_button(const BackgroundAppEntry& entry) {
+  return entry.close_failed;
+}
 
 // Pure helper: expand @roots through @snapshot (pid -> parent_pid) and return
 // unique PIDs ordered children-before-parents (cycle-safe, deterministic).

@@ -3851,14 +3851,6 @@ clear_box_children (GtkWidget *box)
 static GtkWidget *
 make_tray_image (const winome::TrayIconEntry &item, int px)
 {
-  // WeChat/WeCom blinking off-frame (hIcon == 0): draw an empty transparent
-  // placeholder of identical size so the icon genuinely blinks rather than
-  // flashing a generic fallback icon.
-  if (item.blink_blank) {
-    GtkWidget *blank = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_set_size_request (blank, px, px);
-    return blank;
-  }
   GtkWidget *img = nullptr;
   GdkTexture *tex = winome::systray_create_texture (item);
   if (tex != nullptr) {
@@ -4014,8 +4006,35 @@ rebuild_tray_views (PanelStatus *st)
 
   std::vector<winome::TrayIconEntry> items = winome::systray_get_items ();
 
+  const auto &pinned = winome::get_config ().pinned_tray_icons;
+  const bool show_panel_tray = (winome::get_config ().tray_location == "panel");
+  auto is_tray_pinned = [&] (const winome::TrayIconEntry &it) -> bool {
+    if (!show_panel_tray || pinned.empty ())
+      return false;
+    const std::string key = compact_tray_label (it.title, it.app_hint);
+    for (const auto &p : pinned) {
+      if (_stricmp (p.c_str (), key.c_str ()) == 0 ||
+          (!it.app_hint.empty () &&
+           _stricmp (p.c_str (), it.app_hint.c_str ()) == 0)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  bool any_unpinned_attention = false;
+  int pinned_cap_count = 0;
+  for (const auto &item : items) {
+    const bool shown_as_pinned = is_tray_pinned (item) && pinned_cap_count < 6;
+    if (shown_as_pinned)
+      ++pinned_cap_count;
+    if (item.attention && !shown_as_pinned)
+      any_unpinned_attention = true;
+  }
+
   // Top bar stays minimalist GNOME-style: show only a single clean chevron
-  // button with dynamic tooltip count instead of a row of inert colored icons.
+  // button with dynamic tooltip count instead of a row of inert colored icons,
+  // and highlight it by color when any hidden tray item requests attention.
   if (st->tray_button != nullptr) {
     char tip[96];
     if (items.empty ()) {
@@ -4027,31 +4046,24 @@ rebuild_tray_views (PanelStatus *st)
                      items.size ());
     }
     gtk_widget_set_tooltip_text (st->tray_button, tip);
+    if (any_unpinned_attention)
+      gtk_widget_add_css_class (st->tray_button, "tray-attention");
+    else
+      gtk_widget_remove_css_class (st->tray_button, "tray-attention");
   }
 
   // #2 Pinned Tray Icons: render user-pinned tray items directly inline on top bar.
   if (st->tray_pinned_box != nullptr) {
     clear_box_children (st->tray_pinned_box);
-    const auto &pinned = winome::get_config ().pinned_tray_icons;
-    const bool show_panel_tray = (winome::get_config ().tray_location == "panel");
     int pinned_shown = 0;
     if (show_panel_tray && !pinned.empty ()) {
-      auto is_tray_pinned = [&] (const winome::TrayIconEntry &it) -> bool {
-        const std::string key = compact_tray_label (it.title, it.app_hint);
-        for (const auto &p : pinned) {
-          if (_stricmp (p.c_str (), key.c_str ()) == 0 ||
-              (!it.app_hint.empty () &&
-               _stricmp (p.c_str (), it.app_hint.c_str ()) == 0)) {
-            return true;
-          }
-        }
-        return false;
-      };
       for (const auto &item : items) {
         if (!is_tray_pinned (item) || pinned_shown >= 6)
           continue;
         GtkWidget *pbtn = gtk_button_new ();
         gtk_widget_add_css_class (pbtn, "panel-button");
+        if (item.attention)
+          gtk_widget_add_css_class (pbtn, "tray-attention");
         gtk_widget_set_focus_on_click (pbtn, FALSE);
         gtk_widget_set_tooltip_text (pbtn, item.title.c_str ());
         gtk_button_set_child (GTK_BUTTON (pbtn), make_tray_image (item, 16));
@@ -4107,6 +4119,8 @@ rebuild_tray_views (PanelStatus *st)
     for (const auto &item : items) {
       GtkWidget *tile = gtk_button_new ();
       gtk_widget_add_css_class (tile, "tray-app-tile");
+      if (item.attention)
+        gtk_widget_add_css_class (tile, "tray-attention");
       gtk_widget_set_focus_on_click (tile, FALSE);
       gtk_widget_set_size_request (tile, 74, 74);
 
@@ -4926,6 +4940,40 @@ load_css (GtkWidget *panel G_GNUC_UNUSED)
           "}\n"
           "button.message-stack-peek:active {"
           "  background-color: rgba(255, 255, 255, 0.16);"
+          "}\n"
+          "button.bg-app-force-kill-btn {"
+          "  background-color: rgba(224, 27, 36, 0.26);"
+          "  border: 1px solid rgba(255, 107, 107, 0.78);"
+          "  color: #ff6b6b;"
+          "}\n"
+          "button.bg-app-force-kill-btn:hover {"
+          "  background-color: rgba(224, 27, 36, 0.44);"
+          "  border-color: rgba(255, 138, 138, 0.94);"
+          "  color: #ffffff;"
+          "}\n"
+          "button.bg-app-force-kill-btn:active {"
+          "  background-color: #e01b24;"
+          "  border-color: #ff8a8a;"
+          "  color: #ffffff;"
+          "}\n"
+          "#panel .panel-button.tray-attention {"
+          "  background-color: rgba(245, 166, 35, 0.30);"
+          "  box-shadow: inset 0 0 0 1px rgba(255, 196, 77, 0.85);"
+          "  color: #ffd166;"
+          "}\n"
+          "#panel .panel-button.tray-attention:hover {"
+          "  background-color: rgba(245, 166, 35, 0.44);"
+          "}\n"
+          "button.tray-app-tile.tray-attention {"
+          "  background-color: rgba(245, 166, 35, 0.24);"
+          "  border: 1px solid rgba(255, 196, 77, 0.85);"
+          "}\n"
+          "button.tray-app-tile.tray-attention:hover {"
+          "  background-color: rgba(245, 166, 35, 0.36);"
+          "}\n"
+          ".background-app-item.tray-attention {"
+          "  background-color: rgba(245, 166, 35, 0.22);"
+          "  border: 1px solid rgba(255, 196, 77, 0.78);"
           "}\n");
       gtk_style_context_add_provider_for_display (
           display,
