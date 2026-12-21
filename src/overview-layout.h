@@ -704,4 +704,169 @@ inline HMONITOR resolve_flick_target_monitor(
   return nullptr;
 }
 
+// Map a raw HID digitizer logical (X, Y) coordinate into physical screen pixels
+// on the touchscreen's monitor rect. Handles both standard [0, max] and signed
+// logical bounds cleanly.
+inline POINT map_hid_touch_to_screen_pt(LONG raw_x,
+                                        LONG x_min,
+                                        LONG x_max,
+                                        LONG raw_y,
+                                        LONG y_min,
+                                        LONG y_max,
+                                        const RECT& mon_rect) {
+  const double xr = static_cast<double>(std::max<LONG>(x_max - x_min, 1));
+  const double yr = static_cast<double>(std::max<LONG>(y_max - y_min, 1));
+  const double nx = std::clamp(static_cast<double>(raw_x - x_min) / xr, 0.0, 1.0);
+  const double ny = std::clamp(static_cast<double>(raw_y - y_min) / yr, 0.0, 1.0);
+  const double mw = static_cast<double>(std::max<LONG>(mon_rect.right - mon_rect.left, 1));
+  const double mh = static_cast<double>(std::max<LONG>(mon_rect.bottom - mon_rect.top, 1));
+  POINT out{};
+  out.x = mon_rect.left + static_cast<LONG>(std::lround(nx * mw));
+  out.y = mon_rect.top + static_cast<LONG>(std::lround(ny * mh));
+  return out;
+}
+
+struct RawTouchSample {
+  uint32_t id = 0;
+  POINT pt{};
+};
+
+// Pure multi-touch frame tracker shared by Win32 Raw Input HID Digitizer
+// (WM_INPUT, UsagePage 0x0D / Usage 0x04) and frame-based WM_POINTER.
+// Tracks concurrent contacts across parallel or hybrid HID reports, preserves
+// seen-in-gesture centroids when one finger lifts slightly before another, and
+// auto-prunes stale contacts.
+struct RawTouchFrameTracker {
+  struct Contact {
+    uint32_t id = 0;
+    POINT start_pt{};
+    POINT cur_pt{};
+    int64_t last_us = 0;
+    bool active = false;
+    bool seen_in_gesture = false;
+  };
+
+  static constexpr size_t kMaxContacts = 16;
+  Contact contacts[kMaxContacts]{};
+  int max_fingers = 0;
+  int active_fingers = 0;
+  int64_t gesture_start_us = 0;
+  bool dispatched = false;
+
+  void reset() {
+    for (auto& c : contacts)
+      c = {};
+    max_fingers = 0;
+    active_fingers = 0;
+    gesture_start_us = 0;
+    dispatched = false;
+  }
+
+  // Apply a complete simultaneous touch frame (all currently touching contacts).
+  // Returns the number of currently active contacts after applying the frame.
+  int apply_frame(const std::vector<RawTouchSample>& frame_active,
+                  int64_t now_us) {
+    // Prune abandoned contacts if no reports arrived for > 2.5s.
+    for (auto& c : contacts) {
+      if (c.active && c.last_us > 0 && (now_us - c.last_us) > 2500000)
+        c = {};
+    }
+
+    if (frame_active.empty()) {
+      for (auto& c : contacts)
+        c.active = false;
+      active_fingers = 0;
+      return 0;
+    }
+
+    bool had_active = false;
+    for (const auto& c : contacts) {
+      if (c.active) {
+        had_active = true;
+        break;
+      }
+    }
+    if (!had_active) {
+      reset();
+      gesture_start_us = now_us;
+    }
+
+    bool present[kMaxContacts]{};
+    for (const auto& s : frame_active) {
+      int match = -1;
+      for (size_t i = 0; i < kMaxContacts; ++i) {
+        if ((contacts[i].active || contacts[i].seen_in_gesture) &&
+            contacts[i].id == s.id) {
+          match = static_cast<int>(i);
+          break;
+        }
+      }
+      if (match < 0) {
+        for (size_t i = 0; i < kMaxContacts; ++i) {
+          if (!contacts[i].active && !contacts[i].seen_in_gesture) {
+            match = static_cast<int>(i);
+            break;
+          }
+        }
+      }
+      if (match < 0) {
+        for (size_t i = 0; i < kMaxContacts; ++i) {
+          if (!contacts[i].active) {
+            match = static_cast<int>(i);
+            break;
+          }
+        }
+      }
+      if (match < 0)
+        continue;
+      auto& c = contacts[static_cast<size_t>(match)];
+      if (!c.seen_in_gesture) {
+        c.id = s.id;
+        c.start_pt = s.pt;
+        c.cur_pt = s.pt;
+        c.seen_in_gesture = true;
+      } else {
+        c.cur_pt = s.pt;
+      }
+      c.active = true;
+      c.last_us = now_us;
+      present[static_cast<size_t>(match)] = true;
+    }
+
+    int act = 0;
+    for (size_t i = 0; i < kMaxContacts; ++i) {
+      if (!present[i])
+        contacts[i].active = false;
+      if (contacts[i].active)
+        ++act;
+    }
+    active_fingers = act;
+    if (act > max_fingers)
+      max_fingers = act;
+    return act;
+  }
+
+  // Compute average displacement (physical pixels) across all fingers seen in
+  // the current gesture. Returns the number of contributing fingers.
+  int compute_centroid(double* out_dx, double* out_dy) const {
+    double sdx = 0.0;
+    double sdy = 0.0;
+    int cnt = 0;
+    for (const auto& c : contacts) {
+      if (c.seen_in_gesture) {
+        sdx += static_cast<double>(c.cur_pt.x - c.start_pt.x);
+        sdy += static_cast<double>(c.cur_pt.y - c.start_pt.y);
+        ++cnt;
+      }
+    }
+    if (cnt > 0) {
+      if (out_dx != nullptr)
+        *out_dx = sdx / static_cast<double>(cnt);
+      if (out_dy != nullptr)
+        *out_dy = sdy / static_cast<double>(cnt);
+    }
+    return cnt;
+  }
+};
+
 }  // namespace winome

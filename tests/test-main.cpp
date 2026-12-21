@@ -9788,6 +9788,47 @@ int main() {
       CHECK(winome_shell_snap_accent_to_gnome_palette(0x744DA9u) == 0x9141ACu);  // Purple
       CHECK(winome_shell_snap_accent_to_gnome_palette(0x69797Eu) == 0x6F8396u);  // Slate
     }
+
+    // 12. Raw HID Digitizer multi-touch mapping & frame tracker.
+    {
+      const RECT touch_mon{-9, 1080, 2039, 2616};
+      const POINT p0 = winome::map_hid_touch_to_screen_pt(
+          0, 0, 32767, 0, 0, 32767, touch_mon);
+      CHECK(p0.x == -9 && p0.y == 1080);
+      const POINT pmid = winome::map_hid_touch_to_screen_pt(
+          16384, 0, 32767, 16384, 0, 32767, touch_mon);
+      CHECK(std::abs(pmid.x - 1015) <= 2);
+      CHECK(std::abs(pmid.y - 1848) <= 2);
+
+      winome::RawTouchFrameTracker tr;
+      // Staggered arrival: Finger 1 lands first, Finger 2 lands 15ms later.
+      CHECK(tr.apply_frame({{1, {500, 1500}}}, 1000000) == 1);
+      CHECK(tr.max_fingers == 1);
+      CHECK(tr.apply_frame({{1, {500, 1520}}, {2, {620, 1510}}}, 1015000) == 2);
+      CHECK(tr.max_fingers == 2);
+      // Both fingers swipe UP (dy = -160) -> MonitorPeekNext.
+      CHECK(tr.apply_frame({{1, {502, 1340}}, {2, {624, 1350}}}, 1060000) == 2);
+      double cdx = 0.0, cdy = 0.0;
+      CHECK(tr.compute_centroid(&cdx, &cdy) == 2);
+      CHECK(cdy <= -150.0);
+      CHECK(winome::resolve_overview_two_finger_swipe(cdx, cdy, 2, false) ==
+            winome::OverviewTouchSwipeAction::MonitorPeekNext);
+      // Finger 1 lifts slightly early -> centroid still preserves both fingers.
+      CHECK(tr.apply_frame({{2, {624, 1340}}}, 1080000) == 1);
+      CHECK(tr.max_fingers == 2);
+      CHECK(tr.compute_centroid(&cdx, &cdy) == 2);
+      // All fingers lift -> active_fingers == 0; next 1-finger touch resets cleanly.
+      CHECK(tr.apply_frame({}, 1100000) == 0);
+      tr.reset();
+      CHECK(tr.apply_frame({{5, {800, 1800}}}, 2000000) == 1);
+      CHECK(tr.max_fingers == 1);
+      // 2-finger swipe DOWN -> MonitorPeekPrev.
+      CHECK(tr.apply_frame({{5, {800, 1810}}, {6, {920, 1810}}}, 2010000) == 2);
+      CHECK(tr.apply_frame({{5, {802, 1980}}, {6, {922, 1970}}}, 2060000) == 2);
+      CHECK(tr.compute_centroid(&cdx, &cdy) == 2);
+      CHECK(winome::resolve_overview_two_finger_swipe(cdx, cdy, 2, false) ==
+            winome::OverviewTouchSwipeAction::MonitorPeekPrev);
+    }
   }
 
   if (g_failures == 0)
