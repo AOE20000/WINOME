@@ -879,6 +879,10 @@ void systray_init() {
   explorer_worker_init();
   tray_host_init();
   tray_host_add_listener(on_tray_host_changed_bridge, nullptr);
+  // Kick off a silent background Explorer tray scan so pre-existing or
+  // elevated driver tray icons that never respond to TaskbarCreated (e.g.
+  // Realtek/B&O Play Audio Control) are supplemented alongside tray-host.
+  (void)ecache().client.send_async("systray.refresh", "{\"force\":false}");
   queue_tray_listeners();
 }
 
@@ -890,14 +894,10 @@ void systray_shutdown() {
 }
 
 void systray_refresh_async(bool force) {
-  if (tray_host_is_active()) {
-    if (!force && fullscreen_watcher_is_game_quiet_active())
-      return;
-    tray_host_refresh_async(force);
-    return;
-  }
   if (!force && fullscreen_watcher_is_game_quiet_active())
     return;
+  if (tray_host_is_active())
+    tray_host_refresh_async(force);
   if (force)
     NativeTaskbar::suspend_keeper_ms(2000);
   (void)ecache().client.send_async(
@@ -905,31 +905,40 @@ void systray_refresh_async(bool force) {
 }
 
 std::vector<TrayIconEntry> systray_get_items() {
-  if (tray_host_is_active())
-    return tray_host_get_items();
-  auto& c = ecache();
-  std::lock_guard<std::mutex> lk(c.mu);
-  return c.tray_items;
+  std::vector<TrayIconEntry> explorer_items;
+  {
+    auto& c = ecache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    explorer_items = c.tray_items;
+  }
+  if (tray_host_is_active()) {
+    return merge_tray_host_and_explorer_items(tray_host_get_items(),
+                                              explorer_items);
+  }
+  return explorer_items;
 }
 
 void systray_activate_item(uint64_t id,
                            bool right_click,
                            int screen_x,
                            int screen_y) {
-  if (tray_host_is_active()) {
+  if (tray_host_is_active() && (id & kExplorerFallbackTrayIdBit) == 0) {
     // Self-hosted Shell_TrayWnd fast path: 0ms native PostMessageW directly to
     // the app callback window without ever waking Explorer's hidden taskbar.
     tray_host_activate_item(id, right_click, screen_x, screen_y);
     return;
   }
-  // Legacy UIA fallback path (only used if TrayHost failed to initialize).
+  // Explorer-worker fallback path (used when TrayHost is inactive OR for
+  // elevated/pre-existing Explorer-owned tray icons tagged with
+  // kExplorerFallbackTrayIdBit).
+  const uint64_t worker_id = id & ~kExplorerFallbackTrayIdBit;
   bool may_show_shell_tray = false;
   {
     auto& c = ecache();
     std::lock_guard<std::mutex> lk(c.mu);
     TraySurface surf = TraySurface::Unknown;
     for (const auto& item : c.tray_items) {
-      if (item.id == id) {
+      if (item.id == worker_id) {
         surf = item.surface;
         break;
       }
@@ -945,7 +954,7 @@ void systray_activate_item(uint64_t id,
   char buf[160];
   std::snprintf(buf, sizeof(buf),
                 "{\"id\":%llu,\"right\":%s,\"x\":%d,\"y\":%d}",
-                static_cast<unsigned long long>(id),
+                static_cast<unsigned long long>(worker_id),
                 right_click ? "true" : "false", screen_x, screen_y);
   (void)ecache().client.send_async("systray.activate", buf);
 }

@@ -52,6 +52,7 @@ struct RawProcessInfo {
   uint32_t pid = 0;
   std::string exe_base_lower;
   uint32_t parent_pid = 0;
+  std::string full_path_lower;
 };
 
 struct TrayOwnerMeta {
@@ -118,6 +119,7 @@ std::string format_background_app_subtitle(BackgroundAppKind kind,
                                            size_t process_count = 0);
 std::string extract_non_generic_install_dir_lower(
     const std::string& full_path_utf8);
+bool is_windows_system_path_lower(const std::string& full_path_utf8);
 std::string format_background_apps_toggle_title(size_t total_count, bool zh);
 std::string format_background_apps_header_subtitle(size_t tray_count,
                                                    size_t bg_count,

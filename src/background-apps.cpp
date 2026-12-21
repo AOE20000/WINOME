@@ -169,10 +169,26 @@ std::vector<RawProcessInfo> enumerate_user_session_processes() {
       std::string exe = exe_basename_lower_from_wide(pe.szExeFile);
       if (exe.empty())
         continue;
+      std::string full_lower;
+      HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE,
+                                pe.th32ProcessID);
+      if (proc != nullptr) {
+        wchar_t buf[MAX_PATH] = {};
+        DWORD len = MAX_PATH;
+        if (QueryFullProcessImageNameW(proc, 0, buf, &len) && len > 0) {
+          full_lower = to_lower_ascii(app_wide_to_utf8(std::wstring(buf, len)));
+          for (char& ch : full_lower) {
+            if (ch == '/')
+              ch = '\\';
+          }
+        }
+        CloseHandle(proc);
+      }
       out.push_back(RawProcessInfo{
           static_cast<uint32_t>(pe.th32ProcessID),
           std::move(exe),
           static_cast<uint32_t>(pe.th32ParentProcessID),
+          std::move(full_lower),
       });
     } while (Process32NextW(snap, &pe));
   }
@@ -376,6 +392,23 @@ std::string extract_non_generic_install_dir_lower(
   return dir;
 }
 
+bool is_windows_system_path_lower(const std::string& full_path_utf8) {
+  if (full_path_utf8.empty())
+    return false;
+  std::string norm = to_lower_ascii(full_path_utf8);
+  for (char& ch : norm) {
+    if (ch == '/')
+      ch = '\\';
+  }
+  if (norm.find(":\\windows\\") != std::string::npos)
+    return true;
+  if (norm.find(":\\program files\\windowsapps\\microsoft.windows") !=
+      std::string::npos) {
+    return true;
+  }
+  return false;
+}
+
 std::string format_background_app_subtitle(BackgroundAppKind kind,
                                            const std::string& detail,
                                            bool zh,
@@ -503,6 +536,36 @@ bool is_ignored_background_exe(const std::string& exe_base_lower) {
       "cscript.exe",
       "control.exe",
       "werfault.exe",
+      "taskhostw.exe",
+      "sihost.exe",
+      "ctfmon.exe",
+      "fontdrvhost.exe",
+      "dwm.exe",
+      "csrss.exe",
+      "winlogon.exe",
+      "lsass.exe",
+      "services.exe",
+      "smss.exe",
+      "searchindexer.exe",
+      "searchapp.exe",
+      "smartscreen.exe",
+      "securityhealthservice.exe",
+      "securityhealthsystray.exe",
+      "systemsettingsbroker.exe",
+      "lockapp.exe",
+      "phoneexperiencehost.exe",
+      "widgets.exe",
+      "widgetservice.exe",
+      "openconsole.exe",
+      "crashpad.exe",
+      "unsecapp.exe",
+      "wmiprvse.exe",
+      "audiodg.exe",
+      "spoolsv.exe",
+      "winome-worker.exe",
+      "winome-cli.exe",
+      "winome-settings.exe",
+      "gdbus.exe",
       // Headless Windows hardware/driver helper daemons (not user background apps)
       "igfxem.exe",
       "igfxhk.exe",
@@ -512,11 +575,13 @@ bool is_ignored_background_exe(const std::string& exe_base_lower) {
       "nvcontainer.exe",
       "nvdisplay.container.exe",
       "rtkauduservice64.exe",
+      "rtkaudioservice64.exe",
       "ravbg64.exe",
       "amdrsserv.exe",
       "atieclxx.exe",
       "atiesrxx.exe",
       "cncmd.exe",
+      "esif_assist_64.exe",
   };
   const std::string lower = to_lower_ascii(exe_base_lower);
   for (const char* name : kIgnored) {
@@ -639,12 +704,27 @@ std::vector<BackgroundAppEntry> merge_background_and_tray_apps(
 
   // Backfill tray executables and parent/child driver helper processes from
   // running_procs (Toolhelp snapshot works even for elevated/Admin driver
-  // processes where OpenProcess failed in resolve_tray_owners).
+  // processes where OpenProcess failed in resolve_tray_owners). Also expand
+  // visible-window process trees so helpers spawned by foreground apps (e.g.
+  // IDE language servers, node workers) are not misreported as background apps.
   std::unordered_map<uint32_t, const RawProcessInfo*> proc_by_pid;
   proc_by_pid.reserve(running_procs.size());
+  std::unordered_set<uint32_t> visible_tree_pids;
+  std::unordered_set<std::string> visible_dirs;
   for (const auto& p : running_procs) {
-    if (p.pid != 0)
-      proc_by_pid[p.pid] = &p;
+    if (p.pid == 0)
+      continue;
+    proc_by_pid[p.pid] = &p;
+    const std::string pexe = to_lower_ascii(p.exe_base_lower);
+    if (!pexe.empty() && visible_exes.count(pexe) > 0) {
+      visible_tree_pids.insert(p.pid);
+      if (!p.full_path_lower.empty()) {
+        const std::string vdir =
+            extract_non_generic_install_dir_lower(p.full_path_lower);
+        if (!vdir.empty())
+          visible_dirs.insert(vdir);
+      }
+    }
   }
   std::unordered_set<uint32_t> tray_tree_pids = tray_pids;
   for (uint32_t tpid : tray_pids) {
@@ -654,6 +734,12 @@ std::vector<BackgroundAppEntry> merge_background_and_tray_apps(
     const std::string texe = to_lower_ascii(pit->second->exe_base_lower);
     if (!texe.empty())
       tray_exes.insert(texe);
+    if (!pit->second->full_path_lower.empty()) {
+      const std::string tdir =
+          extract_non_generic_install_dir_lower(pit->second->full_path_lower);
+      if (!tdir.empty())
+        tray_dirs.insert(tdir);
+    }
     const uint32_t parent_pid = pit->second->parent_pid;
     if (parent_pid != 0) {
       auto par_it = proc_by_pid.find(parent_pid);
@@ -666,26 +752,41 @@ std::vector<BackgroundAppEntry> merge_background_and_tray_apps(
       }
     }
   }
-  for (const auto& p : running_procs) {
-    if (p.pid != 0 && p.parent_pid != 0 &&
-        tray_tree_pids.count(p.parent_pid) > 0) {
-      tray_tree_pids.insert(p.pid);
-      const std::string cexe = to_lower_ascii(p.exe_base_lower);
-      if (!cexe.empty())
-        tray_exes.insert(cexe);
+  for (int hop = 0; hop < 6; ++hop) {
+    bool grew = false;
+    for (const auto& p : running_procs) {
+      if (p.pid == 0 || p.parent_pid == 0)
+        continue;
+      if (tray_tree_pids.count(p.parent_pid) > 0 &&
+          tray_tree_pids.insert(p.pid).second) {
+        const std::string cexe = to_lower_ascii(p.exe_base_lower);
+        if (!cexe.empty())
+          tray_exes.insert(cexe);
+        grew = true;
+      }
+      if (visible_tree_pids.count(p.parent_pid) > 0 &&
+          visible_tree_pids.insert(p.pid).second) {
+        grew = true;
+      }
     }
+    if (!grew)
+      break;
   }
 
-  // Aggregate running processes without visible windows that match an installed
-  // desktop application and are not already represented as a tray app.
+  // Aggregate running processes without visible windows that either match an
+  // installed desktop application or are standalone non-system user/portable
+  // apps not already owned by a visible window or tray icon.
   std::unordered_map<std::string, std::vector<uint32_t>> bg_pids_by_app_id;
   std::unordered_map<std::string, const AppEntry*> bg_apps_by_id;
+  std::unordered_map<std::string, std::vector<uint32_t>> bg_standalone_pids;
 
   for (const auto& proc : running_procs) {
     if (proc.pid == 0 || proc.pid == self_pid)
       continue;
-    if (tray_tree_pids.count(proc.pid) > 0)
+    if (tray_tree_pids.count(proc.pid) > 0 ||
+        visible_tree_pids.count(proc.pid) > 0) {
       continue;
+    }
     const std::string exe = to_lower_ascii(proc.exe_base_lower);
     if (is_ignored_background_exe(exe))
       continue;
@@ -693,28 +794,45 @@ std::vector<BackgroundAppEntry> merge_background_and_tray_apps(
       continue;
 
     auto app_it = exe_to_app.find(exe);
-    if (app_it == exe_to_app.end())
-      continue;
-    const AppEntry* app = app_it->second;
-    if (!app->name_lower.empty() && tray_names_lower.count(app->name_lower) > 0)
-      continue;
-    if (!tray_dirs.empty() && !app->target_exe.empty()) {
-      const std::string app_dir =
-          extract_non_generic_install_dir_lower(app_wide_to_utf8(app->target_exe));
-      if (!app_dir.empty() && tray_dirs.count(app_dir) > 0)
+    if (app_it != exe_to_app.end()) {
+      const AppEntry* app = app_it->second;
+      if (!app->name_lower.empty() && tray_names_lower.count(app->name_lower) > 0)
         continue;
-    }
-    if (!match_entry_running_windows(*app, visible_windows).empty())
-      continue;
+      if (!tray_dirs.empty() && !app->target_exe.empty()) {
+        const std::string app_dir =
+            extract_non_generic_install_dir_lower(app_wide_to_utf8(app->target_exe));
+        if (!app_dir.empty() && tray_dirs.count(app_dir) > 0)
+          continue;
+      }
+      if (!match_entry_running_windows(*app, visible_windows).empty())
+        continue;
 
-    auto& pids = bg_pids_by_app_id[app->id];
-    if (std::find(pids.begin(), pids.end(), proc.pid) == pids.end())
-      pids.push_back(proc.pid);
-    bg_apps_by_id.emplace(app->id, app);
+      auto& pids = bg_pids_by_app_id[app->id];
+      if (std::find(pids.begin(), pids.end(), proc.pid) == pids.end())
+        pids.push_back(proc.pid);
+      bg_apps_by_id.emplace(app->id, app);
+      continue;
+    }
+
+    // Standalone / portable user app outside Windows system directories (e.g.
+    // Squirrel/portable tools whose Start Menu shortcut does not point directly
+    // to this exe), deduplicated against visible and tray install directories.
+    if (!proc.full_path_lower.empty() &&
+        !is_windows_system_path_lower(proc.full_path_lower)) {
+      const std::string pdir =
+          extract_non_generic_install_dir_lower(proc.full_path_lower);
+      if (!pdir.empty() &&
+          (tray_dirs.count(pdir) > 0 || visible_dirs.count(pdir) > 0)) {
+        continue;
+      }
+      auto& pids = bg_standalone_pids[exe];
+      if (std::find(pids.begin(), pids.end(), proc.pid) == pids.end())
+        pids.push_back(proc.pid);
+    }
   }
 
   std::vector<BackgroundAppEntry> bg_entries;
-  bg_entries.reserve(bg_apps_by_id.size());
+  bg_entries.reserve(bg_apps_by_id.size() + bg_standalone_pids.size());
   for (const auto& kv : bg_apps_by_id) {
     const AppEntry* app = kv.second;
     BackgroundAppEntry entry;
@@ -725,6 +843,26 @@ std::vector<BackgroundAppEntry> merge_background_and_tray_apps(
     entry.app_id = app->id;
     entry.exe_lower = app->target_lower;
     entry.pids = bg_pids_by_app_id[app->id];
+    entry.pid = entry.pids.empty() ? 0 : entry.pids.front();
+    entry.fallback_icon_name = "application-x-executable-symbolic";
+    bg_entries.push_back(std::move(entry));
+  }
+  for (const auto& kv : bg_standalone_pids) {
+    const std::string& exe = kv.first;
+    std::string title = exe;
+    if (title.size() > 4 && title.compare(title.size() - 4, 4, ".exe") == 0)
+      title.resize(title.size() - 4);
+    if (!title.empty()) {
+      title[0] = static_cast<char>(
+          std::toupper(static_cast<unsigned char>(title[0])));
+    }
+    BackgroundAppEntry entry;
+    entry.kind = BackgroundAppKind::BackgroundApp;
+    entry.key = "bg-proc:" + exe;
+    entry.title = title;
+    entry.tooltip = exe;
+    entry.exe_lower = exe;
+    entry.pids = kv.second;
     entry.pid = entry.pids.empty() ? 0 : entry.pids.front();
     entry.fallback_icon_name = "application-x-executable-symbolic";
     bg_entries.push_back(std::move(entry));

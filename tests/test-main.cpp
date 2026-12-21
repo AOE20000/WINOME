@@ -6114,12 +6114,12 @@ int main() {
     installed.push_back(code);
 
     std::vector<winome::RawProcessInfo> procs = {
-        {1000, "winome.exe"},       // self PID ignored
-        {1001, "explorer.exe"},     // ignored system shell
-        {2001, "steam.exe"},        // owned by tray -> deduped from BG apps
-        {2002, "spotify.exe"},      // background process 1
-        {2003, "spotify.exe"},      // background process 2 (multi-PID grouped)
-        {2004, "code.exe"},         // has visible window -> excluded
+        {1000, "winome.exe", 0, ""},       // self PID ignored
+        {1001, "explorer.exe", 0, ""},     // ignored system shell
+        {2001, "steam.exe", 0, ""},        // owned by tray -> deduped from BG apps
+        {2002, "spotify.exe", 0, ""},      // background process 1
+        {2003, "spotify.exe", 0, ""},      // background process 2 (multi-PID grouped)
+        {2004, "code.exe", 0, ""},         // has visible window -> excluded
     };
 
     std::vector<winome::RunningWindow> windows;
@@ -9719,20 +9719,61 @@ int main() {
       a_zeta.target_exe = L"C:\\Program Files\\Zeta\\zeta.exe";
 
       std::vector<winome::RawProcessInfo> d_procs = {
-          {3001, "drvtray.exe", 0},
-          {3002, "drvtray.exe", 3001},
-          {3003, "drvui.exe", 3001},
-          {4001, "alpha.exe", 0},
-          {5001, "zeta.exe", 0},
-          {5002, "zeta.exe", 5001},
-          {5003, "zeta.exe", 5001},
+          {3001, "drvtray.exe", 0, "c:\\program files\\vendor\\driver\\drvtray.exe"},
+          {3002, "drvtray.exe", 3001, "c:\\program files\\vendor\\driver\\drvtray.exe"},
+          {3003, "drvui.exe", 3001, "c:\\program files\\vendor\\driver\\drvui.exe"},
+          {4001, "alpha.exe", 0, "c:\\program files\\alpha\\alpha.exe"},
+          {5001, "zeta.exe", 0, "c:\\program files\\zeta\\zeta.exe"},
+          {5002, "zeta.exe", 5001, "c:\\program files\\zeta\\zeta.exe"},
+          {5003, "zeta.exe", 5001, "c:\\program files\\zeta\\zeta.exe"},
+          // Standalone portable user app (no Start Menu shortcut) -> included!
+          {6001, "syncthing.exe", 0, "e:\\tools\\syncthing\\syncthing.exe"},
+          {6002, "syncthing.exe", 6001, "e:\\tools\\syncthing\\syncthing.exe"},
+          // Windows OS path process (no Start Menu shortcut) -> excluded!
+          {7001, "winhelper.exe", 0, "c:\\windows\\system32\\winhelper.exe"},
       };
       const auto res = winome::merge_background_and_tray_apps(
           {dt}, d_owners, {a_drv, a_alpha, a_zeta}, d_procs, {}, false, 999);
-      // Driver UI must be deduped against its tray icon; Zeta (3 procs) sorts before Alpha (1 proc).
-      CHECK(res.size() == 2);
+      // Driver UI deduped against tray; OS helper excluded; sorted by process count desc:
+      // Zeta (3) -> Syncthing (2, portable) -> Alpha (1).
+      CHECK(res.size() == 3);
       CHECK(res[0].title == "Zeta Suite" && res[0].pids.size() == 3);
-      CHECK(res[1].title == "Alpha Tool" && res[1].pids.size() == 1);
+      CHECK(res[1].title == "Syncthing" && res[1].pids.size() == 2);
+      CHECK(res[2].title == "Alpha Tool" && res[2].pids.size() == 1);
+      CHECK(winome::is_windows_system_path_lower("C:\\Windows\\System32\\foo.exe"));
+      CHECK(!winome::is_windows_system_path_lower("E:\\Tools\\Syncthing\\syncthing.exe"));
+    }
+
+    // 10. Hybrid tray merge: tray-host primary + Explorer fallback (tagged with
+    //     kExplorerFallbackTrayIdBit), deduplicating shared icons while keeping
+    //     elevated/pre-existing driver tray icons like B&O Play Audio Control.
+    {
+      winome::TrayIconEntry h1{};
+      h1.id = 11;
+      h1.title = "Steam - Online";
+      h1.app_hint = "steam";
+      h1.target_hwnd = 0x1010;
+
+      winome::TrayIconEntry e_dup{};
+      e_dup.id = 201;
+      e_dup.title = "Steam";
+      e_dup.app_hint = "steam.exe";
+      e_dup.target_hwnd = 0x1010;
+
+      winome::TrayIconEntry e_bo{};
+      e_bo.id = 202;
+      e_bo.title = "B&O Play Audio Control";
+      e_bo.app_hint = "RtkNGUI64";
+      e_bo.target_hwnd = 0x2020;
+
+      const auto merged =
+          winome::merge_tray_host_and_explorer_items({h1}, {e_dup, e_bo});
+      CHECK(merged.size() == 2);
+      CHECK(merged[0].id == 11);
+      CHECK((merged[0].id & winome::kExplorerFallbackTrayIdBit) == 0);
+      CHECK(merged[1].title == "B&O Play Audio Control");
+      CHECK((merged[1].id & winome::kExplorerFallbackTrayIdBit) != 0);
+      CHECK((merged[1].id & ~winome::kExplorerFallbackTrayIdBit) == 202);
     }
   }
 
