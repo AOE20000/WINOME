@@ -306,10 +306,15 @@ winome_thumbs_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
     const float alpha = static_cast<float> (std::clamp (self->remote_expand, 0.0, 1.0));
     gtk_snapshot_push_opacity (snapshot, alpha);
     const ThumbRect &first_r = self->remote_pills.front ();
-    const double div_x = first_r.x - self->spacing * 0.65;
+    double base_right = self->pills.back ().x + self->pills.back ().w;
+    if (self->has_add_pill)
+      base_right = std::max (base_right, self->add_pill.x + self->add_pill.w);
+    constexpr double kDivW = 1.5;
+    const double div_x = (base_right + first_r.x - kDivW) * 0.5;
     graphene_rect_t div_rc;
     graphene_rect_init (&div_rc, static_cast<float> (div_x),
-                        static_cast<float> (first_r.y + 4.0), 1.5f,
+                        static_cast<float> (first_r.y + 4.0),
+                        static_cast<float> (kDivW),
                         static_cast<float> (std::max (first_r.h - 8.0, 4.0)));
     GdkRGBA div_col = {1.0f, 1.0f, 1.0f, 0.28f};
     gtk_snapshot_append_color (snapshot, &div_col, &div_rc);
@@ -516,7 +521,7 @@ layout_remote_pills (WinomeThumbs *self)
   double base_right = self->pills.back ().x + self->pills.back ().w;
   if (self->has_add_pill)
     base_right = std::max (base_right, self->add_pill.x + self->add_pill.w);
-  double x = base_right + self->spacing * 1.4;
+  double x = base_right + self->spacing * 1.6 * self->remote_expand;
   const double w_eff = std::max (4.0, thumb_w * self->remote_expand);
   for (size_t i = 0; i < self->remote_targets.size (); ++i) {
     self->remote_pills.push_back (ThumbRect{x, y, w_eff, thumb_h});
