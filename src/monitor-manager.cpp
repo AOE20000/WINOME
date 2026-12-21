@@ -599,8 +599,13 @@ LRESULT CALLBACK watcher_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
                  (_wcsicmp(area, L"ImmersiveColorSet") == 0 ||
                   _wcsicmp(area, L"WindowsThemeElement") == 0 ||
                   _wcsicmp(area, L"Environment") == 0)) {
-        if (g_mm.theme_idle_id == 0)
-          g_mm.theme_idle_id = g_idle_add(idle_handle_theme_change, nullptr);
+        // Coalesce bursty ImmersiveColorSet / WindowsThemeElement broadcasts
+        // during wallpaper changes with the same 180ms timer as registry
+        // notifications so theme sync never runs 4-6x back-to-back on the UI thread.
+        if (g_mm.theme_idle_id != 0)
+          g_source_remove(g_mm.theme_idle_id);
+        g_mm.theme_idle_id =
+            g_timeout_add(180, idle_handle_theme_change, nullptr);
       }
       return 0;
     }

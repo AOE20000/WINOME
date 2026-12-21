@@ -91,13 +91,19 @@ bool belongs_to_explorer_fast(HWND hwnd) {
   if (cached != 0 && pid == cached)
     return true;
 
-  if (HWND tray = FindWindowW(kTaskbarClass, nullptr)) {
+  // Always skip our own process's self-hosted Shell_TrayWnd (tray-host.cpp)
+  // so g_explorer_pid records genuine explorer.exe.
+  const DWORD self_pid = GetCurrentProcessId();
+  HWND tray = nullptr;
+  while ((tray = FindWindowExW(nullptr, tray, kTaskbarClass, nullptr)) !=
+         nullptr) {
     DWORD tray_pid = 0;
     GetWindowThreadProcessId(tray, &tray_pid);
-    if (tray_pid != 0) {
+    if (tray_pid != 0 && tray_pid != self_pid) {
       g_explorer_pid.store(tray_pid, std::memory_order_release);
       if (pid == tray_pid)
         return true;
+      break;
     }
   }
 
@@ -357,6 +363,60 @@ bool is_native_flyout_window_active() {
          g_allow_native_flyout_until_tick.load(std::memory_order_acquire);
 }
 
+// Lock-free cache of Explorer's taskbar HWNDs (primary + secondary) so
+// EVENT_OBJECT_LOCATIONCHANGE can intercept an already-visible taskbar sliding
+// back onscreen during wallpaper/theme transitions in O(1) without calling
+// GetClassNameW on unrelated windows.
+constexpr size_t kMaxTrackedTaskbars = 8;
+std::atomic<HWND> g_tracked_taskbars[kMaxTrackedTaskbars]{};
+
+void remember_explorer_taskbar_hwnd(HWND hwnd) {
+  if (hwnd == nullptr)
+    return;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == 0 || pid == GetCurrentProcessId())
+    return;
+  for (size_t i = 0; i < kMaxTrackedTaskbars; ++i) {
+    if (g_tracked_taskbars[i].load(std::memory_order_acquire) == hwnd)
+      return;
+  }
+  for (size_t i = 0; i < kMaxTrackedTaskbars; ++i) {
+    HWND cur = g_tracked_taskbars[i].load(std::memory_order_acquire);
+    if (cur == nullptr || !IsWindow(cur)) {
+      if (g_tracked_taskbars[i].compare_exchange_strong(
+              cur, hwnd, std::memory_order_acq_rel)) {
+        return;
+      }
+    }
+  }
+  g_tracked_taskbars[0].store(hwnd, std::memory_order_release);
+}
+
+bool is_tracked_explorer_taskbar_hwnd(HWND hwnd) {
+  if (hwnd == nullptr)
+    return false;
+  for (size_t i = 0; i < kMaxTrackedTaskbars; ++i) {
+    if (g_tracked_taskbars[i].load(std::memory_order_acquire) == hwnd)
+      return true;
+  }
+  return false;
+}
+
+void seed_tracked_explorer_taskbars() {
+  const DWORD self_pid = GetCurrentProcessId();
+  const wchar_t* classes[2] = {kTaskbarClass, kSecondaryTaskbarClass};
+  for (const wchar_t* cls : classes) {
+    HWND cur = nullptr;
+    while ((cur = FindWindowExW(nullptr, cur, cls, nullptr)) != nullptr) {
+      DWORD pid = 0;
+      GetWindowThreadProcessId(cur, &pid);
+      if (pid != 0 && pid != self_pid && GetWindowTextLengthW(cur) == 0)
+        remember_explorer_taskbar_hwnd(cur);
+    }
+  }
+}
+
 void on_window_event(DWORD event, HWND hwnd) {
   if (event == EVENT_OBJECT_LOCATIONCHANGE) {
     HWND tracked = g_hw_osd_hwnd.load(std::memory_order_acquire);
@@ -398,6 +458,7 @@ void on_window_event(DWORD event, HWND hwnd) {
     case EVENT_OBJECT_UNCLOAKED: {
       if (wcscmp(cls, kTaskbarClass) == 0 ||
           wcscmp(cls, kSecondaryTaskbarClass) == 0) {
+        remember_explorer_taskbar_hwnd(hwnd);
         NativeTaskbar::on_uncloaked(hwnd);
         break;
       }
@@ -459,6 +520,7 @@ void on_window_event(DWORD event, HWND hwnd) {
         }
       }
       if (is_taskbar) {
+        remember_explorer_taskbar_hwnd(taskbar_hwnd);
         NativeTaskbar::rehide_now(taskbar_hwnd);
         break;
       }
@@ -512,9 +574,16 @@ void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
   if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF || hwnd == nullptr)
     return;
 
-  // Ultra-fast early exit for LOCATIONCHANGE (only tracked hardware OSD or
-  // newly created untitled Explorer XAML candidate HWND).
+  // Ultra-fast early exit for LOCATIONCHANGE: only tracked Explorer taskbars
+  // (catches Win11 Explorer sliding an already-visible taskbar back onscreen
+  // on wallpaper/theme changes), tracked hardware OSD, or newly created
+  // untitled Explorer XAML candidate HWND.
   if (event == EVENT_OBJECT_LOCATIONCHANGE) {
+    if (is_tracked_explorer_taskbar_hwnd(hwnd)) {
+      if (IsWindowVisible(hwnd))
+        NativeTaskbar::rehide_now(hwnd);
+      return;
+    }
     HWND tracked = g_hw_osd_hwnd.load(std::memory_order_acquire);
     HWND cand = g_hw_osd_candidate_hwnd.load(std::memory_order_acquire);
     if (hwnd != tracked && hwnd != cand)
@@ -554,8 +623,9 @@ void hook_thread_main() {
   UINT_PTR burst_timer = 0;
   uint64_t burst_until_tick = 0;
 
-  // Pre-suppress any pre-existing Explorer hardware OSD singleton window so
-  // even the very first F7/F8/F2 press in a session does not flash.
+  // Pre-seed tracked Explorer taskbar HWNDs for O(1) LOCATIONCHANGE catching
+  // and pre-suppress any pre-existing Explorer hardware OSD singleton window.
+  seed_tracked_explorer_taskbars();
   sweep_hardware_osd_now(/*full_enum=*/true);
 
   MSG msg;

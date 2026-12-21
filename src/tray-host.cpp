@@ -1027,12 +1027,14 @@ LRESULT CALLBACK tray_host_wndproc(HWND hwnd,
       }
     }
     // Forward SHAppBarMessage (dwData=0) and unrecognized queries to Explorer's
-    // real Shell_TrayWnd with a 2s timeout so a hung Explorer never stalls us.
+    // real Shell_TrayWnd with a bounded 350ms timeout so a momentarily busy
+    // Explorer during wallpaper/theme transitions never stalls TrayHost or
+    // freezes tray / AppBar callers for 2 seconds.
     HWND explorer_tray = find_explorer_shell_tray(hwnd);
     if (explorer_tray != nullptr) {
       DWORD_PTR fwd_res = 0;
       SendMessageTimeoutW(explorer_tray, msg, wParam, lParam, SMTO_ABORTIFHUNG,
-                          2000, &fwd_res);
+                          350, &fwd_res);
       return static_cast<LRESULT>(fwd_res);
     }
     if (cds->dwData == 0 && cds->cbData >= kTrayAppBarMinSizeWow64 &&

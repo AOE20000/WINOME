@@ -724,22 +724,18 @@ apply_deferred_theme_sync_cb (gpointer G_GNUC_UNUSED data)
 static void
 schedule_theme_sync_when_idle (void)
 {
-  if (winome::overview_is_animating () || winome::overview_any_open ()) {
-    g_theme_sync_defer_retries = 0;
-    if (g_theme_sync_defer_timer == 0) {
-      g_theme_sync_defer_timer = g_timeout_add_full (
-          G_PRIORITY_LOW, 80, apply_deferred_theme_sync_cb, nullptr, nullptr);
-    }
-    return;
-  }
-  if (g_theme_sync_defer_timer != 0) {
-    g_source_remove (g_theme_sync_defer_timer);
-    g_theme_sync_defer_timer = 0;
-  }
+  // Always coalesce theme/accent sync onto a low-priority debounce timer so
+  // wallpaper switches (which emit multiple ImmersiveColorSet + DWM registry
+  // events in rapid succession) never run redundant synchronous GTK CSS reloads
+  // and cross-process DwmSetWindowAttribute scans on the main UI thread.
   g_theme_sync_defer_retries = 0;
-  if (winome_shell_sync_dynamic_theme ())
-    winome_quick_settings_refresh_all ();
-  winome::window_theming_sync_all (false);
+  if (g_theme_sync_defer_timer != 0)
+    g_source_remove (g_theme_sync_defer_timer);
+  const guint delay_ms =
+      (winome::overview_is_animating () || winome::overview_any_open ()) ? 80u
+                                                                         : 180u;
+  g_theme_sync_defer_timer = g_timeout_add_full (
+      G_PRIORITY_LOW, delay_ms, apply_deferred_theme_sync_cb, nullptr, nullptr);
 }
 
 static void
@@ -865,6 +861,7 @@ position_panel (GtkWidget *panel)
         1200,
         [] (gpointer G_GNUC_UNUSED) -> gboolean {
           g_theme_wallpaper_check_timer = 0;
+          winome::NativeTaskbar::request_rehide_async (nullptr, false, false);
           winome::overview_validate_wallpaper_async ();
           return G_SOURCE_REMOVE;
         },
