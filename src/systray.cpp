@@ -410,7 +410,7 @@ void scan_classic_toolbar(HWND toolbar,
     uint64_t key_parts[2] = {
         reinterpret_cast<uint64_t>(td.hwnd),
         static_cast<uint64_t>(td.uID)};
-    entry.id = fnv1a_hash(key_parts, sizeof(key_parts));
+    entry.id = normalize_tray_raw_id(fnv1a_hash(key_parts, sizeof(key_parts)));
     entry.title = title.empty() ? "Tray Application" : title;
     entry.surface = surface;
     entry.target_hwnd = reinterpret_cast<uintptr_t>(td.hwnd);
@@ -865,11 +865,12 @@ void scan_uia_single_hwnd(IUIAutomation* uia,
           entry.surface = surface;
           entry.uia_runtime_id = std::move(rid);
           if (!entry.uia_runtime_id.empty()) {
-            entry.id = fnv1a_hash(
+            entry.id = normalize_tray_raw_id(fnv1a_hash(
                 entry.uia_runtime_id.data(),
-                entry.uia_runtime_id.size() * sizeof(int));
+                entry.uia_runtime_id.size() * sizeof(int)));
           } else {
-            entry.id = fnv1a_hash(entry.title.data(), entry.title.size());
+            entry.id = normalize_tray_raw_id(
+                fnv1a_hash(entry.title.data(), entry.title.size()));
           }
           try_populate_uia_icon_from_registry(entry.title, &entry);
           out->push_back(std::move(entry));

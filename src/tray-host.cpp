@@ -1439,7 +1439,37 @@ std::vector<TrayIconEntry> tray_host_get_items() {
   return out;
 }
 
-void tray_host_activate_item(uint64_t id,
+bool tray_host_prepare_foreground(uint64_t id) {
+  std::shared_ptr<TrayHostState> st;
+  {
+    std::lock_guard<std::mutex> lk(g_host_mu);
+    st = g_host_state;
+  }
+  if (st == nullptr || (id & kExplorerFallbackTrayIdBit) != 0)
+    return false;
+
+  HWND target = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(st->data_mu);
+    for (const auto& ic : st->icons) {
+      if (ic.id == id) {
+        target = ic.hwnd;
+        break;
+      }
+    }
+  }
+  if (target == nullptr || !IsWindow(target))
+    return false;
+
+  const DWORD pid = window_pid_local(target);
+  if (pid != 0)
+    AllowSetForegroundWindow(pid);
+  else
+    AllowSetForegroundWindow(ASFW_ANY);
+  return SetForegroundWindow(target) != FALSE;
+}
+
+bool tray_host_activate_item(uint64_t id,
                              bool right_click,
                              int screen_x,
                              int screen_y) {
@@ -1449,12 +1479,13 @@ void tray_host_activate_item(uint64_t id,
     st = g_host_state;
   }
   if (st == nullptr)
-    return;
+    return false;
 
   HWND target = nullptr;
   uint32_t uid = 0;
   uint32_t cb_msg = 0;
   uint32_t ver = 0;
+  std::string exe_base;
   bool is_double = false;
   bool cleared_attention = false;
   {
@@ -1465,6 +1496,7 @@ void tray_host_activate_item(uint64_t id,
         uid = ic.uid;
         cb_msg = ic.cb_msg;
         ver = ic.version;
+        exe_base = ic.exe_base;
         if (ic.attention_active || ic.blink_blank) {
           ic.attention_active = false;
           ic.attention_until_ms = 0;
@@ -1501,14 +1533,22 @@ void tray_host_activate_item(uint64_t id,
   if (cleared_attention)
     queue_tray_listeners(st);
 
-  if (target == nullptr || cb_msg == 0 || !IsWindow(target))
-    return;
+  if (target == nullptr || cb_msg == 0 || !IsWindow(target)) {
+    g_print("[tray-host] activate skipped id=%llu right=%d target=%p cb=%u exe=%s\n",
+            static_cast<unsigned long long>(id), right_click ? 1 : 0,
+            static_cast<void*>(target), cb_msg, exe_base.c_str());
+    return false;
+  }
 
   const DWORD pid = window_pid_local(target);
   if (pid != 0)
     AllowSetForegroundWindow(pid);
   else
     AllowSetForegroundWindow(ASFW_ANY);
+  // Mirror Explorer / classic systray: bring the icon's owner HWND to the
+  // foreground before posting click/context-menu messages so TrackPopupMenu
+  // stays open and responds to outside clicks reliably.
+  SetForegroundWindow(target);
 
   POINT pt{screen_x, screen_y};
   if (pt.x == 0 && pt.y == 0)
@@ -1516,10 +1556,23 @@ void tray_host_activate_item(uint64_t id,
 
   const auto msgs = build_tray_host_click_messages(
       cb_msg, uid, ver, right_click, is_double, pt.x, pt.y);
+  bool any_posted = false;
+  DWORD last_err = 0;
   for (const auto& m : msgs) {
-    PostMessageW(target, m.msg, static_cast<WPARAM>(m.wparam),
-                 static_cast<LPARAM>(m.lparam));
+    if (PostMessageW(target, m.msg, static_cast<WPARAM>(m.wparam),
+                     static_cast<LPARAM>(m.lparam)) != FALSE) {
+      any_posted = true;
+    } else {
+      last_err = GetLastError();
+    }
   }
+  if (!any_posted) {
+    g_print("[tray-host] activate post failed id=%llu right=%d target=%p cb=%u ver=%u exe=%s err=%lu\n",
+            static_cast<unsigned long long>(id), right_click ? 1 : 0,
+            static_cast<void*>(target), cb_msg, ver, exe_base.c_str(),
+            static_cast<unsigned long>(last_err));
+  }
+  return any_posted;
 }
 
 void tray_host_refresh_async(bool force) {

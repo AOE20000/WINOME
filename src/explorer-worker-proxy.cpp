@@ -922,23 +922,56 @@ void systray_activate_item(uint64_t id,
                            bool right_click,
                            int screen_x,
                            int screen_y) {
+  uint64_t worker_id = id & kTrayIdMask;
   if (tray_host_is_active() && (id & kExplorerFallbackTrayIdBit) == 0) {
     // Self-hosted Shell_TrayWnd fast path: 0ms native PostMessageW directly to
     // the app callback window without ever waking Explorer's hidden taskbar.
-    tray_host_activate_item(id, right_click, screen_x, screen_y);
-    return;
+    if (tray_host_activate_item(id, right_click, screen_x, screen_y))
+      return;
+
+    // Fallback: if tray-host could not deliver (e.g. cb_msg == 0 on a
+    // NIM_MODIFY-only icon or UIPI PostMessageW denial), look up the matching
+    // icon in Explorer's cache and forward through explorer-worker.
+    uint64_t matched_worker_id = 0;
+    const auto host_items = tray_host_get_items();
+    for (const auto& h : host_items) {
+      if (h.id != id)
+        continue;
+      const std::string ht = normalize_tray_merge_token(h.app_hint);
+      const std::string tt = normalize_tray_merge_token(h.title);
+      auto& c = ecache();
+      std::lock_guard<std::mutex> lk(c.mu);
+      for (const auto& ex : c.tray_items) {
+        const std::string ex_ht = normalize_tray_merge_token(ex.app_hint);
+        const std::string ex_tt = normalize_tray_merge_token(ex.title);
+        const bool same_hwnd =
+            (h.target_hwnd != 0 && ex.target_hwnd == h.target_hwnd);
+        const bool same_hint =
+            (!ht.empty() && (ht == ex_ht || ht == ex_tt));
+        const bool same_title =
+            (!tt.empty() && (tt == ex_ht || tt == ex_tt));
+        if (same_hwnd || same_hint || same_title) {
+          matched_worker_id = ex.id;
+          break;
+        }
+      }
+      break;
+    }
+    if (matched_worker_id == 0)
+      return;
+    worker_id = matched_worker_id;
   }
   // Explorer-worker fallback path (used when TrayHost is inactive OR for
   // elevated/pre-existing Explorer-owned tray icons tagged with
   // kExplorerFallbackTrayIdBit).
-  const uint64_t worker_id = id & ~kExplorerFallbackTrayIdBit;
   bool may_show_shell_tray = false;
   {
     auto& c = ecache();
     std::lock_guard<std::mutex> lk(c.mu);
     TraySurface surf = TraySurface::Unknown;
     for (const auto& item : c.tray_items) {
-      if (item.id == worker_id) {
+      if (normalize_tray_raw_id(item.id) == worker_id || item.id == worker_id) {
+        worker_id = item.id;
         surf = item.surface;
         break;
       }

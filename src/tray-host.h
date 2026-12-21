@@ -335,7 +335,9 @@ struct TrayTaskbandSkipSet {
   }
 };
 
-// Deterministic 64-bit tray entry ID from GUID or (hwnd, uID).
+// Deterministic 63-bit tray entry ID from GUID or (hwnd, uID).
+// Bit 63 is always cleared so tray-host IDs never collide with
+// kExplorerFallbackTrayIdBit.
 inline uint64_t compute_tray_host_item_id(bool has_guid,
                                           const std::array<uint8_t, 16>& guid,
                                           uintptr_t hwnd,
@@ -358,7 +360,7 @@ inline uint64_t compute_tray_host_item_id(bool has_guid,
     mix(reinterpret_cast<const uint8_t*>(&hv), sizeof(hv));
     mix(reinterpret_cast<const uint8_t*>(&uid), sizeof(uid));
   }
-  return (h == 0) ? 1ULL : h;
+  return normalize_tray_raw_id(h);
 }
 
 // --- Runtime API (dedicated Win32 Shell_TrayWnd host thread) -----------------
@@ -397,7 +399,11 @@ void tray_host_broadcast_taskbar_created();
 
 // Systray data / interaction surface backed directly by TrayHost (0ms, no UIA).
 std::vector<TrayIconEntry> tray_host_get_items();
-void tray_host_activate_item(uint64_t id,
+// Grant foreground rights and focus the target tray callback HWND before our
+// popover hides, so closing the popover never hands focus back to an underlying
+// app and cancels the incoming TrackPopupMenu.
+bool tray_host_prepare_foreground(uint64_t id);
+bool tray_host_activate_item(uint64_t id,
                              bool right_click,
                              int screen_x,
                              int screen_y);

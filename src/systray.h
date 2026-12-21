@@ -100,6 +100,14 @@ const char* tray_fallback_icon_name(const std::string& title,
 // self-hosted Shell_TrayWnd (tray-host) IDs so systray_activate_item() routes
 // each click to the exact backend that owns that icon.
 inline constexpr uint64_t kExplorerFallbackTrayIdBit = (1ULL << 63);
+inline constexpr uint64_t kTrayIdMask = ~kExplorerFallbackTrayIdBit;
+
+// Normalize a raw 64-bit hash into the 63-bit ID namespace (bit 63 always 0,
+// non-zero) so it never collides with kExplorerFallbackTrayIdBit.
+inline uint64_t normalize_tray_raw_id(uint64_t raw) {
+  raw &= kTrayIdMask;
+  return (raw == 0) ? 1ULL : raw;
+}
 
 inline std::string normalize_tray_merge_token(const std::string& raw) {
   size_t end = raw.size();
@@ -132,6 +140,9 @@ inline std::string normalize_tray_merge_token(const std::string& raw) {
 // with Explorer-worker fallback icons (catches elevated / pre-existing /
 // TaskbarCreated-ignoring driver tray icons such as B&O Play Audio Control),
 // deduplicating by HWND, app_hint, and compact title.
+// If a tray-host entry was auto-adopted from NIM_MODIFY without NIF_MESSAGE
+// (callback_msg == 0, e.g. Windows Security Health), route clicks through the
+// matching Explorer fallback entry while retaining tray-host's crisp icon pixels.
 inline std::vector<TrayIconEntry> merge_tray_host_and_explorer_items(
     const std::vector<TrayIconEntry>& host_items,
     const std::vector<TrayIconEntry>& explorer_items) {
@@ -151,8 +162,55 @@ inline std::vector<TrayIconEntry> merge_tray_host_and_explorer_items(
       seen_tokens.insert(tt);
   };
 
+  auto matches_entry = [](const TrayIconEntry& a, const TrayIconEntry& b) {
+    if (a.target_hwnd != 0 && b.target_hwnd != 0 &&
+        a.target_hwnd == b.target_hwnd) {
+      return true;
+    }
+    const std::string a_ht = normalize_tray_merge_token(a.app_hint);
+    const std::string a_tt = normalize_tray_merge_token(a.title);
+    const std::string b_ht = normalize_tray_merge_token(b.app_hint);
+    const std::string b_tt = normalize_tray_merge_token(b.title);
+    if (!a_ht.empty() && (a_ht == b_ht || a_ht == b_tt))
+      return true;
+    if (!a_tt.empty() && (a_tt == b_ht || a_tt == b_tt))
+      return true;
+    return false;
+  };
+
   for (const auto& h : host_items) {
-    merged.push_back(h);
+    if (h.callback_msg == 0) {
+      const TrayIconEntry* matched_ex = nullptr;
+      for (const auto& ex : explorer_items) {
+        if (matches_entry(h, ex)) {
+          matched_ex = &ex;
+          break;
+        }
+      }
+      if (matched_ex != nullptr) {
+        TrayIconEntry hybrid = *matched_ex;
+        hybrid.id = normalize_tray_raw_id(matched_ex->id) |
+                    kExplorerFallbackTrayIdBit;
+        if (!h.rgba_pixels.empty() && hybrid.rgba_pixels.empty()) {
+          hybrid.icon_width = h.icon_width;
+          hybrid.icon_height = h.icon_height;
+          hybrid.rgba_pixels = h.rgba_pixels;
+        }
+        if (!h.title.empty())
+          hybrid.title = h.title;
+        if (hybrid.app_hint.empty() && !h.app_hint.empty())
+          hybrid.app_hint = h.app_hint;
+        hybrid.blink_blank = h.blink_blank;
+        hybrid.attention = h.attention;
+        record(h);
+        record(hybrid);
+        merged.push_back(std::move(hybrid));
+        continue;
+      }
+    }
+    TrayIconEntry host_copy = h;
+    host_copy.id = normalize_tray_raw_id(host_copy.id);
+    merged.push_back(std::move(host_copy));
     record(h);
   }
   for (const auto& ex : explorer_items) {
@@ -165,7 +223,7 @@ inline std::vector<TrayIconEntry> merge_tray_host_and_explorer_items(
     if (!tt.empty() && seen_tokens.count(tt) > 0)
       continue;
     TrayIconEntry tagged = ex;
-    tagged.id |= kExplorerFallbackTrayIdBit;
+    tagged.id = normalize_tray_raw_id(ex.id) | kExplorerFallbackTrayIdBit;
     record(tagged);
     merged.push_back(std::move(tagged));
   }

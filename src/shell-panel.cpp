@@ -3910,8 +3910,12 @@ on_tray_item_clicked (GtkButton *button, gpointer G_GNUC_UNUSED data)
   POINT pt{};
   GetCursorPos (&pt);
   update_tray_host_anchor_from_widget (GTK_WIDGET (button), pt);
-  winome_shell_panel_close_popovers_immediate ();
+  // Authorize and hand foreground directly to the target tray owner BEFORE
+  // hiding the popover, so hiding our foreground popover does not reactivate
+  // an underlying window and dismiss or block the app's tray popup/menu.
   AllowSetForegroundWindow (ASFW_ANY);
+  winome::tray_host_prepare_foreground (payload->id);
+  winome_shell_panel_close_popovers_immediate ();
   winome::systray_activate_item (payload->id, false, pt.x, pt.y);
 }
 
@@ -3928,8 +3932,9 @@ trigger_tray_item_context_menu (GtkWidget *button)
   POINT pt{};
   GetCursorPos (&pt);
   update_tray_host_anchor_from_widget (button, pt);
-  winome_shell_panel_close_popovers_immediate ();
   AllowSetForegroundWindow (ASFW_ANY);
+  winome::tray_host_prepare_foreground (payload->id);
+  winome_shell_panel_close_popovers_immediate ();
   winome::systray_activate_item (payload->id, true, pt.x, pt.y);
 }
 

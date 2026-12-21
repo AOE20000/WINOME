@@ -9746,13 +9746,35 @@ int main() {
 
     // 10. Hybrid tray merge: tray-host primary + Explorer fallback (tagged with
     //     kExplorerFallbackTrayIdBit), deduplicating shared icons while keeping
-    //     elevated/pre-existing driver tray icons like B&O Play Audio Control.
+    //     elevated/pre-existing driver tray icons like B&O Play Audio Control,
+    //     ensuring bit-63 ID isolation and routing cb_msg==0 adopted host icons
+    //     through Explorer fallback while keeping crisp host RGBA pixels.
     {
+      // Verify compute_tray_host_item_id never sets kExplorerFallbackTrayIdBit.
+      for (uint32_t uid = 0; uid < 256; ++uid) {
+        const uint64_t hid = winome::compute_tray_host_item_id(
+            false, {}, static_cast<uintptr_t>(0x10000u + uid * 0x104u), uid);
+        CHECK(hid != 0);
+        CHECK((hid & winome::kExplorerFallbackTrayIdBit) == 0);
+      }
+
       winome::TrayIconEntry h1{};
-      h1.id = 11;
+      h1.id = 11ULL | winome::kExplorerFallbackTrayIdBit;
       h1.title = "Steam - Online";
       h1.app_hint = "steam";
       h1.target_hwnd = 0x1010;
+      h1.callback_msg = WM_APP + 1;
+
+      // NIM_MODIFY-only adopted icon (cb_msg == 0) with crisp RGBA pixels.
+      winome::TrayIconEntry h_sec{};
+      h_sec.id = 42;
+      h_sec.title = "Windows Security";
+      h_sec.app_hint = "securityhealthsystray";
+      h_sec.target_hwnd = 0x3030;
+      h_sec.callback_msg = 0;
+      h_sec.icon_width = 16;
+      h_sec.icon_height = 16;
+      h_sec.rgba_pixels.assign(16 * 16 * 4, 0xFF);
 
       winome::TrayIconEntry e_dup{};
       e_dup.id = 201;
@@ -9761,19 +9783,33 @@ int main() {
       e_dup.target_hwnd = 0x1010;
 
       winome::TrayIconEntry e_bo{};
-      e_bo.id = 202;
+      e_bo.id = 202ULL | winome::kExplorerFallbackTrayIdBit;
       e_bo.title = "B&O Play Audio Control";
       e_bo.app_hint = "RtkNGUI64";
       e_bo.target_hwnd = 0x2020;
 
-      const auto merged =
-          winome::merge_tray_host_and_explorer_items({h1}, {e_dup, e_bo});
-      CHECK(merged.size() == 2);
+      winome::TrayIconEntry e_sec{};
+      e_sec.id = 203;
+      e_sec.title = "Windows Security";
+      e_sec.app_hint = "NotifyItemIcon";
+      e_sec.is_uia = true;
+      e_sec.surface = winome::TraySurface::XamlOverflow;
+
+      const auto merged = winome::merge_tray_host_and_explorer_items(
+          {h1, h_sec}, {e_dup, e_bo, e_sec});
+      CHECK(merged.size() == 3);
       CHECK(merged[0].id == 11);
       CHECK((merged[0].id & winome::kExplorerFallbackTrayIdBit) == 0);
-      CHECK(merged[1].title == "B&O Play Audio Control");
+      // cb_msg == 0 host icon routes to Explorer fallback but keeps RGBA pixels.
+      CHECK(merged[1].title == "Windows Security");
       CHECK((merged[1].id & winome::kExplorerFallbackTrayIdBit) != 0);
-      CHECK((merged[1].id & ~winome::kExplorerFallbackTrayIdBit) == 202);
+      CHECK((merged[1].id & winome::kTrayIdMask) == 203);
+      CHECK(merged[1].rgba_pixels.size() == 16 * 16 * 4);
+      CHECK(merged[1].is_uia);
+      // Pure Explorer fallback icon.
+      CHECK(merged[2].title == "B&O Play Audio Control");
+      CHECK((merged[2].id & winome::kExplorerFallbackTrayIdBit) != 0);
+      CHECK((merged[2].id & winome::kTrayIdMask) == 202);
     }
 
     // 11. GNOME 9-color Adwaita accent snapping for Windows AccentColor.
