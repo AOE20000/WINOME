@@ -4677,7 +4677,7 @@ winome_shell_sync_dynamic_theme (void)
   GdkRGBA next_accent_rgba{};
   if (cfg.follow_windows_accent &&
       winome_shell_query_windows_accent_rgb (&raw_accent_rgb)) {
-    accent_rgb = winome_shell_adapt_accent_for_theme (raw_accent_rgb, use_light);
+    accent_rgb = winome_shell_snap_accent_to_gnome_palette (raw_accent_rgb);
     next_accent_active = true;
     next_accent_rgba = GdkRGBA{
         static_cast<float> ((accent_rgb >> 16) & 0xFFu) / 255.0f,

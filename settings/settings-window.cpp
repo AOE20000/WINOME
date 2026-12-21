@@ -54,76 +54,6 @@ bool windows_prefers_dark_apps() {
   return true;
 }
 
-bool query_windows_accent_rgb(uint32_t* out_rgb) {
-  if (out_rgb == nullptr)
-    return false;
-  DWORD abgr = 0;
-  DWORD sz = sizeof(abgr);
-  if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM",
-                   L"AccentColor", RRF_RT_REG_DWORD, nullptr, &abgr,
-                   &sz) == ERROR_SUCCESS) {
-    const uint32_t r = abgr & 0xFFu;
-    const uint32_t g = (abgr >> 8) & 0xFFu;
-    const uint32_t b = (abgr >> 16) & 0xFFu;
-    *out_rgb = (r << 16) | (g << 8) | b;
-    return true;
-  }
-  DWORD argb = 0;
-  BOOL opaque = FALSE;
-  if (SUCCEEDED(DwmGetColorizationColor(&argb, &opaque))) {
-    *out_rgb = argb & 0x00FFFFFFu;
-    return true;
-  }
-  return false;
-}
-
-uint32_t adapt_accent_for_adwaita(uint32_t rgb, bool light_mode) {
-  const double r = static_cast<double>((rgb >> 16) & 0xFFu) / 255.0;
-  const double g = static_cast<double>((rgb >> 8) & 0xFFu) / 255.0;
-  const double b = static_cast<double>(rgb & 0xFFu) / 255.0;
-  const double maxc = std::max({r, g, b});
-  const double minc = std::min({r, g, b});
-  const double d = maxc - minc;
-  double l = 0.5 * (maxc + minc);
-  double s = 0.0;
-  double h = 0.0;
-  if (d > 1e-6) {
-    s = d / (1.0 - std::fabs(2.0 * l - 1.0));
-    if (maxc == r)
-      h = std::fmod((g - b) / d + 6.0, 6.0);
-    else if (maxc == g)
-      h = (b - r) / d + 2.0;
-    else
-      h = (r - g) / d + 4.0;
-  }
-  if (!light_mode) {
-    if (l < 0.46)
-      l = 0.48;
-    else if (l > 0.72)
-      l = 0.72;
-  } else {
-    if (l > 0.54)
-      l = 0.50;
-    else if (l < 0.30)
-      l = 0.34;
-  }
-  const double c = (1.0 - std::fabs(2.0 * l - 1.0)) * s;
-  const double x = c * (1.0 - std::fabs(std::fmod(h, 2.0) - 1.0));
-  const double m = l - 0.5 * c;
-  double rr = 0.0, gg = 0.0, bb = 0.0;
-  if (h < 1.0)      { rr = c; gg = x; bb = 0.0; }
-  else if (h < 2.0) { rr = x; gg = c; bb = 0.0; }
-  else if (h < 3.0) { rr = 0.0; gg = c; bb = x; }
-  else if (h < 4.0) { rr = 0.0; gg = x; bb = c; }
-  else if (h < 5.0) { rr = x; gg = 0.0; bb = c; }
-  else              { rr = c; gg = 0.0; bb = x; }
-  auto to_u8 = [](double v) -> uint32_t {
-    const int iv = static_cast<int>(std::lround(std::clamp(v, 0.0, 1.0) * 255.0));
-    return static_cast<uint32_t>(std::clamp(iv, 0, 255));
-  };
-  return (to_u8(rr + m) << 16) | (to_u8(gg + m) << 8) | to_u8(bb + m);
-}
-
 GtkWidget* make_sidebar_row(const PanelDescriptor& desc, SettingsContext* ctx) {
   GtkWidget* row = gtk_list_box_row_new();
   g_object_set_data_full(G_OBJECT(row), "panel-id", g_strdup(desc.id.c_str()),
@@ -655,7 +585,11 @@ void SettingsWindow::sync_theme() {
                                         : ADW_COLOR_SCHEME_FORCE_LIGHT);
   }
 
-  // Sync libadwaita 1.6+ custom accent variables when Follow Windows Accent is ON.
+  // When Follow Windows Accent is ON, let libadwaita 1.6+'s native Win32
+  // accent portal map Windows' accent to GNOME's curated 9-color Adwaita
+  // palette (matching WINOME Shell's winome_shell_snap_accent_to_gnome_palette).
+  // When Follow Windows Accent is OFF (default), explicitly pin Settings to
+  // stock GNOME Adwaita Blue so it does NOT follow Windows' accent by default.
   if (accent_css_provider_ == nullptr) {
     accent_css_provider_ = gtk_css_provider_new();
     if (GdkDisplay* disp = gdk_display_get_default()) {
@@ -664,31 +598,28 @@ void SettingsWindow::sync_theme() {
           GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     }
   }
-  const bool is_light = !adw_style_manager_get_dark(sm);
-  uint32_t raw_rgb = 0;
-  if (ctx_->config.follow_windows_accent && query_windows_accent_rgb(&raw_rgb)) {
-    const uint32_t rgb = adapt_accent_for_adwaita(raw_rgb, is_light);
-    const int r = static_cast<int>((rgb >> 16) & 0xFFu);
-    const int g = static_cast<int>((rgb >> 8) & 0xFFu);
-    const int b = static_cast<int>(rgb & 0xFFu);
-    const int fr = std::clamp((r * 72 + 255 * 28 + 50) / 100, 0, 255);
-    const int fg_c = std::clamp((g * 72 + 255 * 28 + 50) / 100, 0, 255);
-    const int fb = std::clamp((b * 72 + 255 * 28 + 50) / 100, 0, 255);
-    const double luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
-    const char* fg = (luma > 0.62) ? "#1c1c1f" : "#ffffff";
+  if (ctx_->config.follow_windows_accent) {
+    gtk_css_provider_load_from_string(accent_css_provider_, "");
+  } else {
+    const gboolean dark = adw_style_manager_get_dark(sm);
+    GdkRGBA bg{};
+    GdkRGBA fg{};
+    adw_accent_color_to_rgba(ADW_ACCENT_COLOR_BLUE, &bg);
+    adw_accent_color_to_standalone_rgba(ADW_ACCENT_COLOR_BLUE, dark, &fg);
+    auto to_u8 = [](float v) -> int {
+      return std::clamp(static_cast<int>(std::lround(v * 255.0f)), 0, 255);
+    };
     char css[384];
     std::snprintf(
         css, sizeof(css),
         ":root {\n"
         "  --accent-bg-color: rgb(%d, %d, %d);\n"
-        "  --accent-fg-color: %s;\n"
+        "  --accent-fg-color: #ffffff;\n"
         "  --accent-color: rgb(%d, %d, %d);\n"
         "}\n",
-        r, g, b, fg,
-        is_light ? r : fr, is_light ? g : fg_c, is_light ? b : fb);
+        to_u8(bg.red), to_u8(bg.green), to_u8(bg.blue),
+        to_u8(fg.red), to_u8(fg.green), to_u8(fg.blue));
     gtk_css_provider_load_from_string(accent_css_provider_, css);
-  } else {
-    gtk_css_provider_load_from_string(accent_css_provider_, "");
   }
 
   apply_dwm_dark_frame();

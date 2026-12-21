@@ -6552,10 +6552,9 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
                         picker_ws_y + picker_ws_h};
 
   // APP_GRID 15% workspace bar & AppGrid vertical band.
-  // Note: search_total already includes .search-entry's CSS margin-top (24px)
-  // and margin-bottom (18px), so grid_ws_top starts directly at search_total
-  // in Overview client coordinates (y=0 sits immediately below the panel).
-  int grid_ws_top = search_total;
+  // Match upstream overviewControls.js _computeWorkspacesBoxForState(APP_GRID):
+  // workspaceBox.set_origin(0, startY + searchHeight + spacing).
+  int grid_ws_top = search_total + spacing;
   int max_ws_h = std::max (72, avail_bottom - grid_ws_top - spacing - 320);
   int max_grid_h =
       std::clamp ((int)(wa_h * kSmallWorkspaceRatio + 0.5), 72, max_ws_h);

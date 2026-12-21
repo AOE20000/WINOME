@@ -348,6 +348,74 @@ winome_shell_adapt_accent_for_theme (uint32_t rgb, bool light_mode)
   return (to_u8 (rr + m) << 16) | (to_u8 (gg + m) << 8) | to_u8 (bb + m);
 }
 
+// Pure helper (unit-tested): snap any raw Windows DWM AccentColor (0x00RRGGBB)
+// to the nearest of GNOME / libadwaita 1.6+'s 9 curated Adwaita accent colors
+// in OKLab perceptual space (matching libadwaita's built-in Win32 accent
+// mapping so WINOME Shell and Settings share the exact harmonious GNOME palette).
+inline uint32_t
+winome_shell_snap_accent_to_gnome_palette (uint32_t rgb)
+{
+  static constexpr uint32_t kGnomeAccents[9] = {
+      0x3584E4u,  // Blue   (ADW_ACCENT_COLOR_BLUE)
+      0x2190A4u,  // Teal   (ADW_ACCENT_COLOR_TEAL)
+      0x3A944Au,  // Green  (ADW_ACCENT_COLOR_GREEN)
+      0xC88800u,  // Yellow (ADW_ACCENT_COLOR_YELLOW)
+      0xED5B00u,  // Orange (ADW_ACCENT_COLOR_ORANGE)
+      0xE62D42u,  // Red    (ADW_ACCENT_COLOR_RED)
+      0xD56199u,  // Pink   (ADW_ACCENT_COLOR_PINK)
+      0x9141ACu,  // Purple (ADW_ACCENT_COLOR_PURPLE)
+      0x6F8396u,  // Slate  (ADW_ACCENT_COLOR_SLATE)
+  };
+  auto srgb_to_lin = [] (double c) -> double {
+    return (c <= 0.04045) ? (c / 12.92)
+                          : std::pow ((c + 0.055) / 1.055, 2.4);
+  };
+  struct OkLab {
+    double L, a, b;
+  };
+  auto to_oklab = [&] (uint32_t hex) -> OkLab {
+    const double r = srgb_to_lin (static_cast<double> ((hex >> 16) & 0xFFu) / 255.0);
+    const double g = srgb_to_lin (static_cast<double> ((hex >> 8) & 0xFFu) / 255.0);
+    const double b = srgb_to_lin (static_cast<double> (hex & 0xFFu) / 255.0);
+    const double l = std::cbrt (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b);
+    const double m = std::cbrt (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b);
+    const double s = std::cbrt (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b);
+    return OkLab{
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s,
+    };
+  };
+
+  const OkLab src = to_oklab (rgb);
+  const double src_chroma = std::hypot (src.a, src.b);
+  if (src_chroma < 0.042)
+    return kGnomeAccents[8];  // Slate for neutral/gray accents
+
+  // Compare primarily by hue angle + normalized chroma in OKLab so even dark
+  // or very bright Windows AutoColorization shades snap to the matching GNOME
+  // hue family instead of drifting into Slate.
+  const double src_na = src.a / src_chroma;
+  const double src_nb = src.b / src_chroma;
+  uint32_t best = kGnomeAccents[0];
+  double best_dist = 1e30;
+  for (int i = 0; i < 8; ++i) {
+    const OkLab pal = to_oklab (kGnomeAccents[i]);
+    const double pal_chroma = std::max (std::hypot (pal.a, pal.b), 1e-6);
+    const double pal_na = pal.a / pal_chroma;
+    const double pal_nb = pal.b / pal_chroma;
+    const double dna = src_na - pal_na;
+    const double dnb = src_nb - pal_nb;
+    const double dL = src.L - pal.L;
+    const double dist = (dna * dna + dnb * dnb) + 0.12 * dL * dL;
+    if (dist < best_dist) {
+      best_dist = dist;
+      best = kGnomeAccents[i];
+    }
+  }
+  return best;
+}
+
 // Pure helper (unit-tested): generate GTK4 accent override CSS for @rgb.
 inline std::string
 winome_shell_build_accent_override_css (uint32_t rgb)

@@ -9775,6 +9775,19 @@ int main() {
       CHECK((merged[1].id & winome::kExplorerFallbackTrayIdBit) != 0);
       CHECK((merged[1].id & ~winome::kExplorerFallbackTrayIdBit) == 202);
     }
+
+    // 11. GNOME 9-color Adwaita accent snapping for Windows AccentColor.
+    {
+      CHECK(winome_shell_snap_accent_to_gnome_palette(0x0078D4u) == 0x3584E4u);  // Blue
+      CHECK(winome_shell_snap_accent_to_gnome_palette(0x0099BCu) == 0x2190A4u);  // Teal
+      CHECK(winome_shell_snap_accent_to_gnome_palette(0x107C10u) == 0x3A944Au);  // Green
+      CHECK(winome_shell_snap_accent_to_gnome_palette(0xFFB900u) == 0xC88800u);  // Yellow
+      CHECK(winome_shell_snap_accent_to_gnome_palette(0xF7630Cu) == 0xED5B00u);  // Orange
+      CHECK(winome_shell_snap_accent_to_gnome_palette(0xE81123u) == 0xE62D42u);  // Red
+      CHECK(winome_shell_snap_accent_to_gnome_palette(0xE3008Cu) == 0xD56199u);  // Pink
+      CHECK(winome_shell_snap_accent_to_gnome_palette(0x744DA9u) == 0x9141ACu);  // Purple
+      CHECK(winome_shell_snap_accent_to_gnome_palette(0x69797Eu) == 0x6F8396u);  // Slate
+    }
   }
 
   if (g_failures == 0)
