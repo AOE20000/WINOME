@@ -17,6 +17,8 @@
 
 #include <gtk/gtk.h>
 
+#include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -176,12 +178,27 @@ int overview_thumbs_drop_target_at (GtkWidget *thumbs, double x, double y);
 // Remote-monitor workspace thumbnail dynamically appended during a window drag
 // so touch/mouse users can drop a window directly onto another screen's
 // workspace without moving the pointer across displays (Item 29).
+// Compute uniform-aspect pill width for a given thumbnail height so thumbnails
+// always scale by max height and preserve each monitor's true aspect ratio
+// (allowing different horizontal widths instead of non-uniform stretching).
+inline double
+compute_aspect_pill_width (double pill_h, double porthole_w, double porthole_h,
+                           double fallback_w)
+{
+  if (pill_h <= 0.0 || porthole_w <= 0.0 || porthole_h <= 0.0)
+    return std::max (fallback_w, 1.0);
+  const double aspect = std::clamp (porthole_w / porthole_h, 0.35, 4.0);
+  return std::max (std::round (pill_h * aspect), 16.0);
+}
+
 struct RemoteMonitorThumbTarget {
   HMONITOR monitor = nullptr;
   int workspace_index = 0;
   std::string badge_label;  // e.g. "2·1" or "在原屏幕激活"
   GdkTexture *wallpaper = nullptr;
   bool is_activate_original = false;
+  double porthole_w = 0.0;  // remote monitor workarea width (physical px)
+  double porthole_h = 0.0;  // remote monitor workarea height (physical px)
 };
 
 struct CenteredThumbsShift {

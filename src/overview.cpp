@@ -6085,8 +6085,13 @@ create_mini_previews (HMONITOR monitor, const RECT &monitor_rect,
     RECT porthole = {0, panel, mon_w, mon_h};
     double pw = std::max ((double)(porthole.right - porthole.left), 1.0);
     double ph = std::max ((double)(porthole.bottom - porthole.top), 1.0);
-    double sx = pill_w / pw;
-    double sy = pill_h / ph;
+    // Strict uniform scaling (sx == sy) inside the pill so window previews
+    // never stretch non-uniformly across heterogeneous monitor aspect ratios.
+    double s_uni = std::min (pill_w / pw, pill_h / ph);
+    double sx = s_uni;
+    double sy = s_uni;
+    ox = pill_left + (full_pill_w - pw * s_uni) * 0.5;
+    oy = pill_top + (full_pill_h - ph * s_uni) * 0.5;
 
     // Register the pill's real-time live wallpaper DWM thumbnail FIRST at the
     // exact full pill rect (zero inset margin) so all mini app-window previews
@@ -6370,6 +6375,23 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
   // workspaceThumbnail.js: dynamic workspaces hide until >2, fixed until >1,
   // and always reveal while actively dragging a window).
   const bool peeking_remote = is_remote_peek_active ();
+  int content_mw = mw;
+  int content_wa_h = wa_h;
+  int content_panel = panel_height;
+  if (peeking_remote && m_content_mon_rect.right > m_content_mon_rect.left &&
+      m_content_mon_rect.bottom > m_content_mon_rect.top) {
+    content_mw = static_cast<int> (m_content_mon_rect.right - m_content_mon_rect.left);
+    for (const auto &up : g_views) {
+      if (up && up->m_monitor == m_peek_monitor && up->m_panel_height > 0) {
+        content_panel = up->m_panel_height;
+        break;
+      }
+    }
+    content_wa_h = std::max (
+        static_cast<int> (m_content_mon_rect.bottom - m_content_mon_rect.top) -
+            content_panel,
+        1);
+  }
   bool can_manage =
       !peeking_remote && role.multi_workspace && ws::can_manage_workspaces ();
   const bool dynamic_ws =
@@ -6383,8 +6405,9 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
   if (m_thumbs_has_pills) {
     int box_h = (int)(wa_h * kMaxThumbnailScale) / scale;  // logical
     const double panel_ratio =
-        (panel_height > 0 && wa_h > 0)
-            ? (static_cast<double> (panel_height) / static_cast<double> (wa_h))
+        (content_panel > 0 && content_wa_h > 0)
+            ? (static_cast<double> (content_panel) /
+               static_cast<double> (content_wa_h))
             : 0.0;
     GdkTexture *thumb_wp = active_wallpaper_thumb_texture ();
     if (peeking_remote) {
@@ -6398,7 +6421,7 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
     }
     overview_thumbs_repopulate (
         m_thumbs, (int)m_desktops.size (), m_desktop_active, box_h,
-        (double)mw / scale, (double)mw, (double)wa_h,
+        (double)mw / scale, (double)content_mw, (double)content_wa_h,
         thumb_wp,
         can_manage, m_drag_active, panel_ratio);
     sync_thumbs_wallpapers ();
@@ -6431,7 +6454,10 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
   box.right = mw;
   box.bottom = avail_bottom;
 
-  double wa_aspect = (double)mw / (double)wa_h;
+  double wa_aspect =
+      (content_wa_h > 0)
+          ? ((double)content_mw / (double)content_wa_h)
+          : ((double)mw / (double)wa_h);
 
   // WINDOW_PICKER workspace box: strictly preserve monitor workarea aspect
   // ratio even on portrait/tall screens so wallpaper cards never show a blank
@@ -9550,6 +9576,10 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
         const int self_num = monitor_display_number (self_mon);
         const int self_ws_cnt = std::max (1, ws::count_for_monitor (self_mon));
         GdkTexture *self_wp = active_wallpaper_thumb_texture ();
+        const double self_pw = static_cast<double> (
+            std::max<LONG> (m_bg_full.right - m_bg_full.left, 1));
+        const double self_ph = static_cast<double> (
+            std::max<LONG> (m_bg_full.bottom - m_bg_full.top, 1));
         const int max_self = std::min (self_ws_cnt, 3);
         for (int w = 0; w < max_self; ++w) {
           RemoteMonitorThumbTarget rt;
@@ -9558,6 +9588,8 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
           rt.badge_label =
               std::to_string (self_num) + "·" + std::to_string (w + 1);
           rt.wallpaper = self_wp;
+          rt.porthole_w = self_pw;
+          rt.porthole_h = self_ph;
           remote_targets.push_back (std::move (rt));
         }
       } else {
@@ -9568,13 +9600,20 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
             continue;
           const int ws_cnt = std::max (1, ws::count_for_monitor (mi.hmonitor));
           GdkTexture *remote_wp = active_wallpaper_thumb_texture ();
+          int remote_panel = m_panel_height;
           for (const auto &up : g_views) {
-            if (up && up->m_monitor == mi.hmonitor &&
-                up->active_wallpaper_thumb_texture () != nullptr) {
-              remote_wp = up->active_wallpaper_thumb_texture ();
+            if (up && up->m_monitor == mi.hmonitor) {
+              if (up->active_wallpaper_thumb_texture () != nullptr)
+                remote_wp = up->active_wallpaper_thumb_texture ();
+              if (up->m_panel_height > 0)
+                remote_panel = up->m_panel_height;
               break;
             }
           }
+          const double rpw = static_cast<double> (
+              std::max<LONG> (mi.monitor_rect.right - mi.monitor_rect.left, 1));
+          const double rph = static_cast<double> (std::max<LONG> (
+              (mi.monitor_rect.bottom - mi.monitor_rect.top) - remote_panel, 1));
           const int max_per_mon = std::min (ws_cnt, 3);
           for (int w = 0; w < max_per_mon; ++w) {
             RemoteMonitorThumbTarget rt;
@@ -9583,6 +9622,8 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
             rt.badge_label =
                 std::to_string (mon_num) + "·" + std::to_string (w + 1);
             rt.wallpaper = remote_wp;
+            rt.porthole_w = rpw;
+            rt.porthole_h = rph;
             remote_targets.push_back (std::move (rt));
           }
         }

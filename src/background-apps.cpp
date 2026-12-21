@@ -518,6 +518,15 @@ std::vector<BackgroundAppEntry> merge_background_and_tray_apps(
       if (!owner_exe.empty())
         tray_exes.insert(owner_exe);
     }
+    if (owner_exe.empty() && !item.app_hint.empty()) {
+      std::string hint_exe = to_lower_ascii(item.app_hint);
+      if (hint_exe.size() < 4 ||
+          hint_exe.compare(hint_exe.size() - 4, 4, ".exe") != 0) {
+        hint_exe += ".exe";
+      }
+      owner_exe = hint_exe;
+      tray_exes.insert(owner_exe);
+    }
 
     if (!include_tray)
       continue;

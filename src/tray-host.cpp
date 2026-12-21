@@ -37,6 +37,7 @@ constexpr UINT kMsgReleaseAndQuit = WM_APP + 13;
 constexpr UINT_PTR kTimerSync = 1;
 constexpr UINT_PTR kTimerHostBack = 2;
 constexpr UINT_PTR kTimerPrune = 3;
+constexpr UINT_PTR kTimerRecatch = 4;
 
 #ifndef MSGFLT_ALLOW
 #define MSGFLT_ALLOW 1
@@ -476,6 +477,35 @@ BOOL CALLBACK ask_missing_enum_proc(HWND hwnd, LPARAM lp) {
   return TRUE;
 }
 
+void post_taskbar_created_to_message_windows(
+    const std::vector<std::pair<HWND, DWORD>>& known,
+    bool allow_all,
+    UINT msg) {
+  if (msg == 0)
+    return;
+  const DWORD self_pid = GetCurrentProcessId();
+  HWND cur = nullptr;
+  int guard = 0;
+  while (guard++ < 4096 &&
+         (cur = FindWindowExW(HWND_MESSAGE, cur, nullptr, nullptr)) != nullptr) {
+    const DWORD pid = window_pid_local(cur);
+    if (pid == 0 || pid == self_pid)
+      continue;
+    if (!allow_all) {
+      bool registered = false;
+      for (const auto& pair : known) {
+        if (pair.first == cur && pair.second == pid) {
+          registered = true;
+          break;
+        }
+      }
+      if (registered)
+        continue;
+    }
+    PostMessageW(cur, msg, 0, 0);
+  }
+}
+
 void announce_taskbar_created(const std::shared_ptr<TrayHostState>& st,
                               bool allow_broadcast) {
   if (st == nullptr || st->msg_taskbar_created == 0)
@@ -491,9 +521,15 @@ void announce_taskbar_created(const std::shared_ptr<TrayHostState>& st,
   if (allow_broadcast || known.empty() ||
       st->host_hwnd.load(std::memory_order_acquire) == nullptr) {
     PostMessageW(HWND_BROADCAST, st->msg_taskbar_created, 0, 0);
+    // HWND_BROADCAST and EnumWindows both skip HWND_MESSAGE windows; wake
+    // message-only tray callback windows explicitly (Electron/Qt/Go/Rust apps).
+    post_taskbar_created_to_message_windows(known, true,
+                                            st->msg_taskbar_created);
   } else {
     AskMissingCtx ctx{&known, st->msg_taskbar_created};
     EnumWindows(ask_missing_enum_proc, reinterpret_cast<LPARAM>(&ctx));
+    post_taskbar_created_to_message_windows(known, false,
+                                            st->msg_taskbar_created);
   }
 }
 
@@ -552,6 +588,11 @@ void sync_host_geometry(const std::shared_ptr<TrayHostState>& st) {
       SetWindowPos(host, HWND_TOPMOST, 0, 0, 0, 0,
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
+    if (!host_ahead_of_explorer) {
+      // Explorer briefly jumped ahead of our Shell_TrayWnd and may have
+      // absorbed NIM_ADD calls; wake any unregistered tray windows now.
+      announce_taskbar_created(st, false);
+    }
   }
 
   if (st->notify_hwnd == nullptr || !IsWindow(st->notify_hwnd)) {
@@ -582,12 +623,12 @@ void sync_host_geometry(const std::shared_ptr<TrayHostState>& st) {
 }
 
 bool owns_guid_icon(const HostedIcon& ic, HWND msg_hwnd) {
-  if (msg_hwnd == nullptr)
+  if (msg_hwnd == nullptr || ic.hwnd == nullptr || !IsWindow(ic.hwnd))
     return true;
   const DWORD pid = window_pid_local(msg_hwnd);
   if (pid == 0)
     return false;
-  return ic.pid == pid || (ic.hwnd != nullptr && window_pid_local(ic.hwnd) == 0);
+  return ic.pid == pid || window_pid_local(ic.hwnd) == 0;
 }
 
 bool handle_tray_copydata(const std::shared_ptr<TrayHostState>& st,
@@ -620,7 +661,7 @@ bool handle_tray_copydata(const std::shared_ptr<TrayHostState>& st,
 
   const DWORD msg_pid = (msg_hwnd != nullptr) ? window_pid_local(msg_hwnd) : 0;
   std::string exe_base;
-  if (parsed.op == kTrayNimAdd) {
+  if (parsed.op == kTrayNimAdd || parsed.op == kTrayNimModify) {
     exe_base = query_exe_basename_lower(msg_pid);
     if ((exe_base == "explorer.exe" && parsed.has_guid &&
          is_explorer_builtin_tray_guid(parsed.guid)) ||
@@ -635,15 +676,21 @@ bool handle_tray_copydata(const std::shared_ptr<TrayHostState>& st,
   {
     std::lock_guard<std::mutex> lk(st->data_mu);
     size_t idx = st->icons.size();
-    for (size_t i = 0; i < st->icons.size(); ++i) {
-      const auto& ic = st->icons[i];
-      if (parsed.has_guid) {
+    if (parsed.has_guid) {
+      for (size_t i = 0; i < st->icons.size(); ++i) {
+        const auto& ic = st->icons[i];
         if (ic.has_guid && ic.guid == parsed.guid) {
           idx = i;
           break;
         }
-      } else {
-        if (!ic.has_guid && ic.hwnd == msg_hwnd && ic.uid == parsed.uid) {
+      }
+    }
+    // Fallback to (hwnd, uid) matching so apps that send NIF_GUID on NIM_ADD
+    // and omit NIF_GUID on subsequent NIM_MODIFY (or vice versa) still match.
+    if (idx == st->icons.size() && msg_hwnd != nullptr) {
+      for (size_t i = 0; i < st->icons.size(); ++i) {
+        const auto& ic = st->icons[i];
+        if (ic.hwnd == msg_hwnd && ic.uid == parsed.uid) {
           idx = i;
           break;
         }
@@ -669,7 +716,12 @@ bool handle_tray_copydata(const std::shared_ptr<TrayHostState>& st,
         st->icons[idx].version = parsed.version;
     } else if (parsed.op == kTrayNimAdd || parsed.op == kTrayNimModify) {
       if (idx == st->icons.size()) {
-        if (parsed.op == kTrayNimModify) {
+        // Auto-adopt pre-existing tray apps that ignore TaskbarCreated and
+        // only send NIM_MODIFY (provided they have a live callback HWND).
+        if (parsed.op == kTrayNimModify &&
+            (msg_hwnd == nullptr || !IsWindow(msg_hwnd) ||
+             (parsed.flags & (kTrayNifIcon | kTrayNifTip | kTrayNifMessage)) ==
+                 0)) {
           if (copied_icon != nullptr)
             DestroyIcon(copied_icon);
           return false;
@@ -708,6 +760,12 @@ bool handle_tray_copydata(const std::shared_ptr<TrayHostState>& st,
         ic.uid = parsed.uid;
         if (msg_pid != 0)
           ic.pid = msg_pid;
+      }
+      if (ic.exe_base.empty() && !exe_base.empty())
+        ic.exe_base = exe_base;
+      if (!ic.has_guid && parsed.has_guid) {
+        ic.guid = parsed.guid;
+        ic.has_guid = true;
       }
       if ((parsed.flags & kTrayNifMessage) != 0)
         ic.cb_msg = parsed.callback_msg;
@@ -1079,6 +1137,7 @@ LRESULT CALLBACK tray_ctrl_wndproc(HWND hwnd,
     KillTimer(hwnd, kTimerSync);
     KillTimer(hwnd, kTimerHostBack);
     KillTimer(hwnd, kTimerPrune);
+    KillTimer(hwnd, kTimerRecatch);
     stop_explorer_watcher(st);
     destroy_tray_host_window(st);
     DestroyWindow(hwnd);
@@ -1092,6 +1151,12 @@ LRESULT CALLBACK tray_ctrl_wndproc(HWND hwnd,
     }
     if (wParam == kTimerPrune) {
       prune_dead_icons(st);
+      return 0;
+    }
+    if (wParam == kTimerRecatch) {
+      KillTimer(hwnd, kTimerRecatch);
+      sync_host_geometry(st);
+      announce_taskbar_created(st, false);
       return 0;
     }
     if (wParam == kTimerHostBack) {
@@ -1157,6 +1222,9 @@ void tray_host_thread_main(std::shared_ptr<TrayHostState> st) {
     announce_taskbar_created(st, true);
     SetTimer(ctrl, kTimerSync, 1000, nullptr);
     SetTimer(ctrl, kTimerPrune, 2000, nullptr);
+    // One-shot follow-up to catch slow-starting or HWND_MESSAGE tray apps
+    // once our Shell_TrayWnd Z-order is firmly ahead of Explorer.
+    SetTimer(ctrl, kTimerRecatch, 1800, nullptr);
   }
 
   MSG msg{};

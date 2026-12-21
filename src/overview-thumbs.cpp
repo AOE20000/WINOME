@@ -550,15 +550,24 @@ layout_remote_pills (WinomeThumbs *self)
       self->remote_expand <= 0.005) {
     return;
   }
-  const double thumb_w = self->pills[0].w;
+  const double thumb_w_local = self->pills[0].w;
   const double thumb_h = self->pills[0].h;
   const double y = self->pills[0].y;
   double base_right = self->pills.back ().x + self->pills.back ().w;
   if (self->has_add_pill)
     base_right = std::max (base_right, self->add_pill.x + self->add_pill.w);
   double x = base_right + self->spacing * 1.6 * self->remote_expand;
-  const double w_eff = std::max (4.0, thumb_w * self->remote_expand);
   for (size_t i = 0; i < self->remote_targets.size (); ++i) {
+    const auto &rt = self->remote_targets[i];
+    // Scale each remote pill uniformly by the shared max thumbnail height
+    // using that remote monitor's true aspect ratio (allowing different widths
+    // across displays instead of non-uniformly stretching images).
+    const double target_w =
+        rt.is_activate_original
+            ? std::max (thumb_w_local, 96.0)
+            : compute_aspect_pill_width (thumb_h, rt.porthole_w, rt.porthole_h,
+                                         thumb_w_local);
+    const double w_eff = std::max (4.0, target_w * self->remote_expand);
     self->remote_pills.push_back (ThumbRect{x, y, w_eff, thumb_h});
     x += w_eff + self->spacing * self->remote_expand;
   }

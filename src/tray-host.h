@@ -20,7 +20,10 @@
 namespace winome {
 
 // Minimum WM_COPYDATA (dwData=1) payload length for Shell_NotifyIcon.
-constexpr size_t kTrayCopyDataMinSize = 964;
+// Legacy V1 NOTIFYICONDATAW is 152 bytes (+8 byte header = 160); V2/V3 is 944;
+// V4 (with guidItem + hBalloonIcon) is 964. Accept all versions >= 160 and
+// bounds-check each optional V2/V3/V4 field individually.
+constexpr size_t kTrayCopyDataMinSize = 160;
 constexpr size_t kTrayIconRectQueryMinSize = 40;
 constexpr size_t kTrayAppBarMinSizeWow64 = 0x34;
 constexpr size_t kTrayAppBarMinSizeX64 = 0x40;
@@ -130,7 +133,8 @@ struct ParsedTrayCopyData {
   std::wstring tip_wide;
 };
 
-// Parse Shell_NotifyIcon WM_COPYDATA (dwData=1) payload with strict length check.
+// Parse Shell_NotifyIcon WM_COPYDATA (dwData=1) payload with per-field bounds
+// checks so V1/V2/V3/V4 NOTIFYICONDATA structures are all accepted cleanly.
 inline bool parse_tray_copydata(const uint8_t* data,
                                 size_t len,
                                 ParsedTrayCopyData* out) {
@@ -143,16 +147,20 @@ inline bool parse_tray_copydata(const uint8_t* data,
   p.flags = read_u32_le(data + 20);
   p.callback_msg = read_u32_le(data + 24);
   p.raw_hicon = sign_extend_win32_handle(read_u32_le(data + 28));
-  p.state = read_u32_le(data + 288);
-  p.state_mask = read_u32_le(data + 292);
-  p.version = read_u32_le(data + 808);
-  if ((p.flags & kTrayNifGuid) != 0) {
+  if (len >= 296) {
+    p.state = read_u32_le(data + 288);
+    p.state_mask = read_u32_le(data + 292);
+  }
+  if (len >= 812)
+    p.version = read_u32_le(data + 808);
+  if (len >= 960 && (p.flags & kTrayNifGuid) != 0) {
     std::memcpy(p.guid.data(), data + 944, 16);
     p.has_guid = !is_zero_guid(p.guid);
   }
   if ((p.flags & kTrayNifTip) != 0) {
+    const size_t tip_end = (len < 288) ? len : 288;
     p.tip_wide.reserve(128);
-    for (size_t off = 32; off + 2 <= 288; off += 2) {
+    for (size_t off = 32; off + 2 <= tip_end; off += 2) {
       const wchar_t ch = static_cast<wchar_t>(
           static_cast<uint16_t>(data[off]) |
           (static_cast<uint16_t>(data[off + 1]) << 8));

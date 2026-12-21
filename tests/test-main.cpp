@@ -3624,7 +3624,7 @@ void test_workarea_clamp_guard_and_fullscreen_hysteresis() {
     winome::ParsedTrayCopyData parsed{};
     CHECK(!winome::parse_tray_copydata(short_buf.data(), short_buf.size(), &parsed));
 
-    std::vector<uint8_t> buf(winome::kTrayCopyDataMinSize, 0);
+    std::vector<uint8_t> buf(964, 0);
     auto write_u32 = [&](size_t off, uint32_t v) {
       buf[off + 0] = static_cast<uint8_t>(v & 0xFFu);
       buf[off + 1] = static_cast<uint8_t>((v >> 8) & 0xFFu);
@@ -9560,6 +9560,27 @@ int main() {
     CHECK(winome::is_tray_attention_active(5000, 4999));
     CHECK(!winome::is_tray_attention_active(5000, 5000));
     CHECK(!winome::is_tray_attention_active(0, 0));
+
+    // 4. Legacy V1/V2/V3 NOTIFYICONDATA tray copydata sizes (>=160) parse cleanly.
+    std::vector<uint8_t> v1_pkt(160, 0);
+    v1_pkt[4] = 1;   // NIM_MODIFY
+    v1_pkt[12] = 0x44;
+    v1_pkt[16] = 7;  // uid
+    v1_pkt[20] = static_cast<uint8_t>(winome::kTrayNifTip);
+    v1_pkt[32] = 'A';
+    winome::ParsedTrayCopyData parsed_v1{};
+    CHECK(winome::parse_tray_copydata(v1_pkt.data(), v1_pkt.size(), &parsed_v1));
+    CHECK(parsed_v1.op == winome::kTrayNimModify);
+    CHECK(parsed_v1.uid == 7);
+    CHECK(parsed_v1.tip_wide == L"A");
+    CHECK(!parsed_v1.has_guid);
+
+    // 5. Uniform-aspect workspace thumbnail width by max height (allows
+    //    different horizontal widths across monitors instead of stretching).
+    CHECK(winome::compute_aspect_pill_width(80.0, 1920.0, 1080.0, 100.0) == 142.0);
+    CHECK(winome::compute_aspect_pill_width(80.0, 2048.0, 1536.0, 100.0) == 107.0);
+    CHECK(winome::compute_aspect_pill_width(80.0, 1080.0, 1920.0, 100.0) == 45.0);
+    CHECK(winome::compute_aspect_pill_width(80.0, 0.0, 0.0, 120.0) == 120.0);
   }
 
   if (g_failures == 0)
