@@ -9471,11 +9471,24 @@ int main() {
     CHECK(winome::resolve_flick_target_monitor(mon1, cands, 50.0, 1400.0, 1) == h2);
     // Fast rightward flick -> picks right monitor.
     CHECK(winome::resolve_flick_target_monitor(mon1, cands, 1500.0, 100.0, 1) == h3);
-    // Fast upward/leftward flick (no monitor in that direction) -> nullptr.
-    CHECK(winome::resolve_flick_target_monitor(mon1, cands, -1500.0, -400.0, 1) == nullptr);
+    // 4-way flick fallback: fast upward/leftward flick still routes to nearest
+    // other monitor instead of returning nullptr.
+    CHECK(winome::resolve_flick_target_monitor(mon1, cands, -1500.0, -400.0, 1) != nullptr);
+    CHECK(winome::resolve_flick_target_monitor(mon1, cands, 0.0, -1500.0, 1) != nullptr);
     // Slow drag release below DPI-scaled speed threshold -> nullptr.
     CHECK(winome::resolve_flick_target_monitor(mon1, cands, 400.0, 0.0, 1) == nullptr);
     CHECK(winome::resolve_flick_target_monitor(mon1, cands, 1200.0, 0.0, 2) == nullptr);
+
+    // Two-finger vertical swipe switches remote monitor peek; horizontal
+    // switches workspace or App Grid page.
+    CHECK(winome::resolve_overview_two_finger_swipe(0.0, -120.0, 1, false) ==
+          winome::OverviewTouchSwipeAction::MonitorPeekNext);
+    CHECK(winome::resolve_overview_two_finger_swipe(0.0, 120.0, 1, false) ==
+          winome::OverviewTouchSwipeAction::MonitorPeekPrev);
+    CHECK(winome::resolve_overview_two_finger_swipe(-120.0, 0.0, 1, false) ==
+          winome::OverviewTouchSwipeAction::WorkspaceNext);
+    CHECK(winome::resolve_overview_two_finger_swipe(120.0, 0.0, 1, true) ==
+          winome::OverviewTouchSwipeAction::AppGridPrevPage);
   }
 
   // Regression tests: dual-monitor centered thumbnail shift + zero mini-preview

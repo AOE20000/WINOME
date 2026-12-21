@@ -333,55 +333,90 @@ winome_thumbs_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
                                        static_cast<float> (self->thumb_radius));
       gtk_snapshot_push_rounded_clip (snapshot, &rclip);
 
-      if (rt.wallpaper != nullptr) {
-        double tw = gdk_texture_get_width (rt.wallpaper);
-        double th = gdk_texture_get_height (rt.wallpaper);
-        if (tw > 0 && th > 0 && rp.w > 0 && rp.h > 0) {
-          WallpaperDrawRect wr = compute_workarea_wallpaper_draw_rect (
-              rp.x, rp.y, rp.w, rp.h, tw, th, self->panel_top_ratio);
-          graphene_rect_t tex_rc;
-          graphene_rect_init (&tex_rc, (float)wr.x, (float)wr.y, (float)wr.w,
-                              (float)wr.h);
-          gtk_snapshot_append_scaled_texture (snapshot, rt.wallpaper,
-                                              GSK_SCALING_FILTER_LINEAR, &tex_rc);
+      if (rt.is_activate_original) {
+        const bool is_drop_act = (static_cast<int> (ri) == self->remote_drop_target);
+        GdkRGBA bg = is_drop_act ? GdkRGBA{0.22f, 0.48f, 0.86f, 0.94f}
+                                 : GdkRGBA{0.18f, 0.22f, 0.30f, 0.94f};
+        if (is_drop_act) {
+          GdkRGBA active_accent{};
+          if (winome_shell_active_accent_rgba (&active_accent)) {
+            bg = active_accent;
+            bg.alpha = 0.94f;
+          }
+        }
+        gtk_snapshot_append_color (snapshot, &bg, &rrc);
+        if (!rt.badge_label.empty () && rp.w > 24.0) {
+          PangoLayout *lay =
+              gtk_widget_create_pango_layout (widget, rt.badge_label.c_str ());
+          PangoFontDescription *fd =
+              pango_font_description_from_string ("Sans Bold 9");
+          pango_layout_set_font_description (lay, fd);
+          pango_layout_set_alignment (lay, PANGO_ALIGN_CENTER);
+          pango_layout_set_width (lay, static_cast<int> ((rp.w - 8.0) * PANGO_SCALE));
+          int lw = 0, lh = 0;
+          pango_layout_get_pixel_size (lay, &lw, &lh);
+          const float tx = static_cast<float> (rp.x + 4.0);
+          const float ty = static_cast<float> (rp.y + std::max (0.0, (rp.h - lh) * 0.5));
+          graphene_point_t pt = GRAPHENE_POINT_INIT (tx, ty);
+          gtk_snapshot_save (snapshot);
+          gtk_snapshot_translate (snapshot, &pt);
+          GdkRGBA fg = {1.0f, 1.0f, 1.0f, 0.96f};
+          gtk_snapshot_append_layout (snapshot, lay, &fg);
+          gtk_snapshot_restore (snapshot);
+          pango_font_description_free (fd);
+          g_object_unref (lay);
         }
       } else {
-        GdkRGBA bg = {0.20f, 0.22f, 0.27f, 0.94f};
-        gtk_snapshot_append_color (snapshot, &bg, &rrc);
-      }
+        if (rt.wallpaper != nullptr) {
+          double tw = gdk_texture_get_width (rt.wallpaper);
+          double th = gdk_texture_get_height (rt.wallpaper);
+          if (tw > 0 && th > 0 && rp.w > 0 && rp.h > 0) {
+            WallpaperDrawRect wr = compute_workarea_wallpaper_draw_rect (
+                rp.x, rp.y, rp.w, rp.h, tw, th, self->panel_top_ratio);
+            graphene_rect_t tex_rc;
+            graphene_rect_init (&tex_rc, (float)wr.x, (float)wr.y, (float)wr.w,
+                                (float)wr.h);
+            gtk_snapshot_append_scaled_texture (snapshot, rt.wallpaper,
+                                                GSK_SCALING_FILTER_LINEAR, &tex_rc);
+          }
+        } else {
+          GdkRGBA bg = {0.20f, 0.22f, 0.27f, 0.94f};
+          gtk_snapshot_append_color (snapshot, &bg, &rrc);
+        }
 
-      // Subtle dark scrim + bottom-left monitor/workspace badge ("2·1").
-      GdkRGBA scrim = {0.0f, 0.0f, 0.0f,
-                       (static_cast<int> (ri) == self->remote_drop_target) ? 0.14f : 0.30f};
-      gtk_snapshot_append_color (snapshot, &scrim, &rrc);
+        // Subtle dark scrim + compact monitor/workspace badge ("2·1").
+        GdkRGBA scrim = {0.0f, 0.0f, 0.0f,
+                         (static_cast<int> (ri) == self->remote_drop_target) ? 0.10f : 0.22f};
+        gtk_snapshot_append_color (snapshot, &scrim, &rrc);
 
-      if (!rt.badge_label.empty ()) {
-        PangoLayout *lay =
-            gtk_widget_create_pango_layout (widget, rt.badge_label.c_str ());
-        PangoFontDescription *fd = pango_font_description_from_string ("Sans Bold 9");
-        pango_layout_set_font_description (lay, fd);
-        int lw = 0, lh = 0;
-        pango_layout_get_pixel_size (lay, &lw, &lh);
-        const float bx = static_cast<float> (rp.x + (rp.w - lw) * 0.5);
-        const float by = static_cast<float> (rp.y + (rp.h - lh) * 0.5);
-        graphene_rect_t pill_bg;
-        graphene_rect_init (&pill_bg, bx - 6.0f, by - 2.0f,
-                            static_cast<float> (lw + 12),
-                            static_cast<float> (lh + 4));
-        GskRoundedRect badge_clip;
-        gsk_rounded_rect_init_from_rect (&badge_clip, &pill_bg, 6.0f);
-        gtk_snapshot_push_rounded_clip (snapshot, &badge_clip);
-        GdkRGBA bbg = {0.08f, 0.09f, 0.11f, 0.78f};
-        gtk_snapshot_append_color (snapshot, &bbg, &pill_bg);
-        gtk_snapshot_pop (snapshot);
-        graphene_point_t pt = GRAPHENE_POINT_INIT (bx, by);
-        gtk_snapshot_save (snapshot);
-        gtk_snapshot_translate (snapshot, &pt);
-        GdkRGBA fg = {1.0f, 1.0f, 1.0f, 0.96f};
-        gtk_snapshot_append_layout (snapshot, lay, &fg);
-        gtk_snapshot_restore (snapshot);
-        pango_font_description_free (fd);
-        g_object_unref (lay);
+        if (!rt.badge_label.empty () && rp.w > 22.0) {
+          PangoLayout *lay =
+              gtk_widget_create_pango_layout (widget, rt.badge_label.c_str ());
+          PangoFontDescription *fd = pango_font_description_from_string ("Sans Bold 8");
+          pango_layout_set_font_description (lay, fd);
+          int lw = 0, lh = 0;
+          pango_layout_get_pixel_size (lay, &lw, &lh);
+          const float bx = static_cast<float> (rp.x + 6.0);
+          const float by = static_cast<float> (rp.y + 4.0);
+          graphene_rect_t pill_bg;
+          graphene_rect_init (&pill_bg, bx - 3.0f, by - 1.5f,
+                              static_cast<float> (lw + 6),
+                              static_cast<float> (lh + 3));
+          GskRoundedRect badge_clip;
+          gsk_rounded_rect_init_from_rect (&badge_clip, &pill_bg, 4.0f);
+          gtk_snapshot_push_rounded_clip (snapshot, &badge_clip);
+          GdkRGBA bbg = {0.08f, 0.09f, 0.11f, 0.78f};
+          gtk_snapshot_append_color (snapshot, &bbg, &pill_bg);
+          gtk_snapshot_pop (snapshot);
+          graphene_point_t pt = GRAPHENE_POINT_INIT (bx, by);
+          gtk_snapshot_save (snapshot);
+          gtk_snapshot_translate (snapshot, &pt);
+          GdkRGBA fg = {1.0f, 1.0f, 1.0f, 0.96f};
+          gtk_snapshot_append_layout (snapshot, lay, &fg);
+          gtk_snapshot_restore (snapshot);
+          pango_font_description_free (fd);
+          g_object_unref (lay);
+        }
       }
 
       gtk_snapshot_pop (snapshot);
@@ -860,8 +895,11 @@ overview_thumbs_remote_drop_target_at (GtkWidget *thumbs,
                                        double x,
                                        double y,
                                        HMONITOR *out_mon,
-                                       int *out_ws)
+                                       int *out_ws,
+                                       bool *out_is_activate_original)
 {
+  if (out_is_activate_original != nullptr)
+    *out_is_activate_original = false;
   if (thumbs == nullptr)
     return -1;
   WinomeThumbs *self = WINOME_THUMBS (thumbs);
@@ -883,10 +921,48 @@ overview_thumbs_remote_drop_target_at (GtkWidget *thumbs,
         *out_mon = self->remote_targets[i].monitor;
       if (out_ws != nullptr)
         *out_ws = self->remote_targets[i].workspace_index;
+      if (out_is_activate_original != nullptr)
+        *out_is_activate_original = self->remote_targets[i].is_activate_original;
       return static_cast<int> (i);
     }
   }
   return -1;
+}
+
+gboolean
+overview_thumbs_get_remote_rect (GtkWidget *thumbs,
+                                 int remote_index,
+                                 GdkRectangle *out)
+{
+  if (thumbs == nullptr || out == nullptr)
+    return FALSE;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  if (remote_index < 0 ||
+      remote_index >= static_cast<int> (self->remote_pills.size ())) {
+    return FALSE;
+  }
+  const ThumbRect &rp = self->remote_pills[static_cast<size_t> (remote_index)];
+  out->x = static_cast<int> (std::lround (rp.x));
+  out->y = static_cast<int> (std::lround (rp.y));
+  out->width = static_cast<int> (std::lround (rp.w));
+  out->height = static_cast<int> (std::lround (rp.h));
+  return TRUE;
+}
+
+int
+overview_thumbs_get_remote_count (GtkWidget *thumbs)
+{
+  if (thumbs == nullptr)
+    return 0;
+  return static_cast<int> (WINOME_THUMBS (thumbs)->remote_pills.size ());
+}
+
+double
+overview_thumbs_get_remote_expand (GtkWidget *thumbs)
+{
+  if (thumbs == nullptr)
+    return 0.0;
+  return WINOME_THUMBS (thumbs)->remote_expand;
 }
 
 void

@@ -910,6 +910,45 @@ on_dash_menu_window (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
     dismiss_overview_from_dash (self, "dash-activate-window");
 }
 
+struct DashMoveScreenCtx {
+  WinomeDash *self = nullptr;
+  std::vector<HWND> hwnds;
+};
+
+void
+on_dash_menu_move_to_this_screen (GtkButton *btn G_GNUC_UNUSED,
+                                  gpointer user_data)
+{
+  auto *mctx = static_cast<DashMoveScreenCtx *> (user_data);
+  if (mctx == nullptr || mctx->self == nullptr)
+    return;
+  WinomeDash *self = mctx->self;
+  HMONITOR dst_mon = self->last_monitor;
+  std::vector<HWND> hwnds = mctx->hwnds;
+  overview_dash_close_menu (GTK_WIDGET (self));
+  if (dst_mon == nullptr || hwnds.empty ())
+    return;
+  MONITORINFO mi{};
+  mi.cbSize = sizeof (mi);
+  POINT dst_pt{};
+  if (GetMonitorInfoW (dst_mon, &mi)) {
+    dst_pt.x = (mi.rcMonitor.left + mi.rcMonitor.right) / 2;
+    dst_pt.y = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+  }
+  const int dst_ws = std::max (0, ws::active_for_monitor (dst_mon));
+  bool any_moved = false;
+  for (HWND h : hwnds) {
+    if (h != nullptr && IsWindow (h)) {
+      if (ws::transfer_window_to_monitor_workspace (h, dst_mon, dst_ws, dst_pt,
+                                                    false)) {
+        any_moved = true;
+      }
+    }
+  }
+  if (any_moved)
+    overview_refresh_all_open ();
+}
+
 void
 on_dash_menu_location (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
 {
@@ -1128,6 +1167,38 @@ show_dash_context_menu (WinomeDash *self, int index)
         GTK_BOX (box),
         make_dash_menu_btn (tr ("Open", "打开"),
                             G_CALLBACK (on_dash_menu_activate), ctx));
+  }
+  // C.1: Pull all running windows of this app from other monitors onto this
+  // monitor's active workspace in one click/tap (multi-monitor touch/mouse).
+  if (self->last_monitor != nullptr && enumerate_monitors ().size () > 1) {
+    std::vector<HWND> other_mon_hwnds;
+    auto collect_if_remote = [&] (HWND h) {
+      if (h == nullptr || !IsWindow (h))
+        return;
+      HMONITOR wm = MonitorFromWindow (h, MONITOR_DEFAULTTONEAREST);
+      if (wm == nullptr || wm == self->last_monitor)
+        return;
+      if (std::find (other_mon_hwnds.begin (), other_mon_hwnds.end (), h) ==
+          other_mon_hwnds.end ()) {
+        other_mon_hwnds.push_back (h);
+      }
+    };
+    if (has_entry) {
+      for (const auto &rw : app_index_running_windows_for_entry (matched_entry))
+        collect_if_remote (rw.hwnd);
+    }
+    for (HWND h : app.windows)
+      collect_if_remote (h);
+    if (!other_mon_hwnds.empty ()) {
+      auto *mctx = new DashMoveScreenCtx{self, std::move (other_mon_hwnds)};
+      GtkWidget *mbtn = make_dash_menu_btn (
+          tr ("Move Windows to This Screen", "将窗口移至当前屏幕"),
+          G_CALLBACK (on_dash_menu_move_to_this_screen), mctx);
+      g_object_set_data_full (
+          G_OBJECT (mbtn), "winome-dash-move-screen-ctx", mctx,
+          [] (gpointer p) { delete static_cast<DashMoveScreenCtx *> (p); });
+      gtk_box_append (GTK_BOX (box), mbtn);
+    }
   }
   if (has_disk_path) {
     gtk_box_append (

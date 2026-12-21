@@ -423,6 +423,8 @@ enum class OverviewTouchSwipeAction {
   OpenAppGrid,
   CloseAppGrid,
   DismissOverview,
+  MonitorPeekPrev,
+  MonitorPeekNext,
 };
 
 // Classify a completed touchscreen swipe vector (@dx, @dy in physical pixels)
@@ -436,22 +438,49 @@ inline OverviewTouchSwipeAction resolve_overview_touch_swipe(
   const double s = static_cast<double>(std::max(scale, 1));
   const double ax = std::fabs(dx);
   const double ay = std::fabs(dy);
-  const double min_h = 64.0 * s;
-  const double min_v = 76.0 * s;
-  if (ax >= min_h && ax >= ay * 1.35) {
+  const double min_h = 56.0 * s;
+  const double min_v = 68.0 * s;
+  if (ax >= min_h && ax >= ay * 1.30) {
     if (app_grid_mode)
       return (dx < 0.0) ? OverviewTouchSwipeAction::AppGridNextPage
                         : OverviewTouchSwipeAction::AppGridPrevPage;
     return (dx < 0.0) ? OverviewTouchSwipeAction::WorkspaceNext
                       : OverviewTouchSwipeAction::WorkspacePrev;
   }
-  if (ay >= min_v && ay >= ax * 1.35) {
+  if (ay >= min_v && ay >= ax * 1.30) {
     if (dy < 0.0) {
       return app_grid_mode ? OverviewTouchSwipeAction::None
                            : OverviewTouchSwipeAction::OpenAppGrid;
     }
     return app_grid_mode ? OverviewTouchSwipeAction::CloseAppGrid
                          : OverviewTouchSwipeAction::DismissOverview;
+  }
+  return OverviewTouchSwipeAction::None;
+}
+
+// Classify a two-finger touchscreen swipe: vertical switches temporary remote
+// monitor preview (Scheme 1, zero conflict with single-finger App Grid /
+// Dismiss); horizontal switches workspace or App Grid pages.
+inline OverviewTouchSwipeAction resolve_overview_two_finger_swipe(
+    double dx,
+    double dy,
+    int scale,
+    bool app_grid_mode) {
+  const double s = static_cast<double>(std::max(scale, 1));
+  const double ax = std::fabs(dx);
+  const double ay = std::fabs(dy);
+  const double min_h = 52.0 * s;
+  const double min_v = 56.0 * s;
+  if (ay >= min_v && ay >= ax * 1.25 && !app_grid_mode) {
+    return (dy < 0.0) ? OverviewTouchSwipeAction::MonitorPeekNext
+                      : OverviewTouchSwipeAction::MonitorPeekPrev;
+  }
+  if (ax >= min_h && ax >= ay * 1.25) {
+    if (app_grid_mode)
+      return (dx < 0.0) ? OverviewTouchSwipeAction::AppGridNextPage
+                        : OverviewTouchSwipeAction::AppGridPrevPage;
+    return (dx < 0.0) ? OverviewTouchSwipeAction::WorkspaceNext
+                      : OverviewTouchSwipeAction::WorkspacePrev;
   }
   return OverviewTouchSwipeAction::None;
 }
@@ -477,11 +506,11 @@ struct FlickMonitorCandidate {
   RECT rect{};
 };
 
-// Resolve an inertia flick-to-monitor window drag gesture ("向另一屏幕方向甩出窗口",
-// Item 29): given the source monitor rect, candidate target monitors, and the
-// pointer release velocity (@vx_px_s, @vy_px_s in physical pixels/sec), return
-// the best aligned adjacent monitor or nullptr when velocity is below threshold
-// or no monitor lies within the ~50-degree flick cone.
+// Resolve a 4-way inertia flick-to-monitor window drag gesture ("向另一屏幕方向
+// 甩出窗口", Item 29): prefers the best directionally aligned adjacent monitor
+// when one lies in the flick cone, and falls back to the nearest other display
+// on any strong 4-way cardinal flick (up/down/left/right) so dual-monitor users
+// can flick in all 4 directions regardless of display arrangement.
 inline HMONITOR resolve_flick_target_monitor(
     const RECT& src_rect,
     const std::vector<FlickMonitorCandidate>& others,
@@ -490,7 +519,7 @@ inline HMONITOR resolve_flick_target_monitor(
     int scale) {
   const double s = static_cast<double>(std::max(scale, 1));
   const double speed = std::hypot(vx_px_s, vy_px_s);
-  const double min_speed = 900.0 * s;
+  const double min_speed = 850.0 * s;
   if (speed < min_speed || others.empty())
     return nullptr;
 
@@ -501,6 +530,8 @@ inline HMONITOR resolve_flick_target_monitor(
 
   HMONITOR best = nullptr;
   double best_score = -1.0;
+  HMONITOR nearest = nullptr;
+  double nearest_dist = 1e30;
   for (const auto& cand : others) {
     if (cand.monitor == nullptr)
       continue;
@@ -509,10 +540,14 @@ inline HMONITOR resolve_flick_target_monitor(
     const double dx = dst_cx - src_cx;
     const double dy = dst_cy - src_cy;
     const double dist = std::hypot(dx, dy);
+    if (dist < nearest_dist) {
+      nearest_dist = dist;
+      nearest = cand.monitor;
+    }
     if (dist < 1.0)
       continue;
     const double cos_align = (dx * nvx + dy * nvy) / dist;
-    if (cos_align < 0.65)
+    if (cos_align < 0.55)
       continue;
     // Prefer higher directional alignment and nearer adjacent monitors.
     const double score = cos_align - (dist / (10000.0 * s));
@@ -521,7 +556,7 @@ inline HMONITOR resolve_flick_target_monitor(
       best = cand.monitor;
     }
   }
-  return best;
+  return (best != nullptr) ? best : nearest;
 }
 
 }  // namespace winome

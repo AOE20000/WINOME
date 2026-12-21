@@ -179,8 +179,9 @@ int overview_thumbs_drop_target_at (GtkWidget *thumbs, double x, double y);
 struct RemoteMonitorThumbTarget {
   HMONITOR monitor = nullptr;
   int workspace_index = 0;
-  std::string badge_label;  // e.g. "2·1"
+  std::string badge_label;  // e.g. "2·1" or "在原屏幕激活"
   GdkTexture *wallpaper = nullptr;
+  bool is_activate_original = false;
 };
 
 struct CenteredThumbsShift {
@@ -223,7 +224,13 @@ int overview_thumbs_remote_drop_target_at (GtkWidget *thumbs,
                                            double x,
                                            double y,
                                            HMONITOR *out_mon = nullptr,
-                                           int *out_ws = nullptr);
+                                           int *out_ws = nullptr,
+                                           bool *out_is_activate_original = nullptr);
+gboolean overview_thumbs_get_remote_rect (GtkWidget *thumbs,
+                                          int remote_index,
+                                          GdkRectangle *out);
+int overview_thumbs_get_remote_count (GtkWidget *thumbs);
+double overview_thumbs_get_remote_expand (GtkWidget *thumbs);
 
 // Click callback: fired with the pill index.
 void overview_thumbs_set_click_cb (GtkWidget *thumbs,
