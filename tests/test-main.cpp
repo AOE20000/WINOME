@@ -9456,31 +9456,60 @@ int main() {
           "quicksettings");
   }
 
-  // Stage 5 tests: flick-to-monitor inertia resolver (#29).
+  // Stage 5 tests: 4-way flick-to-monitor geometry, horizontal Up=Left /
+  // Down=Right mapping, workspace conflict guard, and peek vertical slide dir.
   {
-    const RECT mon1{0, 0, 1920, 1080};
-    const RECT mon2_below{-9, 1080, 2039, 2616};
-    const RECT mon3_right{1920, 0, 3840, 1080};
-    HMONITOR h2 = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x2002));
-    HMONITOR h3 = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x3003));
-    std::vector<winome::FlickMonitorCandidate> cands = {
-        {h2, mon2_below},
-        {h3, mon3_right},
-    };
-    // Fast downward flick -> picks bottom monitor.
-    CHECK(winome::resolve_flick_target_monitor(mon1, cands, 50.0, 1400.0, 1) == h2);
-    // Fast rightward flick -> picks right monitor.
-    CHECK(winome::resolve_flick_target_monitor(mon1, cands, 1500.0, 100.0, 1) == h3);
-    // 4-way flick fallback: fast upward/leftward flick still routes to nearest
-    // other monitor instead of returning nullptr.
-    CHECK(winome::resolve_flick_target_monitor(mon1, cands, -1500.0, -400.0, 1) != nullptr);
-    CHECK(winome::resolve_flick_target_monitor(mon1, cands, 0.0, -1500.0, 1) != nullptr);
-    // Slow drag release below DPI-scaled speed threshold -> nullptr.
-    CHECK(winome::resolve_flick_target_monitor(mon1, cands, 400.0, 0.0, 1) == nullptr);
-    CHECK(winome::resolve_flick_target_monitor(mon1, cands, 1200.0, 0.0, 2) == nullptr);
+    const RECT center{0, 0, 1920, 1080};
+    const RECT top{0, -1080, 1920, 0};
+    const RECT bottom{0, 1080, 1920, 2160};
+    const RECT left{-1920, 0, 0, 1080};
+    const RECT right{1920, 0, 3840, 1080};
+    HMONITOR h_top = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x1001));
+    HMONITOR h_bot = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x1002));
+    HMONITOR h_left = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x1003));
+    HMONITOR h_right = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x1004));
 
-    // Two-finger vertical swipe switches remote monitor peek; horizontal
-    // switches workspace or App Grid page.
+    // 1. 5-monitor cross arrangement: exact physical 4-way match.
+    std::vector<winome::FlickMonitorCandidate> cross = {
+        {h_top, top}, {h_bot, bottom}, {h_left, left}, {h_right, right},
+    };
+    CHECK(winome::resolve_flick_target_monitor(center, cross, 0.0, -2000.0, 1) == h_top);
+    CHECK(winome::resolve_flick_target_monitor(center, cross, 0.0, 2000.0, 1) == h_bot);
+    CHECK(winome::resolve_flick_target_monitor(center, cross, -2000.0, 0.0, 1) == h_left);
+    CHECK(winome::resolve_flick_target_monitor(center, cross, 2000.0, 0.0, 1) == h_right);
+
+    // 2. 5-monitor horizontal strip: Up -> Left neighbor, Down -> Right neighbor.
+    const RECT far_left{-3840, 0, -1920, 1080};
+    const RECT far_right{3840, 0, 5760, 1080};
+    HMONITOR h_fl = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x2001));
+    HMONITOR h_fr = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x2002));
+    std::vector<winome::FlickMonitorCandidate> horiz_row = {
+        {h_fl, far_left}, {h_left, left}, {h_right, right}, {h_fr, far_right},
+    };
+    CHECK(winome::resolve_flick_target_monitor(center, horiz_row, 0.0, -2000.0, 1) == h_left);
+    CHECK(winome::resolve_flick_target_monitor(center, horiz_row, 0.0, 2000.0, 1) == h_right);
+
+    // 3. Workspace conflict guard: if a workspace exists to the left/right,
+    //    horizontal flick in that direction is disabled (returns nullptr),
+    //    while Up/Down still works!
+    CHECK(winome::resolve_flick_target_monitor(center, horiz_row, -2000.0, 0.0, 1, true, false) == nullptr);
+    CHECK(winome::resolve_flick_target_monitor(center, horiz_row, 2000.0, 0.0, 1, false, true) == nullptr);
+    CHECK(winome::resolve_flick_target_monitor(center, horiz_row, 0.0, -2000.0, 1, true, true) == h_left);
+    CHECK(winome::resolve_flick_target_monitor(center, horiz_row, 0.0, 2000.0, 1, true, true) == h_right);
+
+    // 4. Higher velocity threshold (less sensitive): 1200 px/s must NOT fire.
+    CHECK(winome::resolve_flick_target_monitor(center, cross, 1200.0, 0.0, 1) == nullptr);
+    CHECK(winome::resolve_flick_target_monitor(center, cross, 2000.0, 0.0, 2) == nullptr);
+
+    // 5. Remote peek vertical slide direction: Above/Left -> +1 (slide DOWN),
+    //    Below/Right -> -1 (slide UP).
+    CHECK(winome::resolve_monitor_peek_slide_dir(center, top) == +1);
+    CHECK(winome::resolve_monitor_peek_slide_dir(center, left) == +1);
+    CHECK(winome::resolve_monitor_peek_slide_dir(center, bottom) == -1);
+    CHECK(winome::resolve_monitor_peek_slide_dir(center, right) == -1);
+
+    // 6. Two-finger vertical swipe switches remote monitor peek; horizontal
+    //    switches workspace or App Grid page.
     CHECK(winome::resolve_overview_two_finger_swipe(0.0, -120.0, 1, false) ==
           winome::OverviewTouchSwipeAction::MonitorPeekNext);
     CHECK(winome::resolve_overview_two_finger_swipe(0.0, 120.0, 1, false) ==

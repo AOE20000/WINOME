@@ -231,6 +231,7 @@ gboolean overview_thumbs_get_remote_rect (GtkWidget *thumbs,
                                           GdkRectangle *out);
 int overview_thumbs_get_remote_count (GtkWidget *thumbs);
 double overview_thumbs_get_remote_expand (GtkWidget *thumbs);
+bool overview_thumbs_has_remote_targets (GtkWidget *thumbs);
 
 // Click callback: fired with the pill index.
 void overview_thumbs_set_click_cb (GtkWidget *thumbs,

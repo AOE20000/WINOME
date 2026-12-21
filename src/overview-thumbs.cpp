@@ -965,6 +965,15 @@ overview_thumbs_get_remote_expand (GtkWidget *thumbs)
   return WINOME_THUMBS (thumbs)->remote_expand;
 }
 
+bool
+overview_thumbs_has_remote_targets (GtkWidget *thumbs)
+{
+  if (thumbs == nullptr)
+    return false;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  return !self->remote_targets.empty () || self->remote_expand > 0.005;
+}
+
 void
 overview_thumbs_set_wallpaper (GtkWidget *thumbs, GdkTexture *wallpaper)
 {

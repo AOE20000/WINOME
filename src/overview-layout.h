@@ -506,57 +506,102 @@ struct FlickMonitorCandidate {
   RECT rect{};
 };
 
+// Compute vertical slide direction for remote monitor peek transitions:
+// +1 = outgoing workspaces slide DOWN off-screen while incoming (above/left)
+//      monitor's workspaces slide DOWN from above into the workspace area;
+// -1 = outgoing workspaces slide UP off-screen while incoming (below/right)
+//      monitor's workspaces slide UP from below into the workspace area.
+inline int resolve_monitor_peek_slide_dir(const RECT& from_mon,
+                                          const RECT& to_mon) {
+  const double fcx = 0.5 * (from_mon.left + from_mon.right);
+  const double fcy = 0.5 * (from_mon.top + from_mon.bottom);
+  const double tcx = 0.5 * (to_mon.left + to_mon.right);
+  const double tcy = 0.5 * (to_mon.top + to_mon.bottom);
+  if (tcy < fcy - 40.0)
+    return +1;
+  if (tcy > fcy + 40.0)
+    return -1;
+  return (tcx < fcx) ? +1 : -1;
+}
+
 // Resolve a 4-way inertia flick-to-monitor window drag gesture ("向另一屏幕方向
-// 甩出窗口", Item 29): prefers the best directionally aligned adjacent monitor
-// when one lies in the flick cone, and falls back to the nearest other display
-// on any strong 4-way cardinal flick (up/down/left/right) so dual-monitor users
-// can flick in all 4 directions regardless of display arrangement.
+// 甩出窗口", Item 29):
+// - Uses real physical monitor layout first (5-monitor cross -> exact up/down/
+//   left/right neighbor).
+// - When flicking vertically with no physical monitor above/below (e.g.
+//   horizontally arranged monitors), maps Up -> Left monitor and Down -> Right
+//   monitor.
+// - If a workspace exists in the left/right flick direction (@has_ws_left /
+//   @has_ws_right), disables left/right flick-to-monitor so normal workspace
+//   drag semantics take precedence.
 inline HMONITOR resolve_flick_target_monitor(
     const RECT& src_rect,
     const std::vector<FlickMonitorCandidate>& others,
     double vx_px_s,
     double vy_px_s,
-    int scale) {
+    int scale,
+    bool has_ws_left = false,
+    bool has_ws_right = false) {
   const double s = static_cast<double>(std::max(scale, 1));
   const double speed = std::hypot(vx_px_s, vy_px_s);
-  const double min_speed = 850.0 * s;
+  const double min_speed = 1600.0 * s;
   if (speed < min_speed || others.empty())
     return nullptr;
 
-  const double nvx = vx_px_s / speed;
-  const double nvy = vy_px_s / speed;
+  const double ax = std::fabs(vx_px_s);
+  const double ay = std::fabs(vy_px_s);
+  const bool horiz = (ax >= ay);
+  const double dir_x = horiz ? ((vx_px_s > 0.0) ? 1.0 : -1.0) : 0.0;
+  const double dir_y = horiz ? 0.0 : ((vy_px_s > 0.0) ? 1.0 : -1.0);
+
+  // If there is an adjacent workspace in the horizontal flick direction,
+  // disable horizontal flick-to-monitor and fall back to normal workspace move.
+  if (horiz) {
+    if (dir_x < 0.0 && has_ws_left)
+      return nullptr;
+    if (dir_x > 0.0 && has_ws_right)
+      return nullptr;
+  }
+
   const double src_cx = 0.5 * (src_rect.left + src_rect.right);
   const double src_cy = 0.5 * (src_rect.top + src_rect.bottom);
 
-  HMONITOR best = nullptr;
-  double best_score = -1.0;
-  HMONITOR nearest = nullptr;
-  double nearest_dist = 1e30;
-  for (const auto& cand : others) {
-    if (cand.monitor == nullptr)
-      continue;
-    const double dst_cx = 0.5 * (cand.rect.left + cand.rect.right);
-    const double dst_cy = 0.5 * (cand.rect.top + cand.rect.bottom);
-    const double dx = dst_cx - src_cx;
-    const double dy = dst_cy - src_cy;
-    const double dist = std::hypot(dx, dy);
-    if (dist < nearest_dist) {
-      nearest_dist = dist;
-      nearest = cand.monitor;
+  auto find_in_dir = [&](double ux, double uy) -> HMONITOR {
+    HMONITOR best = nullptr;
+    double best_score = -1e30;
+    for (const auto& cand : others) {
+      if (cand.monitor == nullptr)
+        continue;
+      const double dst_cx = 0.5 * (cand.rect.left + cand.rect.right);
+      const double dst_cy = 0.5 * (cand.rect.top + cand.rect.bottom);
+      const double dx = dst_cx - src_cx;
+      const double dy = dst_cy - src_cy;
+      const double dist = std::hypot(dx, dy);
+      if (dist < 1.0)
+        continue;
+      const double cos_align = (dx * ux + dy * uy) / dist;
+      if (cos_align < 0.55)
+        continue;
+      // Strongly prefer the nearest adjacent monitor along the flick direction.
+      const double score = cos_align * 2.0 - (dist / (1500.0 * s));
+      if (score > best_score) {
+        best_score = score;
+        best = cand.monitor;
+      }
     }
-    if (dist < 1.0)
-      continue;
-    const double cos_align = (dx * nvx + dy * nvy) / dist;
-    if (cos_align < 0.55)
-      continue;
-    // Prefer higher directional alignment and nearer adjacent monitors.
-    const double score = cos_align - (dist / (10000.0 * s));
-    if (score > best_score) {
-      best_score = score;
-      best = cand.monitor;
-    }
+    return best;
+  };
+
+  if (HMONITOR direct = find_in_dir(dir_x, dir_y))
+    return direct;
+
+  // Horizontal monitor strip mapping: when no monitor exists physically above
+  // or below, Up maps to Left monitor and Down maps to Right monitor.
+  if (!horiz) {
+    const double mapped_x = (dir_y < 0.0) ? -1.0 : 1.0;
+    return find_in_dir(mapped_x, 0.0);
   }
-  return (best != nullptr) ? best : nearest;
+  return nullptr;
 }
 
 }  // namespace winome

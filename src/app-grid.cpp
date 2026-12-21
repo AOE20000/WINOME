@@ -5053,4 +5053,12 @@ app_grid_get_folder_hwnd (GtkWidget *grid)
   return WINOME_APP_GRID (grid)->folder_hwnd;
 }
 
+void
+app_grid_cancel_drag (GtkWidget *grid)
+{
+  if (grid == nullptr || !GTK_IS_WIDGET (grid))
+    return;
+  cancel_main_drag (WINOME_APP_GRID (grid));
+}
+
 }  // namespace winome
