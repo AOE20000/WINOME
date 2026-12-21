@@ -1550,6 +1550,20 @@ upsert_workspace_wallpaper_slot (const WorkspaceWallpaperKey &wkey,
   return true;
 }
 
+static bool
+has_exact_workspace_wallpaper_slot (const GUID &desktop_guid,
+                                    HMONITOR mon,
+                                    const RECT &mon_rect)
+{
+  const std::wstring mon_id = monitor_id_for_hmonitor (mon, mon_rect);
+  const std::wstring guid_str = winome::format_guid_braced_upper (desktop_guid);
+  for (const auto &slot : g_workspace_wallpapers) {
+    if (slot.key.desktop_guid == guid_str && slot.key.monitor_id == mon_id)
+      return true;
+  }
+  return false;
+}
+
 static const WorkspaceWallpaperSlot *
 lookup_workspace_wallpaper_slot (const GUID &desktop_guid,
                                  HMONITOR mon,
@@ -1575,6 +1589,23 @@ lookup_workspace_wallpaper_slot (const GUID &desktop_guid,
         return &slot;
       }
     }
+  }
+  // Newly created virtual desktops (both native and synthetic Independent-mode
+  // GUIDs) inherit the monitor's current wallpaper until Windows writes a
+  // per-desktop override; fall back to the most recently used cached slot on
+  // this same monitor so thumbnail pills and workspace cards never flash black.
+  WorkspaceWallpaperSlot *best_same_mon = nullptr;
+  for (auto &slot : g_workspace_wallpapers) {
+    if (slot.key.monitor_id == mon_id &&
+        (best_same_mon == nullptr ||
+         slot.last_used_seq > best_same_mon->last_used_seq)) {
+      best_same_mon = &slot;
+    }
+  }
+  if (best_same_mon != nullptr) {
+    if (best_same_mon->asset)
+      best_same_mon->asset->last_used_seq = ++g_wallpaper_lru_seq;
+    return best_same_mon;
   }
   return nullptr;
 }
@@ -4623,6 +4654,7 @@ struct OverviewView {
     std::vector<uint32_t> colors;
     textures.reserve (m_desktops.size ());
     colors.reserve (m_desktops.size ());
+    GdkTexture *active_thumb_fallback = active_wallpaper_thumb_texture ();
     bool any_slot = false;
     for (size_t i = 0; i < m_desktops.size (); ++i) {
       const auto *slot = slot_for_desktop_index (static_cast<int> (i));
@@ -4637,7 +4669,7 @@ struct OverviewView {
           textures.push_back (nullptr);
         }
       } else {
-        textures.push_back (nullptr);
+        textures.push_back (active_thumb_fallback);
         colors.push_back (fallback_rgb);
       }
     }
@@ -4670,6 +4702,21 @@ struct OverviewView {
       }
       load_wallpapers_sync_for_monitor (target_mon, target_rc, m_desktops,
                                         m_desktop_active);
+      return;
+    }
+    // If a newly created virtual desktop does not yet have its own exact slot
+    // cached, kick off an off-thread refresh immediately while the same-monitor
+    // fallback slot renders cleanly on Frame 0.
+    bool any_missing_exact = false;
+    for (size_t i = 0; i < m_desktops.size (); ++i) {
+      if (!has_exact_workspace_wallpaper_slot (m_desktops[i].id, target_mon,
+                                               target_rc)) {
+        any_missing_exact = true;
+        break;
+      }
+    }
+    if (any_missing_exact) {
+      start_workspace_wallpapers_refresh_async (false, true);
       return;
     }
     // Defer and throttle background Slideshow / Spotlight validation so
