@@ -4710,6 +4710,43 @@ struct OverviewView {
         desktop_guid_for_index (d), m_monitor, resolve_monitor_rect ());
   }
 
+  // Always return THIS monitor's own wallpaper thumbnail (ignoring any active
+  // remote-monitor peek), so Screen 2's workspace pills never borrow Screen 1's
+  // wallpaper while Screen 2 is peeking Screen 1.
+  GdkTexture *own_wallpaper_thumb_texture (int workspace_index = -1) const
+  {
+    if (g_using_live_wallpaper && g_live_wallpaper_owner == this &&
+        !is_remote_peek_active ()) {
+      if (g_live_wallpaper_thumb != nullptr)
+        return g_live_wallpaper_thumb;
+      if (g_live_wallpaper != nullptr)
+        return g_live_wallpaper;
+    }
+    const HMONITOR mon = resolve_monitor ();
+    const RECT rc = resolve_monitor_rect ();
+    GUID own_guid{};
+    const auto own_desktops = ws::desktops_for_monitor (mon);
+    const int idx = (workspace_index >= 0)
+                        ? workspace_index
+                        : std::max (0, ws::active_for_monitor (mon));
+    if (idx >= 0 && idx < static_cast<int> (own_desktops.size ()))
+      own_guid = own_desktops[static_cast<size_t> (idx)].id;
+    if (const auto *slot = lookup_workspace_wallpaper_slot (own_guid, mon, rc)) {
+      if (slot->resolved.kind == winome::WallpaperKind::SolidColor)
+        return nullptr;
+      if (slot->asset) {
+        return slot->asset->thumb_tex != nullptr ? slot->asset->thumb_tex
+                                                 : slot->asset->full_tex;
+      }
+    }
+    if (g_fallback_wallpaper_asset) {
+      return g_fallback_wallpaper_asset->thumb_tex != nullptr
+                 ? g_fallback_wallpaper_asset->thumb_tex
+                 : g_fallback_wallpaper_asset->full_tex;
+    }
+    return nullptr;
+  }
+
   GdkTexture *active_wallpaper_thumb_texture () const
   {
     if (g_using_live_wallpaper && g_live_wallpaper_owner == this) {
@@ -6590,9 +6627,11 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
     GdkTexture *thumb_wp = active_wallpaper_thumb_texture ();
     if (peeking_remote) {
       for (const auto &up : g_views) {
-        if (up && up->m_monitor == m_peek_monitor &&
-            up->active_wallpaper_thumb_texture () != nullptr) {
-          thumb_wp = up->active_wallpaper_thumb_texture ();
+        if (up && up->m_monitor == m_peek_monitor) {
+          if (GdkTexture *peek_own =
+                  up->own_wallpaper_thumb_texture (m_peek_ws_index)) {
+            thumb_wp = peek_own;
+          }
           break;
         }
       }
@@ -9859,7 +9898,6 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
 
         const int self_num = monitor_display_number (self_mon);
         const int self_ws_cnt = std::max (1, ws::count_for_monitor (self_mon));
-        GdkTexture *self_wp = active_wallpaper_thumb_texture ();
         const double self_pw = static_cast<double> (
             std::max<LONG> (m_bg_full.right - m_bg_full.left, 1));
         const double self_ph = static_cast<double> (
@@ -9871,7 +9909,8 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
           rt.workspace_index = w;
           rt.badge_label =
               std::to_string (self_num) + "·" + std::to_string (w + 1);
-          rt.wallpaper = self_wp;
+          // Always query THIS monitor's own wallpaper (never the peeked monitor's!).
+          rt.wallpaper = own_wallpaper_thumb_texture (w);
           rt.porthole_w = self_pw;
           rt.porthole_h = self_ph;
           remote_targets.push_back (std::move (rt));
@@ -9883,23 +9922,42 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
           if (mi.hmonitor == nullptr || mi.hmonitor == self_mon)
             continue;
           const int ws_cnt = std::max (1, ws::count_for_monitor (mi.hmonitor));
-          GdkTexture *remote_wp = active_wallpaper_thumb_texture ();
+          const OverviewView *remote_view = nullptr;
           int remote_panel = m_panel_height;
           for (const auto &up : g_views) {
             if (up && up->m_monitor == mi.hmonitor) {
-              if (up->active_wallpaper_thumb_texture () != nullptr)
-                remote_wp = up->active_wallpaper_thumb_texture ();
+              remote_view = up.get ();
               if (up->m_panel_height > 0)
                 remote_panel = up->m_panel_height;
               break;
             }
           }
+          const auto remote_desktops = ws::desktops_for_monitor (mi.hmonitor);
           const double rpw = static_cast<double> (
               std::max<LONG> (mi.monitor_rect.right - mi.monitor_rect.left, 1));
           const double rph = static_cast<double> (std::max<LONG> (
               (mi.monitor_rect.bottom - mi.monitor_rect.top) - remote_panel, 1));
           const int max_per_mon = std::min (ws_cnt, 3);
           for (int w = 0; w < max_per_mon; ++w) {
+            GdkTexture *remote_wp = nullptr;
+            if (remote_view != nullptr) {
+              // Query the remote view's OWN monitor wallpaper so it never
+              // leaks whatever monitor that view happens to be peeking!
+              remote_wp = remote_view->own_wallpaper_thumb_texture (w);
+            } else {
+              GUID rguid{};
+              if (w < static_cast<int> (remote_desktops.size ()))
+                rguid = remote_desktops[static_cast<size_t> (w)].id;
+              if (const auto *rslot = lookup_workspace_wallpaper_slot (
+                      rguid, mi.hmonitor, mi.monitor_rect)) {
+                if (rslot->resolved.kind != winome::WallpaperKind::SolidColor &&
+                    rslot->asset) {
+                  remote_wp = rslot->asset->thumb_tex != nullptr
+                                  ? rslot->asset->thumb_tex
+                                  : rslot->asset->full_tex;
+                }
+              }
+            }
             RemoteMonitorThumbTarget rt;
             rt.monitor = mi.hmonitor;
             rt.workspace_index = w;
@@ -9925,13 +9983,23 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
             (m_panel_height > 0 && wa_h > 0)
                 ? (static_cast<double> (m_panel_height) / static_cast<double> (wa_h))
                 : 0.0;
+        const double pill_pw = static_cast<double> (
+            (peeking && m_content_mon_rect.right > m_content_mon_rect.left)
+                ? (m_content_mon_rect.right - m_content_mon_rect.left)
+                : mw);
+        const double pill_ph = static_cast<double> (
+            (peeking && m_content_mon_rect.bottom > m_content_mon_rect.top)
+                ? std::max<LONG> (
+                      (m_content_mon_rect.bottom - m_content_mon_rect.top) -
+                          m_panel_height,
+                      1)
+                : wa_h);
         overview_thumbs_repopulate (
             m_thumbs, static_cast<int> (m_desktops.size ()), m_desktop_active,
-            box_h, static_cast<double> (mw) / scale, static_cast<double> (mw),
-            static_cast<double> (wa_h), active_wallpaper_thumb_texture (),
+            box_h, static_cast<double> (mw) / scale, pill_pw,
+            pill_ph, active_wallpaper_thumb_texture (),
             !peeking && ws::can_manage_workspaces (), true, panel_ratio);
-        if (!peeking)
-          sync_thumbs_wallpapers ();
+        sync_thumbs_wallpapers ();
         m_thumbs_has_pills = overview_thumbs_get_height (m_thumbs) > 0;
         m_drag_thumbs_revealed = m_thumbs_has_pills;
         if (m_thumbs_has_pills) {
