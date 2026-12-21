@@ -28,7 +28,7 @@
    - 统一置顶 OSD（工作区切换 + 纯状态驱动媒体/音量/亮度 OSD） → `src/osd-window.cpp`
    - 多显示器拓扑、全屏、游戏静默模式、锁屏与壁纸/主题注册表监测 → `src/monitor-manager.cpp`、`fullscreen-watcher.cpp`
    - 零 GTK 三域进程外后端、跨进程共享服务与外壳代理 → `worker/`、`src/worker-*.cpp`、`src/*-worker-proxy.cpp`
-   - 快速设置面板、后台应用折叠栏、系统托盘（隐藏态 `ShowContextMenu` 与 `Win+B+Enter` 溢出）与非阻塞任务栏抑制 → `src/quick-settings.cpp`、`background-apps.cpp`、`systray.cpp`、`native-taskbar.cpp`、`win-event-hook.cpp`
+   - 快速设置面板、后台应用折叠栏（按进程数排序、单按钮失败升级强杀进程树）、混合系统托盘（自托管 `Shell_TrayWnd` + Explorer 回退补全）与独立 `AppBar` 工作区保留/非阻塞任务栏抑制 → `src/quick-settings.cpp`、`background-apps.cpp`、`tray-host.cpp`、`systray.cpp`、`appbar-worker.cpp`、`native-taskbar.cpp`、`win-event-hook.cpp`
    - 日历、富通知中心、应用未读角标、Jump List 解析与媒体卡片 → `src/calendar.cpp`、`notifications.cpp`、`winrt-bridge.cpp`、`jump-list.cpp`
    - 多屏/单屏独立工作区引擎、纯 WINOME 软件多工作区回退与多版本虚拟桌面 COM → `src/workspace-manager.cpp`、`virtual-desktop.cpp`
    - 系统数据源 → `src/system-status.cpp`、`wifi-networks.cpp`、`power-modes.cpp`

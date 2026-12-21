@@ -78,7 +78,7 @@ WINOME 作为独立程序运行，不修改系统文件、不向 `explorer.exe` 
 | `overview-dash.cpp` | `dash.js` | Favorites 固定列表持久化（`pinned_apps`）+ `.dash-separator` 分割线 + 未固定运行应用、未读角标（`show_app_unread_badges`）、右键菜单（含 `jump-list.cpp` 解析 `.automaticDestinations-ms` Jump List 快捷任务）、9 点应用网格切换（Shift+点击回退开始菜单）、LRU 图标缓存与 300ms 悬停标签 |
 | `app-index.cpp` | `appSystem.js`, `appSearch.js` | 异步索引开始菜单 `.lnk`/`.url`（保留 User/Common `Programs` 目录顺序、`folder_name`/`folder_order`/`item_order`）、原生 AES-256-CBC/MT19937 解密 Win11 `start2.bin`（`decrypt_start2_bin_bytes()`，完整还原固定项与 `pinType: 2` 文件夹编组，含 `KnownFolder` `{GUID}` 与 `Export-StartLayout` 回退）及 `FOLDERID_AppsFolder`（附加 Win32 AUMID、`PKEY_AppUserModel_ID`）、`build_app_grid_items()` 两级单向同步编排（开始菜单固定配置优先 → 未固定项按目录顺序自动分组，严格单向不回写磁盘）、`%LOCALAPPDATA%\WINOME\app-index-cache.json` 启动秒推磁盘快照、`FindFirstChangeNotificationW` 目录与 `start2.bin` 单向监听、持久化变更监听器（`app_index_add_change_listener`，联动刷新 Dash 与 App Grid）、`1024` 条上限 `GdkTexture` LRU 缓存（含防抢跑污染的负缓存守卫）与后台 `RawDecodedIcon` 解码 |
 | `app-grid.cpp` | `appDisplay.js`, `iconGrid.js` | 宿主内 GNOME 级独立分页应用网格（对齐上游 `IconGrid` 瓦片尺寸、内边距、底部防裁切与溢出级联；支持完整拖拽排序与合建文件夹、独立分页居中 `.app-folder-dialog` 弹层、固定瓦片槽位隔离悬停标签展开防网格拉伸、零重载缓存、`WinomeAppIcon` + `GSK_SCALING_FILTER_TRILINEAR`、按当前页优先的异步分批图标加载、`app_grid_prewarm()`、`.app-grid-running-dot` 运行点指示、右键 AppMenu 与滚轮/指示点翻页） |
-| `overview-thumbs.cpp` | `workspaceThumbnail.js` | 虚拟桌面壁纸药丸行（支持拖拽落点高亮、独立声明点击手势、仅 1 个桌面拖拽时自动展开 `[Desktop 1] [+]`、`+` 新建与悬停 `×`/中键关闭桌面、活动桌面指示器与迷你 DWM 预览） |
+| `overview-thumbs.cpp` | `workspaceThumbnail.js` | 虚拟桌面壁纸药丸行（按最大高度等比缩放并双边界限宽、拖拽落点高亮、拖拽时动态扩展其他屏幕等比缩略图与实时 DWM 迷你预览、独立声明点击手势、活动桌面指示器与新工作区同屏壁纸兜底） |
 | `live-wallpaper.cpp` | 第三方动态壁纸引擎兼容（Option C 混合方案） | 快速探测 `Progman`/`WorkerW` 下的 Wallpaper Engine / Lively / Sucrose 渲染窗口，通过无边框 `Windows.Graphics.Capture`（`IsBorderRequired=false`）在概览内 30 FPS 实时同步或抓帧（受 `live_wallpaper_mode` 控制，静态壁纸场景零开销） |
 | `osd-window.cpp` | `osdWindow.js`, `workspaceSwitcherPopup.js` | 统一置顶透明胶囊 OSD 窗口（`#winomeOsdWindow` + 禁用 Win11 DWM 边框/圆角 + `WS_EX_TRANSPARENT` 鼠标穿透）：合并工作区切换指示器（启动或退出概览后首次切工作区即生效）与纯状态驱动 GNOME 媒体 OSD（音量/静音、WMI/DDC-CI 亮度含 0%/100% 边界反馈，并与 `Win+PgDn` 工作区切换隔离防误触） |
 
@@ -88,7 +88,8 @@ WINOME 作为独立程序运行，不修改系统文件、不向 `explorer.exe` 
 - **最小化窗口**：使用 `GetWindowPlacement().rcNormalPosition` 作为原矩形并按恢复矩形归属显示器，避免 `GetWindowRect` 返回离屏坐标；开合动画从工作区角落展开并淡入；点击激活时先 `SW_RESTORE` 再 `SetForegroundWindow`。
 - **排除自身窗口与默认黑名单**：枚举窗口时用 `is_our_process()` 过滤本进程所有窗口（面板、弹出窗、概览与 chrome 窗口），并在 `config.json` 开启 `overview_window_blacklist`（默认 `true`，可在 `Settings -> Behavior` 关闭）时通过 `src/host-utils.{h,cpp}` 提供的 `is_overview_default_blacklisted_hwnd()` / `is_overview_default_blacklisted_window_info()` 在 `overview.cpp`（主概览与迷你预览）、`overview-dash.cpp` 与 `app-index.cpp` 统一过滤“Windows 输入体验”（`TextInputHost.exe` / `Windows.UI.Core.CoreWindow`）及 `explorer.exe` 下空白无名幽灵窗（被 cloak 或非 `CabinetWClass`/`ExploreWClass`/`#32770`）。
 - **悬停 chrome 独立顶层窗**：因为 DWM 缩略图合成在窗口自绘内容之上，关闭按钮（32px）与应用图标（64px，`WM_GETICON` / `IShellItemImageFactory`）置于独立透明顶层窗（`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`）浮于缩略图之上，指针离开 `750ms` 后淡出；关闭按钮发送 `WM_CLOSE` 并触发重排。
-- **工作区切换动画与事件同步**（`switch_workspace_animated`）：概览内切换桌面时，旧桌面缩略图移入离场组，与新桌面同步横向滑动（`250ms EASE_OUT_CUBIC`），背景盒随行平移，缩略图指示器连续插值滑动；概览、`shell-panel` 与 `osd-window` 统一订阅 `vd::add_change_listener()`，不再各自维持定时器轮询。
+- **跨屏临时预览、四向甩动与统一触控**：概览内支持 `Shift+滚轮` 或触摸屏双指滑动按空间顺序夹紧预览其他显示器工作区（移入/移出窗口与壁纸同步垂直滑动、双边界最大宽高适配、点击将窗口拉至当前屏或拖至「在原屏幕激活」），拖拽窗口支持四向甩动跨屏与动态远端工作区缩略图落点，Dash 右键支持「将窗口移至当前屏幕」；触控采用 `WM_POINTER*`（多指）+ `GDK_TOUCH_*`（单/双指）+ `WM_GESTURE`（`GID_PAN` 回退）协同并实时触发，彻底隔离窗口拖动、工作区切换与跨屏预览。
+- **工作区切换动画与事件同步**（`switch_workspace_animated`）：概览内切换桌面时，旧桌面缩略图移入离场组，与新桌面同步横向滑动（`250ms EASE_OUT_CUBIC`），背景盒随行平移，缩略图指示器连续插值滑动；活动空工作区在移空窗口时保留、切离后自然消失且保持目标工作区居中无闪回；概览、`shell-panel` 与 `osd-window` 统一订阅 `vd::add_change_listener()`，不再各自维持定时器轮询。
 
 ---
 

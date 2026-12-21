@@ -67,8 +67,13 @@ flowchart LR
      - **体验与硬件补齐**：落地 Medium-IL 子进程降权启动（`IShellDispatch2`）、Jump List 解析、应用未读角标、PWA 精准识别、Wi-Fi WPA3/BSS 详情、顶栏 GNOME 输入法切换器、主题化 `Win+X` 菜单、游戏静默模式、托盘图标固定、精准触控板/触屏手势、`Alt+F2` 静默预检内联报错、`Ctrl+Enter` 终端置顶、自动时间同步开关，以及隐藏态 `Shell_TrayWnd` UIA `ShowContextMenu()` 零任务栏闪现托盘右键与自适应 Windows 强调色（含设置窗 libadwaita 同步）；
      - **虚拟桌面纯软回退与 IPC 安全加固**：虚拟桌面 COM 熔断时自动回退至 **Pure WINOME 软件多工作区引擎**而非降级单桌面；封堵 `run.exec` 跨 IL 提权漏洞并按调用方权限/信任身份门控所有管理与 DEV IPC；
      - **插件 2.0 生态与解耦 DEV 模块（Phase 6 / 6.5）**：统一 `%LOCALAPPDATA%\WINOME\plugins\` 目录结构（支持文件夹/ZIP 一键导入与实时日志查看器），落成 Medium-IL 沙盒 + 内核级 Win32 Job Object IPC 围栏与 `reload_config()` 运行期提权锁存；扩展声明式 GNOME/Adwaita 组件库至全壳通用槽位（顶栏、控制中心、日历、概览搜索、右键菜单、扩展设置页）；上线 11 类标准只读宿主事件总线（含壁纸/屏幕/主题/全屏/锁屏/前景/电源/网络/媒体）及可独立或随插件绑定的磁盘 DEV 模块（独立命名样式层、触发器、一键手动执行与停止清理 `dev.module.stop`）。
-   - **v0.5.1 – 当前（设置冷启动提速、真值壁纸同步、硬件 OSD 零闪出与通知中心体验修复）**：
+   - **v0.5.1（设置冷启动提速、真值壁纸同步、硬件 OSD 零闪出与通知中心体验修复）**：
      - **设置应用冷启动深度提速**：`winome-settings.exe` 切换 Cairo + DComp 渲染与 `<5ms` Win32 `WM_COPYDATA` 单实例快速路径，并行非阻塞拉起 IPC / Worker / 插件槽位，并在 `libwinome-fonts` 中通过 `FcConfigSetCurrent()` 共享隔离字体表（消除 Fontconfig stderr 报错，主程序冷启动从 3.2–7.9s 降至 ~400ms，`winome.exe` 字体初始化亦由 155ms 降至 ~33ms）；
      - **Windows 11 幻灯片真值壁纸同步**：概览壁纸管线引入 `PaintDesktop(HDC)` 桌面真值捕获并原子导出 `%LOCALAPPDATA%\WINOME\active-wallpaper.png` 供插件（如 `overview-blur v2.0.1`）共享，配合 Themes 目录韧性监听与 `CachedImage` 定期校核，彻底消除幻灯片预缓存导致的概览与模糊背景不同步；
      - **Win11 硬件音量/亮度 OSD 零闪出压制**：对 `explorer.exe` 底部居中硬件 OSD `XamlExplorerHostIslandWindow` 采用同步 `DWMWA_CLOAK` + `0×0` `SetWindowRgn` + 离屏停靠并保留 `WS_VISIBLE`（避免长按 F7/F8/F2 连发时反复 `SW_HIDE` 引发 30Hz 重现竞态），结合新建候选窗定位拦截与 `WH_KEYBOARD_LL` 提前唤醒，退出时完整还原；
-     - **通知中心堆叠分组与媒体控件实时刷新**：重构堆叠通知分组卡片、深浅色样式与折叠态可点击堆叠提示条，修复点击回调同步自毁及分组清除 UAF；打通 `system.notifications` 推送即时唤醒、`winrt.media_control` 后 250ms/750ms 延迟稳态复查、SMTC RPC 断连自动重建与弹窗尺寸/重绘同步。后续演进规划参见 [long-term-plan.md](long-term-plan.md)。
+     - **通知中心堆叠分组与媒体控件实时刷新**：重构堆叠通知分组卡片、深浅色样式与折叠态可点击堆叠提示条，修复点击回调同步自毁及分组清除 UAF；打通 `system.notifications` 推送即时唤醒、`winrt.media_control` 后 250ms/750ms 延迟稳态复查、SMTC RPC 断连自动重建与弹窗尺寸/重绘同步。
+   - **v0.5.2 – 当前（原生工作区预留、混合系统托盘、多屏触屏概览交互与 GNOME 主题色对齐）**：
+     - **任务栏抑制与工作区预留稳定性强化**：引入独立 `appbar-worker.cpp` 托管 `SHAppBarMessage` 原生工作区预留并按显示器边界校核全屏状态，彻底解决副屏全屏窗口反复跳动、副屏任务栏冒出及阻塞导致的鼠标卡顿；
+     - **混合系统托盘与后台应用重构**：采用 `tray-host` 托管与 Explorer 回退图标融合策略（补全提权/先启驱动托盘图标及可用右键菜单），托盘闪烁提醒改为 `.tray-attention` 语义着色；控制中心后台应用按进程数降序聚合显示（`后台应用 · N 个进程`），排除系统/可见/托盘进程树，关闭操作统一为单按钮渐进升级颜色区分；
+     - **多屏概览跨屏交互、触屏手势与动画打磨**：支持跨显示器非循环工作区预览（Shift + 滚轮 / 触屏双指滑动，含移入窗口平滑滑入与最大宽/高双界等比缩放）、拖拽窗口 4 向空间甩动跨屏迁移与缩略图跨屏追加（「在原屏幕激活」）、新建空白工作区同屏壁纸回退及切离后自然消失，并修复触摸屏双指滑动与 1 指拖拽手势冲突、`WM_GESTURE (GID_PAN)` 回退及应用网格工作区栏顶部间距（对齐上游 GNOME Shell `overviewControls.js`）；
+     - **GNOME 9 色 Adwaita 强调色统一**：壳体在 OKLab 色彩空间将 Windows 系统主题色吸附至 9 个原生 GNOME/Adwaita 调色板色系，并让 `winome-settings.exe` 默认保持标准 Adwaita Blue（不跟随 Windows 主题色，仅在手动开启后使用 libadwaita 原生 9 色吸附）。后续演进规划参见 [long-term-plan.md](long-term-plan.md)。
