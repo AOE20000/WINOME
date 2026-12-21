@@ -6422,7 +6422,7 @@ monitor_display_number (HMONITOR mon) const
 void
 update_search_placeholder ()
 {
-  if (m_search == nullptr)
+  if (m_search == nullptr || !GTK_IS_ENTRY (m_search))
     return;
   if (m_drag_active && enumerate_monitors ().size () > 1) {
     gtk_entry_set_placeholder_text (
@@ -9607,7 +9607,7 @@ reset_drag_state (bool restore_visuals = true)
     if (restore_visuals)
       redraw_ws_bg ();
   }
-  if (m_thumbs != nullptr) {
+  if (m_thumbs != nullptr && GTK_IS_WIDGET (m_thumbs)) {
     overview_thumbs_set_drop_target (m_thumbs, -1);
     overview_thumbs_set_remote_drop_target (m_thumbs, -1);
     overview_thumbs_clear_remote_targets_immediate (m_thumbs);
@@ -13047,6 +13047,10 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     if (m_drag_snapback_source != 0 && w != nullptr) {
       gtk_widget_remove_tick_callback (w, m_drag_snapback_source);
       m_drag_snapback_source = 0;
+    }
+    if (m_drag_ws_shrink_source != 0 && w != nullptr) {
+      gtk_widget_remove_tick_callback (w, m_drag_ws_shrink_source);
+      m_drag_ws_shrink_source = 0;
     }
     if (m_scale_anim_source != 0 && w != nullptr) {
       gtk_widget_remove_tick_callback (w, m_scale_anim_source);
