@@ -70,6 +70,7 @@ struct WinomeThumbs {
   double anim_scale = 1.0;
   double anim_translate_y = 0.0;
   double panel_top_ratio = 0.0;
+  double avail_w = 0.0;
 
   GdkTexture *wallpaper = nullptr;
   std::vector<GdkTexture *> pill_wallpapers;
@@ -557,18 +558,39 @@ layout_remote_pills (WinomeThumbs *self)
   if (self->has_add_pill)
     base_right = std::max (base_right, self->add_pill.x + self->add_pill.w);
   double x = base_right + self->spacing * 1.6 * self->remote_expand;
+  const double max_single_w = std::max (thumb_h * 2.6, thumb_w_local * 1.5);
+  std::vector<double> target_ws;
+  target_ws.reserve (self->remote_targets.size ());
+  double total_remote_w = 0.0;
   for (size_t i = 0; i < self->remote_targets.size (); ++i) {
     const auto &rt = self->remote_targets[i];
     // Scale each remote pill uniformly by the shared max thumbnail height
-    // using that remote monitor's true aspect ratio (allowing different widths
-    // across displays instead of non-uniformly stretching images).
+    // while also respecting max width limits so wide ratios never hug edges.
     const double target_w =
         rt.is_activate_original
             ? std::max (thumb_w_local, 96.0)
             : compute_aspect_pill_width (thumb_h, rt.porthole_w, rt.porthole_h,
-                                         thumb_w_local);
+                                         thumb_w_local, max_single_w);
+    target_ws.push_back (target_w);
+    total_remote_w += target_w;
+  }
+  double width_shrink = 1.0;
+  if (self->avail_w > 0.0 && !target_ws.empty ()) {
+    const double max_strip_w = self->avail_w * 0.90;
+    const double remote_gaps =
+        self->spacing * 1.6 +
+        self->spacing * static_cast<double> (target_ws.size () > 0 ? target_ws.size () - 1 : 0);
+    const double remaining_w =
+        max_strip_w - base_right - self->padding - remote_gaps;
+    if (remaining_w > 32.0 && total_remote_w > remaining_w)
+      width_shrink = std::clamp (remaining_w / total_remote_w, 0.35, 1.0);
+  }
+  for (size_t i = 0; i < self->remote_targets.size (); ++i) {
+    const double eff_h = std::max (12.0, std::round (thumb_h * width_shrink));
+    const double eff_y = y + (thumb_h - eff_h) * 0.5;
+    const double target_w = std::max (16.0, std::round (target_ws[i] * width_shrink));
     const double w_eff = std::max (4.0, target_w * self->remote_expand);
-    self->remote_pills.push_back (ThumbRect{x, y, w_eff, thumb_h});
+    self->remote_pills.push_back (ThumbRect{x, eff_y, w_eff, eff_h});
     x += w_eff + self->spacing * self->remote_expand;
   }
 }
@@ -717,6 +739,7 @@ overview_thumbs_repopulate (GtkWidget *thumbs, int count, int active,
   WinomeThumbs *self = WINOME_THUMBS (thumbs);
   resolve_theme (self);
   self->panel_top_ratio = std::max (panel_top_ratio, 0.0);
+  self->avail_w = std::max (avail_w, 0.0);
 
   const int old_w = overview_thumbs_get_width (thumbs);
   const int old_h = overview_thumbs_get_height (thumbs);

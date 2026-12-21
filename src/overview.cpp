@@ -3305,15 +3305,21 @@ capture_shared_open_snapshot (void)
           .can_manage_desktops;
   bool changed = false;
   if (can_manage) {
-    DynamicWorkspacePlan plan = compute_dynamic_workspace_plan (global_counts);
+    DynamicWorkspacePlan plan =
+        compute_dynamic_workspace_plan (global_counts, active_idx);
+    const bool defer_prune = ws::is_defer_dynamic_prune ();
     g_in_dynamic_ws_sync = true;
     for (int a = 0; a < plan.append_count; ++a) {
       if (vd::create_desktop ())
         changed = true;
     }
-    for (int rm_idx : plan.remove_indices) {
-      if (vd::remove_desktop (rm_idx))
-        changed = true;
+    if (!defer_prune) {
+      for (int rm_idx : plan.remove_indices) {
+        if (vd::remove_desktop (rm_idx))
+          changed = true;
+      }
+    } else {
+      plan.remove_indices.clear ();
     }
     g_in_dynamic_ws_sync = false;
 
@@ -3749,6 +3755,7 @@ struct OverviewView {
     UINT32 id = 0;
     POINT start_pt{};
     POINT cur_pt{};
+    gint64 last_us = 0;
     bool active = false;
   };
   static constexpr size_t kMaxTouchContacts = 8;
@@ -3758,6 +3765,7 @@ struct OverviewView {
   bool m_touch_started_on_interactive = false;
   gint64 m_touch_start_us = 0;
   gint64 m_last_touch_swipe_us = 0;
+  gint64 m_touch_multi_lock_until_us = 0;
 
   // Temporary remote-monitor preview state (Scheme 1: Shift+Scroll or
   // 2-finger vertical swipe, zero extra UI, read-only preview of another
@@ -3781,6 +3789,7 @@ struct OverviewView {
     double start_y = 0.0;
     double cur_x = 0.0;
     double cur_y = 0.0;
+    gint64 last_us = 0;
     bool active = false;
   };
   GdkTouchSlot m_gdk_touches[kMaxTouchContacts]{};
@@ -3797,6 +3806,28 @@ struct OverviewView {
   double m_click_press_x = 0.0;
   double m_click_press_y = 0.0;
   bool m_click_has_press = false;
+
+  void reset_touch_tracking_state (bool clear_multi_lock = true)
+  {
+    for (auto &c : m_touch_contacts)
+      c = {};
+    m_touch_max_fingers = 0;
+    m_touch_swallowed = false;
+    m_touch_started_on_interactive = false;
+    m_touch_start_us = 0;
+    for (auto &g : m_gdk_touches)
+      g = {};
+    m_gdk_touch_max_fingers = 0;
+    m_gdk_touch_swallowed = false;
+    m_gdk_touch_started_on_interactive = false;
+    m_gdk_touch_start_us = 0;
+    m_ptr_swipe_active = false;
+    m_ptr_swipe_is_touch = false;
+    m_ptr_swipe_swallowed = false;
+    m_click_has_press = false;
+    if (clear_multi_lock)
+      m_touch_multi_lock_until_us = 0;
+  }
 
   std::string m_search_query;
   std::string m_search_raw_text;
@@ -3818,6 +3849,7 @@ struct OverviewView {
   guint m_ws_commit_timer = 0;
   int m_ws_commit_target = -1;
   gint64 m_ws_commit_burst_until_us = 0;
+  guint m_post_switch_prune_timer = 0;
   bool m_thumbs_zorder_dirty = false;
   guint m_place_opening_source = 0;
   guint m_place_idle_source = 0;
@@ -4678,6 +4710,12 @@ struct OverviewView {
     self->flush_pending_ws_commit (false, nullptr);
     return G_SOURCE_REMOVE;
   }
+  static gboolean post_switch_prune_static_cb (gpointer ud) {
+    auto *self = static_cast<OverviewView *> (ud);
+    self->m_post_switch_prune_timer = 0;
+    self->run_post_switch_dynamic_prune ();
+    return G_SOURCE_REMOVE;
+  }
   static gboolean hover_anim_tick_cb (GtkWidget *w, GdkFrameClock *c, gpointer ud) {
     return static_cast<OverviewView *> (ud)->hover_anim_tick (w, c, nullptr);
   }
@@ -5530,7 +5568,8 @@ reorder_active_workspace_thumbs (HWND promote_top_hwnd = nullptr)
 }
 
 void
-create_previews (bool at_start_rects, LONG x_offset, bool reorder_existing)
+create_previews (bool at_start_rects, LONG x_offset, bool reorder_existing,
+                 bool use_current_rects = false)
 {
   HWND host = slot_thumb_host_hwnd ();
   if (host == nullptr)
@@ -5580,7 +5619,7 @@ create_previews (bool at_start_rects, LONG x_offset, bool reorder_existing)
     if (e.thumb != nullptr) {
       m_top_registered_thumb = e.thumb;
       e.thumb_applied = false;
-      if (was_reused && x_offset == 0) {
+      if ((was_reused || use_current_rects) && x_offset == 0) {
         apply_thumb_rect (e, e.current, e.current_opacity, true);
       } else if (m_search_mode) {
         apply_thumb_rect (e, translate_rect_x (e.rect, x_offset), 0, true);
@@ -6258,43 +6297,31 @@ step_remote_monitor_peek (int step)
   if (monitors.size () <= 1)
     return false;
   const HMONITOR self_mon = resolve_monitor ();
-  std::vector<HMONITOR> ring;
-  ring.reserve (monitors.size ());
-  ring.push_back (self_mon);
+  const HMONITOR cur_mon =
+      is_remote_peek_active () ? m_peek_monitor : self_mon;
+  std::vector<FlickMonitorCandidate> cands;
+  cands.reserve (monitors.size ());
   for (const auto &mi : monitors) {
-    if (mi.hmonitor != nullptr && mi.hmonitor != self_mon)
-      ring.push_back (mi.hmonitor);
+    if (mi.hmonitor != nullptr)
+      cands.push_back (FlickMonitorCandidate{mi.hmonitor, mi.monitor_rect});
   }
-  if (ring.size () <= 1)
+  const HMONITOR next_mon =
+      winome::resolve_clamped_monitor_peek_target (cands, cur_mon, step);
+  if (next_mon == nullptr || next_mon == cur_mon)
     return false;
-  int cur_idx = 0;
-  if (is_remote_peek_active ()) {
-    for (size_t i = 1; i < ring.size (); ++i) {
-      if (ring[i] == m_peek_monitor) {
-        cur_idx = static_cast<int> (i);
-        break;
-      }
-    }
-  }
-  const int n = static_cast<int> (ring.size ());
-  const int dir = (step > 0) ? 1 : -1;
-  const int next_idx = (cur_idx + dir + n) % n;
-  if (next_idx == 0) {
+  if (next_mon == self_mon) {
     exit_remote_monitor_peek (true);
     return true;
   }
-  const HMONITOR prev_mon =
-      is_remote_peek_active () ? m_peek_monitor : self_mon;
-  const HMONITOR next_mon = ring[static_cast<size_t> (next_idx)];
   MONITORINFO pmi{};
   MONITORINFO nmi{};
   pmi.cbSize = sizeof (pmi);
   nmi.cbSize = sizeof (nmi);
-  if (prev_mon != nullptr && next_mon != nullptr &&
-      GetMonitorInfoW (prev_mon, &pmi) && GetMonitorInfoW (next_mon, &nmi)) {
+  if (cur_mon != nullptr && GetMonitorInfoW (cur_mon, &pmi) &&
+      GetMonitorInfoW (next_mon, &nmi)) {
     m_pending_peek_slide_dir =
         winome::resolve_monitor_peek_slide_dir (pmi.rcMonitor, nmi.rcMonitor);
-    m_peek_out_monitor = prev_mon;
+    m_peek_out_monitor = cur_mon;
     m_peek_out_mon_rect = pmi.rcMonitor;
   }
   m_peek_monitor = next_mon;
@@ -6459,16 +6486,19 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
           ? ((double)content_mw / (double)content_wa_h)
           : ((double)mw / (double)wa_h);
 
-  // WINDOW_PICKER workspace box: strictly preserve monitor workarea aspect
-  // ratio even on portrait/tall screens so wallpaper cards never show a blank
-  // side seam (Item 35).
-  int avail_picker_h = std::max ((int)(box.bottom - box.top), 72);
-  int picker_ws_h = avail_picker_h;
-  int picker_ws_w = (int)(picker_ws_h * wa_aspect + 0.5);
-  if (picker_ws_w > mw) {
-    picker_ws_w = mw;
-    picker_ws_h = std::clamp ((int)(mw / wa_aspect + 0.5), 72, avail_picker_h);
-  }
+  // WINDOW_PICKER workspace box: preserve monitor workarea aspect ratio while
+  // strictly satisfying BOTH max width and max height so wide/portrait aspect
+  // ratios (especially during remote-monitor peek) never hug monitor edges.
+  const int avail_picker_h = std::max ((int)(box.bottom - box.top), 72);
+  const int picker_side_margin = std::max (spacing, 36 * scale);
+  const int max_picker_w = std::max (
+      72, std::min (mw - 2 * picker_side_margin,
+                    static_cast<int> (std::lround (mw * 0.82))));
+  const winome::FittedAspectSize picker_sz =
+      winome::fit_aspect_size_in_bounds (wa_aspect, max_picker_w,
+                                         avail_picker_h, 72);
+  const int picker_ws_w = picker_sz.width;
+  const int picker_ws_h = picker_sz.height;
   int picker_ws_x = (mw - picker_ws_w) / 2;
   int picker_ws_y = box.top + (avail_picker_h - picker_ws_h) / 2;
   RECT ws_box_picker = {picker_ws_x, picker_ws_y, picker_ws_x + picker_ws_w,
@@ -6480,13 +6510,15 @@ compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height,
   // in Overview client coordinates (y=0 sits immediately below the panel).
   int grid_ws_top = search_total;
   int max_ws_h = std::max (72, avail_bottom - grid_ws_top - spacing - 320);
-  int grid_ws_h =
+  int max_grid_h =
       std::clamp ((int)(wa_h * kSmallWorkspaceRatio + 0.5), 72, max_ws_h);
-  int grid_ws_w = (int)(grid_ws_h * wa_aspect + 0.5);
-  if (grid_ws_w > mw) {
-    grid_ws_w = mw;
-    grid_ws_h = std::clamp ((int)(mw / wa_aspect + 0.5), 72, max_ws_h);
-  }
+  const int max_grid_w = std::max (
+      72, std::min (mw - 2 * picker_side_margin,
+                    static_cast<int> (std::lround (mw * 0.88))));
+  const winome::FittedAspectSize grid_sz =
+      winome::fit_aspect_size_in_bounds (wa_aspect, max_grid_w, max_grid_h, 72);
+  const int grid_ws_w = grid_sz.width;
+  const int grid_ws_h = grid_sz.height;
   int grid_ws_x = (mw - grid_ws_w) / 2;
   RECT ws_box_grid = {grid_ws_x, grid_ws_top, grid_ws_x + grid_ws_w,
                       grid_ws_top + grid_ws_h};
@@ -7042,6 +7074,7 @@ place_overview_locked (bool opening, int switch_dir = 0,
                              &local_hwnd_map, shared_snap);
   }
 
+  const int prev_desktop_active = m_desktop_active;
   m_desktops = std::move (synced_desktops);
   m_desktop_active =
       m_desktops.empty ()
@@ -7403,7 +7436,8 @@ place_overview_locked (bool opening, int switch_dir = 0,
   // desktop Z-order): start at real desktop rects when opening, slide-in
   // start offset when switching desktops, or current/settled rects otherwise.
   create_previews (opening, switch_off_x,
-                   had_reused_slots && !m_mini_slots.empty ());
+                   had_reused_slots && !m_mini_slots.empty (),
+                   peek_slide_dir != 0);
 
   m_placed = true;
   g_print ("[ov] placed %dx%d slots=%zu ws=%ldx%ld grid=%dx%d@(%d,%d) dash=%d\n",
@@ -7497,13 +7531,9 @@ place_overview_locked (bool opening, int switch_dir = 0,
         for (size_t di = 0; di < tgt_boxes.size (); ++di)
           m_ws_cur_boxes[di] = translate_rect_y (tgt_boxes[di], in_dy);
       } else if (!prev_ws_cur_boxes.empty ()) {
-        m_ws_cur_boxes = prev_ws_cur_boxes;
-        if (m_ws_cur_boxes.size () < tgt_boxes.size ()) {
-          for (size_t di = m_ws_cur_boxes.size (); di < tgt_boxes.size (); ++di)
-            m_ws_cur_boxes.push_back (tgt_boxes[di]);
-        } else if (m_ws_cur_boxes.size () > tgt_boxes.size ()) {
-          m_ws_cur_boxes.resize (tgt_boxes.size ());
-        }
+        m_ws_cur_boxes = winome::align_workspace_boxes_for_relayout (
+            prev_ws_cur_boxes, tgt_boxes, prev_desktop_active,
+            m_desktop_active);
       }
       for (SlotEntry &s : m_slots)
         apply_thumb_rect (s, s.current, s.current_opacity, true);
@@ -7969,6 +7999,10 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
       if (m_anim_includes_ws_switch) {
         m_anim_includes_ws_switch = false;
         mark_ws_switch_settled_for_live_watch ();
+        if (ws::is_defer_dynamic_prune ())
+          ws::set_defer_dynamic_prune (false);
+        if (!is_remote_peek_active ())
+          schedule_post_switch_dynamic_prune (120);
       }
       apply_pending_desktop_sync_if_any ();
       if (m_pending_post_anim_rebuild && m_anim.source == 0 &&
@@ -8012,6 +8046,10 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
     if (m_anim_includes_ws_switch) {
       m_anim_includes_ws_switch = false;
       mark_ws_switch_settled_for_live_watch ();
+      if (ws::is_defer_dynamic_prune ())
+        ws::set_defer_dynamic_prune (false);
+      if (!is_remote_peek_active ())
+        schedule_post_switch_dynamic_prune (120);
     }
     if (m_pending_desktop_sync)
       apply_pending_desktop_sync_if_any ();
@@ -8086,11 +8124,13 @@ switch_finish (bool restore_hover)
     set_hover (slot_at_cursor ());
   }
   // Release dynamic empty-workspace pruning deferral now that the 250ms slide
-  // animation has settled, then prune cleanly after a short quiet period (Item 33).
-  if (ws::is_defer_dynamic_prune ()) {
+  // animation has settled, then prune any empty non-active workspace cleanly
+  // in-place (e.g. WS 1 after moving all its windows to WS 2 and switching to
+  // WS 2) without flashing back (Item 33).
+  if (ws::is_defer_dynamic_prune ())
     ws::set_defer_dynamic_prune (false);
-    schedule_dynamic_workspaces_check (160);
-  }
+  if (!is_remote_peek_active ())
+    schedule_post_switch_dynamic_prune (120);
   if (m_anim.source == 0)
     if (g_live_wallpaper_owner == this) live_wallpaper_set_paused (false);
   // Synchronize live window stamps after the workspace switch completes so
@@ -8230,6 +8270,74 @@ panel_scroll_target_monitor (void) const
 }
 
 void
+cancel_post_switch_prune (void)
+{
+  if (m_post_switch_prune_timer != 0) {
+    g_source_remove (m_post_switch_prune_timer);
+    m_post_switch_prune_timer = 0;
+  }
+}
+
+void
+schedule_post_switch_dynamic_prune (guint delay_ms)
+{
+  cancel_post_switch_prune ();
+  m_post_switch_prune_timer =
+      g_timeout_add (delay_ms, post_switch_prune_static_cb, this);
+}
+
+void
+run_post_switch_dynamic_prune (void)
+{
+  if (!is_open () || !overview_active () || !m_placed ||
+      m_target_state == ControlsState::HIDDEN || m_drag_active ||
+      is_remote_peek_active ()) {
+    return;
+  }
+  if (m_ws_commit_timer != 0 || m_switch_source != 0 || m_anim.source != 0) {
+    schedule_post_switch_dynamic_prune (120);
+    return;
+  }
+  const ws::MultiMonitorWorkspaceMode mode = ws::effective_mode ();
+  HMONITOR mon = resolve_monitor ();
+  if (mode == ws::MultiMonitorWorkspaceMode::Independent) {
+    g_suppress_ws_change_rebuild = true;
+    const bool changed = ws::sync_dynamic_workspaces (mon);
+    g_suppress_ws_change_rebuild = false;
+    if (changed) {
+      rebuild_now ();
+      start_workspace_wallpapers_refresh_async (false, true);
+    }
+    return;
+  }
+  if (mode == ws::MultiMonitorWorkspaceMode::PrimaryOnly &&
+      mon != monitor_manager_primary_monitor ()) {
+    return;
+  }
+  if (m_desktops.size () <= 2 || m_desktop_active < 0)
+    return;
+  std::vector<int> counts (m_desktops.size (), 0);
+  for (const auto &up : g_views) {
+    if (!up || !up->is_open () || up->is_remote_peek_active ())
+      continue;
+    for (const SlotEntry &s : up->m_slots) {
+      if (s.desktop_index >= 0 &&
+          s.desktop_index < static_cast<int> (counts.size ())) {
+        ++counts[static_cast<size_t> (s.desktop_index)];
+      }
+    }
+  }
+  const DynamicWorkspacePlan plan =
+      compute_dynamic_workspace_plan (counts, m_desktop_active);
+  if (!plan.remove_indices.empty () || plan.append_count > 0) {
+    g_suppress_ws_change_rebuild = true;
+    overview_refresh_all_open ();
+    g_suppress_ws_change_rebuild = false;
+    start_workspace_wallpapers_refresh_async (false, true);
+  }
+}
+
+void
 cancel_ws_commit (void)
 {
   if (m_ws_commit_timer != 0) {
@@ -8314,6 +8422,7 @@ switch_workspace_from_user (int target)
   // running so scrolling off empty workspace 1 -> workspace 2 never removes 1
   // mid-slide and shifts indices out from under the user (Item 33).
   ws::set_defer_dynamic_prune (true);
+  cancel_post_switch_prune ();
   switch_workspace_animated (target, true, count);
   if (ws::effective_mode () == ws::MultiMonitorWorkspaceMode::Span) {
     sync_sibling_views_workspace_switch (this, target, count);
@@ -8715,6 +8824,8 @@ finish_hide (void)
   m_uncloak_on_after_paint = false;
   cancel_uncloak_fallback ();
   cancel_vd_cloak_guard ();
+  cancel_post_switch_prune ();
+  reset_touch_tracking_state (true);
   if (ws::is_defer_dynamic_prune ()) {
     ws::set_defer_dynamic_prune (false);
     schedule_dynamic_workspaces_check (160);
@@ -9462,7 +9573,8 @@ on_drag_begin (GtkGestureDrag *drag, double x, double y,
   reset_drag_state ();
   m_drag_end_us = 0;
 
-  if (m_app_grid_mode || m_search_mode || m_search_fade_cur > 0.005 ||
+  if (g_get_monotonic_time () < m_touch_multi_lock_until_us ||
+      m_app_grid_mode || m_search_mode || m_search_fade_cur > 0.005 ||
       m_folder_dialog_open || m_desktops.empty () || m_window == nullptr ||
       m_target_state == ControlsState::HIDDEN || !overview_active ()) {
     gtk_gesture_set_state (GTK_GESTURE (drag), GTK_EVENT_SEQUENCE_DENIED);
@@ -9523,6 +9635,10 @@ void
 on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
                 gpointer user_data G_GNUC_UNUSED)
 {
+  if (g_get_monotonic_time () < m_touch_multi_lock_until_us) {
+    reset_drag_state (true);
+    return;
+  }
   if (m_drag_slot < 0 || m_drag_slot >= (int)m_slots.size () ||
       m_window == nullptr)
     return;
@@ -9532,7 +9648,7 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
   m_drag_cur_py = m_drag_start_py + (int)(dy * scale);
 
   if (!m_drag_active) {
-    if (!should_start_overview_slot_drag (dx, dy))
+    if (!should_start_overview_slot_drag (dx, dy, 10.0))
       return;
     m_drag_active = true;
     update_search_placeholder ();
@@ -9763,6 +9879,10 @@ void
 on_drag_end (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
              gpointer user_data G_GNUC_UNUSED)
 {
+  if (g_get_monotonic_time () < m_touch_multi_lock_until_us) {
+    reset_drag_state (true);
+    return;
+  }
   if (m_drag_slot < 0)
     return;
 
@@ -10317,9 +10437,13 @@ on_click_released (GtkGestureClick *gesture, int n_press, double x, double y,
   if (m_target_state == ControlsState::HIDDEN || !overview_active ())
     return;
 
-  // Never misinterpret a completed touch/pointer swipe (or a pointer drag that
-  // travelled >24 logical px between press and release) as a blank click.
+  // Never misinterpret a multi-finger gesture, completed touch/pointer swipe,
+  // or a pointer drag that travelled >24 logical px as a blank click.
   const gint64 now_click_us = g_get_monotonic_time ();
+  if (now_click_us < m_touch_multi_lock_until_us) {
+    m_click_has_press = false;
+    return;
+  }
   if (m_last_touch_swipe_us > 0 &&
       (now_click_us - m_last_touch_swipe_us) < 280000) {
     m_click_has_press = false;
@@ -11775,8 +11899,28 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
             return handled;
           };
 
+          const gint64 now_ev_us = g_get_monotonic_time ();
+          if (now_ev_us < self->m_touch_multi_lock_until_us) {
+            for (auto &c : self->m_gdk_touches)
+              c = {};
+            self->m_gdk_touch_max_fingers = 0;
+            self->m_gdk_touch_swallowed = false;
+            self->m_gdk_touch_started_on_interactive = false;
+            self->m_gdk_touch_start_us = 0;
+            self->m_ptr_swipe_active = false;
+            self->m_ptr_swipe_swallowed = false;
+            self->m_click_has_press = false;
+            return GDK_EVENT_PROPAGATE;
+          }
+
           if (is_touch_ev) {
             GdkEventSequence *seq = gdk_event_get_event_sequence (ev);
+            auto prune_stale = [&] (gint64 now_us) {
+              for (auto &c : self->m_gdk_touches) {
+                if (c.active && c.last_us > 0 && (now_us - c.last_us) > 3000000)
+                  c = {};
+              }
+            };
             auto count_active = [&] () -> int {
               int n = 0;
               for (const auto &c : self->m_gdk_touches) {
@@ -11801,6 +11945,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
               self->m_gdk_touch_start_us = 0;
             };
             if (et == GDK_TOUCH_BEGIN) {
+              prune_stale (now_ev_us);
               const int prev_n = count_active ();
               auto *sl = find_slot (seq);
               if (sl == nullptr) {
@@ -11817,23 +11962,26 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
                 sl->start_y = ey;
                 sl->cur_x = ex;
                 sl->cur_y = ey;
+                sl->last_us = now_ev_us;
                 sl->active = true;
               }
               const int cur_n = count_active ();
               if (cur_n > self->m_gdk_touch_max_fingers)
                 self->m_gdk_touch_max_fingers = cur_n;
               if (prev_n == 0) {
-                self->m_gdk_touch_start_us = g_get_monotonic_time ();
+                self->m_gdk_touch_start_us = now_ev_us;
                 self->m_gdk_touch_swallowed = false;
                 self->m_gdk_touch_started_on_interactive =
                     is_on_interactive (ex, ey);
               }
               if (self->m_gdk_touch_max_fingers >= 2) {
                 self->m_gdk_touch_swallowed = true;
-                if (!self->m_drag_active && self->m_drag_slot >= 0) {
-                  self->m_drag_slot = -1;
-                  self->m_drag_hwnd = nullptr;
-                }
+                self->m_touch_multi_lock_until_us = now_ev_us + 650000;
+                self->m_ptr_swipe_active = false;
+                self->m_ptr_swipe_swallowed = false;
+                self->m_click_has_press = false;
+                if (self->m_drag_slot >= 0 || self->m_drag_active)
+                  self->reset_drag_state (true);
                 if (self->m_app_grid != nullptr)
                   app_grid_cancel_drag (self->m_app_grid);
                 return GDK_EVENT_STOP;
@@ -11847,27 +11995,29 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
                                                    : GDK_EVENT_PROPAGATE;
               sl->cur_x = ex;
               sl->cur_y = ey;
+              sl->last_us = now_ev_us;
+              if (self->m_gdk_touch_max_fingers >= 2)
+                self->m_touch_multi_lock_until_us = now_ev_us + 650000;
               if (self->m_gdk_touch_swallowed)
                 return GDK_EVENT_STOP;
               if (!self->m_drag_active &&
                   !self->m_gdk_touch_started_on_interactive) {
                 const double dx = sl->cur_x - sl->start_x;
                 const double dy = sl->cur_y - sl->start_y;
-                const gint64 elapsed =
-                    g_get_monotonic_time () - self->m_gdk_touch_start_us;
+                const gint64 elapsed = now_ev_us - self->m_gdk_touch_start_us;
                 if (self->m_app_grid_mode) {
                   const bool horiz_flip =
-                      (std::fabs (dx) >= 18.0 &&
-                       std::fabs (dx) > std::fabs (dy) * 1.25);
+                      (std::fabs (dx) >= 16.0 &&
+                       std::fabs (dx) > std::fabs (dy) * 1.20);
                   const bool down_close =
-                      (dy >= 24.0 && dy > std::fabs (dx) * 1.25);
-                  if (elapsed <= 400000 && (horiz_flip || down_close)) {
+                      (dy >= 20.0 && dy > std::fabs (dx) * 1.20);
+                  if (elapsed <= 500000 && (horiz_flip || down_close)) {
                     self->m_gdk_touch_swallowed = true;
                     if (self->m_app_grid != nullptr)
                       app_grid_cancel_drag (self->m_app_grid);
                     return GDK_EVENT_STOP;
                   }
-                } else if (std::hypot (dx, dy) >= 14.0) {
+                } else if (std::hypot (dx, dy) >= 12.0) {
                   self->m_gdk_touch_swallowed = true;
                   return GDK_EVENT_STOP;
                 }
@@ -11879,6 +12029,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
             if (sl != nullptr && et == GDK_TOUCH_END) {
               sl->cur_x = ex;
               sl->cur_y = ey;
+              sl->last_us = now_ev_us;
             }
             double sum_dx = 0.0, sum_dy = 0.0;
             int samples = 0;
@@ -11903,23 +12054,24 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
               return was_swallowed ? GDK_EVENT_STOP : GDK_EVENT_PROPAGATE;
             if (rem == 0)
               clear_slots ();
-            const gint64 now_us = g_get_monotonic_time ();
+            if (max_f >= 2)
+              self->m_touch_multi_lock_until_us = now_ev_us + 450000;
             if (samples > 0 && !self->m_drag_active && start_us > 0 &&
-                (now_us - start_us) <= 1000000 &&
+                (now_ev_us - start_us) <= 1800000 &&
                 (self->m_last_touch_swipe_us == 0 ||
-                 (now_us - self->m_last_touch_swipe_us) >= 220000)) {
+                 (now_ev_us - self->m_last_touch_swipe_us) >= 220000)) {
               const double avg_dx_px = (sum_dx / samples) * scale;
               const double avg_dy_px = (sum_dy / samples) * scale;
               if (max_f >= 2) {
                 const auto act = resolve_overview_two_finger_swipe (
                     avg_dx_px, avg_dy_px, scale, self->m_app_grid_mode);
                 if (act != OverviewTouchSwipeAction::None)
-                  dispatch_action (act, now_us);
+                  dispatch_action (act, now_ev_us);
               } else if (!on_int) {
                 const auto act = resolve_overview_touch_swipe (
                     avg_dx_px, avg_dy_px, scale, self->m_app_grid_mode);
                 if (act != OverviewTouchSwipeAction::None)
-                  dispatch_action (act, now_us);
+                  dispatch_action (act, now_ev_us);
               }
             }
             return was_swallowed ? GDK_EVENT_STOP : GDK_EVENT_PROPAGATE;
@@ -11927,7 +12079,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
 
           // Pointer-promoted touch / blank-workspace swipe fallback (catches
           // Windows mouse-emulated touchscreens where GDK delivers button
-          // events instead of GDK_TOUCH_*).
+          // events instead of GDK_TOUCH_*). Never interferes with interactive
+          // window drags (is_on_interactive == true).
           if (et == GDK_BUTTON_PRESS) {
             if (gdk_button_event_get_button (ev) != GDK_BUTTON_PRIMARY)
               return GDK_EVENT_PROPAGATE;
@@ -11945,7 +12098,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
               self->m_ptr_swipe_swallowed = false;
               self->m_ptr_swipe_start_x = ex;
               self->m_ptr_swipe_start_y = ey;
-              self->m_ptr_swipe_start_us = g_get_monotonic_time ();
+              self->m_ptr_swipe_start_us = now_ev_us;
             } else {
               self->m_ptr_swipe_active = false;
               self->m_ptr_swipe_swallowed = false;
@@ -11957,28 +12110,27 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
               return GDK_EVENT_PROPAGATE;
             if (self->m_ptr_swipe_swallowed)
               return GDK_EVENT_STOP;
-            if (self->m_drag_active) {
+            if (self->m_drag_active || self->m_drag_slot >= 0) {
               self->m_ptr_swipe_active = false;
               return GDK_EVENT_PROPAGATE;
             }
             const double dx = ex - self->m_ptr_swipe_start_x;
             const double dy = ey - self->m_ptr_swipe_start_y;
-            const gint64 elapsed =
-                g_get_monotonic_time () - self->m_ptr_swipe_start_us;
+            const gint64 elapsed = now_ev_us - self->m_ptr_swipe_start_us;
             if (self->m_app_grid_mode) {
               const bool horiz_flip =
-                  (std::fabs (dx) >= 18.0 &&
-                   std::fabs (dx) > std::fabs (dy) * 1.25);
+                  (std::fabs (dx) >= 16.0 &&
+                   std::fabs (dx) > std::fabs (dy) * 1.20);
               const bool down_close =
-                  (dy >= 24.0 && dy > std::fabs (dx) * 1.25);
-              if (self->m_ptr_swipe_is_touch && elapsed <= 400000 &&
+                  (dy >= 20.0 && dy > std::fabs (dx) * 1.20);
+              if (self->m_ptr_swipe_is_touch && elapsed <= 500000 &&
                   (horiz_flip || down_close)) {
                 self->m_ptr_swipe_swallowed = true;
                 if (self->m_app_grid != nullptr)
                   app_grid_cancel_drag (self->m_app_grid);
                 return GDK_EVENT_STOP;
               }
-            } else if (std::hypot (dx, dy) >= 18.0) {
+            } else if (std::hypot (dx, dy) >= 12.0) {
               self->m_ptr_swipe_swallowed = true;
               return GDK_EVENT_STOP;
             }
@@ -11994,16 +12146,15 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
             self->m_ptr_swipe_active = false;
             self->m_ptr_swipe_swallowed = false;
             if (was_swallowed) {
-              const gint64 now_us = g_get_monotonic_time ();
-              if ((now_us - start_us) <= 1000000 &&
+              if ((now_ev_us - start_us) <= 1800000 &&
                   (self->m_last_touch_swipe_us == 0 ||
-                   (now_us - self->m_last_touch_swipe_us) >= 220000)) {
+                   (now_ev_us - self->m_last_touch_swipe_us) >= 220000)) {
                 const auto act = resolve_overview_touch_swipe (
                     dx_px, dy_px, scale, self->m_app_grid_mode);
                 if (act != OverviewTouchSwipeAction::None)
-                  dispatch_action (act, now_us);
+                  dispatch_action (act, now_ev_us);
               }
-              self->m_last_touch_swipe_us = now_us;
+              self->m_last_touch_swipe_us = now_ev_us;
               return GDK_EVENT_STOP;
             }
             return GDK_EVENT_PROPAGATE;
@@ -12029,64 +12180,9 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     g_signal_connect (ws_scroll, "scroll", G_CALLBACK (on_overview_scroll_cb), this);
     gtk_widget_add_controller (m_window, ws_scroll);
 
-    // #23/#39 Touchscreen swipe gestures (horizontal = switch workspace or flip
-    // App Grid pages, vertical up = App Grid, vertical down = return/dismiss).
-    GtkGesture *touch_swipe = gtk_gesture_swipe_new ();
-    gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (touch_swipe), TRUE);
-    g_signal_connect (
-        touch_swipe, "swipe",
-        G_CALLBACK (+[] (GtkGestureSwipe *, double vx, double vy, gpointer ud) {
-          auto *self = static_cast<OverviewView *> (ud);
-          if (self == nullptr || !get_config ().touch_gestures_enabled ||
-              !self->m_placed || self->m_drag_active || self->m_search_mode ||
-              self->m_folder_dialog_open) {
-            return;
-          }
-          const gint64 now_us = g_get_monotonic_time ();
-          if (self->m_last_touch_swipe_us > 0 &&
-              (now_us - self->m_last_touch_swipe_us) < 250000) {
-            return;
-          }
-          const double ax = std::fabs (vx);
-          const double ay = std::fabs (vy);
-          bool handled = false;
-          if (ax > ay * 1.35 && ax > 200.0) {
-            if (self->m_app_grid_mode && self->m_app_grid != nullptr) {
-              if (vx < 0.0)
-                app_grid_next_page (self->m_app_grid);
-              else
-                app_grid_prev_page (self->m_app_grid);
-              handled = true;
-            } else if (self->m_desktops.size () > 1 && self->m_desktop_active >= 0) {
-              const int step = (vx < 0.0) ? 1 : -1;
-              const int target = self->m_desktop_active + step;
-              if (target >= 0 &&
-                  target < static_cast<int> (self->m_desktops.size ())) {
-                self->switch_workspace_from_user (target);
-                handled = true;
-              }
-            }
-          } else if (ay > ax * 1.35 && ay > 240.0) {
-            if (vy < 0.0) {
-              if (!self->m_app_grid_mode) {
-                self->on_dash_show_apps_clicked (nullptr);
-                handled = true;
-              }
-            } else {
-              if (self->m_app_grid_mode)
-                self->on_dash_show_apps_clicked (nullptr);
-              else
-                self->dismiss ("touch-swipe");
-              handled = true;
-            }
-          }
-          if (handled) {
-            self->m_last_touch_swipe_us = now_us;
-            self->m_drag_end_us = now_us;
-          }
-        }),
-        this);
-    gtk_widget_add_controller (m_window, GTK_EVENT_CONTROLLER (touch_swipe));
+    // All 1-finger touch swipes are handled by touch_capture (GTK_PHASE_CAPTURE)
+    // and all 2+ finger touch gestures are handled by Win32 WM_POINTER* with
+    // multi-touch lock suppression, so no competing GtkGestureSwipe is needed.
 
     g_signal_connect (
         m_window, "close-request",
@@ -12615,6 +12711,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     cancel_uncloak_fallback ();
     cancel_vd_cloak_guard ();
     cancel_ws_commit ();
+    cancel_post_switch_prune ();
+    reset_touch_tracking_state (true);
     m_pending_open_ws_delta = 0;
     m_ws_scroll_accum = 0.0;
     m_thumbs_zorder_dirty = false;
@@ -13861,6 +13959,7 @@ handle_overview_win32_touch_pointer (OverviewView *v,
                                      WPARAM wParam,
                                      LPARAM lParam)
 {
+  (void)hwnd;
   static constexpr UINT kWmPointerUpdate = 0x0245u;
   static constexpr UINT kWmPointerDown = 0x0246u;
   static constexpr UINT kWmPointerUp = 0x0247u;
@@ -13972,8 +14071,19 @@ handle_overview_win32_touch_pointer (OverviewView *v,
       v->m_window != nullptr
           ? std::max (gtk_widget_get_scale_factor (v->m_window), 1)
           : 1;
+  const gint64 now_us = g_get_monotonic_time ();
+  auto prune_stale_contacts = [&] () {
+    for (auto &c : v->m_touch_contacts) {
+      if (c.active && c.last_us > 0 && (now_us - c.last_us) > 3000000)
+        c = {};
+    }
+  };
 
+  // Win32 WM_POINTER* handles ONLY multi-finger (>= 2) gestures so 1-finger
+  // window drags (GtkGestureDrag) and 1-finger workspace/App Grid swipes
+  // (touch_capture_cb) never lose WM_POINTERUP/GDK_TOUCH_END or fight thresholds.
   if (msg == kWmPointerDown) {
+    prune_stale_contacts ();
     const int prev_active = count_active ();
     OverviewView::TouchContact *slot = find_contact (pid);
     if (slot == nullptr) {
@@ -13988,6 +14098,7 @@ handle_overview_win32_touch_pointer (OverviewView *v,
       slot->id = pid;
       slot->start_pt = scr_pt;
       slot->cur_pt = scr_pt;
+      slot->last_us = now_us;
       slot->active = true;
     }
     const int cur_active = count_active ();
@@ -13995,42 +14106,28 @@ handle_overview_win32_touch_pointer (OverviewView *v,
       v->m_touch_max_fingers = cur_active;
 
     if (prev_active == 0) {
-      v->m_touch_start_us = g_get_monotonic_time ();
+      v->m_touch_start_us = now_us;
       v->m_touch_swallowed = false;
       v->m_touch_started_on_interactive = false;
-      RECT wr{};
-      if (GetWindowRect (hwnd, &wr)) {
-        const int px = scr_pt.x - wr.left;
-        const int py = scr_pt.y - wr.top;
-        if (py >= v->m_dash_top ||
-            (px >= v->m_search_rect.left && px < v->m_search_rect.right &&
-             py >= v->m_search_rect.top && py < v->m_search_rect.bottom) ||
-            (v->m_thumbs_rect.right > v->m_thumbs_rect.left &&
-             px >= v->m_thumbs_rect.left && px < v->m_thumbs_rect.right &&
-             py >= v->m_thumbs_rect.top && py < v->m_thumbs_rect.bottom)) {
-          v->m_touch_started_on_interactive = true;
-        } else if (!v->m_app_grid_mode) {
-          const int active_ws = std::max (v->m_desktop_active, 0);
-          for (int i = 0; i < static_cast<int> (v->m_slots.size ()); ++i) {
-            if (v->m_slots[static_cast<size_t> (i)].desktop_index != active_ws)
-              continue;
-            const RECT r = v->slot_display_rect (i);
-            if (px >= r.left && px < r.right && py >= r.top && py < r.bottom) {
-              v->m_touch_started_on_interactive = true;
-              break;
-            }
-          }
-        }
-      }
     }
-    // Swallow multi-finger gestures immediately so DefWindowProcW never
-    // hijacks them into WM_POINTERCAPTURECHANGED or spurious clicks/drags.
+    // The moment a 2nd finger lands, take ownership of the multi-touch gesture,
+    // lock out all 1-finger GTK4 click/drag/swipe paths (preventing accidental
+    // overview dismiss or workspace entry on 2-finger vertical drag), and cancel
+    // any tentative 1-finger drag started by Finger 1.
     if (v->m_touch_max_fingers >= 2) {
       v->m_touch_swallowed = true;
-      if (!v->m_drag_active && v->m_drag_slot >= 0) {
-        v->m_drag_slot = -1;
-        v->m_drag_hwnd = nullptr;
-      }
+      v->m_touch_multi_lock_until_us = now_us + 650000;
+      for (auto &g : v->m_gdk_touches)
+        g = {};
+      v->m_gdk_touch_max_fingers = 0;
+      v->m_gdk_touch_swallowed = false;
+      v->m_ptr_swipe_active = false;
+      v->m_ptr_swipe_swallowed = false;
+      v->m_click_has_press = false;
+      if (v->m_drag_slot >= 0 || v->m_drag_active)
+        v->reset_drag_state (true);
+      if (v->m_app_grid != nullptr)
+        app_grid_cancel_drag (v->m_app_grid);
       return true;
     }
     return false;
@@ -14041,23 +14138,21 @@ handle_overview_win32_touch_pointer (OverviewView *v,
     if (slot == nullptr)
       return v->m_touch_swallowed;
     slot->cur_pt = scr_pt;
-    if (v->m_touch_swallowed)
+    slot->last_us = now_us;
+    if (v->m_touch_swallowed || v->m_touch_max_fingers >= 2) {
+      v->m_touch_multi_lock_until_us = now_us + 650000;
       return true;
-    if (!v->m_drag_active && !v->m_touch_started_on_interactive) {
-      const double dx = static_cast<double> (slot->cur_pt.x - slot->start_pt.x);
-      const double dy = static_cast<double> (slot->cur_pt.y - slot->start_pt.y);
-      if (std::hypot (dx, dy) >= 14.0 * scale) {
-        v->m_touch_swallowed = true;
-        return true;
-      }
     }
+    // Never swallow 1-finger updates at the Win32 level.
     return false;
   }
 
   if (msg == kWmPointerUp || msg == kWmPointerCaptureChanged) {
     OverviewView::TouchContact *slot = find_contact (pid);
-    if (slot != nullptr && msg == kWmPointerUp)
+    if (slot != nullptr && msg == kWmPointerUp) {
       slot->cur_pt = scr_pt;
+      slot->last_us = now_us;
+    }
 
     double sum_dx = 0.0;
     double sum_dy = 0.0;
@@ -14071,7 +14166,6 @@ handle_overview_win32_touch_pointer (OverviewView *v,
     }
     const bool was_swallowed = v->m_touch_swallowed;
     const int max_fingers = v->m_touch_max_fingers;
-    const bool on_interactive = v->m_touch_started_on_interactive;
     const gint64 start_us = v->m_touch_start_us;
 
     if (msg == kWmPointerCaptureChanged) {
@@ -14081,32 +14175,34 @@ handle_overview_win32_touch_pointer (OverviewView *v,
     }
 
     const int remaining = count_active ();
-    if (remaining > 0 && msg != kWmPointerCaptureChanged)
+    if (remaining > 0 && msg != kWmPointerCaptureChanged) {
+      if (max_fingers >= 2)
+        v->m_touch_multi_lock_until_us = now_us + 650000;
       return was_swallowed;
+    }
 
     if (remaining == 0)
       clear_contacts ();
 
-    const gint64 now_us = g_get_monotonic_time ();
-    if (samples > 0 && !v->m_drag_active && start_us > 0 &&
-        (now_us - start_us) <= 1000000 &&
-        (v->m_last_touch_swipe_us == 0 ||
-         (now_us - v->m_last_touch_swipe_us) >= 220000)) {
-      const double avg_dx = sum_dx / static_cast<double> (samples);
-      const double avg_dy = sum_dy / static_cast<double> (samples);
-      if (max_fingers >= 2) {
+    if (max_fingers >= 2) {
+      // Extend multi-touch lock past finger lift so any trailing synthetic
+      // WM_LBUTTONUP / GtkGestureClick from Finger 1 cannot dismiss Overview
+      // or enter a workspace.
+      v->m_touch_multi_lock_until_us = now_us + 450000;
+      if (samples > 0 && start_us > 0 &&
+          (now_us - start_us) <= 1800000 &&
+          (v->m_last_touch_swipe_us == 0 ||
+           (now_us - v->m_last_touch_swipe_us) >= 220000)) {
+        const double avg_dx = sum_dx / static_cast<double> (samples);
+        const double avg_dy = sum_dy / static_cast<double> (samples);
         const auto action = resolve_overview_two_finger_swipe (
             avg_dx, avg_dy, scale, v->m_app_grid_mode);
         if (action != OverviewTouchSwipeAction::None)
           dispatch_touch_action (action, now_us);
-      } else if (!on_interactive) {
-        const auto action = resolve_overview_touch_swipe (
-            avg_dx, avg_dy, scale, v->m_app_grid_mode);
-        if (action != OverviewTouchSwipeAction::None)
-          dispatch_touch_action (action, now_us);
       }
+      return true;
     }
-    return was_swallowed;
+    return false;
   }
   return false;
 }

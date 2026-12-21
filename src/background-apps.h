@@ -51,11 +51,13 @@ struct ProcessTreeNode {
 struct RawProcessInfo {
   uint32_t pid = 0;
   std::string exe_base_lower;
+  uint32_t parent_pid = 0;
 };
 
 struct TrayOwnerMeta {
   uint32_t pid = 0;
   std::string exe_base_lower;
+  std::string install_dir_lower;
 };
 
 using BackgroundAppsChangedCallback = void (*)(void* user_data);
@@ -112,7 +114,10 @@ std::string compact_tray_title_and_detail(const std::string& raw_title,
                                           std::string* out_detail = nullptr);
 std::string format_background_app_subtitle(BackgroundAppKind kind,
                                            const std::string& detail,
-                                           bool zh);
+                                           bool zh,
+                                           size_t process_count = 0);
+std::string extract_non_generic_install_dir_lower(
+    const std::string& full_path_utf8);
 std::string format_background_apps_toggle_title(size_t total_count, bool zh);
 std::string format_background_apps_header_subtitle(size_t tray_count,
                                                    size_t bg_count,

@@ -6089,7 +6089,7 @@ int main() {
     tray_items.push_back(t1);
 
     std::unordered_map<uint64_t, winome::TrayOwnerMeta> owners;
-    owners[101] = winome::TrayOwnerMeta{2001, "steam.exe"};
+    owners[101] = winome::TrayOwnerMeta{2001, "steam.exe", ""};
 
     std::vector<winome::AppEntry> installed;
     winome::AppEntry steam;
@@ -9581,6 +9581,159 @@ int main() {
     CHECK(winome::compute_aspect_pill_width(80.0, 2048.0, 1536.0, 100.0) == 107.0);
     CHECK(winome::compute_aspect_pill_width(80.0, 1080.0, 1920.0, 100.0) == 45.0);
     CHECK(winome::compute_aspect_pill_width(80.0, 0.0, 0.0, 120.0) == 120.0);
+
+    // 6. Clamped spatial monitor peek stepping (no wrap-around).
+    {
+      HMONITOR m_left = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x3001));
+      HMONITOR m_right = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x3002));
+      HMONITOR m_top = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x3003));
+      std::vector<winome::FlickMonitorCandidate> dual = {
+          {m_right, RECT{1920, 0, 3840, 1080}},
+          {m_left, RECT{0, 0, 1920, 1080}},
+      };
+      // Spatial order is [m_left, m_right]: stepping beyond ends returns nullptr.
+      CHECK(winome::resolve_clamped_monitor_peek_target(dual, m_left, -1) == nullptr);
+      CHECK(winome::resolve_clamped_monitor_peek_target(dual, m_left, +1) == m_right);
+      CHECK(winome::resolve_clamped_monitor_peek_target(dual, m_right, +1) == nullptr);
+      CHECK(winome::resolve_clamped_monitor_peek_target(dual, m_right, -1) == m_left);
+
+      std::vector<winome::FlickMonitorCandidate> tri = {
+          {m_right, RECT{1920, 0, 3840, 1080}},
+          {m_top, RECT{0, -1080, 1920, 0}},
+          {m_left, RECT{0, 0, 1920, 1080}},
+      };
+      // Spatial order: [m_top, m_left, m_right].
+      CHECK(winome::resolve_clamped_monitor_peek_target(tri, m_top, -1) == nullptr);
+      CHECK(winome::resolve_clamped_monitor_peek_target(tri, m_top, +1) == m_left);
+      CHECK(winome::resolve_clamped_monitor_peek_target(tri, m_left, -1) == m_top);
+      CHECK(winome::resolve_clamped_monitor_peek_target(tri, m_left, +1) == m_right);
+      CHECK(winome::resolve_clamped_monitor_peek_target(tri, m_right, +1) == nullptr);
+    }
+
+    // 7. Dynamic empty workspace plan protects active workspace until switched away,
+    //    and relayout box alignment keeps WS 2 centered when WS 1 disappears.
+    {
+      // Moving all windows from WS 1 (active=0) to WS 2: appends trailing WS 3,
+      // does NOT prematurely remove active empty WS 1.
+      const auto while_on_ws1 =
+          winome::compute_dynamic_workspace_plan({0, 1}, 0);
+      CHECK(while_on_ws1.append_count == 1);
+      CHECK(while_on_ws1.remove_indices.empty());
+      CHECK(while_on_ws1.final_count == 3);
+
+      // After switching to WS 2 (active=1) on [0, 1, 0]: WS 1 naturally prunes.
+      const auto after_switch_ws2 =
+          winome::compute_dynamic_workspace_plan({0, 1, 0}, 1);
+      CHECK(after_switch_ws2.append_count == 0);
+      CHECK(after_switch_ws2.remove_indices.size() == 1);
+      CHECK(after_switch_ws2.remove_indices[0] == 0);
+      CHECK(after_switch_ws2.final_count == 2);
+
+      // Active trailing empty WS 3 on [1, 0, 0]: prunes intermediate WS 2, not active WS 3.
+      const auto active_trailing =
+          winome::compute_dynamic_workspace_plan({1, 0, 0}, 2);
+      CHECK(active_trailing.remove_indices.size() == 1);
+      CHECK(active_trailing.remove_indices[0] == 1);
+      CHECK(active_trailing.final_count == 2);
+
+      // Relayout box alignment when WS 1 (left) disappears while active shifts 1 -> 0:
+      // new WS 0 stays at CENTER (prev[1]) and new WS 1 stays at RIGHT (prev[2]).
+      const RECT r_left{-1200, 100, -100, 900};
+      const RECT r_center{200, 100, 1300, 900};
+      const RECT r_right{1500, 100, 2600, 900};
+      const auto aligned = winome::align_workspace_boxes_for_relayout(
+          {r_left, r_center, r_right}, {r_center, r_right}, 1, 0);
+      CHECK(aligned.size() == 2);
+      CHECK(EqualRect(&aligned[0], &r_center));
+      CHECK(EqualRect(&aligned[1], &r_right));
+    }
+
+    // 8. Preview workspace dual max-width & max-height bounds (no edge hugging).
+    {
+      // Landscape 16:9 previewed on portrait 1080x1920 (max_w=886, max_h=1400):
+      const auto p1 = winome::fit_aspect_size_in_bounds(16.0 / 9.0, 886, 1400);
+      CHECK(p1.width == 886);
+      CHECK(p1.height <= 1400 && p1.height >= 496 && p1.height <= 500);
+      // Ultrawide 21:9 on 1920x1080 (max_w=1574, max_h=820):
+      const auto p2 = winome::fit_aspect_size_in_bounds(21.0 / 9.0, 1574, 820);
+      CHECK(p2.width <= 1574 && p2.height <= 820);
+      CHECK(p2.width == 1574 && p2.height >= 672 && p2.height <= 676);
+      // Portrait 9:16 on 1920x1080 (max_w=1574, max_h=760):
+      const auto p3 = winome::fit_aspect_size_in_bounds(9.0 / 16.0, 1574, 760);
+      CHECK(p3.height == 760 && p3.width <= 1574 && p3.width >= 426 && p3.width <= 430);
+      // Pill width with explicit max_w clamp:
+      CHECK(winome::compute_aspect_pill_width(80.0, 3840.0, 1080.0, 100.0, 200.0) == 200.0);
+    }
+
+    // 9. Driver frontend tray dedup (elevated PID backfill + install dir + parent/child)
+    //    and Background Apps process-count sorting + subtitle formatting.
+    {
+      CHECK(winome::extract_non_generic_install_dir_lower("C:\\Windows\\System32\\foo.exe").empty());
+      CHECK(winome::extract_non_generic_install_dir_lower("C:\\Program Files\\foo.exe").empty());
+      CHECK(winome::extract_non_generic_install_dir_lower(
+                "C:\\Program Files\\Vendor\\Driver\\tray.exe") ==
+            "c:\\program files\\vendor\\driver");
+      CHECK(winome::extract_non_generic_install_dir_lower(
+                "C:\\Windows\\System32\\DriverStore\\FileRepository\\igdlh64\\igfxTray.exe") ==
+            "c:\\windows\\system32\\driverstore\\filerepository\\igdlh64");
+
+      CHECK(winome::format_background_app_subtitle(
+                winome::BackgroundAppKind::BackgroundApp, "", true, 4) ==
+            "\xE5\x90\x8E\xE5\x8F\xB0\xE5\xBA\x94\xE7\x94\xA8 \xC2\xB7 4 \xE4\xB8\xAA\xE8\xBF\x9B\xE7\xA8\x8B");
+      CHECK(winome::format_background_app_subtitle(
+                winome::BackgroundAppKind::BackgroundApp, "", false, 1) ==
+            "Background App \xC2\xB7 1 process");
+      CHECK(winome::format_background_app_subtitle(
+                winome::BackgroundAppKind::BackgroundApp, "", false, 3) ==
+            "Background App \xC2\xB7 3 processes");
+
+      // Driver tray app has tray icon from drvtray.exe (elevated -> owner_exe empty
+      // initially, plus install_dir matches drvui.exe) and spawns child drvui.exe.
+      winome::TrayIconEntry dt{};
+      dt.id = 501;
+      dt.title = "Audio Driver";
+      dt.target_hwnd = 0x5555;
+      std::unordered_map<uint64_t, winome::TrayOwnerMeta> d_owners;
+      d_owners[501] = winome::TrayOwnerMeta{
+          3001, "", "c:\\program files\\vendor\\driver"};
+
+      winome::AppEntry a_drv{};
+      a_drv.id = "drvui.exe";
+      a_drv.name = "Vendor Driver UI";
+      a_drv.name_lower = "vendor driver ui";
+      a_drv.target_lower = "drvui.exe";
+      a_drv.target_exe = L"C:\\Program Files\\Vendor\\Driver\\drvui.exe";
+
+      winome::AppEntry a_alpha{};
+      a_alpha.id = "alpha.exe";
+      a_alpha.name = "Alpha Tool";
+      a_alpha.name_lower = "alpha tool";
+      a_alpha.target_lower = "alpha.exe";
+      a_alpha.target_exe = L"C:\\Program Files\\Alpha\\alpha.exe";
+
+      winome::AppEntry a_zeta{};
+      a_zeta.id = "zeta.exe";
+      a_zeta.name = "Zeta Suite";
+      a_zeta.name_lower = "zeta suite";
+      a_zeta.target_lower = "zeta.exe";
+      a_zeta.target_exe = L"C:\\Program Files\\Zeta\\zeta.exe";
+
+      std::vector<winome::RawProcessInfo> d_procs = {
+          {3001, "drvtray.exe", 0},
+          {3002, "drvtray.exe", 3001},
+          {3003, "drvui.exe", 3001},
+          {4001, "alpha.exe", 0},
+          {5001, "zeta.exe", 0},
+          {5002, "zeta.exe", 5001},
+          {5003, "zeta.exe", 5001},
+      };
+      const auto res = winome::merge_background_and_tray_apps(
+          {dt}, d_owners, {a_drv, a_alpha, a_zeta}, d_procs, {}, false, 999);
+      // Driver UI must be deduped against its tray icon; Zeta (3 procs) sorts before Alpha (1 proc).
+      CHECK(res.size() == 2);
+      CHECK(res[0].title == "Zeta Suite" && res[0].pids.size() == 3);
+      CHECK(res[1].title == "Alpha Tool" && res[1].pids.size() == 1);
+    }
   }
 
   if (g_failures == 0)

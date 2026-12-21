@@ -4389,7 +4389,7 @@ make_background_app_item_row (const winome::BackgroundAppEntry &entry)
   gtk_box_append (GTK_BOX (text_col), title_lbl);
 
   std::string sub = winome::format_background_app_subtitle (
-      entry.kind, entry.detail, winome::is_zh ());
+      entry.kind, entry.detail, winome::is_zh (), entry.pids.size ());
   if (entry.close_failed) {
     sub += " · ";
     sub += tr ("Close failed", "常规关闭未生效");

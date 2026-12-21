@@ -438,16 +438,16 @@ inline OverviewTouchSwipeAction resolve_overview_touch_swipe(
   const double s = static_cast<double>(std::max(scale, 1));
   const double ax = std::fabs(dx);
   const double ay = std::fabs(dy);
-  const double min_h = 56.0 * s;
-  const double min_v = 68.0 * s;
-  if (ax >= min_h && ax >= ay * 1.30) {
+  const double min_h = 48.0 * s;
+  const double min_v = 52.0 * s;
+  if (ax >= min_h && ax >= ay * 1.20) {
     if (app_grid_mode)
       return (dx < 0.0) ? OverviewTouchSwipeAction::AppGridNextPage
                         : OverviewTouchSwipeAction::AppGridPrevPage;
     return (dx < 0.0) ? OverviewTouchSwipeAction::WorkspaceNext
                       : OverviewTouchSwipeAction::WorkspacePrev;
   }
-  if (ay >= min_v && ay >= ax * 1.30) {
+  if (ay >= min_v && ay >= ax * 1.20) {
     if (dy < 0.0) {
       return app_grid_mode ? OverviewTouchSwipeAction::None
                            : OverviewTouchSwipeAction::OpenAppGrid;
@@ -469,13 +469,13 @@ inline OverviewTouchSwipeAction resolve_overview_two_finger_swipe(
   const double s = static_cast<double>(std::max(scale, 1));
   const double ax = std::fabs(dx);
   const double ay = std::fabs(dy);
-  const double min_h = 52.0 * s;
-  const double min_v = 56.0 * s;
-  if (ay >= min_v && ay >= ax * 1.25 && !app_grid_mode) {
+  const double min_h = 44.0 * s;
+  const double min_v = 48.0 * s;
+  if (ay >= min_v && ay >= ax * 1.20 && !app_grid_mode) {
     return (dy < 0.0) ? OverviewTouchSwipeAction::MonitorPeekNext
                       : OverviewTouchSwipeAction::MonitorPeekPrev;
   }
-  if (ax >= min_h && ax >= ay * 1.25) {
+  if (ax >= min_h && ax >= ay * 1.20) {
     if (app_grid_mode)
       return (dx < 0.0) ? OverviewTouchSwipeAction::AppGridNextPage
                         : OverviewTouchSwipeAction::AppGridPrevPage;
@@ -522,6 +522,106 @@ inline int resolve_monitor_peek_slide_dir(const RECT& from_mon,
   if (tcy > fcy + 40.0)
     return -1;
   return (tcx < fcx) ? +1 : -1;
+}
+
+struct FittedAspectSize {
+  int width = 0;
+  int height = 0;
+};
+
+// Fit a workspace card with @aspect (width / height) strictly inside BOTH
+// @max_w and @max_h while preserving @aspect so previewed workspaces never
+// hug the left/right or top/bottom screen edges on wide or portrait ratios.
+inline FittedAspectSize fit_aspect_size_in_bounds(double aspect,
+                                                  int max_w,
+                                                  int max_h,
+                                                  int min_dim = 72) {
+  const int safe_max_w = std::max(max_w, 1);
+  const int safe_max_h = std::max(max_h, 1);
+  const double safe_aspect = std::clamp(aspect, 0.25, 4.5);
+  int h = safe_max_h;
+  int w = static_cast<int>(std::lround(static_cast<double>(h) * safe_aspect));
+  if (w > safe_max_w) {
+    w = safe_max_w;
+    h = static_cast<int>(std::lround(static_cast<double>(w) / safe_aspect));
+  }
+  const int eff_min_w = std::min(min_dim, safe_max_w);
+  const int eff_min_h = std::min(min_dim, safe_max_h);
+  w = std::clamp(w, eff_min_w, safe_max_w);
+  h = std::clamp(h, eff_min_h, safe_max_h);
+  return FittedAspectSize{w, h};
+}
+
+// Sort monitors in spatial reading order (top-to-bottom rows, left-to-right
+// within each row) and step by @step (+1 = next/below/right, -1 = prev/above/
+// left) strictly clamped to [0, n-1] with NO wrap-around ("不应循环滚动").
+// Returns the next monitor HMONITOR, or nullptr if already at the boundary.
+inline HMONITOR resolve_clamped_monitor_peek_target(
+    const std::vector<FlickMonitorCandidate>& monitors,
+    HMONITOR current_mon,
+    int step) {
+  if (step == 0 || monitors.size() <= 1 || current_mon == nullptr)
+    return nullptr;
+  std::vector<FlickMonitorCandidate> ordered;
+  ordered.reserve(monitors.size());
+  for (const auto& m : monitors) {
+    if (m.monitor != nullptr)
+      ordered.push_back(m);
+  }
+  if (ordered.size() <= 1)
+    return nullptr;
+  std::stable_sort(ordered.begin(), ordered.end(),
+                   [](const FlickMonitorCandidate& a,
+                      const FlickMonitorCandidate& b) {
+                     const double acy = 0.5 * (a.rect.top + a.rect.bottom);
+                     const double bcy = 0.5 * (b.rect.top + b.rect.bottom);
+                     if (std::fabs(acy - bcy) > 120.0)
+                       return acy < bcy;
+                     const double acx = 0.5 * (a.rect.left + a.rect.right);
+                     const double bcx = 0.5 * (b.rect.left + b.rect.right);
+                     return acx < bcx;
+                   });
+  int cur_idx = -1;
+  for (size_t i = 0; i < ordered.size(); ++i) {
+    if (ordered[i].monitor == current_mon) {
+      cur_idx = static_cast<int>(i);
+      break;
+    }
+  }
+  if (cur_idx < 0)
+    return nullptr;
+  const int dir = (step > 0) ? 1 : -1;
+  const int next_idx =
+      std::clamp(cur_idx + dir, 0, static_cast<int>(ordered.size()) - 1);
+  if (next_idx == cur_idx)
+    return nullptr;
+  return ordered[static_cast<size_t>(next_idx)].monitor;
+}
+
+// Align previous workspace boxes to new target workspace boxes after an empty
+// workspace before @prev_active was pruned (shifting active index down by
+// @prev_active - @new_active) so the active workspace stays stationary at
+// center instead of snapping back from the left.
+inline std::vector<RECT> align_workspace_boxes_for_relayout(
+    const std::vector<RECT>& prev_boxes,
+    const std::vector<RECT>& target_boxes,
+    int prev_active,
+    int new_active) {
+  std::vector<RECT> out;
+  out.resize(target_boxes.size());
+  const int shift =
+      (prev_active >= 0 && new_active >= 0 && prev_boxes.size() > target_boxes.size() &&
+       prev_active > new_active)
+          ? (prev_active - new_active)
+          : 0;
+  for (size_t i = 0; i < target_boxes.size(); ++i) {
+    const size_t src_idx = i + static_cast<size_t>(shift);
+    if (src_idx < prev_boxes.size())
+      out[i] = prev_boxes[src_idx];
+    else
+      out[i] = target_boxes[i];
+  }
+  return out;
 }
 
 // Resolve a 4-way inertia flick-to-monitor window drag gesture ("向另一屏幕方向

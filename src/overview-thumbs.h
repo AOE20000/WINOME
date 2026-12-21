@@ -64,7 +64,8 @@ struct DynamicWorkspacePlan {
 };
 
 inline DynamicWorkspacePlan
-compute_dynamic_workspace_plan (const std::vector<int> &window_counts)
+compute_dynamic_workspace_plan (const std::vector<int> &window_counts,
+                                int active_index = -1)
 {
   DynamicWorkspacePlan plan;
   if (window_counts.empty ())
@@ -92,14 +93,23 @@ compute_dynamic_workspace_plan (const std::vector<int> &window_counts)
     ++plan.append_count;
   }
 
-  // 3. Delete empty workspaces except for the single trailing empty workspace;
-  //    iterate from the end to avoid index changes.
-  const int keep_empty_idx = (last_non_empty >= 0) ? (last_non_empty + 1) : 1;
+  // 3. Delete empty workspaces except for the single trailing empty workspace
+  //    and the currently active workspace (matching GNOME Shell
+  //    WorkspaceTracker._checkWorkspaces(): never remove the workspace the user
+  //    is currently on; it disappears naturally once the user switches away).
+  //    Iterate from the end to avoid index changes.
+  int keep_empty_idx = (last_non_empty >= 0) ? (last_non_empty + 1) : 1;
+  if (active_index > last_non_empty &&
+      active_index < static_cast<int> (empty.size ()) &&
+      empty[static_cast<size_t> (active_index)]) {
+    keep_empty_idx = active_index;
+  }
   int current_count = static_cast<int> (empty.size ());
   for (int i = static_cast<int> (empty.size ()) - 1; i >= 0; --i) {
     if (current_count <= 2)
       break;
-    if (empty[static_cast<size_t> (i)] && i != keep_empty_idx) {
+    if (empty[static_cast<size_t> (i)] && i != keep_empty_idx &&
+        i != active_index) {
       plan.remove_indices.push_back (i);
       --current_count;
     }
@@ -183,12 +193,16 @@ int overview_thumbs_drop_target_at (GtkWidget *thumbs, double x, double y);
 // (allowing different horizontal widths instead of non-uniform stretching).
 inline double
 compute_aspect_pill_width (double pill_h, double porthole_w, double porthole_h,
-                           double fallback_w)
+                           double fallback_w, double max_w = 0.0)
 {
-  if (pill_h <= 0.0 || porthole_w <= 0.0 || porthole_h <= 0.0)
-    return std::max (fallback_w, 1.0);
-  const double aspect = std::clamp (porthole_w / porthole_h, 0.35, 4.0);
-  return std::max (std::round (pill_h * aspect), 16.0);
+  double w = std::max (fallback_w, 1.0);
+  if (pill_h > 0.0 && porthole_w > 0.0 && porthole_h > 0.0) {
+    const double aspect = std::clamp (porthole_w / porthole_h, 0.35, 4.0);
+    w = std::max (std::round (pill_h * aspect), 16.0);
+  }
+  if (max_w > 0.0)
+    w = std::min (w, std::max (max_w, 16.0));
+  return w;
 }
 
 struct RemoteMonitorThumbTarget {
