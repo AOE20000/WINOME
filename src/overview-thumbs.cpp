@@ -681,6 +681,8 @@ overview_thumbs_repopulate (GtkWidget *thumbs, int count, int active,
   self->hover_close = false;
   self->drop_target = -1;
   self->indicator_value = -1.0;
+  self->anim_scale = 1.0;
+  self->anim_translate_y = 0.0;
   self->scale = 0;
 
   ThumbLayoutSummary summary =

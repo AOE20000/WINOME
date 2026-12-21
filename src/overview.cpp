@@ -7379,8 +7379,9 @@ anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
     m_thumbs_cur_opacity = m_thumbs_has_pills ? 1.0 : 0.0;
     m_thumbs_cur_scale = 1.0;
     m_thumbs_cur_ty = 0.0;
-    if (m_thumbs != nullptr && m_thumbs_has_pills) {
+    if (m_thumbs != nullptr)
       overview_thumbs_set_transform (m_thumbs, 1.0, 0.0);
+    if (m_thumbs != nullptr && m_thumbs_has_pills) {
       gtk_widget_set_visible (m_thumbs, TRUE);
       gtk_widget_set_opacity (m_thumbs, 1.0);
       if (settle_defer) {
@@ -8991,6 +8992,10 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
                                (ty_log + th_log) * scale};
           gtk_fixed_move (GTK_FIXED (m_root), m_thumbs, shift.new_x_logical,
                           ty_log);
+          m_thumbs_cur_scale = 1.0;
+          m_thumbs_cur_ty = 0.0;
+          m_thumbs_cur_opacity = 0.0;
+          overview_thumbs_set_transform (m_thumbs, 1.0, 0.0);
           gtk_widget_set_opacity (m_thumbs, 0.0);
           gtk_widget_set_visible (m_thumbs, TRUE);
           create_mini_previews (self_mon, resolve_monitor_rect (),
