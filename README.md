@@ -34,7 +34,7 @@
 
 ---
 
-## 快速上手（普通用户）
+## 快速上手
 
 1. 前往 [**GitHub Releases**](https://github.com/AOE20000/WINOME/releases/latest) 下载最新的 `WINOME-win64-portable.zip`。
 2. 解压到任意目录（绿色便携版，已包含完整 GTK4 运行时与图标主题）。
