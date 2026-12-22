@@ -882,8 +882,17 @@ winome_workspace_bg_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
 }
 
 static void
+winome_workspace_bg_dispose (GObject *object)
+{
+  WinomeWorkspaceBg *self = WINOME_WORKSPACE_BG (object);
+  self->owner = nullptr;
+  G_OBJECT_CLASS (winome_workspace_bg_parent_class)->dispose (object);
+}
+
+static void
 winome_workspace_bg_class_init (WinomeWorkspaceBgClass *klass)
 {
+  G_OBJECT_CLASS (klass)->dispose = winome_workspace_bg_dispose;
   GTK_WIDGET_CLASS (klass)->snapshot = winome_workspace_bg_snapshot;
 }
 
@@ -1048,6 +1057,7 @@ static void
 winome_app_grid_clip_dispose (GObject *object)
 {
   WinomeAppGridClip *self = WINOME_APP_GRID_CLIP (object);
+  self->owner = nullptr;
   app_grid_clip_cancel_capture (self);
   g_clear_object (&self->transition_tex);
   g_clear_pointer (&self->transition_cairo, cairo_surface_destroy);
@@ -8269,7 +8279,8 @@ switch_cancel (void)
 {
   clear_pending_dwm_frame ();
   if (m_switch_source != 0) {
-    gtk_widget_remove_tick_callback (m_window, m_switch_source);
+    if (m_window != nullptr)
+      gtk_widget_remove_tick_callback (m_window, m_switch_source);
     m_switch_source = 0;
   }
   m_switch_started = false;
@@ -13015,6 +13026,21 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
 
   void cleanup_on_destroy (GtkWidget *w)
   {
+    // GTK4 disposes and frees all child widgets BEFORE emitting "destroy" on
+    // the parent GtkWindow. Null out every child widget pointer immediately
+    // BEFORE calling destroy_previews() -> reset_drag_state() ->
+    // update_search_placeholder() so we never dereference freed child memory
+    // (SIGSEGV on monitor disconnect / sleep-wake overview teardown).
+    m_root = nullptr;
+    m_focus_sink = nullptr;
+    m_search = nullptr;
+    m_search_view = nullptr;
+    m_ws_bg = nullptr;
+    m_app_grid_clip = nullptr;
+    m_app_grid = nullptr;
+    m_dash = nullptr;
+    m_thumbs = nullptr;
+
     m_pending_reveal = false;
     m_opening_in_progress = false;
     m_overview_painted_for_open = false;
@@ -13074,10 +13100,6 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     destroy_mini_previews ();
     if (m_dcomp_layer)
       m_dcomp_layer.reset ();
-    if (m_ws_bg != nullptr)
-      WINOME_WORKSPACE_BG (m_ws_bg)->owner = nullptr;
-    if (m_app_grid_clip != nullptr)
-      WINOME_APP_GRID_CLIP (m_app_grid_clip)->owner = nullptr;
     if (g_chrome_owner_view == this) {
       overlay_hide_all ();
       g_chrome_owner_view = nullptr;
@@ -13098,6 +13120,25 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
 
     m_window = nullptr;
     m_hwnd = nullptr;
+    m_placed = false;
+    m_target_state = ControlsState::HIDDEN;
+    sync_live_window_watch ();
+  }
+
+  void destroy_view ()
+  {
+    // Detach frame-clock hook, input interceptor, and custom widget back-pointers
+    // WHILE child widgets are still alive, before gtk_window_destroy() frees
+    // the child widget tree.
+    disconnect_after_paint_hook ();
+#if GTK_CHECK_VERSION (4, 24, 0)
+    if (m_search != nullptr && GTK_IS_EDITABLE (m_search))
+      gtk_editable_set_input_interceptor (GTK_EDITABLE (m_search), nullptr);
+#endif
+    if (m_ws_bg != nullptr)
+      WINOME_WORKSPACE_BG (m_ws_bg)->owner = nullptr;
+    if (m_app_grid_clip != nullptr)
+      WINOME_APP_GRID_CLIP (m_app_grid_clip)->owner = nullptr;
     m_root = nullptr;
     m_focus_sink = nullptr;
     m_search = nullptr;
@@ -13107,17 +13148,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     m_app_grid = nullptr;
     m_dash = nullptr;
     m_thumbs = nullptr;
-    m_placed = false;
-    m_target_state = ControlsState::HIDDEN;
-    sync_live_window_watch ();
-  }
 
-  void destroy_view ()
-  {
-#if GTK_CHECK_VERSION (4, 24, 0)
-    if (m_search != nullptr)
-      gtk_editable_set_input_interceptor (GTK_EDITABLE (m_search), nullptr);
-#endif
     GtkWidget *win = m_window;
     if (win != nullptr) {
       gtk_window_destroy (GTK_WINDOW (win));
