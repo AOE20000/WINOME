@@ -76,5 +76,5 @@ meson test -C build --print-errorlogs
 - 本项目基于 **`GPL-2.0-only`** 开源，详见 [LICENSE](LICENSE) 与 [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES)。
 
 - [GNOME  Shell](https://gitlab.gnome.org/GNOME/gnome-shell)
-- [Seelen-UI](https://github.com/eythaann/Seelen-UI)。
+- [Seelen-UI](https://github.com/eythaann/Seelen-UI)
 - [WinRust](https://github.com/Lemxy/WinRust)
