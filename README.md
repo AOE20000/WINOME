@@ -12,6 +12,10 @@
   <a href="https://github.com/AOE20000/WINOME/releases"><img alt="Release" src="https://img.shields.io/github/v/release/AOE20000/WINOME?style=flat&include_prereleases&color=1c71d8" /></a>
 </p>
 
+<p>
+  <strong>简体中文</strong> | <a href="README.en.md">English</a> | <a href="README.ja.md">日本語</a>
+</p>
+
 <img width="100%" alt="WINOME 桌面与 Activities 概览实景" src="docs/最新状态.png" />
 
 </div>
