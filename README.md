@@ -57,7 +57,7 @@ meson test -C build --print-errorlogs
 └── package.sh      # 便携版打包脚本
 ```
 
-完整技术文档见 [**开发文档中心（docs/README.md）**](docs/README.md)：
+完整文档见 [**docs/README.md**](docs/README.md)：
 
 | 文档 | 内容说明 |
 |---|---|
