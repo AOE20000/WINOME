@@ -74,4 +74,7 @@ meson test -C build --print-errorlogs
 ## 开源许可与致谢
 
 - 本项目基于 **`GPL-2.0-only`** 开源，详见 [LICENSE](LICENSE) 与 [THIRD-PARTY-NOTICES](THIRD-PARTY-NOTICES)。
-- 视觉样式与交互设计致敬并对照上游 [GNOME Shell](https://gitlab.gnome.org/GNOME/gnome-shell)；非阻塞任务栏抑制方案参考了 [Seelen-UI](https://github.com/eythaann/Seelen-UI)。
+
+- [GNOME  Shell](https://gitlab.gnome.org/GNOME/gnome-shell)
+- [Seelen-UI](https://github.com/eythaann/Seelen-UI)。
+- [WinRust](https://github.com/Lemxy/WinRust)
