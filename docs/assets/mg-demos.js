@@ -107,11 +107,11 @@
         this.drawFrame();
       }
 
-      // The overview demo only covers the first ~48% of the document. Past that,
-      // chapters are long-form reading: freeze the canvas in its settled state
-      // and stop the RAF loop so the page stays cheap while scrolling.
-      if (this.targetProgress >= 0.30) {
-        if (this.smoothProgress < 0.30) this.smoothProgress = 0.30;
+      // The overview demo covers the first 50% of the document (Hero -> Overview
+      // -> Workspaces -> System). Past that, chapters are reading/reference:
+      // freeze the canvas in its settled state and stop the RAF loop.
+      if (this.targetProgress >= 0.50) {
+        if (this.smoothProgress < 0.50) this.smoothProgress = 0.50;
         this.drawFrame();
         this.stop();
       } else if (!this.paused) {
@@ -142,53 +142,58 @@
     }
 
     getPalette() {
+      // App tiles / Dash icons use the GNOME HIG palette (blue 3, green 4,
+      // yellow 5, orange 3, red 3, purple 3, brown 3, teal-ish blue 5, ...).
+      const hig = ["#3584e4", "#2ec27e", "#f5c211", "#ff7800", "#e01b24", "#9141ac", "#986a44", "#1a5fb4", "#26a269", "#c061cb"];
       if (this.theme === "light") {
-        // Style B — Swiss Paper Editorial Light Palette
+        // Light — libadwaita light window chrome on a GNOME-blue wallpaper
         return {
-          bezel: "rgba(21, 27, 40, 0.14)",
+          bezel: "rgba(0, 0, 0, 0.12)",
           bezelFill: "#ffffff",
-          shellBg: "#eaecef",
-          wallA: "#dae4f6",
-          wallB: "#e6ecf7",
-          wallAccent: "rgba(29, 91, 224, 0.17)",
-          topBar: "rgba(20, 24, 34, 0.90)",
-          topBarText: "#f4f6fb",
+          shellBg: "#deddda",
+          wallA: "#c6d9f1",
+          wallB: "#e3e9f2",
+          wallAccent: "rgba(53, 132, 228, 0.16)",
+          topBar: "#000000",
+          topBarText: "#ffffff",
           winBg: "#ffffff",
-          winBar: "#edf0f5",
-          winBorder: "rgba(21, 27, 40, 0.13)",
-          winLine: "rgba(21, 27, 40, 0.14)",
-          accent: "#1d5be0",
-          accent2: "#0f8a5f",
-          accent3: "#d97706",
-          dashBg: "rgba(255, 255, 255, 0.88)",
-          dashBorder: "rgba(21, 27, 40, 0.12)",
-          wsThumbBg: "rgba(215, 226, 246, 0.82)",
-          label: "#455066",
-          shadow: "rgba(18, 28, 48, 0.12)"
+          winBar: "#ebebeb",
+          winBorder: "rgba(0, 0, 0, 0.12)",
+          winLine: "rgba(0, 0, 0, 0.12)",
+          accent: "#3584e4",
+          accent2: "#2ec27e",
+          accent3: "#e5a50a",
+          dashBg: "rgba(255, 255, 255, 0.9)",
+          dashBorder: "rgba(0, 0, 0, 0.1)",
+          wsThumbBg: "rgba(198, 217, 241, 0.9)",
+          label: "#5e5c64",
+          shadow: "rgba(0, 0, 0, 0.12)",
+          hig
         };
       }
-      // Style A — Adwaita Atmospheric Dark Palette
+      // Dark — libadwaita dark window chrome (#242424 / #303030)
       return {
-        bezel: "rgba(255, 255, 255, 0.13)",
-        bezelFill: "#111621",
-        shellBg: "#141923",
-        wallA: "#1b2d4e",
-        wallB: "#1c2236",
-        wallAccent: "rgba(74, 158, 255, 0.25)",
-        topBar: "rgba(9, 12, 18, 0.90)",
-        topBarText: "#eef3fc",
-        winBg: "#1e2534",
-        winBar: "#273044",
-        winBorder: "rgba(255, 255, 255, 0.12)",
-        winLine: "rgba(255, 255, 255, 0.14)",
-        accent: "#4a9eff",
-        accent2: "#57e389",
-        accent3: "#f6b756",
-        dashBg: "rgba(25, 31, 44, 0.84)",
-        dashBorder: "rgba(255, 255, 255, 0.14)",
-        wsThumbBg: "rgba(32, 47, 76, 0.86)",
-        label: "#9aa8c2",
-        shadow: "rgba(0, 0, 0, 0.46)"
+        bezel: "rgba(255, 255, 255, 0.1)",
+        bezelFill: "#1e1e1e",
+        shellBg: "#1a1a1a",
+        wallA: "#1f3a5f",
+        wallB: "#262b33",
+        wallAccent: "rgba(53, 132, 228, 0.22)",
+        topBar: "#000000",
+        topBarText: "#ffffff",
+        winBg: "#2a2a2a",
+        winBar: "#363636",
+        winBorder: "rgba(255, 255, 255, 0.1)",
+        winLine: "rgba(255, 255, 255, 0.13)",
+        accent: "#3584e4",
+        accent2: "#2ec27e",
+        accent3: "#e5a50a",
+        dashBg: "rgba(48, 48, 48, 0.9)",
+        dashBorder: "rgba(255, 255, 255, 0.1)",
+        wsThumbBg: "rgba(40, 52, 70, 0.9)",
+        label: "#9a9996",
+        shadow: "rgba(0, 0, 0, 0.45)",
+        hig
       };
     }
 
@@ -469,10 +474,7 @@
         const gapY = 13;
         const gW = cols * cell + (cols - 1) * gapX;
         const gx0 = sx + (sw - gW) / 2;
-        const colors = [
-          p.accent, p.accent2, p.accent3, "#ec4899", "#8b5cf6",
-          "#06b6d4", "#f97316", "#22c55e", "#3b82f6", "#eab308"
-        ];
+        const colors = p.hig;
 
         for (let r = 0; r < rows; r++) {
           for (let c = 0; c < cols; c++) {
@@ -512,7 +514,7 @@
         const iGap = 11;
         const tot = icons * iSize + (icons - 1) * iGap;
         const ix0 = dashX + (dashW - tot) / 2;
-        const dColors = [p.accent, p.accent2, p.accent3, "#a78bfa", "#f472b6", p.topBarText];
+        const dColors = [p.hig[0], p.hig[1], p.hig[2], p.hig[3], p.hig[5], p.label];
         for (let i = 0; i < icons; i++) {
           const ix = ix0 + i * (iSize + iGap);
           this.roundRect(ix, dashY + 6, iSize, iSize, 4);
@@ -527,28 +529,28 @@
     }
 
     updateHud(t) {
-      if (this.hudFillEl) this.hudFillEl.style.width = (t * 100).toFixed(1) + "%";
+      if (this.hudFillEl) this.hudFillEl.style.width = (clamp(t / 0.50, 0, 1) * 100).toFixed(1) + "%";
 
       const hudEl = document.getElementById("stageHud");
-      if (hudEl) hudEl.classList.toggle("hud-hidden", t >= 0.30);
+      if (hudEl) hudEl.classList.toggle("hud-hidden", t >= 0.50);
       // Past the demo range, fade the canvas so long-form chapters stay readable.
-      document.body.classList.toggle("mg-settled", t >= 0.30);
+      document.body.classList.toggle("mg-settled", t >= 0.50);
 
       if (!this.hudPhaseEl || !this.hudHintEl) return;
 
       const zh = this.lang === "zh";
-      if (t < 0.09) {
+      if (t < 0.08) {
         this.hudPhaseEl.textContent = zh ? "桌面待机" : "Desktop Idle";
         this.hudHintEl.textContent = zh ? "向下滚动查看概览演示" : "Scroll to preview Overview";
-      } else if (t < 0.15) {
+      } else if (t < 0.20) {
         this.hudPhaseEl.textContent = zh ? "概览展开" : "Overview Open";
-        this.hudHintEl.textContent = zh ? "窗口排布 · 双屏 Dash 升起" : "Windows fan · Dash rises on all displays";
-      } else if (t < 0.24) {
+        this.hudHintEl.textContent = zh ? "窗口铺开 · 底部 Dash 升起" : "Windows fan · Dash rises on all displays";
+      } else if (t < 0.33) {
         this.hudPhaseEl.textContent = zh ? "多屏工作区" : "Multi-Monitor";
         this.hudHintEl.textContent = zh ? "点击按钮对比三种模式" : "Switch between three workspace modes";
       } else {
         this.hudPhaseEl.textContent = zh ? "跨屏拖拽与应用网格" : "Cross-Drag & App Grid";
-        this.hudHintEl.textContent = zh ? "拖拽归类 · 双击 Win 进应用网格" : "Drag across screens · Double-tap Win for apps";
+        this.hudHintEl.textContent = zh ? "拖拽跨屏 · 双击 Win 进应用网格" : "Drag across screens · Double-tap Win for apps";
       }
     }
 
@@ -563,17 +565,17 @@
 
       const p = this.getPalette();
 
-      // Continuous scroll-scrubbed Overview choreography curves.
-      // Compressed into the first 30% of the document; later chapters are
-      // long-form reading, so the backdrop settles back to the desktop.
-      const enterOv = smoothstep(0.02, 0.09, t);
-      const exitOv = smoothstep(0.24, 0.30, t);
+      // Continuous scroll-scrubbed Overview choreography curves aligned to
+      // Hero (0.00) -> Overview (0.14) -> Workspaces (0.27) -> System (0.40)
+      // before settling back to desktop for Safety / Plugins / Install / Roadmap.
+      const enterOv = smoothstep(0.04, 0.14, t);
+      const exitOv = smoothstep(0.43, 0.50, t);
       const overviewAmt = clamp(enterOv * (1 - exitOv), 0, 1);
 
-      const wsPhase = smoothstep(0.09, 0.15, t);
-      const dragPhase = smoothstep(0.15, 0.19, t);
-      const appGridIn = smoothstep(0.17, 0.21, t);
-      const appGridOut = smoothstep(0.23, 0.27, t);
+      const wsPhase = smoothstep(0.15, 0.28, t);
+      const dragPhase = smoothstep(0.29, 0.36, t);
+      const appGridIn = smoothstep(0.33, 0.38, t);
+      const appGridOut = smoothstep(0.41, 0.45, t);
       const appGridAmt = clamp(appGridIn * (1 - appGridOut), 0, 1);
 
       let wsShiftM1 = 0;
