@@ -27,7 +27,7 @@
 | <kbd>Win</kbd> + <kbd>Tab</kbd> / <kbd>Ctrl</kbd> + <kbd>Esc</kbd> | 打开 Windows 开始菜单 |
 | <kbd>Win</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | 切换上一个 / 下一个工作区 |
 | <kbd>Win</kbd> + <kbd>Shift</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | 将当前窗口移至相邻工作区并跟随切换 |
-| <kbd>Alt</kbd> + <kbd>F2</kbd> | 打开 GNOME 运行弹窗（<kbd>Ctrl</kbd> + <kbd>Enter</kbd> 启动终端置顶；开发者模式下支持 `lg` / `rt` / `r`） |
+| <kbd>Alt</kbd> + <kbd>F2</kbd> | 打开 GNOME 运行弹窗（<kbd>Ctrl</kbd> + <kbd>Enter</kbd> 启动终端置顶；支持 `lg` / `r` / `restart` / `quit`） |
 | <kbd>Win</kbd> + <kbd>X</kbd> | 打开 GNOME 风格电源与系统快捷菜单（可在设置中切换回原生菜单） |
 | <kbd>Shift</kbd> + 滚轮 / 双指滑动（概览内） | 预览多屏工作区，点击窗口移动到当前屏幕 |
 
