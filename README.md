@@ -87,5 +87,6 @@ meson test -C build --print-errorlogs   # 运行单元测试
 ## 致谢
 
 - [GNOME Shell](https://gitlab.gnome.org/GNOME/gnome-shell)
+- [WinOverview](https://github.com/valinet/WinOverview)
 - [Seelen-UI](https://github.com/eythaann/Seelen-UI)
 - [WinRust](https://github.com/Lemxy/WinRust)
