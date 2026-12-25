@@ -2586,6 +2586,8 @@ sync_panel_visual_progress (GtkWidget *panel, double p)
     winome_activities_btn_set_overview_progress (act_btn, p);
 }
 
+static bool panel_widget_is_primary (GtkWidget *panel);
+
 static gboolean
 on_panel_overview_tick (GtkWidget *layout, GdkFrameClock *clock,
                         gpointer user_data)
@@ -2607,7 +2609,21 @@ on_panel_overview_tick (GtkWidget *layout, GdkFrameClock *clock,
       half_frame_us = refresh_us / 2;
   }
   const bool more = pl->overview_anim.advance (now_us, half_frame_us);
-  sync_panel_visual_progress (panel, pl->overview_anim.current);
+  // On multi-monitor setups, secondary top bars share the single GTK4 Win32
+  // main thread with primary panel + multiple Overview surfaces; painting two
+  // separate panel DXGI swapchains on every VSync serializes Present1 waits
+  // and drops secondary Overview animations to 30fps (33.3ms/frame). Keep the
+  // primary panel at full native cadence and step secondary panels cleanly at
+  // >= 0.25 progress deltas + endpoints.
+  bool allow_draw = true;
+  if (more && g_registered_panels.size () > 1 && !panel_widget_is_primary (panel)) {
+    double delta = pl->overview_anim.current - pl->overview_progress;
+    if (delta < 0.0)
+      delta = -delta;
+    allow_draw = (delta >= 0.25);
+  }
+  if (allow_draw || !more)
+    sync_panel_visual_progress (panel, pl->overview_anim.current);
   if (!more) {
     pl->overview_tick_id = 0;
     return G_SOURCE_REMOVE;
@@ -3403,6 +3419,16 @@ typedef struct PanelStatus {
   PanelPopover *win_x_pp;
   char last_lang[16];
 } PanelStatus;
+
+static bool
+panel_widget_is_primary (GtkWidget *panel)
+{
+  if (panel == nullptr)
+    return true;
+  PanelStatus *st = static_cast<PanelStatus *> (
+      g_object_get_data (G_OBJECT (panel), "panel-status"));
+  return st == nullptr || st->is_primary;
+}
 
 // Sync Activities workspace dots with active Windows virtual desktops
 // (upstream panel.js WorkspaceIndicators).

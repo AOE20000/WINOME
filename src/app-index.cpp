@@ -3691,8 +3691,12 @@ app_icon_for_window (HWND hwnd, const std::wstring &exe, int size,
   // requesting high-DPI icons (>48px) and an executable path is available.
   // Skip the cross-process 100ms SendMessageTimeoutW round-trip in that case.
   if (hwnd != nullptr && IsWindow (hwnd) && (size <= 48 || exe.empty ())) {
-    HICON icon = (HICON)SendMessageTimeoutW (hwnd, WM_GETICON, ICON_BIG, 0,
-                                             SMTO_ABORTIFHUNG, 100, nullptr);
+    DWORD_PTR icon_res = 0;
+    HICON icon = nullptr;
+    if (SendMessageTimeoutW (hwnd, WM_GETICON, ICON_BIG, 0,
+                             SMTO_ABORTIFHUNG, 100, &icon_res) != 0) {
+      icon = reinterpret_cast<HICON> (icon_res);
+    }
     bool owned = false;
     if (icon == nullptr)
       icon = (HICON)GetClassLongPtrW (hwnd, GCLP_HICON);

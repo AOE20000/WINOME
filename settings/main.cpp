@@ -476,6 +476,10 @@ int main(int argc, char** argv) {
   winome::fonts::init_isolated_font_map(font_opts);
   state.t_after_fontmap_us = g_get_monotonic_time();
 
+#if GTK_CHECK_VERSION(4, 18, 0)
+  gtk_disable_portals();
+#endif
+
   // Always use G_APPLICATION_NON_UNIQUE (null app_id) to skip GLib's heavy
   // Win32 unique-app/GDBus bootstrap; our lightweight Win32 WM_COPYDATA
   // message window above handles single-instance activation in <5ms.

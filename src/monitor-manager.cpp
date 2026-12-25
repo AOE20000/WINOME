@@ -218,11 +218,18 @@ void on_secondary_window_destroyed(GtkWidget* widget,
   }
 }
 
-void restore_secondary_monitor_workarea(const RECT& mon_rect) {
+void restore_secondary_monitor_workarea(const RECT& mon_rect,
+                                        bool broadcast_change = false) {
   if (mon_rect.right <= mon_rect.left || mon_rect.bottom <= mon_rect.top)
     return;
   RECT restore = mon_rect;
-  SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore, SPIF_SENDCHANGE);
+  // Pass fWinIni = 0 during runtime (display change / OS primary migration):
+  // SPIF_SENDCHANGE broadcasts WM_SETTINGCHANGE synchronously on the GTK main
+  // thread to every top-level window, stalling for ~10-11s when Explorer is
+  // mid-display-change and triggering Shell_TrayWnd workarea ping-pong.
+  // Only broadcast SPIF_SENDCHANGE when restoring the desktop on shell exit.
+  SystemParametersInfoW(SPI_SETWORKAREA, 0, &restore,
+                        broadcast_change ? SPIF_SENDCHANGE : 0);
 }
 
 bool has_visible_secondary_taskbar_on_monitor(HMONITOR hmon) {
@@ -295,7 +302,8 @@ void apply_secondary_monitor_workarea(SecondaryPanelSlot* slot,
   }
 }
 
-void destroy_secondary_slot(SecondaryPanelSlot* slot) {
+void destroy_secondary_slot(SecondaryPanelSlot* slot,
+                            bool broadcast_change = false) {
   if (slot == nullptr)
     return;
   HWND hwnd = slot->hwnd;
@@ -307,12 +315,12 @@ void destroy_secondary_slot(SecondaryPanelSlot* slot) {
     g_mm.cbs.unregister_panel(hwnd);
   if (win != nullptr)
     gtk_window_destroy(GTK_WINDOW(win));
-  restore_secondary_monitor_workarea(old_rect);
+  restore_secondary_monitor_workarea(old_rect, broadcast_change);
 }
 
-void destroy_all_secondary_panels() {
+void destroy_all_secondary_panels(bool broadcast_change = false) {
   for (auto& slot : g_mm.secondary_panels)
-    destroy_secondary_slot(&slot);
+    destroy_secondary_slot(&slot, broadcast_change);
   g_mm.secondary_panels.clear();
 }
 
@@ -855,6 +863,8 @@ void cancel_os_primary_recover_timers() {
   }
 }
 
+void monitor_manager_sync_impl(bool emit_display_changed);
+
 }  // namespace
 
 bool monitor_manager_set_shell_primary_monitor(HMONITOR mon,
@@ -881,9 +891,18 @@ bool monitor_manager_set_shell_primary_monitor(HMONITOR mon,
   if (want_os_sync && sync_windows_os_primary_display(target_dev)) {
     did_os_primary_sync = true;
     mon = monitor_manager_primary_monitor();
-    monitor_manager_sync();
+    // Suppress on_display_changed inside sync here because
+    // on_os_primary_display_changed() immediately below runs the full
+    // display/workspace/overview/plugin notification pass once.
+    monitor_manager_sync_impl(/*emit_display_changed=*/false);
     if (g_mm.cbs.on_os_primary_display_changed != nullptr)
       g_mm.cbs.on_os_primary_display_changed();
+    else if (g_mm.cbs.on_display_changed != nullptr) {
+      MONITORINFO pmi{};
+      pmi.cbSize = sizeof(pmi);
+      if (mon != nullptr && GetMonitorInfoW(mon, &pmi))
+        g_mm.cbs.on_display_changed(pmi.rcMonitor);
+    }
     cancel_os_primary_recover_timers();
     if (gtk_is_initialized()) {
       g_mm.os_primary_recover_id1 =
@@ -956,6 +975,12 @@ bool monitor_manager_is_panel_hwnd(HWND hwnd) {
 }
 
 void monitor_manager_sync() {
+  monitor_manager_sync_impl(/*emit_display_changed=*/true);
+}
+
+namespace {
+
+void monitor_manager_sync_impl(bool emit_display_changed) {
   if (!g_mm.initialized)
     return;
 
@@ -980,12 +1005,12 @@ void monitor_manager_sync() {
       SystemParametersInfoW(SPI_SETWORKAREA, 0, &work, 0);
     }
   }
-  if (g_mm.cbs.on_display_changed != nullptr)
+  if (emit_display_changed && g_mm.cbs.on_display_changed != nullptr)
     g_mm.cbs.on_display_changed(primary.monitor_rect);
 
   if (!get_config().multi_monitor_panels ||
       g_mm.cbs.create_secondary_panel == nullptr) {
-    destroy_all_secondary_panels();
+    destroy_all_secondary_panels(/*broadcast_change=*/false);
     return;
   }
 
@@ -1067,6 +1092,8 @@ void monitor_manager_sync() {
   }
   monitor_manager_apply_secondary_workareas();
 }
+
+}  // namespace
 
 void monitor_manager_apply_secondary_workareas() {
   if (!g_mm.initialized || !get_config().multi_monitor_panels)
@@ -1407,7 +1434,7 @@ void monitor_manager_shutdown() {
   g_mm.shell_primary_device.clear();
   cancel_launch_watch();
 
-  destroy_all_secondary_panels();
+  destroy_all_secondary_panels(/*broadcast_change=*/true);
 
   if (g_mm.watcher_hwnd != nullptr) {
     if (g_mm.display_power_notify != nullptr) {

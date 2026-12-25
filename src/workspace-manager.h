@@ -648,6 +648,10 @@ bool transfer_window_to_monitor_workspace(HWND hwnd,
 // Synchronize dynamic workspaces for @mon (returns true if count changed).
 bool sync_dynamic_workspaces(HMONITOR mon);
 
+// Reconcile live windows ONCE and synchronize dynamic workspaces across all
+// connected monitors (avoids N redundant EnumWindows passes on linked open).
+bool sync_dynamic_workspaces_all();
+
 // True if create/remove/move workspace operations are supported right now.
 bool can_manage_workspaces();
 

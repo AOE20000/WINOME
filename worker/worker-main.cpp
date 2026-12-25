@@ -774,7 +774,7 @@ int main(int argc, char** argv) {
 
   winome::WorkerPipeChannel pipe;
   if (!serve_mode) {
-    if (!pipe.connect_client(utf8_to_wide(pipe_utf8), 5000, stop_event)) {
+    if (!pipe.connect_client(utf8_to_wide(pipe_utf8), 8000, stop_event)) {
       exiting.store(true, std::memory_order_release);
       SetEvent(stop_event);
       if (parent_watcher.joinable())

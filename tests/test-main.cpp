@@ -6797,6 +6797,48 @@ int main() {
 
     client.stop();
     CHECK(client.health().state == winome::WorkerState::Stopped);
+
+    // Verify automatic circuit-breaker cooldown recovery when trip_cooldown_ms > 0.
+    {
+      winome::WorkerDomainConfig ccfg;
+      ccfg.domain = "echo";
+      ccfg.worker_exe_override = winome::resolve_worker_executable_path();
+      ccfg.max_memory_mb = 64;
+      ccfg.heartbeat_interval_ms = 200;
+      ccfg.heartbeat_timeout_ms = 300;
+      ccfg.max_missed_heartbeats = 2;
+      ccfg.restart_backoff_base_ms = 50;
+      ccfg.crash_trip_threshold = 1;
+      ccfg.crash_trip_window_ms = 60000;
+      ccfg.trip_cooldown_ms = 350;
+
+      winome::WorkerDomainClient auto_client;
+      CHECK(auto_client.start(ccfg));
+      CHECK(auto_client.wait_until_running(4000));
+      const auto h0 = auto_client.health();
+      (void)auto_client.send_async("fault.crash", "{}");
+      bool saw_tripped = false;
+      bool auto_recovered = false;
+      for (int i = 0; i < 100; ++i) {
+        Sleep(40);
+        const auto h = auto_client.health();
+        if (h.state == winome::WorkerState::Tripped)
+          saw_tripped = true;
+        if (saw_tripped && h.state == winome::WorkerState::Running &&
+            h.generation > h0.generation) {
+          auto_recovered = true;
+          break;
+        }
+      }
+      CHECK(saw_tripped);
+      CHECK(auto_recovered);
+      std::string cd, ce, cecho;
+      CHECK(auto_client.request_sync("echo", "{\"msg\":\"after-cooldown\"}",
+                                     &cd, &ce, 2000));
+      CHECK(winome::worker_json_get_string(cd, "echo", &cecho) &&
+            cecho == "after-cooldown");
+      auto_client.stop();
+    }
   }
 
   // --- Phase 1: Out-of-process "system" worker domain & JSON array tests ---

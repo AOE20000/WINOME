@@ -603,10 +603,12 @@ void media_worker_init() {
   cfg.expose_shared_service = true;
   cfg.max_memory_mb = 256;  // Room for WGC double-buffered 4K frames + icon scan
   cfg.heartbeat_interval_ms = 2000;
-  cfg.heartbeat_timeout_ms = 2500;
-  cfg.max_missed_heartbeats = 3;
+  cfg.heartbeat_timeout_ms = 3000;
+  cfg.max_missed_heartbeats = 4;
+  cfg.connect_timeout_ms = 8000;
   cfg.crash_trip_threshold = 3;
   cfg.crash_trip_window_ms = 60000;
+  cfg.trip_cooldown_ms = 30000;
   cfg.on_event = on_media_worker_event;
   cfg.on_state_changed = on_media_worker_state;
   s.client.start(cfg);
@@ -719,12 +721,17 @@ RECT compute_wgc_crop_rect(const RECT& host_rect,
 }
 
 LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
-  static ULONGLONG s_last_negative_ms = 0;
-  static RECT s_last_negative_rect{};
+  struct NegCacheEntry {
+    RECT rect{};
+    ULONGLONG ms = 0;
+  };
+  static NegCacheEntry s_neg_cache[8]{};
   const ULONGLONG now_ms = GetTickCount64();
-  if (s_last_negative_ms != 0 && (now_ms - s_last_negative_ms) < 2000 &&
-      EqualRect(&s_last_negative_rect, &monitor_rect)) {
-    return LiveWallpaperTarget{};
+  for (const auto& entry : s_neg_cache) {
+    if (entry.ms != 0 && (now_ms - entry.ms) < 2000 &&
+        EqualRect(&entry.rect, &monitor_rect)) {
+      return LiveWallpaperTarget{};
+    }
   }
 
   LiveWallpaperTarget best;
@@ -789,10 +796,22 @@ LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
     inspect_children(ww, inspect_children, 0);
   }
   if (!best.active) {
-    s_last_negative_ms = now_ms;
-    s_last_negative_rect = monitor_rect;
+    NegCacheEntry* slot = &s_neg_cache[0];
+    for (auto& entry : s_neg_cache) {
+      if (EqualRect(&entry.rect, &monitor_rect)) {
+        slot = &entry;
+        break;
+      }
+      if (entry.ms < slot->ms)
+        slot = &entry;
+    }
+    slot->rect = monitor_rect;
+    slot->ms = now_ms;
   } else {
-    s_last_negative_ms = 0;
+    for (auto& entry : s_neg_cache) {
+      if (EqualRect(&entry.rect, &monitor_rect))
+        entry.ms = 0;
+    }
   }
   return best;
 }

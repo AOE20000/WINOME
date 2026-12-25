@@ -405,10 +405,12 @@ void explorer_worker_init() {
   cfg.expose_shared_service = true;
   cfg.max_memory_mb = 96;
   cfg.heartbeat_interval_ms = 2000;
-  cfg.heartbeat_timeout_ms = 2000;
-  cfg.max_missed_heartbeats = 3;
+  cfg.heartbeat_timeout_ms = 3000;
+  cfg.max_missed_heartbeats = 4;
+  cfg.connect_timeout_ms = 8000;
   cfg.crash_trip_threshold = 3;
   cfg.crash_trip_window_ms = 60000;
+  cfg.trip_cooldown_ms = 30000;
   cfg.on_event = on_explorer_worker_event;
   cfg.on_state_changed = on_explorer_worker_state;
   c.client.start(cfg);
@@ -723,6 +725,16 @@ bool unpin_window(HWND hwnd) {
   bool ok = false;
   (void)worker_json_get_bool(resp, "ok", &ok);
   return ok;
+}
+
+void unpin_window_async(HWND hwnd) {
+  if (hwnd == nullptr)
+    return;
+  const std::string params =
+      "{\"hwnd\":" +
+      std::to_string(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(hwnd))) +
+      "}";
+  (void)ecache().client.send_async("vd.unpin_window_async", params);
 }
 
 bool move_window_to_desktop(HWND hwnd, int target_index) {

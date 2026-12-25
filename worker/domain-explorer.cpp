@@ -168,6 +168,13 @@ class ExplorerDomainHandler final : public IWorkerDomainHandler {
       *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
       return true;
     }
+    if (op == "vd.unpin_window_async") {
+      uint64_t h = 0;
+      (void)worker_json_get_uint64(params_json, "hwnd", &h);
+      vd::unpin_window_async(reinterpret_cast<HWND>(static_cast<uintptr_t>(h)));
+      *out_data_json = "{\"ok\":true}";
+      return true;
+    }
     if (op == "vd.move_window") {
       uint64_t h = 0;
       int64_t idx = 0;

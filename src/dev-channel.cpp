@@ -234,10 +234,11 @@ bool run_on_gtk_main_sync(std::function<void()> fn, int timeout_ms = 5000) {
     fn();
     return true;
   }
+  enum class SyncState { Pending, Running, Done, Cancelled };
   struct SyncTask {
     std::mutex mu;
     std::condition_variable cv;
-    bool done = false;
+    SyncState state = SyncState::Pending;
     std::function<void()> fn;
   };
   auto st = std::make_shared<SyncTask>();
@@ -249,11 +250,19 @@ bool run_on_gtk_main_sync(std::function<void()> fn, int timeout_ms = 5000) {
         auto* h = static_cast<std::shared_ptr<SyncTask>*>(ud);
         auto task = *h;
         delete h;
-        if (task && task->fn)
-          task->fn();
-        if (task) {
+        if (!task)
+          return G_SOURCE_REMOVE;
+        {
           std::lock_guard<std::mutex> lk(task->mu);
-          task->done = true;
+          if (task->state != SyncState::Pending)
+            return G_SOURCE_REMOVE;
+          task->state = SyncState::Running;
+        }
+        if (task->fn)
+          task->fn();
+        {
+          std::lock_guard<std::mutex> lk(task->mu);
+          task->state = SyncState::Done;
           task->cv.notify_all();
         }
         return G_SOURCE_REMOVE;
@@ -261,8 +270,20 @@ bool run_on_gtk_main_sync(std::function<void()> fn, int timeout_ms = 5000) {
       holder, nullptr);
 
   std::unique_lock<std::mutex> lk(st->mu);
-  return st->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
-                         [&] { return st->done; });
+  if (st->cv.wait_for(lk, std::chrono::milliseconds(timeout_ms),
+                      [&] { return st->state == SyncState::Done; })) {
+    return true;
+  }
+  if (st->state == SyncState::Pending) {
+    // GTK main has not started executing fn(); cancel atomically so it will
+    // never touch caller stack captures if GTK main resumes later.
+    st->state = SyncState::Cancelled;
+    return false;
+  }
+  // GTK main is already executing fn() right now; wait for completion so
+  // caller stack captures remain valid until fn() returns.
+  st->cv.wait(lk, [&] { return st->state == SyncState::Done; });
+  return true;
 }
 
 static std::string g_live_debug_css_text;
@@ -302,6 +323,25 @@ void attach_provider_on_gtk_main(GtkCssProvider** slot, const std::string& css) 
         disp, GTK_STYLE_PROVIDER(*slot),
         GTK_STYLE_PROVIDER_PRIORITY_USER - 1);
   }
+}
+
+void detach_providers_async_on_gtk_main(
+    std::vector<GtkCssProvider*> providers) {
+  if (providers.empty() || !gtk_is_initialized())
+    return;
+  auto* list = new std::vector<GtkCssProvider*>(std::move(providers));
+  g_main_context_invoke_full(
+      g_main_context_default(), G_PRIORITY_HIGH_IDLE,
+      +[](gpointer ud) -> gboolean {
+        auto* v = static_cast<std::vector<GtkCssProvider*>*>(ud);
+        for (auto* p : *v) {
+          GtkCssProvider* tmp = p;
+          attach_provider_on_gtk_main(&tmp, "");
+        }
+        delete v;
+        return G_SOURCE_REMOVE;
+      },
+      list, nullptr);
 }
 
 HWND gtk_widget_hwnd(GtkWidget* w) {
@@ -2154,17 +2194,50 @@ bool dev_style_upsert(const std::string& layer_id,
   }
 
   if (gtk_is_initialized()) {
-    GtkCssProvider* new_prov = nullptr;
-    run_on_gtk_main_sync([&] {
-      attach_provider_on_gtk_main(&old_prov, "");
-      attach_provider_on_gtk_main(&new_prov, css);
+    struct SwapState {
+      GtkCssProvider* old_prov = nullptr;
+      GtkCssProvider* new_prov = nullptr;
+      std::string css;
+    };
+    auto swap = std::make_shared<SwapState>();
+    swap->old_prov = old_prov;
+    swap->css = css;
+    const bool ran = run_on_gtk_main_sync([swap] {
+      attach_provider_on_gtk_main(&swap->old_prov, "");
+      attach_provider_on_gtk_main(&swap->new_prov, swap->css);
     });
-    std::lock_guard<std::mutex> lk(g_style_layers_mu);
-    auto it = g_named_style_layers.find(layer_id);
-    if (it != g_named_style_layers.end()) {
-      it->second.provider = new_prov;
-    } else if (new_prov != nullptr) {
-      run_on_gtk_main_sync([&] { attach_provider_on_gtk_main(&new_prov, ""); });
+    if (!ran) {
+      // GTK main was busy beyond timeout; restore or asynchronously detach
+      // old_prov so it is neither leaked nor dereferenced on a dead stack.
+      if (swap->old_prov != nullptr) {
+        std::lock_guard<std::mutex> lk(g_style_layers_mu);
+        auto it = g_named_style_layers.find(layer_id);
+        if (it != g_named_style_layers.end() && it->second.provider == nullptr) {
+          it->second.provider = swap->old_prov;
+        } else {
+          detach_providers_async_on_gtk_main({swap->old_prov});
+        }
+      }
+      if (out_err) *out_err = "gtk main thread busy (timeout applying style layer)";
+      return false;
+    }
+    GtkCssProvider* orphan_new = nullptr;
+    {
+      std::lock_guard<std::mutex> lk(g_style_layers_mu);
+      auto it = g_named_style_layers.find(layer_id);
+      if (it != g_named_style_layers.end()) {
+        it->second.provider = swap->new_prov;
+      } else {
+        orphan_new = swap->new_prov;
+      }
+    }
+    if (orphan_new != nullptr) {
+      auto detach = std::make_shared<GtkCssProvider*>(orphan_new);
+      if (!run_on_gtk_main_sync([detach] {
+            attach_provider_on_gtk_main(detach.get(), "");
+          })) {
+        detach_providers_async_on_gtk_main({orphan_new});
+      }
     }
   }
   debug_append_log("dev", "style layer upserted: " + layer_id + " (" +
@@ -2185,7 +2258,12 @@ bool dev_style_remove(const std::string& layer_id) {
     }
   }
   if (old_prov != nullptr && gtk_is_initialized()) {
-    run_on_gtk_main_sync([&] { attach_provider_on_gtk_main(&old_prov, ""); });
+    auto detach = std::make_shared<GtkCssProvider*>(old_prov);
+    if (!run_on_gtk_main_sync([detach] {
+          attach_provider_on_gtk_main(detach.get(), "");
+        })) {
+      detach_providers_async_on_gtk_main({old_prov});
+    }
   }
   return found;
 }
@@ -2208,12 +2286,15 @@ size_t dev_style_remove_by_prefix(const std::string& prefix) {
     }
   }
   if (!to_remove.empty() && gtk_is_initialized()) {
-    run_on_gtk_main_sync([&] {
-      for (auto* p : to_remove) {
-        GtkCssProvider* tmp = p;
-        attach_provider_on_gtk_main(&tmp, "");
-      }
-    });
+    auto list = std::make_shared<std::vector<GtkCssProvider*>>(to_remove);
+    if (!run_on_gtk_main_sync([list] {
+          for (auto* p : *list) {
+            GtkCssProvider* tmp = p;
+            attach_provider_on_gtk_main(&tmp, "");
+          }
+        })) {
+      detach_providers_async_on_gtk_main(std::move(to_remove));
+    }
   }
   return count;
 }
@@ -2229,12 +2310,15 @@ void dev_style_clear_all() {
     g_named_style_layers.clear();
   }
   if (!to_remove.empty() && gtk_is_initialized()) {
-    run_on_gtk_main_sync([&] {
-      for (auto* p : to_remove) {
-        GtkCssProvider* tmp = p;
-        attach_provider_on_gtk_main(&tmp, "");
-      }
-    });
+    auto list = std::make_shared<std::vector<GtkCssProvider*>>(to_remove);
+    if (!run_on_gtk_main_sync([list] {
+          for (auto* p : *list) {
+            GtkCssProvider* tmp = p;
+            attach_provider_on_gtk_main(&tmp, "");
+          }
+        })) {
+      detach_providers_async_on_gtk_main(std::move(to_remove));
+    }
   }
 }
 

@@ -630,10 +630,12 @@ void system_worker_init() {
   cfg.expose_shared_service = true;
   cfg.max_memory_mb = 96;
   cfg.heartbeat_interval_ms = 2000;
-  cfg.heartbeat_timeout_ms = 2000;
-  cfg.max_missed_heartbeats = 3;
+  cfg.heartbeat_timeout_ms = 3000;
+  cfg.max_missed_heartbeats = 4;
+  cfg.connect_timeout_ms = 8000;
   cfg.crash_trip_threshold = 3;
   cfg.crash_trip_window_ms = 60000;
+  cfg.trip_cooldown_ms = 30000;
   cfg.on_event = on_system_worker_event;
   cfg.on_state_changed = on_system_worker_state;
   c.client.start(cfg);

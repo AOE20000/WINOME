@@ -50,7 +50,10 @@ struct WorkerDomainConfig {
   int64_t crash_trip_window_ms = 60000;
   int restart_backoff_base_ms = 200;
   int restart_backoff_max_ms = 4000;
-  int connect_timeout_ms = 4000;
+  int connect_timeout_ms = 8000;
+  // When > 0, automatically exit Tripped state after this cooldown and attempt
+  // recovery instead of remaining permanently tripped until manual reset.
+  int trip_cooldown_ms = 0;
 
   // When true, the supervised worker also exposes a multi-client per-user
   // shared service pipe (\\.\pipe\WINOME_Service_<domain>, or namespaced via

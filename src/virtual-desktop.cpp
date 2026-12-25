@@ -1820,6 +1820,17 @@ unpin_window (HWND hwnd)
   return job->ok;
 }
 
+void
+unpin_window_async (HWND hwnd)
+{
+  if (hwnd == nullptr)
+    return;
+  auto job = std::make_shared<Job> ();
+  job->op = Job::Op::UnpinWindow;
+  job->in_hwnd = hwnd;
+  run_on_worker (job, false);
+}
+
 bool
 move_window_to_desktop (HWND hwnd, int target_index)
 {

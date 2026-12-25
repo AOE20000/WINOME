@@ -740,13 +740,31 @@ void WorkerDomainClient::supervisor_loop() {
     const bool tripped = record_crash_and_check_trip(steady_now_ms());
     if (tripped) {
       set_state(WorkerState::Tripped, fail_reason);
-      std::unique_lock<std::mutex> lk(mu_);
-      state_cv_.wait(lk, [&] {
-        return stop_requested_.load(std::memory_order_acquire) ||
-               breaker_reset_requested_ || manual_restart_requested_;
-      });
-      breaker_reset_requested_ = false;
-      manual_restart_requested_ = false;
+      bool auto_recovered = false;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        auto wake_pred = [&] {
+          return stop_requested_.load(std::memory_order_acquire) ||
+                 breaker_reset_requested_ || manual_restart_requested_;
+        };
+        if (cfg_.trip_cooldown_ms > 0) {
+          const bool woke = state_cv_.wait_for(
+              lk, std::chrono::milliseconds(cfg_.trip_cooldown_ms), wake_pred);
+          if (!woke && !stop_requested_.load(std::memory_order_acquire)) {
+            crash_timestamps_ms_.clear();
+            health_.missed_heartbeats = 0;
+            auto_recovered = true;
+          }
+        } else {
+          state_cv_.wait(lk, wake_pred);
+        }
+        breaker_reset_requested_ = false;
+        manual_restart_requested_ = false;
+      }
+      if (auto_recovered) {
+        pending_restart_reason = "trip_cooldown_auto_recovery";
+        set_state(WorkerState::Restarting, pending_restart_reason);
+      }
       consecutive_failures = 0;
       continue;
     }

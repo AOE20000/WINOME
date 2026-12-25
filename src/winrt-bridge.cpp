@@ -990,7 +990,7 @@ bool winrt_get_media_info(WinomeMediaInfo* out) {
     ComPtr op;
     if (SUCCEEDED(vcall<HRESULT>(session.ptr, 7, op.put())) && op) {
       ComPtr props_raw;
-      if (await_operation_result(op.ptr, props_raw.put(), 1200) && props_raw) {
+      if (await_operation_result(op.ptr, props_raw.put(), 2000) && props_raw) {
         ComPtr props = qi(props_raw.ptr, kIID_IGSMTCMediaProps);
         if (props) {
           WINOME_HSTRING h_title = nullptr;
@@ -1011,7 +1011,7 @@ bool winrt_get_media_info(WinomeMediaInfo* out) {
       st->info.active = true;
       st->ok = true;
     }
-  }, 2000);
+  }, 3500);
 
   if (!completed) {
     capability_record_failure(SubsystemId::WinRtSmtc,
@@ -1096,7 +1096,7 @@ bool winrt_get_notifications(std::vector<WinomeSystemNotification>* out,
     }
 
     ComPtr view;
-    if (!await_operation_result(op.ptr, view.put(), 1500) || !view)
+    if (!await_operation_result(op.ptr, view.put(), 2000) || !view)
       return;
 
     unsigned count = 0;
@@ -1197,7 +1197,7 @@ bool winrt_get_notifications(std::vector<WinomeSystemNotification>* out,
         st->list.push_back(std::move(item));
     }
     st->ok = true;
-  }, 2000);
+  }, 3500);
 
   if (!completed) {
     capability_record_failure(SubsystemId::WinRtNotifications,

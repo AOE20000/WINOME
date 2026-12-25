@@ -3297,8 +3297,33 @@ capture_shared_open_snapshot (void)
   const gint64 snap_t0 = g_get_monotonic_time ();
   SharedOpenSnapshot snap{};
   snap.mode = ws::effective_mode ();
-  if (snap.mode == ws::MultiMonitorWorkspaceMode::Independent)
+  if (snap.mode == ws::MultiMonitorWorkspaceMode::Independent) {
+    // Reconcile Independent workspace model ONCE across all monitors and
+    // perform ONE global EnumWindows pass so linked multi-monitor opening
+    // avoids 2*N redundant EnumWindows + OpenProcess passes.
+    ws::sync_dynamic_workspaces_all ();
+    std::vector<OvWindowInfo> raw_global;
+    EnumContext ctx{nullptr, RECT{0, 0, 0, 0}, &raw_global, false, true,
+                    winome::get_config ().overview_window_blacklist, false};
+    EnumWindows (collect_windows, reinterpret_cast<LPARAM> (&ctx));
+    snap.global_windows.reserve (raw_global.size ());
+    snap.window_monitors.reserve (raw_global.size ());
+    snap.window_desktops.reserve (raw_global.size ());
+    snap.window_cloaked.reserve (raw_global.size ());
+    for (const OvWindowInfo &w : raw_global) {
+      HMONITOR mon = MonitorFromRect (&w.rect, MONITOR_DEFAULTTONULL);
+      const int d = ws::window_workspace (w.hwnd, mon);
+      if (d < 0)
+        continue;
+      snap.global_windows.push_back (w);
+      snap.window_monitors.push_back (mon);
+      snap.window_desktops.push_back (d);
+      snap.window_cloaked.push_back (0);
+      snap.hwnd_desktop_map[w.hwnd] = d;
+    }
+    snap.valid = true;
     return snap;
+  }
 
   // Single global EnumWindows + single batched COM roundtrip across ALL
   // monitors so linked multi-monitor opening never repeats N COM queries.
@@ -3422,6 +3447,34 @@ sync_dynamic_workspaces (HMONITOR monitor, const RECT &monitor_rect,
 {
   const ws::MultiMonitorWorkspaceMode mode = ws::effective_mode ();
   if (mode == ws::MultiMonitorWorkspaceMode::Independent) {
+    if (shared_snap != nullptr && shared_snap->valid &&
+        shared_snap->mode == ws::MultiMonitorWorkspaceMode::Independent) {
+      std::vector<vd::DesktopInfo> ds = ws::desktops_for_monitor (monitor);
+      std::vector<OvWindowInfo> all;
+      std::vector<int> win_desk;
+      all.reserve (shared_snap->global_windows.size ());
+      win_desk.reserve (shared_snap->global_windows.size ());
+      for (size_t i = 0; i < shared_snap->global_windows.size (); ++i) {
+        if (shared_snap->window_monitors[i] != monitor)
+          continue;
+        OvWindowInfo w = shared_snap->global_windows[i];
+        OffsetRect (&w.rect, -monitor_rect.left, -monitor_rect.top);
+        const int d = shared_snap->window_desktops[i];
+        all.push_back (w);
+        win_desk.push_back (d);
+        if (out_hwnd_map != nullptr)
+          (*out_hwnd_map)[w.hwnd] = d;
+      }
+      if (out_all != nullptr)
+        *out_all = std::move (all);
+      if (out_window_desktop != nullptr)
+        *out_window_desktop = std::move (win_desk);
+      if (out_desktops != nullptr)
+        *out_desktops = std::move (ds);
+      if (out_active_index != nullptr)
+        *out_active_index = ws::active_for_monitor (monitor);
+      return false;
+    }
     const bool changed = ws::sync_dynamic_workspaces (monitor);
     std::vector<OvWindowInfo> raw_mon;
     EnumContext ctx{monitor, monitor_rect, &raw_mon, false, true,
@@ -10348,18 +10401,38 @@ acquire_overview_foreground (HWND hwnd)
     return;
   apply_ex_styles (hwnd);
   if (GetForegroundWindow () != hwnd && !SetForegroundWindow (hwnd)) {
-    // Unlock Windows foreground activation across AppContainer/UWP threads
-    // (such as StartMenuExperienceHost.exe) where AttachThreadInput fails,
-    // which also automatically light-dismisses an open native Start menu.
+    // 1) Non-blocking Win32 foreground lock release FIRST: never attach our
+    // GTK UI thread to a foreign window's input queue before trying zero-block
+    // SendInput unlock (AttachThreadInput against a fullscreen DirectX game or
+    // busy/hung app blocks our main loop for 1.5-15s).
     INPUT unlock_input = {};
     unlock_input.type = INPUT_KEYBOARD;
     unlock_input.ki.wVk = 0xFF;
     unlock_input.ki.dwExtraInfo = 0x574E4F31;  // kSyntheticWinExtra
     unlock_input.ki.dwFlags = KEYEVENTF_KEYUP;
     SendInput (1, &unlock_input, sizeof (INPUT));
+    AllowSetForegroundWindow (ASFW_ANY);
     if (!SetForegroundWindow (hwnd)) {
+      INPUT pair[2] = {};
+      pair[0].type = INPUT_KEYBOARD;
+      pair[0].ki.wVk = 0xFF;
+      pair[0].ki.dwExtraInfo = 0x574E4F31;
+      pair[1].type = INPUT_KEYBOARD;
+      pair[1].ki.wVk = 0xFF;
+      pair[1].ki.dwExtraInfo = 0x574E4F31;
+      pair[1].ki.dwFlags = KEYEVENTF_KEYUP;
+      SendInput (2, pair, sizeof (INPUT));
+      AllowSetForegroundWindow (ASFW_ANY);
+      BringWindowToTop (hwnd);
+      SetForegroundWindow (hwnd);
+    }
+    // 2) Only use AttachThreadInput as a fallback for normal, responsive,
+    // non-UWP, non-fullscreen Win32 windows.
+    if (GetForegroundWindow () != hwnd) {
       HWND fg = GetForegroundWindow ();
-      if (fg != nullptr && IsWindow (fg)) {
+      if (fg != nullptr && IsWindow (fg) && !IsHungAppWindow (fg) &&
+          !is_uwp_or_shell_focus_window (fg) &&
+          !winome::is_fullscreen_target_window (fg)) {
         DWORD fg_tid = GetWindowThreadProcessId (fg, nullptr);
         DWORD cur_tid = GetCurrentThreadId ();
         if (fg_tid != 0 && fg_tid != cur_tid &&
@@ -10370,41 +10443,29 @@ acquire_overview_foreground (HWND hwnd)
           AttachThreadInput (cur_tid, fg_tid, FALSE);
         }
       }
-      if (GetForegroundWindow () != hwnd) {
-        INPUT pair[2] = {};
-        pair[0].type = INPUT_KEYBOARD;
-        pair[0].ki.wVk = 0xFF;
-        pair[0].ki.dwExtraInfo = 0x574E4F31;
-        pair[1].type = INPUT_KEYBOARD;
-        pair[1].ki.wVk = 0xFF;
-        pair[1].ki.dwExtraInfo = 0x574E4F31;
-        pair[1].ki.dwFlags = KEYEVENTF_KEYUP;
-        SendInput (2, pair, sizeof (INPUT));
+    }
+    if (GetForegroundWindow () != hwnd) {
+      HWND fg = GetForegroundWindow ();
+      if (!winome::is_fullscreen_target_window (fg))
+        SwitchToThisWindow (hwnd, TRUE);
+      if (GetForegroundWindow () != hwnd &&
+          is_uwp_or_shell_focus_window (GetForegroundWindow ())) {
+        // Win11 AppContainer CoreWindow (Start/Search/QuickSettings/Input)
+        // and UWP ApplicationFrameWindow sometimes ignore VK=0xFF foreground
+        // unlock; a synthetic VK_MENU pulse releases the foreground lock
+        // without triggering a classic Win32 menu bar.
+        INPUT alt_pair[2] = {};
+        alt_pair[0].type = INPUT_KEYBOARD;
+        alt_pair[0].ki.wVk = VK_MENU;
+        alt_pair[0].ki.dwExtraInfo = 0x574E4F31;
+        alt_pair[1].type = INPUT_KEYBOARD;
+        alt_pair[1].ki.wVk = VK_MENU;
+        alt_pair[1].ki.dwExtraInfo = 0x574E4F31;
+        alt_pair[1].ki.dwFlags = KEYEVENTF_KEYUP;
+        SendInput (2, alt_pair, sizeof (INPUT));
         AllowSetForegroundWindow (ASFW_ANY);
         BringWindowToTop (hwnd);
         SetForegroundWindow (hwnd);
-      }
-      if (GetForegroundWindow () != hwnd) {
-        SwitchToThisWindow (hwnd, TRUE);
-        if (GetForegroundWindow () != hwnd &&
-            is_uwp_or_shell_focus_window (GetForegroundWindow ())) {
-          // Win11 AppContainer CoreWindow (Start/Search/QuickSettings/Input)
-          // and UWP ApplicationFrameWindow sometimes ignore VK=0xFF foreground
-          // unlock; a synthetic VK_MENU pulse releases the foreground lock
-          // without triggering a classic Win32 menu bar.
-          INPUT alt_pair[2] = {};
-          alt_pair[0].type = INPUT_KEYBOARD;
-          alt_pair[0].ki.wVk = VK_MENU;
-          alt_pair[0].ki.dwExtraInfo = 0x574E4F31;
-          alt_pair[1].type = INPUT_KEYBOARD;
-          alt_pair[1].ki.wVk = VK_MENU;
-          alt_pair[1].ki.dwExtraInfo = 0x574E4F31;
-          alt_pair[1].ki.dwFlags = KEYEVENTF_KEYUP;
-          SendInput (2, alt_pair, sizeof (INPUT));
-          AllowSetForegroundWindow (ASFW_ANY);
-          BringWindowToTop (hwnd);
-          SetForegroundWindow (hwnd);
-        }
       }
     }
   }
@@ -10412,9 +10473,19 @@ acquire_overview_foreground (HWND hwnd)
     SetFocus (hwnd);
   if (GetForegroundWindow () != hwnd) {
     HWND cur_fg = GetForegroundWindow ();
-    g_print ("[ov-focus] acquire_foreground failed target=%p fg=%p(%s)\n",
-             static_cast<void *> (hwnd), static_cast<void *> (cur_fg),
-             hwnd_class_utf8_diag (cur_fg).c_str ());
+    static HWND s_last_fail_target = nullptr;
+    static HWND s_last_fail_fg = nullptr;
+    static gint64 s_last_fail_us = 0;
+    const gint64 now_us = g_get_monotonic_time ();
+    if (hwnd != s_last_fail_target || cur_fg != s_last_fail_fg ||
+        (now_us - s_last_fail_us) >= 2000000) {
+      s_last_fail_target = hwnd;
+      s_last_fail_fg = cur_fg;
+      s_last_fail_us = now_us;
+      g_print ("[ov-focus] acquire_foreground failed target=%p fg=%p(%s)\n",
+               static_cast<void *> (hwnd), static_cast<void *> (cur_fg),
+               hwnd_class_utf8_diag (cur_fg).c_str ());
+    }
   }
   restack_locked ();
 }
@@ -10563,6 +10634,10 @@ bool
 should_reclaim_overview_foreground (HWND fg) const
 {
   if (fg == m_hwnd)
+    return false;
+  // Never let an unfocused secondary monitor's OverviewView fight for Win32
+  // foreground against the focused OverviewView or an external UWP window.
+  if (g_focused_view != nullptr && g_focused_view != this)
     return false;
   if (winome::NativeTaskbar::is_tray_overflow_open () ||
       is_native_tray_or_menu_hwnd (fg)) {

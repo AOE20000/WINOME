@@ -2634,6 +2634,13 @@ main (int argc, char **argv)
   // and ~300-430MB to startup).
   (void)winome::bundled_font_map ();
 
+  // Disable XDG desktop portals before GTK4 initializes: on Windows (GTK 4.18+),
+  // portal probing invokes g_bus_get_sync() -> gdbus.exe autolaunch, which fails
+  // under High IL and can stall gtk_init by 12-16 seconds.
+#if GTK_CHECK_VERSION(4, 18, 0)
+  gtk_disable_portals ();
+#endif
+
   // Pass null application_id with G_APPLICATION_NON_UNIQUE to skip GLib's
   // Win32 GDBus autolaunch (gdbus.exe fails under High IL and stalls gtk_init
   // by ~2s); Local\WINOME_Shell_SingleInstance already enforces single instance.

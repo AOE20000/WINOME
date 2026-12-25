@@ -572,7 +572,7 @@ void sync_primary_only_secondary_pins() {
   for (HWND h : to_pin)
     vd::pin_window_async(h);
   for (HWND h : to_unpin)
-    vd::unpin_window(h);
+    vd::unpin_window_async(h);
 }
 
 gboolean primary_only_sync_tick(gpointer G_GNUC_UNUSED data) {
@@ -699,9 +699,9 @@ void apply_mode_transition() {
   if (need_restore_sw_hidden)
     restore_all_software_hidden_windows();
   if (!restore_moves.empty())
-    execute_batch_moves(restore_moves);
+    enqueue_batch_moves_async(std::move(restore_moves));
   for (HWND h : to_unpin)
-    vd::unpin_window(h);
+    vd::unpin_window_async(h);
 
   if (target == MultiMonitorWorkspaceMode::Independent) {
     const auto live = enumerate_live_windows();
@@ -788,11 +788,9 @@ void on_native_vd_changed(int count, int active_index, void* data) {
         }
       }
       if (!moves.empty())
-        execute_batch_moves(moves);
+        enqueue_batch_moves_async(std::move(moves));
 
-      g_ws.internal_vd_op.store(true, std::memory_order_release);
-      vd::switch_to(IndependentWorkspaceModel::kLiveDesktop);
-      g_ws.internal_vd_op.store(false, std::memory_order_release);
+      enqueue_native_switch_async(IndependentWorkspaceModel::kLiveDesktop);
 
       if (found) {
         g_print("[ws] auto-followed parked window %p -> mon=%p ws=%d\n",
@@ -1308,7 +1306,7 @@ bool move_window_to_workspace(HWND hwnd, HMONITOR mon, int target_index) {
         prev_st = g_ws.model.state_for(mon_key(prev_mon));
       }
     }
-    execute_batch_moves(moves);
+    enqueue_batch_moves_async(std::move(moves));
     emit_change(mon, st.count, st.active);
     if (prev_mon != nullptr && prev_mon != mon)
       emit_change(prev_mon, prev_st.count, prev_st.active);
@@ -1328,7 +1326,7 @@ bool move_window_to_workspace(HWND hwnd, HMONITOR mon, int target_index) {
       need_unpin = (g_ws.auto_pinned_secondary.erase(hwnd) > 0);
     }
     if (need_unpin)
-      vd::unpin_window(hwnd);
+      vd::unpin_window_async(hwnd);
     return vd::move_window_to_desktop(hwnd, target_index);
   }
   return vd::move_window_to_desktop(hwnd, target_index);
@@ -1493,6 +1491,35 @@ bool sync_dynamic_workspaces(HMONITOR mon) {
     return changed;
   }
   return false;
+}
+
+bool sync_dynamic_workspaces_all() {
+  const MultiMonitorWorkspaceMode mode = effective_mode();
+  if (mode != MultiMonitorWorkspaceMode::Independent)
+    return false;
+  const auto monitors = enumerate_monitors();
+  const auto live = enumerate_live_windows();
+  struct PendingEmit {
+    HMONITOR mon;
+    int count;
+    int active;
+  };
+  std::vector<PendingEmit> emits;
+  bool any_changed = false;
+  {
+    std::lock_guard<std::mutex> lk(g_ws.mu);
+    g_ws.model.reconcile(live, GetTickCount64());
+    for (const auto& m : monitors) {
+      if (g_ws.model.sync_dynamic(mon_key(m.hmonitor))) {
+        any_changed = true;
+        const auto st = g_ws.model.state_for(mon_key(m.hmonitor));
+        emits.push_back(PendingEmit{m.hmonitor, st.count, st.active});
+      }
+    }
+  }
+  for (const auto& e : emits)
+    emit_change(e.mon, e.count, e.active);
+  return any_changed;
 }
 
 bool can_manage_workspaces() {

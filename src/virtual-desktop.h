@@ -137,6 +137,7 @@ void shutdown (void);
 
 // Unpin @hwnd from all virtual desktops; FALSE on failure.
 bool unpin_window (HWND hwnd);
+void unpin_window_async (HWND hwnd);
 
 // Move @hwnd to virtual desktop @target_index (0-based); FALSE on failure.
 bool move_window_to_desktop (HWND hwnd, int target_index);
