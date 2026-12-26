@@ -19,7 +19,21 @@ struct JumpListEntry {
   std::wstring target_path; // Resolved file/executable path
   std::wstring arguments;   // Optional launch arguments (tasks)
   bool is_task = false;
+  bool is_pinned = false;
 };
+
+struct JumpListDestEntry {
+  uint64_t entry_id = 0;
+  uint64_t last_recorded_time = 0;
+  int32_t pin_status = -1; // >= 0 means pinned slot index; -1 means unpinned MRU
+  std::wstring path;
+};
+
+// Parse a Windows AutomaticDestinations `DestList` binary stream (v1 Win7/8,
+// v3/v4 Win10/11) and return entries ordered with pinned items first (by
+// pin_status ascending) followed by MRU items (by last_recorded_time descending).
+std::vector<JumpListDestEntry> jump_list_parse_destlist(const uint8_t* data,
+                                                        size_t len);
 
 // Normalize common Windows Known Folder prefixes to their GUID form used by
 // Explorer when computing Jump List AppID hashes.

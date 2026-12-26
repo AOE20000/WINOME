@@ -357,10 +357,33 @@ BOOL CALLBACK restore_xaml_top_proc(HWND hwnd, LPARAM /*lparam*/) {
 
 std::atomic<bool> g_session_locked{false};
 std::atomic<uint64_t> g_allow_native_flyout_until_tick{0};
+std::atomic<uint64_t> g_suppress_taskview_until_tick{0};
+std::atomic<HWND> g_cloaked_taskview_hwnd{nullptr};
 
 bool is_native_flyout_window_active() {
   return GetTickCount64() <
          g_allow_native_flyout_until_tick.load(std::memory_order_acquire);
+}
+
+bool is_taskview_suppression_active() {
+  return GetTickCount64() <
+         g_suppress_taskview_until_tick.load(std::memory_order_acquire);
+}
+
+void dismiss_native_taskview_hwnd(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+  // Synchronously cloak Win11 Task View on Frame 0 so it never flashes visibly
+  // on screen while overview.cpp dismisses it via synthetic VK_ESCAPE (#60).
+  BOOL cloak = TRUE;
+  DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+  HWND prev = g_cloaked_taskview_hwnd.exchange(hwnd, std::memory_order_acq_rel);
+  if (prev != nullptr && prev != hwnd && IsWindow(prev)) {
+    BOOL uncloak = FALSE;
+    DwmSetWindowAttribute(prev, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+  }
+  PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+  PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
 }
 
 // Lock-free cache of Explorer's taskbar HWNDs (primary + secondary) so
@@ -474,6 +497,16 @@ void on_window_event(DWORD event, HWND hwnd) {
         }
         break;
       }
+      // Briefly dismiss Win11 native Task View if it fires concurrently with a
+      // WINOME 3-finger touchscreen swipe-up (#60).
+      if (is_taskview_suppression_active() &&
+          (wcscmp(cls, L"MultitaskingViewFrame") == 0 ||
+           (wcscmp(cls, kXamlIslandClass) == 0 &&
+            belongs_to_explorer_fast(hwnd) &&
+            should_preserve_xaml_island(hwnd)))) {
+        dismiss_native_taskview_hwnd(hwnd);
+        break;
+      }
       // Win11 singleton hardware volume/brightness OSD reappears via uncloak
       // on explorer.exe's untitled XamlExplorerHostIslandWindow.
       if (wcscmp(cls, kXamlIslandClass) == 0 &&
@@ -522,6 +555,15 @@ void on_window_event(DWORD event, HWND hwnd) {
       if (is_taskbar) {
         remember_explorer_taskbar_hwnd(taskbar_hwnd);
         NativeTaskbar::rehide_now(taskbar_hwnd);
+        break;
+      }
+
+      if (is_taskview_suppression_active() &&
+          (wcscmp(cls, L"MultitaskingViewFrame") == 0 ||
+           (wcscmp(cls, kXamlIslandClass) == 0 &&
+            belongs_to_explorer_fast(hwnd) &&
+            should_preserve_xaml_island(hwnd)))) {
+        dismiss_native_taskview_hwnd(hwnd);
         break;
       }
 
@@ -685,6 +727,28 @@ bool win_event_hook_is_native_flyout_allowed() {
   return is_native_flyout_window_active();
 }
 
+void win_event_hook_suppress_native_taskview(DWORD duration_ms) {
+  const uint64_t until = GetTickCount64() + static_cast<uint64_t>(duration_ms);
+  uint64_t prev = g_suppress_taskview_until_tick.load(std::memory_order_relaxed);
+  while (until > prev &&
+         !g_suppress_taskview_until_tick.compare_exchange_weak(
+             prev, until, std::memory_order_release,
+             std::memory_order_relaxed)) {
+  }
+}
+
+bool win_event_hook_is_taskview_suppressed() {
+  return is_taskview_suppression_active();
+}
+
+void win_event_hook_uncloak_suppressed_taskview() {
+  HWND h = g_cloaked_taskview_hwnd.exchange(nullptr, std::memory_order_acq_rel);
+  if (h != nullptr && IsWindow(h)) {
+    BOOL uncloak = FALSE;
+    DwmSetWindowAttribute(h, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+  }
+}
+
 void win_event_hook_suppress_hardware_osd_burst() {
   if (g_session_locked.load(std::memory_order_acquire))
     return;
@@ -699,6 +763,7 @@ void start_win_event_hook() {
 }
 
 void restore_suppressed_shell_windows() {
+  win_event_hook_uncloak_suppressed_taskview();
   EnumWindows(restore_xaml_top_proc, 0);
   g_hw_osd_hwnd.store(nullptr, std::memory_order_release);
   g_hw_osd_candidate_hwnd.store(nullptr, std::memory_order_release);

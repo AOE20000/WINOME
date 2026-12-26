@@ -7,6 +7,7 @@
 #include "app-index.h"
 #include "appbar-worker.h"
 #include "tray-host.h"
+#include "touchpad-gestures.h"
 #include "background-apps.h"
 #include "config.h"
 #include "crash-dialog.h"
@@ -143,10 +144,14 @@ void test_config_roundtrip() {
   CHECK(def.font_profile == "system");
   CHECK(def.sync_windows_primary_display == false);
   CHECK(def.start_in_overview == true);
+  CHECK(def.clock_show_date == true);
+  CHECK(def.clock_show_weekday == false);
 
   winome::WinomeConfig src;
   src.language = "zh";
   src.clock_format = "24h";
+  src.clock_show_date = false;
+  src.clock_show_weekday = true;
   src.clock_show_seconds = true;
   src.show_battery_percentage = true;
   src.tray_location = "quick_settings";
@@ -177,6 +182,8 @@ void test_config_roundtrip() {
   CHECK(winome::parse_config(json, &dst));
   CHECK(dst.language == src.language);
   CHECK(dst.clock_format == src.clock_format);
+  CHECK(dst.clock_show_date == src.clock_show_date);
+  CHECK(dst.clock_show_weekday == src.clock_show_weekday);
   CHECK(dst.clock_show_seconds == src.clock_show_seconds);
   CHECK(dst.show_battery_percentage == src.show_battery_percentage);
   CHECK(dst.tray_location == src.tray_location);
@@ -207,6 +214,8 @@ void test_config_roundtrip() {
   CHECK(legacy.overview_window_blacklist == true);
   CHECK(legacy.live_wallpaper_mode == "live");
   CHECK(legacy.dash_isolate_workspaces == false);
+  CHECK(legacy.clock_show_date == true);
+  CHECK(legacy.clock_show_weekday == false);
   CHECK(legacy.sync_windows_primary_display == false);
   CHECK(legacy.unify_dark_titlebars == false);
   CHECK(legacy.unify_rounded_corners == false);
@@ -7728,7 +7737,9 @@ int main() {
       const RECT mon_rect{0, 0, 1920, 1080};
       CHECK(!wake_guard.in_resume_quiet_window(10000));
       CHECK(wake_guard.coalesce_delay_ms(10000) ==
-            winome::WorkareaAssertGuard::kNormalCoalesceDelayMs);
+            winome::WorkareaAssertGuard::kIdleCoalesceDelayMs);
+      CHECK(!wake_guard.should_preserve_external_edges(false));
+      CHECK(wake_guard.should_preserve_external_edges(true));
       wake_guard.note_resume_or_unlock(10000);
       CHECK(wake_guard.in_resume_quiet_window(10000));
       CHECK(wake_guard.coalesce_delay_ms(50000) ==
@@ -7745,11 +7756,16 @@ int main() {
             winome::WorkareaAssertAction::DeferBackoff);
       CHECK(wake_guard.backoff_until_ms >=
             55000 + winome::WorkareaAssertGuard::kResumeBackoffDurationMs);
+      // First transient backoff does NOT release bottom edge yet (threshold >= 2).
+      CHECK(!wake_guard.should_preserve_external_edges(false));
       CHECK(!wake_guard.in_resume_quiet_window(
           10000 + winome::WorkareaAssertGuard::kResumeQuietWindowMs + 1));
+      // Conflict state (consecutive_backoff_count > 0) escalates coalesce to 900ms.
       CHECK(wake_guard.coalesce_delay_ms(
                 10000 + winome::WorkareaAssertGuard::kResumeQuietWindowMs + 1) ==
             winome::WorkareaAssertGuard::kNormalCoalesceDelayMs);
+      wake_guard.consecutive_backoff_count = 2;
+      CHECK(wake_guard.should_preserve_external_edges(false));
     }
 
     // WorkareaAssertGuard: topology change (new primary monitor rect) and
@@ -9908,6 +9924,287 @@ int main() {
       CHECK(tr.compute_centroid(&cdx, &cdy) == 2);
       CHECK(winome::resolve_overview_two_finger_swipe(cdx, cdy, 2, false) ==
             winome::OverviewTouchSwipeAction::MonitorPeekPrev);
+    }
+
+    // 13. Jump List DestList binary stream parser (v1 & v3/v4 pinned + MRU).
+    {
+      auto append_u16 = [](std::vector<uint8_t>* b, uint16_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        b->insert(b->end(), p, p + sizeof(v));
+      };
+      auto append_u32 = [](std::vector<uint8_t>* b, uint32_t v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        b->insert(b->end(), p, p + sizeof(v));
+      };
+      auto append_entry = [&](std::vector<uint8_t>* b, uint32_t ver,
+                              uint64_t id, uint64_t ftime, int32_t pin,
+                              const std::wstring& path) {
+        const size_t base = b->size();
+        const size_t fixed = (ver == 1u) ? 112u : 128u;
+        b->resize(base + fixed, 0);
+        std::memcpy(b->data() + base + 88u, &id, sizeof(id));
+        std::memcpy(b->data() + base + 100u, &ftime, sizeof(ftime));
+        std::memcpy(b->data() + base + 108u, &pin, sizeof(pin));
+        append_u16(b, static_cast<uint16_t>(path.size()));
+        for (wchar_t wc : path)
+          append_u16(b, static_cast<uint16_t>(wc));
+        if (ver >= 3u)
+          append_u32(b, 0u);
+      };
+
+      // Win10/11 v3 DestList: 2 unpinned MRU + 2 pinned entries in scrambled order.
+      std::vector<uint8_t> dl;
+      append_u32(&dl, 3u);  // version 3
+      append_u32(&dl, 4u);  // total entries
+      append_u32(&dl, 2u);  // pinned count
+      dl.resize(32, 0);
+      append_entry(&dl, 3u, 0x10u, 1000u, -1, L"C:\\old.txt");
+      append_entry(&dl, 3u, 0x11u, 500u, 1, L"C:\\pin1.txt");
+      append_entry(&dl, 3u, 0x12u, 3000u, -1, L"C:\\newest.txt");
+      append_entry(&dl, 3u, 0x13u, 200u, 0, L"C:\\pin0.txt");
+
+      const auto parsed = winome::jump_list_parse_destlist(dl.data(), dl.size());
+      CHECK(parsed.size() == 4);
+      CHECK(parsed[0].entry_id == 0x13u && parsed[0].pin_status == 0 &&
+            parsed[0].path == L"C:\\pin0.txt");
+      CHECK(parsed[1].entry_id == 0x11u && parsed[1].pin_status == 1);
+      CHECK(parsed[2].entry_id == 0x12u && parsed[2].pin_status == -1 &&
+            parsed[2].last_recorded_time == 3000u);
+      CHECK(parsed[3].entry_id == 0x10u && parsed[3].pin_status == -1);
+
+      // Win7/8 v1 DestList.
+      std::vector<uint8_t> dl1;
+      append_u32(&dl1, 1u);
+      append_u32(&dl1, 1u);
+      dl1.resize(32, 0);
+      append_entry(&dl1, 1u, 0x2au, 9999u, -1, L"D:\\v1.doc");
+      const auto p1 = winome::jump_list_parse_destlist(dl1.data(), dl1.size());
+      CHECK(p1.size() == 1 && p1[0].entry_id == 0x2au &&
+            p1[0].path == L"D:\\v1.doc");
+
+      // Invalid / truncated inputs return empty safely.
+      CHECK(winome::jump_list_parse_destlist(nullptr, 0).empty());
+      CHECK(winome::jump_list_parse_destlist(dl.data(), 16).empty());
+    }
+
+    // 14. Plugin dynamic search.results JSON parser (Flow Launcher style).
+    {
+      std::string q;
+      std::vector<winome::PluginSearchItemSpec> items;
+      const std::string ok_json =
+          "{\"type\":\"search.results\",\"query\":\"12+34\",\"items\":["
+          "{\"id\":\"r1\",\"title\":\"46\",\"subtitle\":\"Calc\",\"score\":100},"
+          "{\"item_id\":\"r2\",\"title\":\"0x2E\",\"priority\":50}"
+          "]}";
+      CHECK(winome::parse_plugin_search_results_json(ok_json, &q, &items));
+      CHECK(q == "12+34");
+      CHECK(items.size() == 2);
+      CHECK(items[0].item_id == "r1" && items[0].title == "46" &&
+            items[0].priority == 100);
+      CHECK(items[1].item_id == "r2" && items[1].title == "0x2E" &&
+            items[1].priority == 50);
+      CHECK(!winome::parse_plugin_search_results_json("{\"type\":\"search.results\"}",
+                                                      &q, &items));
+    }
+
+    // 15. Precision Touchpad 3-finger gesture recognizer (WinRust touchpad/gesture port).
+    {
+      const auto allow_default =
+          winome::TouchpadGestureAllow::from_slide_setting(false, 0);
+      CHECK(allow_default.desktop_down && allow_default.overview_up &&
+            !allow_default.workspace_lr);
+      const auto allow_ws =
+          winome::TouchpadGestureAllow::from_slide_setting(true, 2u);
+      CHECK(allow_ws.desktop_down && allow_ws.workspace_lr);
+      const auto allow_off =
+          winome::TouchpadGestureAllow::from_slide_setting(true, 0u);
+      CHECK(!allow_off.desktop_down && !allow_off.workspace_lr &&
+            !allow_off.overview_up);
+
+      auto make_three = [](float cx, float cy) {
+        return std::vector<winome::TouchpadContact>{
+            {cx - 0.10f, cy}, {cx, cy + 0.02f}, {cx + 0.10f, cy}};
+      };
+
+      winome::TouchpadGestureTracker tp;
+      // 3-finger swipe up on desktop -> SwipeUp (open Overview).
+      CHECK(tp.feed_frame(make_three(0.5f, 0.6f), allow_default, false) ==
+            winome::TouchpadAction::None);
+      // Transient 2-finger blip mid-swipe must not reset anchor.
+      CHECK(tp.feed_frame({{0.4f, 0.52f}, {0.6f, 0.52f}}, allow_default, false) ==
+            winome::TouchpadAction::None);
+      CHECK(tp.feed_frame(make_three(0.5f, 0.42f), allow_default, false) ==
+            winome::TouchpadAction::SwipeUp);
+      // Further movement before lift does not double-fire.
+      CHECK(tp.feed_frame(make_three(0.5f, 0.20f), allow_default, false) ==
+            winome::TouchpadAction::None);
+      CHECK(tp.feed_frame({}, allow_default, false) ==
+            winome::TouchpadAction::None);
+
+      // 3-finger swipe left inside Overview -> SwipeLeft (next workspace).
+      CHECK(tp.feed_frame(make_three(0.6f, 0.5f), allow_default, true) ==
+            winome::TouchpadAction::None);
+      CHECK(tp.feed_frame(make_three(0.42f, 0.5f), allow_default, true) ==
+            winome::TouchpadAction::SwipeLeft);
+      CHECK(tp.feed_frame({}, allow_default, true) ==
+            winome::TouchpadAction::None);
+
+      // 4 fingers hand off to Windows without firing any 3-finger action.
+      CHECK(tp.feed_frame({{0.2f, 0.5f}, {0.4f, 0.5f}, {0.6f, 0.5f}, {0.8f, 0.5f}},
+                          allow_default, true) == winome::TouchpadAction::None);
+      CHECK(tp.feed_frame(make_three(0.5f, 0.2f), allow_default, true) ==
+            winome::TouchpadAction::None);
+    }
+
+    // 16. Global Desktop & Overview 3-finger / 4-finger / Edge Touchscreen gestures (#26).
+    {
+      const RECT mon{0, 0, 2048, 1536};
+      // Desktop 3-finger swipe UP -> OpenOverview.
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                3, 3, 10.0, -110.0, POINT{1000, 900}, mon, 64, 120000, false) ==
+            winome::DesktopTouchGestureAction::OpenOverview);
+      // Desktop 3-finger swipe DOWN -> ShowDesktop.
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                3, 3, -5.0, 120.0, POINT{1000, 600}, mon, 64, 140000, false) ==
+            winome::DesktopTouchGestureAction::ShowDesktop);
+      // Desktop 3-finger & 4-finger swipe LEFT / RIGHT -> WorkspaceNext / Prev.
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                3, 3, -120.0, 8.0, POINT{1000, 700}, mon, 64, 140000, false) ==
+            winome::DesktopTouchGestureAction::WorkspaceNext);
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                4, 4, 125.0, -10.0, POINT{1000, 700}, mon, 64, 150000, false) ==
+            winome::DesktopTouchGestureAction::WorkspacePrev);
+      // 4-finger vertical swipe does NOT trigger 3-finger OpenOverview.
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                4, 4, 0.0, -140.0, POINT{1000, 700}, mon, 64, 150000, false) ==
+            winome::DesktopTouchGestureAction::None);
+      // 1-finger bottom-edge swipe UP -> OpenOverview.
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                1, 1, 5.0, -90.0, POINT{1024, 1520}, mon, 64, 180000, false) ==
+            winome::DesktopTouchGestureAction::OpenOverview);
+      // 1-finger mid-screen swipe UP must NOT open Overview.
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                1, 1, 0.0, -150.0, POINT{1024, 800}, mon, 64, 180000, false) ==
+            winome::DesktopTouchGestureAction::None);
+      // 1-finger top-edge swipe DOWN -> Left=Overview, Center=Calendar, Right=QuickSettings.
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                1, 1, 4.0, 90.0, POINT{200, 16}, mon, 64, 180000, false) ==
+            winome::DesktopTouchGestureAction::OpenOverview);
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                1, 1, 0.0, 90.0, POINT{1024, 20}, mon, 64, 180000, false) ==
+            winome::DesktopTouchGestureAction::OpenCalendar);
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                1, 1, -4.0, 90.0, POINT{1900, 20}, mon, 64, 180000, false) ==
+            winome::DesktopTouchGestureAction::OpenQuickSettings);
+
+      // Overview 3-finger gestures: Up -> AppGrid, Down -> Dismiss / CloseAppGrid, L/R -> WS/Pages.
+      CHECK(winome::resolve_overview_three_finger_swipe(0.0, -120.0, 2, false) ==
+            winome::OverviewTouchSwipeAction::OpenAppGrid);
+      CHECK(winome::resolve_overview_three_finger_swipe(0.0, 120.0, 2, false) ==
+            winome::OverviewTouchSwipeAction::DismissOverview);
+      CHECK(winome::resolve_overview_three_finger_swipe(0.0, 120.0, 2, true) ==
+            winome::OverviewTouchSwipeAction::CloseAppGrid);
+      CHECK(winome::resolve_overview_three_finger_swipe(-120.0, 5.0, 2, false) ==
+            winome::OverviewTouchSwipeAction::WorkspaceNext);
+      CHECK(winome::resolve_overview_three_finger_swipe(120.0, -5.0, 2, true) ==
+            winome::OverviewTouchSwipeAction::AppGridPrevPage);
+    }
+
+    // 17. P0 regressions (#55 view-only pagination, #56 move-grace monitor, #60 Task View filter).
+    {
+      // #55: View-only pagination on a compact 4x3=12 viewport never mutates
+      // the canonical 6x4=24 persisted AppGridLayout.
+      winome::AppGridLayout persisted;
+      persisted.pages.emplace_back();
+      for (int i = 0; i < 24; ++i) {
+        persisted.pages[0].push_back(
+            winome::AppGridSlot{false, "app-" + std::to_string(i)});
+      }
+      winome::AppGridLayout view_copy = persisted;
+      CHECK(winome::app_grid_layout_enforce_page_size(&view_copy, 12));
+      CHECK(view_copy.pages.size() == 2 && view_copy.pages[0].size() == 12 &&
+            view_copy.pages[1].size() == 12);
+      CHECK(persisted.pages.size() == 1 && persisted.pages[0].size() == 24);
+
+      // #56: Cross-monitor move places the window in move-grace on dst_mon so
+      // stale async SWP_ASYNCWINDOWPOS coordinates on src_mon don't steal it back.
+      winome::ws::IndependentWorkspaceModel model;
+      model.ensure_monitor(1);
+      model.ensure_monitor(2);
+      model.move_window(0xCAFE, 2, 0, 1000);
+      CHECK(model.is_in_move_grace(0xCAFE, 1200));
+      CHECK(!model.is_in_move_grace(0xCAFE, 2500));
+      model.reconcile({{0xCAFE, 1, false, false}}, 1200);
+      winome::ws::WindowPlacement wp{};
+      CHECK(model.find_window(0xCAFE, &wp) && wp.monitor == 2 &&
+            wp.workspace == 0);
+
+      // #60: Native Task View class/title matching.
+      CHECK(winome::is_native_task_view_class_or_title(L"MultitaskingViewFrame", L""));
+      CHECK(winome::is_native_task_view_class_or_title(
+          L"XamlExplorerHostIslandWindow", L"Task View"));
+      CHECK(winome::is_native_task_view_class_or_title(
+          L"Windows.UI.Core.CoreWindow", L"任务视图"));
+      CHECK(!winome::is_native_task_view_class_or_title(
+          L"XamlExplorerHostIslandWindow", L""));
+      CHECK(!winome::is_native_task_view_class_or_title(L"Chrome_WidgetWin_1",
+                                                        L"Task View"));
+    }
+
+    // 18. Native taskbar restore helpers: safe autohide nudge guard & edge-docked
+    //     geometry filter (ignores stale mid-monitor Shell_SecondaryTrayWnd).
+    {
+      CHECK(winome::should_nudge_taskbar_autohide_on_restore(true, false, false));
+      CHECK(!winome::should_nudge_taskbar_autohide_on_restore(true, true, false));
+      CHECK(!winome::should_nudge_taskbar_autohide_on_restore(true, false, true));
+      CHECK(!winome::should_nudge_taskbar_autohide_on_restore(false, false, false));
+
+      const RECT mon1{0, 0, 1920, 1080};
+      const RECT mon2{-9, 1080, 2039, 2616};
+      CHECK(winome::is_taskbar_rect_docked_to_monitor_edge(
+          RECT{0, 1032, 1920, 1080}, mon1));
+      CHECK(winome::is_taskbar_rect_docked_to_monitor_edge(
+          RECT{-9, 2544, 2039, 2616}, mon2));
+      // Stale floating secondary tray left mid-monitor after DPI change must NOT
+      // be treated as edge-docked or chop 513px off Monitor 2's workarea.
+      CHECK(!winome::is_taskbar_rect_docked_to_monitor_edge(
+          RECT{-9, 2103, 1356, 2151}, mon2));
+      // Vertical left/right docked bars.
+      CHECK(winome::is_taskbar_rect_docked_to_monitor_edge(
+          RECT{0, 0, 62, 1080}, mon1));
+      CHECK(winome::is_taskbar_rect_docked_to_monitor_edge(
+          RECT{1858, 0, 1920, 1080}, mon1));
+      // Offscreen auto-hidden bar peeking only 2px is rejected.
+      CHECK(!winome::is_taskbar_rect_docked_to_monitor_edge(
+          RECT{-9, 2614, 2039, 2686}, mon2));
+    }
+
+    // 19. Lockstep multi-monitor Overview tick deduplication helper.
+    {
+      constexpr int64_t kBudget60 = 16667;
+      constexpr int64_t kBudget120 = 8333;
+      // Unset last_step_us never skips.
+      CHECK(!winome::should_skip_duplicate_synced_tick(100000, 0, kBudget60));
+      // Duplicate tick within same VBlank (0..9ms at 60Hz) is skipped.
+      CHECK(winome::should_skip_duplicate_synced_tick(100000, 100000, kBudget60));
+      CHECK(winome::should_skip_duplicate_synced_tick(105000, 100000, kBudget60));
+      CHECK(winome::should_skip_duplicate_synced_tick(109000, 100000, kBudget60));
+      // Next VBlank (>=10ms at 60Hz, >=5ms at 120Hz) runs normally.
+      CHECK(!winome::should_skip_duplicate_synced_tick(116667, 100000, kBudget60));
+      CHECK(winome::should_skip_duplicate_synced_tick(104000, 100000, kBudget120));
+      CHECK(!winome::should_skip_duplicate_synced_tick(108333, 100000, kBudget120));
+
+      // Lockstep peer deferral to active master (prevents 12ms/21ms beat jitter):
+      // Active master + first frame within 40ms -> defer to master.
+      CHECK(winome::should_defer_peer_tick_to_master(true, 110000, 0, 100000, kBudget60));
+      // Active master + stalled >40ms without first step -> peer takes over.
+      CHECK(!winome::should_defer_peer_tick_to_master(true, 145000, 0, 100000, kBudget60));
+      // Active master + stepped <1.5 frame budgets ago -> defer to master.
+      CHECK(winome::should_defer_peer_tick_to_master(true, 118000, 100000, 90000, kBudget60));
+      // Active master + master stalled >=1.5 frame budgets (25ms @ 60Hz) -> peer takes over.
+      CHECK(!winome::should_defer_peer_tick_to_master(true, 126000, 100000, 90000, kBudget60));
+      // No active master -> peer drives itself immediately.
+      CHECK(!winome::should_defer_peer_tick_to_master(false, 105000, 100000, 90000, kBudget60));
     }
   }
 

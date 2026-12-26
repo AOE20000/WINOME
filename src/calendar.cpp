@@ -1383,10 +1383,14 @@ winome_calendar_new (void)
   GtkWidget *cal_col = gtk_box_new (GTK_ORIENTATION_VERTICAL,
                                   cal_col_spacing ());
   gtk_widget_add_css_class (cal_col, "datemenu-calendar-column");
+  // Match upstream CalendarColumnLayout: lock right column width to the 7-day
+  // calendar grid (~276px) so events/world clocks never stretch the popover (#45).
+  gtk_widget_set_size_request (cal_col, 276, -1);
 
   GtkWidget *today_btn = gtk_button_new ();
   gtk_widget_add_css_class (today_btn, "datemenu-today-button");
   gtk_widget_set_focus_on_click (today_btn, FALSE);
+  gtk_widget_set_can_focus (today_btn, FALSE);
   g_signal_connect (today_btn, "clicked",
                     G_CALLBACK (on_today_button_clicked), data);
   data->today_btn = today_btn;

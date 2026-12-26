@@ -736,6 +736,8 @@ struct PluginRecord {
   std::vector<std::string> owned_quicktoggle_keys;
   std::vector<PluginUiSlotSpec> owned_ui_slots;
   std::vector<PluginSearchItemSpec> owned_search_items;
+  std::string dynamic_search_query;
+  std::vector<PluginSearchItemSpec> dynamic_search_items;
   std::vector<PluginContextActionSpec> owned_context_actions;
   std::deque<std::string> recent_logs;
 };
@@ -1329,11 +1331,38 @@ void handle_plugin_line(const std::shared_ptr<PluginRun>& run,
           denied_op = msg.type;
         } else {
           rec->owned_search_items.clear();
+          rec->dynamic_search_query.clear();
+          rec->dynamic_search_items.clear();
           ui_slots_dirty = true;
+        }
+      } else if (msg.type == "search.results") {
+        if (!plugin_allows_slot_locked(rec->manifest, "overview.search") &&
+            !plugin_has_capability(rec->manifest, "search.query")) {
+          cap_denied = true;
+          denied_op = msg.type;
+          rec->last_error = "capability denied: search.query";
+        } else {
+          std::string res_query;
+          std::vector<PluginSearchItemSpec> res_items;
+          if (parse_plugin_search_results_json(line, &res_query, &res_items)) {
+            if (rec->state == PluginState::Starting) {
+              rec->state = PluginState::Running;
+              state_changed = true;
+            }
+            for (auto& it : res_items)
+              it.plugin_id = rec->manifest.id;
+            rec->dynamic_search_query = std::move(res_query);
+            rec->dynamic_search_items = std::move(res_items);
+            ui_slots_dirty = true;
+          }
         }
       } else if (msg.type == "context_menu.upsert") {
         const std::string slot = msg.slot.empty() ? "dash.context_menu" : msg.slot;
-        if (slot != "dash.context_menu" && slot != "app_grid.context_menu") {
+        const bool allowed_ctx_slot =
+            (slot == "dash.context_menu" || slot == "app_grid.context_menu" ||
+             slot == "winx.menu" || slot == "overview.window_menu" ||
+             slot == "background_apps.actions" || slot == "run.providers");
+        if (!allowed_ctx_slot) {
           rec->last_error = "invalid context_menu slot: " + slot;
         } else if (!plugin_allows_slot_locked(rec->manifest, slot)) {
           cap_denied = true;
@@ -2549,6 +2578,8 @@ void plugin_host_shutdown() {
       rec.owned_quicktoggle_keys.clear();
       rec.owned_ui_slots.clear();
       rec.owned_search_items.clear();
+      rec.dynamic_search_query.clear();
+      rec.dynamic_search_items.clear();
       rec.owned_context_actions.clear();
     }
     g_plugins.clear();
@@ -2748,6 +2779,8 @@ bool plugin_host_action(const std::string& op,
       qs_clear.swap(rec->owned_quicktoggle_keys);
       rec->owned_ui_slots.clear();
       rec->owned_search_items.clear();
+      rec->dynamic_search_query.clear();
+      rec->dynamic_search_items.clear();
       rec->owned_context_actions.clear();
     } else if (op == "disable") {
       config_disable_delta = +1;
@@ -2761,6 +2794,8 @@ bool plugin_host_action(const std::string& op,
       qs_clear.swap(rec->owned_quicktoggle_keys);
       rec->owned_ui_slots.clear();
       rec->owned_search_items.clear();
+      rec->dynamic_search_query.clear();
+      rec->dynamic_search_items.clear();
       rec->owned_context_actions.clear();
     } else if (op == "enable") {
       config_disable_delta = -1;
@@ -2809,6 +2844,8 @@ bool plugin_host_action(const std::string& op,
       qs_clear.swap(rec->owned_quicktoggle_keys);
       rec->owned_ui_slots.clear();
       rec->owned_search_items.clear();
+      rec->dynamic_search_query.clear();
+      rec->dynamic_search_items.clear();
       rec->owned_context_actions.clear();
       need_start = true;
     } else if (op == "dev_allow") {
@@ -3082,6 +3119,12 @@ void plugin_host_emit_overview_search_changed(const std::string& query) {
     if (g_current_search_query == query)
       return;
     g_current_search_query = query;
+    if (query.empty()) {
+      for (auto& p : g_plugins) {
+        p.dynamic_search_query.clear();
+        p.dynamic_search_items.clear();
+      }
+    }
     for (const auto& p : g_plugins) {
       if (p.current_run &&
           (plugin_has_capability(p.manifest, "search.query") ||
@@ -3532,6 +3575,125 @@ bool plugin_host_emit_ui_event(const std::string& plugin_id,
   return run->write_line(msg);
 }
 
+bool parse_plugin_search_results_json(
+    const std::string& json_line,
+    std::string* out_query,
+    std::vector<PluginSearchItemSpec>* out_items) {
+  if (out_query == nullptr || out_items == nullptr)
+    return false;
+  out_query->clear();
+  out_items->clear();
+
+  size_t pos = 0;
+  skip_ws(json_line, &pos);
+  if (pos >= json_line.size() || json_line[pos] != '{')
+    return false;
+  ++pos;
+
+  bool saw_items = false;
+  while (pos < json_line.size()) {
+    skip_ws(json_line, &pos);
+    if (pos >= json_line.size())
+      return false;
+    if (json_line[pos] == '}') {
+      ++pos;
+      return saw_items;
+    }
+    if (json_line[pos] == ',') {
+      ++pos;
+      continue;
+    }
+    std::string key;
+    if (!parse_json_str(json_line, &pos, &key))
+      return false;
+    skip_ws(json_line, &pos);
+    if (pos >= json_line.size() || json_line[pos] != ':')
+      return false;
+    ++pos;
+    skip_ws(json_line, &pos);
+
+    if (key == "query") {
+      if (!parse_json_str(json_line, &pos, out_query))
+        return false;
+    } else if (key == "items") {
+      if (pos >= json_line.size() || json_line[pos] != '[')
+        return false;
+      ++pos;
+      saw_items = true;
+      while (pos < json_line.size()) {
+        skip_ws(json_line, &pos);
+        if (pos >= json_line.size())
+          return false;
+        if (json_line[pos] == ']') {
+          ++pos;
+          break;
+        }
+        if (json_line[pos] == ',') {
+          ++pos;
+          continue;
+        }
+        if (json_line[pos] != '{')
+          return false;
+        ++pos;
+        PluginSearchItemSpec item;
+        while (pos < json_line.size()) {
+          skip_ws(json_line, &pos);
+          if (pos >= json_line.size())
+            return false;
+          if (json_line[pos] == '}') {
+            ++pos;
+            break;
+          }
+          if (json_line[pos] == ',') {
+            ++pos;
+            continue;
+          }
+          std::string ik;
+          if (!parse_json_str(json_line, &pos, &ik))
+            return false;
+          skip_ws(json_line, &pos);
+          if (pos >= json_line.size() || json_line[pos] != ':')
+            return false;
+          ++pos;
+          skip_ws(json_line, &pos);
+          if (ik == "id" || ik == "item_id") {
+            if (!parse_json_str(json_line, &pos, &item.item_id))
+              return false;
+          } else if (ik == "title") {
+            if (!parse_json_str(json_line, &pos, &item.title))
+              return false;
+          } else if (ik == "subtitle") {
+            if (!parse_json_str(json_line, &pos, &item.subtitle))
+              return false;
+          } else if (ik == "icon") {
+            if (!parse_json_str(json_line, &pos, &item.icon))
+              return false;
+          } else if (ik == "keywords") {
+            if (!parse_json_str(json_line, &pos, &item.keywords))
+              return false;
+          } else if (ik == "priority" || ik == "score") {
+            if (!parse_json_int(json_line, &pos, &item.priority))
+              return false;
+          } else {
+            if (!skip_val(json_line, &pos))
+              return false;
+          }
+        }
+        if (!item.item_id.empty() && !item.title.empty() &&
+            out_items->size() < 32) {
+          if (item.icon.empty())
+            item.icon = "application-x-addon-symbolic";
+          out_items->push_back(std::move(item));
+        }
+      }
+    } else {
+      if (!skip_val(json_line, &pos))
+        return false;
+    }
+  }
+  return false;
+}
+
 std::vector<PluginSearchItemSpec> plugin_host_snapshot_search_items() {
   std::lock_guard<std::mutex> lock(g_mu);
   std::vector<PluginSearchItemSpec> out;
@@ -3539,6 +3701,30 @@ std::vector<PluginSearchItemSpec> plugin_host_snapshot_search_items() {
     if (p.state != PluginState::Running && p.state != PluginState::Starting)
       continue;
     for (const auto& item : p.owned_search_items)
+      out.push_back(item);
+  }
+  std::sort(out.begin(), out.end(),
+            [](const PluginSearchItemSpec& a, const PluginSearchItemSpec& b) {
+              if (a.priority != b.priority) return a.priority > b.priority;
+              return a.title < b.title;
+            });
+  return out;
+}
+
+std::vector<PluginSearchItemSpec> plugin_host_snapshot_dynamic_search_items(
+    const std::string& query) {
+  std::lock_guard<std::mutex> lock(g_mu);
+  std::vector<PluginSearchItemSpec> out;
+  if (query.empty())
+    return out;
+  for (const auto& p : g_plugins) {
+    if (p.state != PluginState::Running && p.state != PluginState::Starting)
+      continue;
+    if (p.dynamic_search_items.empty())
+      continue;
+    if (!p.dynamic_search_query.empty() && p.dynamic_search_query != query)
+      continue;
+    for (const auto& item : p.dynamic_search_items)
       out.push_back(item);
   }
   std::sort(out.begin(), out.end(),

@@ -2585,8 +2585,10 @@ build_power_menu (gpointer user_data)
   const bool has_updates = winome::has_pending_windows_updates ();
   const bool can_hibernate = winome::is_hibernate_allowed ();
 
+  // Upstream GNOME Shell system.js:180-226: Power Off drawer rows have NO
+  // icons (only clean text labels) and the header title is "Power Off" (#45).
   items[n].label = tr ("Suspend", "挂起");
-  items[n].icon_name = "media-playback-pause-symbolic";
+  items[n].icon_name = nullptr;
   items[n].checked = FALSE;
   items[n].callback = on_power_action;
   items[n].user_data = GINT_TO_POINTER (POWER_ACTION_SUSPEND);
@@ -2594,7 +2596,7 @@ build_power_menu (gpointer user_data)
 
   if (can_hibernate) {
     items[n].label = tr ("Hibernate", "休眠");
-    items[n].icon_name = "document-save-symbolic";
+    items[n].icon_name = nullptr;
     items[n].checked = FALSE;
     items[n].callback = on_power_action;
     items[n].user_data = GINT_TO_POINTER (POWER_ACTION_HIBERNATE);
@@ -2603,14 +2605,14 @@ build_power_menu (gpointer user_data)
 
   if (has_updates) {
     items[n].label = tr ("Update and Restart", "更新并重启");
-    items[n].icon_name = "software-update-available-symbolic";
+    items[n].icon_name = nullptr;
     items[n].checked = FALSE;
     items[n].callback = on_power_action;
     items[n].user_data = GINT_TO_POINTER (POWER_ACTION_UPDATE_RESTART);
     ++n;
 
     items[n].label = tr ("Update and Power Off", "更新并关机");
-    items[n].icon_name = "software-update-available-symbolic";
+    items[n].icon_name = nullptr;
     items[n].checked = FALSE;
     items[n].callback = on_power_action;
     items[n].user_data = GINT_TO_POINTER (POWER_ACTION_UPDATE_SHUTDOWN);
@@ -2618,14 +2620,14 @@ build_power_menu (gpointer user_data)
   }
 
   items[n].label = tr ("Restart", "重启");
-  items[n].icon_name = "system-reboot-symbolic";
+  items[n].icon_name = nullptr;
   items[n].checked = FALSE;
   items[n].callback = on_power_action;
   items[n].user_data = GINT_TO_POINTER (POWER_ACTION_RESTART);
   ++n;
 
   items[n].label = tr ("Power Off", "关机");
-  items[n].icon_name = "system-shutdown-symbolic";
+  items[n].icon_name = nullptr;
   items[n].checked = FALSE;
   items[n].callback = on_power_action;
   items[n].user_data = GINT_TO_POINTER (POWER_ACTION_SHUTDOWN);
@@ -2637,27 +2639,24 @@ build_power_menu (gpointer user_data)
   ++n;
 
   items[n].label = tr ("Log Out", "注销");
-  items[n].icon_name = "system-log-out-symbolic";
+  items[n].icon_name = nullptr;
   items[n].checked = FALSE;
   items[n].callback = on_power_action;
   items[n].user_data = GINT_TO_POINTER (POWER_ACTION_LOGOUT);
   ++n;
 
   items[n].label = tr ("Quit WINOME", "退出 WINOME");
-  items[n].icon_name = "application-exit-symbolic";
+  items[n].icon_name = nullptr;
   items[n].checked = FALSE;
   items[n].callback = on_power_action;
   items[n].user_data = GINT_TO_POINTER (POWER_ACTION_QUIT_SHELL);
   ++n;
 
-  // Header mirrors upstream's setHeader() calls: GNOME labels this menu
-  // "Power Off Menu" with the shutdown glyph in the badge (or update subtitle
-  // when Windows Update reboot is pending).
   return build_quick_menu_full (
       items, n,
       has_updates ? "software-update-available-symbolic"
                   : "system-shutdown-symbolic",
-      tr ("Power Off Menu", "关机菜单"),
+      tr ("Power Off", "关机"),
       has_updates ? tr ("Windows updates ready", "有待安装的 Windows 更新") : NULL,
       FALSE);
 }
@@ -4580,6 +4579,56 @@ background_apps_menu_populate (BackgroundAppsMenu *m,
     gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&native_e));
   }
 
+  // Plugin-contributed background_apps.actions slot (context actions + UI slots).
+  {
+    const auto bg_actions = winome::plugin_host_get_context_actions (
+        "background_apps.actions", "", "");
+    const auto bg_slots =
+        winome::plugin_host_snapshot_ui_slots ("background_apps.actions");
+    if (!bg_actions.empty () || !bg_slots.empty ()) {
+      WinomeMenuEntry bg_sep{};
+      bg_sep.label = nullptr;
+      gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&bg_sep));
+      struct BgPluginAct {
+        std::string plugin_id;
+        std::string action_id;
+      };
+      for (const auto &act : bg_actions) {
+        auto *ctx = new BgPluginAct{act.plugin_id, act.action_id};
+        WinomeMenuEntry pe{};
+        pe.label = act.title.c_str ();
+        pe.icon_name = act.icon.empty () ? "application-x-addon-symbolic"
+                                         : act.icon.c_str ();
+        pe.callback = +[] (gpointer ud) {
+          auto *c = static_cast<BgPluginAct *> (ud);
+          if (c == nullptr)
+            return;
+          winome_shell_panel_close_popovers_immediate ();
+          winome::plugin_host_emit_context_action (
+              c->plugin_id, "background_apps.actions", c->action_id, "", "");
+        };
+        pe.user_data = ctx;
+        GtkWidget *item = make_quick_menu_item (&pe);
+        g_object_set_data_full (
+            G_OBJECT (item), "bg-plugin-act", ctx,
+            [] (gpointer p) { delete static_cast<BgPluginAct *> (p); });
+        gtk_box_append (GTK_BOX (m->items_box), item);
+      }
+      if (!bg_slots.empty ()) {
+        GtkWidget *slot_host = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+        winome::rebuild_plugin_slot_box_gtk (
+            slot_host, "background_apps.actions", bg_slots,
+            winome::PluginUiSurface::PopoverCard,
+            [] (const std::string &pid, const std::string &sl,
+                const std::string &wid, const std::string &ev,
+                const std::string &val) {
+              winome::plugin_host_emit_ui_event (pid, sl, wid, ev, val);
+            });
+        gtk_box_append (GTK_BOX (m->items_box), slot_host);
+      }
+    }
+  }
+
   WinomeMenuEntry settings_e{};
   settings_e.label = tr ("App & Tray Settings", "后台与托盘设置");
   settings_e.icon_name = "preferences-system-symbolic";
@@ -4832,7 +4881,16 @@ winome_quick_settings_new (void)
     g_signal_connect (btn, "clicked", G_CALLBACK (on_screenshot_clicked), NULL);
     gtk_box_append (GTK_BOX (row), btn);
 
-    btn = make_icon_button ("preferences-system-symbolic");
+    // Use bundled GNOME cog-wheel-symbolic for the top-row Settings button (#45).
+    const char *settings_icon = "preferences-system-symbolic";
+    if (GdkDisplay *disp = gdk_display_get_default ()) {
+      GtkIconTheme *theme = gtk_icon_theme_get_for_display (disp);
+      if (theme != nullptr &&
+          gtk_icon_theme_has_icon (theme, "cog-wheel-symbolic")) {
+        settings_icon = "cog-wheel-symbolic";
+      }
+    }
+    btn = make_icon_button (settings_icon);
     g_signal_connect (btn, "clicked", G_CALLBACK (on_settings_clicked), NULL);
     {
       GtkGesture *rclick = gtk_gesture_click_new ();

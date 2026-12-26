@@ -9,6 +9,8 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
+#include "plugin-host.h"
+#include "plugin-ui-gtk.h"
 #include "virtual-desktop.h"
 
 #include <dwmapi.h>
@@ -47,10 +49,13 @@ struct RunDialogState {
   GtkWidget* window = nullptr;
   GtkWidget* entry = nullptr;
   GtkWidget* desc_label = nullptr;
+  GtkWidget* plugin_providers_box = nullptr;
   HWND hwnd = nullptr;
   HMONITOR target_monitor = nullptr;
   guint vd_guard_id = 0;
   guint post_map_idle_id = 0;
+  guint focus_loss_timer_id = 0;
+  gint64 opened_us = 0;
   int last_dlg_w = 0;
   int last_dlg_h = 0;
   bool vd_listener_added = false;
@@ -67,8 +72,99 @@ RunDialogState g_run;
 
 constexpr const wchar_t* kRunDlgOrigProcProp = L"WINOME_RunDlgOrigProc";
 
+bool is_ime_or_touch_keyboard_hwnd(HWND h) {
+  if (h == nullptr || !IsWindow(h))
+    return false;
+  wchar_t cls[128] = {};
+  if (GetClassNameW(h, cls, 128) > 0) {
+    if (wcscmp(cls, L"IME") == 0 ||
+        wcscmp(cls, L"MSCTFIME UI") == 0 ||
+        wcscmp(cls, L"CiceroUIWndFrame") == 0 ||
+        wcsstr(cls, L"CandidateWindow") != nullptr ||
+        wcsstr(cls, L"IPTip_Main_Window") != nullptr) {
+      return true;
+    }
+  }
+  DWORD pid = 0;
+  GetWindowThreadProcessId(h, &pid);
+  if (pid != 0) {
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (hp != nullptr) {
+      wchar_t wpath[MAX_PATH] = {};
+      DWORD sz = MAX_PATH;
+      bool match = false;
+      if (QueryFullProcessImageNameW(hp, 0, wpath, &sz) && sz > 0) {
+        const wchar_t* base = wcsrchr(wpath, L'\\');
+        const wchar_t* name = base != nullptr ? base + 1 : wpath;
+        if (_wcsicmp(name, L"TextInputHost.exe") == 0 ||
+            _wcsicmp(name, L"TabTip.exe") == 0) {
+          match = true;
+        }
+      }
+      CloseHandle(hp);
+      if (match)
+        return true;
+    }
+  }
+  return false;
+}
+
+void cancel_run_focus_loss_timer() {
+  if (g_run.focus_loss_timer_id != 0) {
+    g_source_remove(g_run.focus_loss_timer_id);
+    g_run.focus_loss_timer_id = 0;
+  }
+}
+
+gboolean on_run_focus_loss_timeout(gpointer ud G_GNUC_UNUSED) {
+  g_run.focus_loss_timer_id = 0;
+  if (g_run.window == nullptr || !gtk_widget_get_visible(g_run.window))
+    return G_SOURCE_REMOVE;
+  // Honor short startup grace period so initial Alt+F2 focus handoff settles.
+  if (g_get_monotonic_time() - g_run.opened_us < 180000)
+    return G_SOURCE_REMOVE;
+  HWND fg = GetForegroundWindow();
+  if (fg == g_run.hwnd || is_ime_or_touch_keyboard_hwnd(fg))
+    return G_SOURCE_REMOVE;
+  if (gtk_window_is_active(GTK_WINDOW(g_run.window)))
+    return G_SOURCE_REMOVE;
+  run_dialog_close();
+  return G_SOURCE_REMOVE;
+}
+
+void schedule_run_focus_loss_close(HWND new_fg_hint) {
+  if (g_run.window == nullptr || !gtk_widget_get_visible(g_run.window))
+    return;
+  if (g_get_monotonic_time() - g_run.opened_us < 180000)
+    return;
+  if (new_fg_hint == g_run.hwnd || is_ime_or_touch_keyboard_hwnd(new_fg_hint))
+    return;
+  if (g_run.focus_loss_timer_id == 0) {
+    g_run.focus_loss_timer_id =
+        g_timeout_add(35, on_run_focus_loss_timeout, nullptr);
+  }
+}
+
+void on_run_notify_is_active(GObject* obj, GParamSpec* ps G_GNUC_UNUSED,
+                             gpointer ud G_GNUC_UNUSED) {
+  if (g_run.window == nullptr || GTK_WIDGET(obj) != g_run.window)
+    return;
+  if (gtk_window_is_active(GTK_WINDOW(g_run.window))) {
+    cancel_run_focus_loss_timer();
+  } else {
+    schedule_run_focus_loss_close(GetForegroundWindow());
+  }
+}
+
 LRESULT CALLBACK run_dialog_subclass_wndproc(HWND hwnd, UINT msg,
                                              WPARAM wParam, LPARAM lParam) {
+  if (msg == WM_ACTIVATE) {
+    if (LOWORD(wParam) == WA_INACTIVE) {
+      schedule_run_focus_loss_close(reinterpret_cast<HWND>(lParam));
+    } else {
+      cancel_run_focus_loss_timer();
+    }
+  }
   if (msg == WM_STYLECHANGING && wParam == static_cast<WPARAM>(GWL_EXSTYLE) &&
       lParam != 0) {
     auto* ss = reinterpret_cast<STYLESTRUCT*>(lParam);
@@ -893,6 +989,8 @@ void on_run_destroy(GtkWidget* w G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
     g_source_remove(g_run.post_map_idle_id);
     g_run.post_map_idle_id = 0;
   }
+  cancel_run_focus_loss_timer();
+  g_run.opened_us = 0;
   if (g_run.hwnd != nullptr) {
     unsubclass_run_dialog_hwnd(g_run.hwnd);
     g_run.hwnd = nullptr;
@@ -903,6 +1001,7 @@ void on_run_destroy(GtkWidget* w G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
   g_run.window = nullptr;
   g_run.entry = nullptr;
   g_run.desc_label = nullptr;
+  g_run.plugin_providers_box = nullptr;
   g_run.history_cursor = -1;
 }
 
@@ -1471,6 +1570,28 @@ bool execute_run_command_with_monitor(const std::string& raw_cmd,
 
   debug_append_log("run", std::string("[run] exec: ") + trimmed);
 
+  // Plugin run.providers prefix dispatch (e.g. plugin registers app_filter="calc:"
+  // under slot "run.providers" to handle matching Alt+F2 commands).
+  {
+    const auto providers =
+        plugin_host_get_context_actions("run.providers", trimmed, trimmed);
+    std::string lower_cmd = trimmed;
+    for (char& c : lower_cmd)
+      c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (const auto& act : providers) {
+      if (act.app_filter.empty())
+        continue;
+      std::string pref = act.app_filter;
+      for (char& c : pref)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (lower_cmd.rfind(pref, 0) == 0) {
+        plugin_host_emit_context_action(act.plugin_id, "run.providers",
+                                        act.action_id, trimmed, trimmed);
+        return true;
+      }
+    }
+  }
+
   const bool want_deelevate = should_deelevate_launch(
       is_process_elevated(), run_as_admin, get_config().deelevate_launched_apps);
 
@@ -1629,11 +1750,28 @@ void run_dialog_init(const RunDialogCallbacks& cbs) {
   g_run.cbs = cbs;
 }
 
+void refresh_run_plugin_providers_box() {
+  if (g_run.plugin_providers_box == nullptr)
+    return;
+  const auto slots = plugin_host_snapshot_ui_slots("run.providers");
+  rebuild_plugin_slot_box_gtk(
+      g_run.plugin_providers_box, "run.providers", slots,
+      PluginUiSurface::PopoverCard,
+      [](const std::string& pid, const std::string& sl,
+         const std::string& wid, const std::string& ev,
+         const std::string& val) {
+        plugin_host_emit_ui_event(pid, sl, wid, ev, val);
+      });
+}
+
 void run_dialog_open() {
   if (g_run.cbs.close_popovers != nullptr)
     g_run.cbs.close_popovers();
 
   if (g_run.window != nullptr) {
+    cancel_run_focus_loss_timer();
+    g_run.opened_us = g_get_monotonic_time();
+    refresh_run_plugin_providers_box();
     gtk_window_present(GTK_WINDOW(g_run.window));
     keep_run_dialog_visible_on_active_vd(-1, true);
     if (g_run.entry != nullptr) {
@@ -1656,11 +1794,13 @@ void run_dialog_open() {
   gtk_window_set_resizable(GTK_WINDOW(dlg), FALSE);
   install_bundled_fonts(dlg);
 
+  // Leave generous transparent margin (especially 56px bottom) so .modal-dialog's
+  // `box-shadow: 0 12px 32px rgba(0,0,0,0.45)` never clips at the window edge (#54).
   GtkWidget* wrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_set_margin_top(wrap, 28);
-  gtk_widget_set_margin_bottom(wrap, 28);
-  gtk_widget_set_margin_start(wrap, 28);
-  gtk_widget_set_margin_end(wrap, 28);
+  gtk_widget_set_margin_bottom(wrap, 56);
+  gtk_widget_set_margin_start(wrap, 40);
+  gtk_widget_set_margin_end(wrap, 40);
 
   GtkWidget* box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class(box, "modal-dialog");
@@ -1696,6 +1836,12 @@ void run_dialog_open() {
   gtk_label_set_wrap_mode(GTK_LABEL(desc), PANGO_WRAP_WORD_CHAR);
   gtk_box_append(GTK_BOX(msg_content), desc);
 
+  GtkWidget* prov_box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 6);
+  g_run.plugin_providers_box = prov_box;
+  gtk_widget_set_visible(prov_box, FALSE);
+  gtk_box_append(GTK_BOX(msg_content), prov_box);
+  refresh_run_plugin_providers_box();
+
   gtk_box_append(GTK_BOX(content), msg_content);
   gtk_box_append(GTK_BOX(box), content);
   gtk_box_append(GTK_BOX(wrap), box);
@@ -1707,6 +1853,9 @@ void run_dialog_open() {
   gtk_widget_add_controller(dlg, key_ctrl);
   g_signal_connect(dlg, "map", G_CALLBACK(on_run_map), nullptr);
   g_signal_connect(dlg, "destroy", G_CALLBACK(on_run_destroy), nullptr);
+  g_signal_connect(dlg, "notify::is-active",
+                   G_CALLBACK(on_run_notify_is_active), nullptr);
+  g_run.opened_us = g_get_monotonic_time();
 
   gtk_window_set_child(GTK_WINDOW(dlg), wrap);
 

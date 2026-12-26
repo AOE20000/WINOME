@@ -56,6 +56,7 @@
 #include "notifications.h"
 #include "settings-window.h"
 #include "systray.h"
+#include "touchpad-gestures.h"
 #include "background-apps.h"
 #include "system-status.h"
 #include "system-worker-proxy.h"
@@ -285,9 +286,28 @@ apply_recovery_keep_or_clear (bool force_taskbar_restore, bool clear_files,
     }
   }
 
-  if (!recovered && g_primary_monitor.right > g_primary_monitor.left) {
-    RECT rc = g_primary_monitor;
-    SystemParametersInfoW (SPI_SETWORKAREA, 0, &rc, SPIF_SENDCHANGE);
+  if (!recovered) {
+    if (g_primary_monitor.right > g_primary_monitor.left) {
+      RECT rc = g_primary_monitor;
+      SystemParametersInfoW (SPI_SETWORKAREA, 0, &rc, SPIF_SENDCHANGE);
+    } else {
+      // In --watchdog / --restore mode g_primary_monitor is not populated, and
+      // recovery.dat may already have been consumed on the first restore pass.
+      // Reset every connected monitor's workarea to its full monitor bounds so
+      // clicking "Restore Taskbar & Work Area" always clears stale top strips.
+      EnumDisplayMonitors (
+          nullptr, nullptr,
+          +[] (HMONITOR hmon, HDC, LPRECT, LPARAM) -> BOOL {
+            MONITORINFO mi{};
+            mi.cbSize = sizeof (mi);
+            if (GetMonitorInfoW (hmon, &mi) != FALSE) {
+              RECT rc = mi.rcMonitor;
+              SystemParametersInfoW (SPI_SETWORKAREA, 0, &rc, SPIF_SENDCHANGE);
+            }
+            return TRUE;
+          },
+          0);
+    }
   }
 
   bool taskbar_visible = true;
@@ -1048,12 +1068,77 @@ static gboolean
 idle_on_explorer_restarted (gpointer G_GNUC_UNUSED data)
 {
   g_print ("[shell] TaskbarCreated received; re-suppressing taskbar & recovering VD\n");
+  winome_shell_panel_set_explorer_offline (false);
   winome::NativeTaskbar::on_explorer_restarted ();
   winome::notify_workarea_explorer_restarted ();
   winome::vd::reset_circuit_breaker ();
   winome::ws::on_vd_availability_changed ();
   g_timeout_add (1000, pin_shell_windows, nullptr);
   return G_SOURCE_REMOVE;
+}
+
+static void
+dispatch_touchpad_action_on_main (winome::TouchpadAction act)
+{
+  if (winome::overview_is_open ()) {
+    switch (act) {
+      case winome::TouchpadAction::SwipeUp:
+        if (winome::overview_can_shift_to_app_grid ())
+          winome::overview_shift_to_app_grid_async ();
+        break;
+      case winome::TouchpadAction::SwipeDown:
+        winome::overview_handle_escape ();
+        break;
+      case winome::TouchpadAction::SwipeLeft:
+        winome::overview_switch_workspace_delta (nullptr, +1);
+        break;
+      case winome::TouchpadAction::SwipeRight:
+        winome::overview_switch_workspace_delta (nullptr, -1);
+        break;
+      case winome::TouchpadAction::None:
+        break;
+    }
+    return;
+  }
+
+  switch (act) {
+    case winome::TouchpadAction::SwipeUp:
+      winome::open_overview ("touchpad");
+      break;
+    case winome::TouchpadAction::SwipeDown: {
+      // Recover Windows' Show Desktop 3-finger swipe when taskbar is hidden.
+      INPUT in[4] = {};
+      in[0].type = INPUT_KEYBOARD;
+      in[0].ki.wVk = VK_LWIN;
+      in[1].type = INPUT_KEYBOARD;
+      in[1].ki.wVk = 'D';
+      in[2].type = INPUT_KEYBOARD;
+      in[2].ki.wVk = 'D';
+      in[2].ki.dwFlags = KEYEVENTF_KEYUP;
+      in[3].type = INPUT_KEYBOARD;
+      in[3].ki.wVk = VK_LWIN;
+      in[3].ki.dwFlags = KEYEVENTF_KEYUP;
+      SendInput (4, in, sizeof (INPUT));
+      break;
+    }
+    case winome::TouchpadAction::SwipeLeft:
+    case winome::TouchpadAction::SwipeRight: {
+      POINT pt{};
+      HMONITOR mon = GetCursorPos (&pt)
+                         ? MonitorFromPoint (pt, MONITOR_DEFAULTTOPRIMARY)
+                         : MonitorFromPoint (POINT{0, 0},
+                                             MONITOR_DEFAULTTOPRIMARY);
+      const int delta = (act == winome::TouchpadAction::SwipeLeft) ? +1 : -1;
+      const int cur = winome::ws::active_for_monitor (mon);
+      const int cnt = winome::ws::count_for_monitor (mon);
+      const int target = cur + delta;
+      if (target >= 0 && target < cnt)
+        winome::ws::switch_to_async (mon, target);
+      break;
+    }
+    case winome::TouchpadAction::None:
+      break;
+  }
 }
 
 static LRESULT CALLBACK
@@ -1077,6 +1162,12 @@ control_wnd_proc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return 0;
   }
   switch (msg) {
+  case WM_INPUT:
+    if (winome::overview_touchscreen_handle_wm_input (lParam))
+      return 0;
+    if (winome::touchpad_gestures_handle_wm_input (lParam))
+      return 0;
+    return DefWindowProcW (hwnd, msg, wParam, lParam);
   case WINOME_CMD_SHOW_OVERVIEW:
     g_idle_add (idle_open_overview, nullptr);
     return 0;
@@ -1161,12 +1252,44 @@ create_control_window (void)
       if (m != 0)
         ChangeWindowMessageFilterEx (g_control_hwnd, m, MSGFLT_ALLOW, nullptr);
     }
+    winome::TouchpadGestureCallbacks tp_cbs{};
+    tp_cbs.is_overview_open = +[] () -> bool {
+      return winome::overview_is_open () != 0;
+    };
+    tp_cbs.on_action = +[] (winome::TouchpadAction act) {
+      g_idle_add (
+          +[] (gpointer ud) -> gboolean {
+            dispatch_touchpad_action_on_main (
+                static_cast<winome::TouchpadAction> (
+                    reinterpret_cast<intptr_t> (ud)));
+            return G_SOURCE_REMOVE;
+          },
+          reinterpret_cast<gpointer> (static_cast<intptr_t> (act)));
+    };
+    winome::touchpad_gestures_set_enabled (
+        winome::get_config ().touch_gestures_enabled);
+    winome::touchpad_gestures_attach (g_control_hwnd, tp_cbs);
+    winome::overview_touchscreen_set_enabled (
+        winome::get_config ().touch_gestures_enabled);
+    winome::overview_touchscreen_attach (g_control_hwnd);
+    winome::tray_host_set_explorer_status_cb (+[] (bool online) {
+      g_idle_add (
+          +[] (gpointer ud) -> gboolean {
+            winome_shell_panel_set_explorer_offline (
+                reinterpret_cast<intptr_t> (ud) == 0);
+            return G_SOURCE_REMOVE;
+          },
+          reinterpret_cast<gpointer> (static_cast<intptr_t> (online ? 1 : 0)));
+    });
   }
 }
 
 static void
 destroy_control_window (void)
 {
+  winome::tray_host_set_explorer_status_cb (nullptr);
+  winome::overview_touchscreen_detach ();
+  winome::touchpad_gestures_detach ();
   if (g_resume_warmup_timer != 0) {
     g_source_remove (g_resume_warmup_timer);
     g_resume_warmup_timer = 0;
@@ -1312,7 +1435,11 @@ apply_config_set_kv (const std::string &key, const std::string &val)
       cfg.tray_location = val;
       ok = true;
     }
-  } else if (key == "clock_show_seconds")
+  } else if (key == "clock_show_date")
+    ok = parse_bool (&cfg.clock_show_date);
+  else if (key == "clock_show_weekday")
+    ok = parse_bool (&cfg.clock_show_weekday);
+  else if (key == "clock_show_seconds")
     ok = parse_bool (&cfg.clock_show_seconds);
   else if (key == "show_battery_percentage")
     ok = parse_bool (&cfg.show_battery_percentage);
@@ -1493,6 +1620,7 @@ on_activate (GtkApplication      *app,
         "multi_monitor_overview_linked", "sync_windows_primary_display",
         "end_session_confirm", "unify_dark_titlebars", "unify_rounded_corners",
         "follow_windows_accent", "shell_theme_mode", "tray_location",
+        "clock_show_date", "clock_show_weekday",
         "clock_show_seconds", "show_battery_percentage", "auto_time_sync",
         "custom_win_x_menu", "show_app_unread_badges",
         "parse_title_unread_badges", "show_ime_indicator",
@@ -2080,6 +2208,7 @@ on_activate (GtkApplication      *app,
     winome_shell_panel_refresh_ui_slots ();
     winome_quick_settings_refresh_ui_slots ();
     winome_calendar_refresh_ui_slots ();
+    winome::overview_refresh_search_plugins ();
   };
   plugin_cbs.dialog_show = +[] (const winome::PluginDialogSpec &spec) {
     winome::show_plugin_dialog_gtk (
@@ -2188,6 +2317,14 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome::osd_shutdown ();
   winome::window_theming_shutdown ();
   winome::app_icon_cache_clear ();
+  // Destroy our self-hosted Shell_TrayWnd (TrayHost) BEFORE stopping the
+  // AppBar worker and restoring the native taskbar, so both ABM_REMOVE and
+  // ABM_SETSTATE go directly to Explorer's real Shell_TrayWnd with zero
+  // forwarding timeout.
+  winome::systray_shutdown ();
+  for (int w = 0; w < 20 && winome::tray_host_hwnd () != nullptr; ++w)
+    Sleep (25);
+
   // Stop workarea-asserting watchers & hooks BEFORE releasing monitor workareas
   // so no late retry timer or WinEvent can re-reserve the top 32px strip during
   // shutdown.
@@ -2199,7 +2336,6 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome::app_index_stop_watch ();
   winome::media_worker_shutdown ();
   winome::background_apps_shutdown ();
-  winome::systray_shutdown ();
   winome::stop_volume_monitor ();
   winome::set_brightness_probe_updated_cb (nullptr);
   winome::stop_brightness_worker ();
@@ -2218,17 +2354,27 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome::vd::shutdown ();
   winome::explorer_worker_shutdown ();
 
-  // Release the panel-strip work area reservation before restoring the
-  // taskbar, so the shell recalculates the work area around it.
+  // Release panel-strip work area reservations across all monitors before
+  // restoring the taskbar so Explorer recalculates layout cleanly.
   if (g_primary_monitor.right > g_primary_monitor.left)
     SystemParametersInfoW (SPI_SETWORKAREA, 0, &g_primary_monitor, SPIF_SENDCHANGE);
+  for (RECT extra : winome::monitor_manager_secondary_workarea_rects ()) {
+    if (extra.right > extra.left && extra.bottom > extra.top)
+      SystemParametersInfoW (SPI_SETWORKAREA, 0, &extra, SPIF_SENDCHANGE);
+  }
 
   // Restore the native taskbar on exit (only if we hid it), broadcast
-  // TaskbarCreated so all tray apps migrate seamlessly back to Explorer, and
-  // verify Explorer did not preserve a stale top panel-strip reservation.
+  // TaskbarCreated so all tray apps migrate seamlessly back to Explorer,
+  // restore any suppressed XAML shell flyouts, and verify Explorer did not
+  // preserve a stale top panel-strip reservation.
+  const int restore_tb_state = winome::NativeTaskbar::original_state ();
   winome::NativeTaskbar::restore ();
   winome::tray_host_broadcast_taskbar_created ();
+  winome::restore_suppressed_shell_windows ();
   verify_and_clear_lingering_top_workarea (g_primary_monitor);
+  g_print ("[shutdown] taskbar restore completed (orig_state=%d visible=%d)\n",
+           restore_tb_state,
+           winome::NativeTaskbar::is_any_taskbar_visible () ? 1 : 0);
   clear_recovery_file ();
   clear_crash_state_file ();
   winome::debug_flush_log_repeats ();
@@ -2268,9 +2414,12 @@ run_watchdog_mode (DWORD pid, bool show_ui)
     return 0;
 
   // Always restore workarea & native taskbar FIRST before showing any UI.
+  // Brief settle wait so the OS finishes destroying the crashed process's
+  // self-hosted Shell_TrayWnd before --watchdog sends ABM_SETSTATE to Explorer.
+  Sleep (80);
   bool had_parked_ws = false;
   const bool restored =
-      apply_recovery_keep_or_clear (true, true, &had_parked_ws, false);
+      apply_recovery_keep_or_clear (true, true, &had_parked_ws, true);
   if (had_parked_ws) {
     winome::explorer_worker_init ();
     winome::ws::rescue_parked_windows_on_recovery ();
@@ -2367,6 +2516,25 @@ main (int argc, char **argv)
 
   for (int i = 1; i < argc; ++i) {
     if (std::string (argv[i]) == "--restore") {
+      winome::set_process_dpi_aware ();
+      init_crash_paths ();
+      // If a running WINOME instance is active, ask it to quit cleanly first
+      // so its NativeTaskbar keeper thread does not immediately re-hide the
+      // taskbar right after --restore brings it back.
+      if (HWND existing = FindWindowW (kControlWindowClass, nullptr)) {
+        DWORD owner_pid = 0;
+        GetWindowThreadProcessId (existing, &owner_pid);
+        PostMessageW (existing, WINOME_CMD_QUIT, 0, 0);
+        if (owner_pid != 0 && owner_pid != GetCurrentProcessId ()) {
+          HANDLE hp = OpenProcess (SYNCHRONIZE, FALSE, owner_pid);
+          if (hp != nullptr) {
+            WaitForSingleObject (hp, 3500);
+            CloseHandle (hp);
+          } else {
+            Sleep (400);
+          }
+        }
+      }
       bool had_parked = false;
       apply_and_clear_recovery (true, &had_parked, true);
       if (had_parked) {

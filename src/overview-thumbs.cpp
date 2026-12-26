@@ -989,6 +989,49 @@ overview_thumbs_get_remote_count (GtkWidget *thumbs)
   return static_cast<int> (WINOME_THUMBS (thumbs)->remote_pills.size ());
 }
 
+void
+overview_thumbs_update_remote_wallpapers (
+    GtkWidget *thumbs,
+    const std::vector<GdkTexture *> &wallpapers)
+{
+  if (thumbs == nullptr)
+    return;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  bool changed = false;
+  const size_t n = std::min (self->remote_targets.size (), wallpapers.size ());
+  for (size_t i = 0; i < n; ++i) {
+    GdkTexture *tex = wallpapers[i];
+    if (self->remote_targets[i].wallpaper == tex)
+      continue;
+    g_clear_object (&self->remote_targets[i].wallpaper);
+    if (tex != nullptr)
+      self->remote_targets[i].wallpaper = GDK_TEXTURE (g_object_ref (tex));
+    changed = true;
+  }
+  if (changed)
+    gtk_widget_queue_draw (thumbs);
+}
+
+std::string
+overview_thumbs_get_remote_badge (GtkWidget *thumbs,
+                                  int remote_index,
+                                  bool *out_is_activate_orig)
+{
+  if (out_is_activate_orig != nullptr)
+    *out_is_activate_orig = false;
+  if (thumbs == nullptr)
+    return {};
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  if (remote_index < 0 ||
+      remote_index >= static_cast<int> (self->remote_targets.size ())) {
+    return {};
+  }
+  const auto &rt = self->remote_targets[static_cast<size_t> (remote_index)];
+  if (out_is_activate_orig != nullptr)
+    *out_is_activate_orig = rt.is_activate_original;
+  return rt.badge_label;
+}
+
 double
 overview_thumbs_get_remote_expand (GtkWidget *thumbs)
 {

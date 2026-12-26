@@ -86,8 +86,10 @@ struct WorkareaAssertGuard {
   static constexpr int64_t kWorkareaSettleGraceMs = 600;
   static constexpr int64_t kStableResetMs = 3000;
   static constexpr int64_t kResumeQuietWindowMs = 180000;
+  static constexpr int kIdleCoalesceDelayMs = 200;
   static constexpr int kNormalCoalesceDelayMs = 900;
   static constexpr int kResumeCoalesceDelayMs = 2000;
+  static constexpr int kPreserveEdgesBackoffThreshold = 2;
 
   int64_t last_apply_ms = -1;
   int64_t burst_window_start_ms = -1;
@@ -122,8 +124,15 @@ struct WorkareaAssertGuard {
   }
 
   int coalesce_delay_ms(int64_t now_ms) const {
-    return in_resume_quiet_window(now_ms) ? kResumeCoalesceDelayMs
-                                          : kNormalCoalesceDelayMs;
+    if (in_resume_quiet_window(now_ms))
+      return kResumeCoalesceDelayMs;
+    return (consecutive_backoff_count > 0) ? kNormalCoalesceDelayMs
+                                           : kIdleCoalesceDelayMs;
+  }
+
+  bool should_preserve_external_edges(bool cloak_fallback) const {
+    return cloak_fallback ||
+           consecutive_backoff_count >= kPreserveEdgesBackoffThreshold;
   }
 
   bool in_settle_grace(int64_t now_ms) const {

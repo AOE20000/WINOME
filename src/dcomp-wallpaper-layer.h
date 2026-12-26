@@ -148,6 +148,7 @@ struct DCompCardDesc {
   float right = 0.0f;
   float bottom = 0.0f;
   float radius_px = 0.0f;
+  float shadow_alpha = 0.0f;  // 0..1 continuous outer shadow opacity (Item 23/47)
 
   // Wallpaper image draw rect in monitor-local physical pixels.
   float draw_x = 0.0f;
@@ -230,9 +231,42 @@ class DCompWallpaperLayer {
   void clear_live_gpu_surface();
   bool has_live_gpu_surface() const;
 
-  // Update all workspace wallpaper cards and commit atomically on GPU.
+  // Update all workspace wallpaper cards and optionally commit atomically on GPU.
+  // Pass @commit=false when updating multiple monitors in lockstep and follow
+  // with a single dcomp_wallpaper_commit_all() call per VBlank.
   // Returns false if the GPU device was lost (caller should fall back to Cairo).
-  bool update_cards(const std::vector<DCompCardDesc>& cards);
+  bool update_cards(const std::vector<DCompCardDesc>& cards,
+                    bool commit = true);
+
+  // Hardware-accelerated App Grid transition quad (slides & fades a cached
+  // premultiplied ARGB32 Cairo surface behind the workspace cards on GPU so
+  // WINDOW_PICKER <-> APP_GRID and APP_GRID -> HIDDEN avoid 10-14ms/frame
+  // full-screen GTK4 Cairo full-redraw rasterizations).
+  bool set_app_grid_overlay(cairo_surface_t* cairo_surface,
+                            uint64_t surface_version,
+                            float clip_x,
+                            float clip_y,
+                            float clip_w,
+                            float clip_h,
+                            float slide_y_px,
+                            float opacity,
+                            bool commit = true);
+  void clear_app_grid_overlay(bool commit = true);
+
+  // Hardware-accelerated workspace-thumbnails transition quad (scales, slides,
+  // and fades a cached premultiplied ARGB32 Cairo snapshot of WinomeThumbs on
+  // GPU during WINDOW_PICKER <-> APP_GRID with zero GTK4 full-screen redraws).
+  bool set_thumbs_overlay(cairo_surface_t* cairo_surface,
+                          uint64_t surface_version,
+                          float dst_x,
+                          float dst_y,
+                          float dst_w,
+                          float dst_h,
+                          float scale,
+                          float translate_y_px,
+                          float opacity,
+                          bool commit = true);
+  void clear_thumbs_overlay(bool commit = true);
 
   HWND hwnd() const;
   // Companion live-wallpaper DWM thumbnail host HWND (sits directly below
@@ -247,6 +281,10 @@ class DCompWallpaperLayer {
   struct Impl;
   Impl* impl_ = nullptr;
 };
+
+// Commit pending DirectComposition visual updates across all monitors in one
+// atomic GPU call (used after batched update_cards(..., /*commit=*/false)).
+bool dcomp_wallpaper_commit_all();
 
 // Clear cached GPU wallpaper surfaces (e.g. when wallpapers reload or shrink).
 void dcomp_wallpaper_clear_surface_cache();

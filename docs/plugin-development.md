@@ -140,6 +140,30 @@ WINOME 采用 **进程外 stdio JSON 插件宿主**（`src/plugin-host.cpp`）�
 
 ---
 
+### 3.4 概览实时搜索结果回填（`search.results`）
+
+当插件声明了 `search` / `search.query` 权限并在收到 `overview.search_changed` 事件后希望异步回填实时搜索结果（类似 Flow Launcher 协议），可发送 `search.results` 帧：
+
+```json
+{
+  "type": "search.results",
+  "query": "=2+2",
+  "items": [
+    {
+      "id": "calc-ans",
+      "title": "4",
+      "subtitle": "2 + 2",
+      "icon": "accessories-calculator-symbolic",
+      "score": 100
+    }
+  ]
+}
+```
+
+宿主按 `query` 匹配当前搜索框输入并即时刷新概览搜索视图；用户点击该结果后向插件派发 `search.activate` 事件。
+
+---
+
 ## 4. 全部扩展 UI 槽位与 16 种声明式组件
 
 ### 4.1 标准槽位清单

@@ -8,7 +8,9 @@
 #include "overview-search.h"
 
 #include "app-index.h"
+#include "config.h"
 #include "end-session-dialog.h"
+#include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
 #include "plugin-host.h"
@@ -24,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -125,7 +128,15 @@ shell_open_utf8 (const std::string &target, HMONITOR target_monitor = nullptr)
                      ? target_monitor
                      : monitor_manager_active_monitor ();
   watch_launched_window_for_monitor (mon);
-  std::thread ([wide = std::move (wide), mon] () {
+  const bool deelevate = should_deelevate_launch (
+      is_process_elevated (), false, get_config ().deelevate_launched_apps);
+  std::thread ([wide = std::move (wide), mon, deelevate] () {
+    if (deelevate &&
+        launch_deelevated_best_effort (wide, L"", L"", SW_SHOWNORMAL)) {
+      return;
+    }
+    HRESULT hr = CoInitializeEx (
+        nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     SHELLEXECUTEINFOW sei {};
     sei.cbSize = sizeof (sei);
     sei.fMask = SEE_MASK_FLAG_NO_UI;
@@ -137,6 +148,8 @@ shell_open_utf8 (const std::string &target, HMONITOR target_monitor = nullptr)
     sei.lpFile = wide.c_str ();
     sei.nShow = SW_SHOWNORMAL;
     ShellExecuteExW (&sei);
+    if (SUCCEEDED (hr))
+      CoUninitialize ();
   }).detach ();
 }
 
@@ -672,19 +685,243 @@ run_file_search_worker (std::string raw_query, std::vector<std::string> terms,
 GdkTexture *
 file_icon_texture_for_path (const std::wstring &path, bool is_dir)
 {
+  // Never hit disk / OneDrive hydration synchronously on the GTK main thread
+  // (#48): resolve shell file-type icon strictly via SHGFI_USEFILEATTRIBUTES
+  // and cache by extension in the shared icon LRU cache.
+  std::string ext_key = "fileext:<dir>";
+  if (!is_dir) {
+    size_t slash = path.find_last_of (L"\\/");
+    size_t dot = path.find_last_of (L'.');
+    if (dot != std::wstring::npos &&
+        (slash == std::wstring::npos || dot > slash) &&
+        path.size () - dot <= 16) {
+      std::string ext;
+      ext.reserve (path.size () - dot);
+      for (size_t i = dot; i < path.size (); ++i) {
+        wchar_t ch = path[i];
+        if (ch >= L'A' && ch <= L'Z')
+          ch = static_cast<wchar_t> (ch - L'A' + L'a');
+        if (ch >= 32 && ch < 127)
+          ext.push_back (static_cast<char> (ch));
+      }
+      ext_key = ext.empty () ? "fileext:<none>" : ("fileext:" + ext);
+    } else {
+      ext_key = "fileext:<none>";
+    }
+  }
+  if (GdkTexture *cached = app_icon_cache_lookup (ext_key, kListItemIconSize))
+    return cached;
+
   SHFILEINFOW sfi{};
-  UINT flags = SHGFI_ICON | SHGFI_SMALLICON;
-  DWORD attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+  const UINT flags = SHGFI_ICON | SHGFI_SMALLICON | SHGFI_USEFILEATTRIBUTES;
+  const DWORD attrs = is_dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
   if (SHGetFileInfoW (path.c_str (), attrs, &sfi, sizeof (sfi), flags) == 0 ||
       sfi.hIcon == nullptr) {
-    SHGetFileInfoW (path.c_str (), attrs, &sfi, sizeof (sfi),
-                    flags | SHGFI_USEFILEATTRIBUTES);
-  }
-  if (sfi.hIcon == nullptr)
     return nullptr;
+  }
   GdkTexture *tex = hicon_to_texture (sfi.hIcon);
   DestroyIcon (sfi.hIcon);
+  if (tex != nullptr)
+    app_icon_cache_store (ext_key, kListItemIconSize, tex);
   return tex;
+}
+
+// Serialized single-flight file-search queue (#48): prevents unbounded
+// detached std::thread spawning and SSD contention during fast typing.
+struct FileSearchRequest {
+  std::string raw;
+  std::vector<std::string> terms;
+  GtkWidget *view = nullptr;
+  std::shared_ptr<std::atomic<bool>> alive;
+  std::shared_ptr<std::atomic<uint64_t>> shared_gen;
+  uint64_t gen = 0;
+  GSourceFunc deliver_cb = nullptr;
+};
+
+struct FileSearchQueueState {
+  std::mutex mu;
+  bool worker_running = false;
+  bool has_pending = false;
+  FileSearchRequest pending;
+};
+
+// Async icon decoding batch for Search app tiles & open windows (#48).
+struct SearchIconJob {
+  GtkWidget *img = nullptr;
+  bool is_window = false;
+  AppEntry app;
+  HWND hwnd = nullptr;
+  std::string cache_key;
+  int load_px = 128;
+};
+
+struct SearchIconResult {
+  GtkWidget *img = nullptr;
+  std::string cache_key;
+  int load_px = 128;
+  RawDecodedIcon raw;
+};
+
+struct SearchIconBatchPayload {
+  std::shared_ptr<std::atomic<bool>> alive;
+  std::shared_ptr<std::atomic<uint64_t>> shared_gen;
+  uint64_t gen = 0;
+  std::vector<SearchIconResult> results;
+};
+
+// Non-blocking background refresh for running-window dots (#48).
+struct AsyncRunningWinsCache {
+  std::mutex mu;
+  std::vector<RunningWindow> windows;
+  gint64 last_refresh_us = 0;
+  bool refreshing = false;
+};
+
+std::shared_ptr<AsyncRunningWinsCache>
+shared_running_wins_cache ()
+{
+  // Heap-allocated singleton (never destroyed during exit() while detached
+  // worker threads might still hold a shared_ptr, pitfalls.md).
+  static auto *s_inst =
+      new std::shared_ptr<AsyncRunningWinsCache> (
+          std::make_shared<AsyncRunningWinsCache> ());
+  return *s_inst;
+}
+
+std::vector<RunningWindow>
+snapshot_running_wins_nonblocking ()
+{
+  auto cache = shared_running_wins_cache ();
+  const gint64 now_us = g_get_monotonic_time ();
+  std::vector<RunningWindow> snap;
+  bool need_refresh = false;
+  {
+    std::lock_guard<std::mutex> lk (cache->mu);
+    snap = cache->windows;
+    if (!cache->refreshing &&
+        (cache->last_refresh_us == 0 ||
+         (now_us - cache->last_refresh_us) > 1500LL * 1000)) {
+      cache->refreshing = true;
+      need_refresh = true;
+    }
+  }
+  if (need_refresh) {
+    std::thread ([cache] () {
+      HRESULT hr = CoInitializeEx (
+          nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+      std::vector<RunningWindow> fresh = app_index_enumerate_running_windows ();
+      if (SUCCEEDED (hr))
+        CoUninitialize ();
+      std::lock_guard<std::mutex> lk (cache->mu);
+      cache->windows = std::move (fresh);
+      cache->last_refresh_us = g_get_monotonic_time ();
+      cache->refreshing = false;
+    }).detach ();
+  }
+  return snap;
+}
+
+std::wstring
+query_hwnd_exe_path_offthread (HWND hwnd)
+{
+  if (hwnd == nullptr || !IsWindow (hwnd))
+    return {};
+  DWORD pid = 0;
+  GetWindowThreadProcessId (hwnd, &pid);
+  if (pid == 0)
+    return {};
+  HANDLE hp = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (hp == nullptr)
+    return {};
+  wchar_t buf[MAX_PATH * 2] = {};
+  DWORD n = static_cast<DWORD> (sizeof (buf) / sizeof (buf[0]));
+  std::wstring out;
+  if (QueryFullProcessImageNameW (hp, 0, buf, &n) && n > 0)
+    out.assign (buf, n);
+  CloseHandle (hp);
+  return out;
+}
+
+static gboolean
+on_search_icons_decoded (gpointer user_data)
+{
+  std::unique_ptr<SearchIconBatchPayload> payload (
+      static_cast<SearchIconBatchPayload *> (user_data));
+  if (payload == nullptr || payload->alive == nullptr ||
+      !payload->alive->load (std::memory_order_acquire) ||
+      payload->shared_gen == nullptr ||
+      payload->shared_gen->load (std::memory_order_acquire) != payload->gen) {
+    if (payload != nullptr) {
+      for (auto &r : payload->results)
+        app_icon_raw_clear (r.raw);
+    }
+    return G_SOURCE_REMOVE;
+  }
+
+  for (auto &r : payload->results) {
+    if (r.raw.bytes != nullptr) {
+      GdkTexture *tex = app_icon_texture_from_raw (r.raw);
+      app_icon_raw_clear (r.raw);
+      if (tex != nullptr) {
+        if (!r.cache_key.empty ())
+          app_icon_cache_store (r.cache_key, r.load_px, tex);
+        if (r.img != nullptr && GTK_IS_IMAGE (r.img))
+          gtk_image_set_from_paintable (GTK_IMAGE (r.img), GDK_PAINTABLE (tex));
+        g_object_unref (tex);
+      }
+    }
+  }
+  return G_SOURCE_REMOVE;
+}
+
+static void
+dispatch_async_search_icon_jobs (
+    std::vector<SearchIconJob> jobs,
+    std::shared_ptr<std::atomic<bool>> alive,
+    std::shared_ptr<std::atomic<uint64_t>> shared_gen,
+    uint64_t gen)
+{
+  if (jobs.empty ())
+    return;
+  std::thread ([jobs = std::move (jobs), alive = std::move (alive),
+                shared_gen = std::move (shared_gen), gen] () {
+    HRESULT hr = CoInitializeEx (
+        nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    auto *payload = new SearchIconBatchPayload ();
+    payload->alive = alive;
+    payload->shared_gen = shared_gen;
+    payload->gen = gen;
+    payload->results.reserve (jobs.size ());
+    for (const SearchIconJob &job : jobs) {
+      if (!alive->load (std::memory_order_acquire) ||
+          shared_gen->load (std::memory_order_acquire) != gen) {
+        break;
+      }
+      RawDecodedIcon raw;
+      if (!job.is_window) {
+        raw = app_icon_decode_entry_raw (job.app, job.load_px);
+      } else {
+        std::wstring exe = query_hwnd_exe_path_offthread (job.hwnd);
+        if (!exe.empty ())
+          (void)app_icon_decode_path_raw (exe, job.load_px, &raw);
+      }
+      if (raw.bytes != nullptr) {
+        SearchIconResult res;
+        res.img = job.img;
+        res.cache_key = job.cache_key;
+        res.load_px = job.load_px;
+        res.raw = raw;
+        payload->results.push_back (res);
+      }
+    }
+    if (SUCCEEDED (hr))
+      CoUninitialize ();
+    if (payload->results.empty ()) {
+      delete payload;
+      return;
+    }
+    g_idle_add (on_search_icons_decoded, payload);
+  }).detach ();
 }
 
 // --- Search View Widget State ------------------------------------------------
@@ -739,6 +976,9 @@ struct WinomeSearchView {
   uint64_t gen = 0;
   std::shared_ptr<std::atomic<bool>> alive;
   std::shared_ptr<std::atomic<uint64_t>> shared_gen;
+  std::shared_ptr<FileSearchQueueState> file_queue;
+  std::vector<SearchWindowCandidate> cached_open_wins;
+  gint64 cached_open_wins_us = 0;
 };
 
 struct WinomeSearchViewClass {
@@ -922,17 +1162,30 @@ activate_item (WinomeSearchView *self, int idx, bool new_instance)
           monitor_manager_monitor_for_widget (GTK_WIDGET (self));
       AllowSetForegroundWindow (ASFW_ANY);
       watch_launched_window_for_monitor (target_mon);
-      SHELLEXECUTEINFOW sei {};
-      sei.cbSize = sizeof (sei);
-      sei.fMask = SEE_MASK_FLAG_NO_UI;
-      if (target_mon != nullptr) {
-        sei.fMask |= SEE_MASK_HMONITOR;
-        sei.hMonitor = target_mon;
-      }
-      sei.lpVerb = L"open";
-      sei.lpFile = item.wide_path.c_str ();
-      sei.nShow = SW_SHOWNORMAL;
-      ShellExecuteExW (&sei);
+      const bool deelevate = should_deelevate_launch (
+          is_process_elevated (), false,
+          get_config ().deelevate_launched_apps);
+      std::thread ([path = item.wide_path, target_mon, deelevate] () {
+        if (deelevate &&
+            launch_deelevated_best_effort (path, L"", L"", SW_SHOWNORMAL)) {
+          return;
+        }
+        HRESULT hr = CoInitializeEx (
+            nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        SHELLEXECUTEINFOW sei {};
+        sei.cbSize = sizeof (sei);
+        sei.fMask = SEE_MASK_FLAG_NO_UI;
+        if (target_mon != nullptr) {
+          sei.fMask |= SEE_MASK_HMONITOR;
+          sei.hMonitor = target_mon;
+        }
+        sei.lpVerb = L"open";
+        sei.lpFile = path.c_str ();
+        sei.nShow = SW_SHOWNORMAL;
+        ShellExecuteExW (&sei);
+        if (SUCCEEDED (hr))
+          CoUninitialize ();
+      }).detach ();
       close_ov ("search-file-open", true);
       break;
     }
@@ -1082,7 +1335,8 @@ make_provider_section_card (WinomeSearchView *self, const char *icon_name,
 static GtkWidget *
 make_list_row_button (WinomeSearchView *self, GdkTexture *tex,
                       const char *fallback_icon, const std::string &title,
-                      const std::string &description, int item_idx)
+                      const std::string &description, int item_idx,
+                      GtkWidget **out_icon_w = nullptr)
 {
   GtkWidget *btn = gtk_button_new ();
   gtk_widget_add_css_class (btn, "list-search-result");
@@ -1103,6 +1357,8 @@ make_list_row_button (WinomeSearchView *self, GdkTexture *tex,
   gtk_image_set_pixel_size (GTK_IMAGE (icon_w), kListItemIconSize);
   gtk_widget_set_valign (icon_w, GTK_ALIGN_CENTER);
   gtk_box_append (GTK_BOX (content), icon_w);
+  if (out_icon_w != nullptr)
+    *out_icon_w = icon_w;
 
   GtkWidget *title_lbl = gtk_label_new (nullptr);
   gtk_widget_add_css_class (title_lbl, "list-search-result-title");
@@ -1224,23 +1480,54 @@ on_async_debounce_fire (gpointer user_data)
     return G_SOURCE_REMOVE;
   }
 
-  std::string raw = self->raw_query;
-  std::vector<std::string> terms = self->terms;
-  uint64_t gen = self->gen;
-  auto alive = self->alive;
-  auto shared_gen = self->shared_gen;
-  GtkWidget *view_widget = GTK_WIDGET (self);
+  FileSearchRequest req;
+  req.raw = self->raw_query;
+  req.terms = self->terms;
+  req.view = GTK_WIDGET (self);
+  req.alive = self->alive;
+  req.shared_gen = self->shared_gen;
+  req.gen = self->gen;
+  req.deliver_cb = on_async_file_search_done;
 
-  std::thread ([raw = std::move (raw), terms = std::move (terms), view_widget,
-                alive = std::move (alive), shared_gen = std::move (shared_gen),
-                gen] () {
-    HRESULT hr = CoInitializeEx (
-        nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    run_file_search_worker (raw, terms, view_widget, alive, shared_gen, gen,
-                            on_async_file_search_done);
-    if (SUCCEEDED (hr))
-      CoUninitialize ();
-  }).detach ();
+  auto queue = self->file_queue;
+  bool launch_worker = false;
+  {
+    std::lock_guard<std::mutex> lk (queue->mu);
+    queue->pending = std::move (req);
+    queue->has_pending = true;
+    if (!queue->worker_running) {
+      queue->worker_running = true;
+      launch_worker = true;
+    }
+  }
+  if (launch_worker) {
+    std::thread ([queue] () {
+      HRESULT hr = CoInitializeEx (
+          nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+      for (;;) {
+        FileSearchRequest cur;
+        {
+          std::lock_guard<std::mutex> lk (queue->mu);
+          if (!queue->has_pending) {
+            queue->worker_running = false;
+            break;
+          }
+          cur = std::move (queue->pending);
+          queue->has_pending = false;
+        }
+        if (cur.alive == nullptr ||
+            !cur.alive->load (std::memory_order_acquire) ||
+            cur.shared_gen == nullptr ||
+            cur.shared_gen->load (std::memory_order_acquire) != cur.gen) {
+          continue;
+        }
+        run_file_search_worker (cur.raw, cur.terms, cur.view, cur.alive,
+                                cur.shared_gen, cur.gen, cur.deliver_cb);
+      }
+      if (SUCCEEDED (hr))
+        CoUninitialize ();
+    }).detach ();
+  }
 
   return G_SOURCE_REMOVE;
 }
@@ -1286,6 +1573,7 @@ rebuild_sync_providers (WinomeSearchView *self)
       std::max (gtk_widget_get_scale_factor (GTK_WIDGET (self)), 1);
   const std::string trimmed = trim_utf8 (self->raw_query);
   const std::string joined_lower = utf8_lower_local (trimmed);
+  std::vector<SearchIconJob> async_icon_jobs;
 
   // 1. Top Row: AppSearchProvider + SystemActions (GridSearchResults).
   //    Reference: appDisplay.js:1830-1846 & misc/systemActions.js:96-158.
@@ -1340,15 +1628,8 @@ rebuild_sync_providers (WinomeSearchView *self)
     gtk_widget_set_margin_top (grid_row, 8);
     gtk_widget_set_margin_bottom (grid_row, 10);
 
-    static std::vector<RunningWindow> s_cached_running_wins;
-    static gint64 s_cached_running_wins_us = 0;
-    const gint64 now_us = g_get_monotonic_time ();
-    if (s_cached_running_wins_us == 0 ||
-        (now_us - s_cached_running_wins_us) > 1000LL * 1000) {
-      s_cached_running_wins = app_index_enumerate_running_windows ();
-      s_cached_running_wins_us = now_us;
-    }
-    const std::vector<RunningWindow> &running_wins = s_cached_running_wins;
+    const std::vector<RunningWindow> running_wins =
+        snapshot_running_wins_nonblocking ();
     const int icon_px = 76;
     const int load_px = (scale >= 2) ? 256 : 128;
 
@@ -1377,13 +1658,26 @@ rebuild_sync_providers (WinomeSearchView *self)
       gtk_widget_set_valign (box, GTK_ALIGN_CENTER);
       gtk_widget_set_margin_bottom (box, 6);
 
-      GdkTexture *tex = app_icon_for_entry (app, load_px);
+      // Non-blocking icon lookup (#48): never synchronously decode uncached
+      // high-res icons via Shell COM / media-worker on the GTK main thread.
+      GdkTexture *tex = app_icon_cache_lookup (app.id, load_px);
+      if (tex == nullptr)
+        tex = app_icon_cache_lookup (app.id, (load_px == 256) ? 128 : 256);
       GtkWidget *img = nullptr;
       if (tex != nullptr) {
         img = gtk_image_new_from_paintable (GDK_PAINTABLE (tex));
         g_object_unref (tex);
       } else {
         img = gtk_image_new_from_icon_name ("application-x-executable");
+        if (!app_icon_is_neg_cached (app.id, load_px)) {
+          SearchIconJob job;
+          job.img = img;
+          job.is_window = false;
+          job.app = app;
+          job.cache_key = app.id;
+          job.load_px = load_px;
+          async_icon_jobs.push_back (std::move (job));
+        }
       }
       gtk_image_set_pixel_size (GTK_IMAGE (img), icon_px);
       gtk_widget_set_halign (img, GTK_ALIGN_CENTER);
@@ -1513,8 +1807,14 @@ rebuild_sync_providers (WinomeSearchView *self)
 
   // 3. Open Windows Provider (across all virtual workspaces).
   if (self->cbs.get_open_windows != nullptr) {
-    std::vector<SearchWindowCandidate> all_wins =
-        self->cbs.get_open_windows (self->cbs.user_data);
+    const gint64 now_us = g_get_monotonic_time ();
+    if (self->cached_open_wins_us == 0 ||
+        (now_us - self->cached_open_wins_us) > 800LL * 1000) {
+      self->cached_open_wins =
+          self->cbs.get_open_windows (self->cbs.user_data);
+      self->cached_open_wins_us = now_us;
+    }
+    const std::vector<SearchWindowCandidate> &all_wins = self->cached_open_wins;
     std::vector<SearchWindowCandidate> matched_wins;
     for (const SearchWindowCandidate &wc : all_wins) {
       std::string hay = utf8_lower_local (wc.title + " " + wc.process_name);
@@ -1530,6 +1830,7 @@ rebuild_sync_providers (WinomeSearchView *self)
       GtkWidget *sec = make_provider_section_card (
           self, "preferences-system-windows-symbolic",
           winome::tr ("Windows", "窗口"), more, "", &list_box);
+      const int win_icon_px = kListItemIconSize * scale;
       for (size_t i = 0; i < shown; ++i) {
         const SearchWindowCandidate &wc = matched_wins[i];
         int item_idx = static_cast<int> (self->items.size ());
@@ -1544,12 +1845,24 @@ rebuild_sync_providers (WinomeSearchView *self)
                                   ? ("win:" + wc.process_name)
                                   : ("hwnd:" + std::to_string (
                                         reinterpret_cast<uintptr_t> (wc.hwnd)));
-        GdkTexture *tex = app_icon_for_window (
-            wc.hwnd, L"", kListItemIconSize * scale, win_key);
+        // Non-blocking window icon lookup (#48): never call WM_GETICON
+        // SendMessageTimeoutW(100ms) synchronously on the GTK main thread.
+        GdkTexture *tex = app_icon_cache_lookup (win_key, win_icon_px);
+        GtkWidget *icon_w = nullptr;
         GtkWidget *row = make_list_row_button (
-            self, tex, "application-x-executable", title, desc, item_idx);
-        if (tex != nullptr)
+            self, tex, "application-x-executable", title, desc, item_idx,
+            &icon_w);
+        if (tex != nullptr) {
           g_object_unref (tex);
+        } else if (icon_w != nullptr) {
+          SearchIconJob job;
+          job.img = icon_w;
+          job.is_window = true;
+          job.hwnd = wc.hwnd;
+          job.cache_key = win_key;
+          job.load_px = win_icon_px;
+          async_icon_jobs.push_back (std::move (job));
+        }
         gtk_box_append (GTK_BOX (list_box), row);
 
         SearchItem item;
@@ -1695,15 +2008,26 @@ rebuild_sync_providers (WinomeSearchView *self)
     gtk_box_append (GTK_BOX (self->content), sec);
   }
 
-  // 5.5. Plugin Search Providers (overview.search slot, P5-4).
+  // 5.5. Plugin Search Providers (overview.search slot + async search.results).
   {
-    const auto plugin_items = plugin_host_snapshot_search_items ();
-    std::vector<const PluginSearchItemSpec *> matched_plugins;
-    for (const auto &pi : plugin_items) {
+    const auto dynamic_items =
+        plugin_host_snapshot_dynamic_search_items (self->raw_query);
+    const auto static_items = plugin_host_snapshot_search_items ();
+    std::vector<PluginSearchItemSpec> matched_plugins;
+    std::unordered_set<std::string> seen_plugin_items;
+    for (const auto &pi : dynamic_items) {
+      const std::string key = pi.plugin_id + "\x1f" + pi.item_id;
+      if (seen_plugin_items.insert (key).second)
+        matched_plugins.push_back (pi);
+    }
+    for (const auto &pi : static_items) {
       const std::string hay = utf8_lower_local (
           pi.title + " " + pi.subtitle + " " + pi.keywords + " " + pi.plugin_id);
-      if (match_all_search_terms (hay, self->terms))
-        matched_plugins.push_back (&pi);
+      if (match_all_search_terms (hay, self->terms)) {
+        const std::string key = pi.plugin_id + "\x1f" + pi.item_id;
+        if (seen_plugin_items.insert (key).second)
+          matched_plugins.push_back (pi);
+      }
     }
     if (!matched_plugins.empty ()) {
       const size_t shown =
@@ -1715,21 +2039,21 @@ rebuild_sync_providers (WinomeSearchView *self)
           winome::tr ("Extensions", "扩展"), more, "winome:settings:extensions",
           &list_box);
       for (size_t i = 0; i < shown; ++i) {
-        const PluginSearchItemSpec *pi = matched_plugins[i];
+        const PluginSearchItemSpec &pi = matched_plugins[i];
         int item_idx = static_cast<int> (self->items.size ());
         GtkWidget *row = make_list_row_button (
             self, nullptr,
-            pi->icon.empty () ? "application-x-addon-symbolic"
-                              : pi->icon.c_str (),
-            pi->title,
-            pi->subtitle.empty () ? pi->plugin_id : pi->subtitle, item_idx);
+            pi.icon.empty () ? "application-x-addon-symbolic"
+                             : pi.icon.c_str (),
+            pi.title,
+            pi.subtitle.empty () ? pi.plugin_id : pi.subtitle, item_idx);
         gtk_box_append (GTK_BOX (list_box), row);
 
         SearchItem item;
         item.kind = SearchItemKind::PluginResult;
         item.button = row;
-        item.plugin_id = pi->plugin_id;
-        item.payload = pi->item_id;
+        item.plugin_id = pi.plugin_id;
+        item.payload = pi.item_id;
         self->items.push_back (std::move (item));
       }
       gtk_box_append (GTK_BOX (self->content), sec);
@@ -1819,6 +2143,12 @@ rebuild_sync_providers (WinomeSearchView *self)
     }
   }
 
+  // Dispatch off-thread decoding for any uncached app/window icons (#48).
+  if (!async_icon_jobs.empty ()) {
+    dispatch_async_search_icon_jobs (std::move (async_icon_jobs), self->alive,
+                                     self->shared_gen, self->gen);
+  }
+
   // Schedule debounced async File & Folder search worker (search.js:808-809).
   if (trimmed.size () >= 2 || is_path_like_query (trimmed)) {
     self->async_files_pending = true;
@@ -1850,6 +2180,10 @@ winome_search_view_finalize (GObject *object)
   using ItemsT = std::vector<SearchItem>;
   using AliveT = std::shared_ptr<std::atomic<bool>>;
   using GenT = std::shared_ptr<std::atomic<uint64_t>>;
+  using FileQueueT = std::shared_ptr<FileSearchQueueState>;
+  using WinsT = std::vector<SearchWindowCandidate>;
+  self->cached_open_wins.~WinsT ();
+  self->file_queue.~FileQueueT ();
   self->shared_gen.~GenT ();
   self->alive.~AliveT ();
   self->items.~ItemsT ();
@@ -1876,6 +2210,10 @@ winome_search_view_init (WinomeSearchView *self)
       std::make_shared<std::atomic<bool>> (true));
   new (&self->shared_gen) std::shared_ptr<std::atomic<uint64_t>> (
       std::make_shared<std::atomic<uint64_t>> (0));
+  new (&self->file_queue) std::shared_ptr<FileSearchQueueState> (
+      std::make_shared<FileSearchQueueState> ());
+  new (&self->cached_open_wins) std::vector<SearchWindowCandidate> ();
+  self->cached_open_wins_us = 0;
 
   gtk_orientable_set_orientation (GTK_ORIENTABLE (self),
                                   GTK_ORIENTATION_VERTICAL);
@@ -2150,12 +2488,26 @@ overview_search_view_set_query (GtkWidget *view, const std::string &raw_query)
     g_source_remove (self->sync_debounce_timer);
     self->sync_debounce_timer = 0;
   }
-  if (was_empty) {
-    rebuild_sync_providers (self);
-  } else {
-    self->sync_debounce_timer =
-        g_timeout_add (45, on_sync_debounce_fire, self);
-  }
+  // Always debounce (16ms on first char so the keystroke paints smoothly before
+  // rebuilding search providers; 50ms on subsequent chars, #48). Enter/Down
+  // navigation flushes pending debounce immediately via
+  // flush_sync_debounce_if_pending().
+  self->sync_debounce_timer = g_timeout_add (
+      was_empty ? 16 : 50, on_sync_debounce_fire, self);
+}
+
+void
+overview_search_view_refresh_plugins (GtkWidget *view)
+{
+  if (view == nullptr)
+    return;
+  WinomeSearchView *self = WINOME_SEARCH_VIEW (view);
+  if (self->terms.empty () || self->raw_query.empty ())
+    return;
+  if (self->sync_debounce_timer != 0)
+    g_source_remove (self->sync_debounce_timer);
+  self->sync_debounce_timer =
+      g_timeout_add (30, on_sync_debounce_fire, self);
 }
 
 void
@@ -2168,6 +2520,8 @@ overview_search_view_reset (GtkWidget *view)
   self->raw_query.clear ();
   self->terms.clear ();
   self->items.clear ();
+  self->cached_open_wins.clear ();
+  self->cached_open_wins_us = 0;
   self->grid_count = 0;
   self->files_insert_idx = 0;
   self->selected_idx = -1;

@@ -113,6 +113,10 @@ GtkWidget *overview_search_view_new (const OverviewSearchCallbacks &cbs);
 void overview_search_view_set_query (GtkWidget *view,
                                      const std::string &raw_query);
 
+// Re-evaluate plugin search providers for the active query (e.g. when a plugin
+// pushes async search.results in response to overview.search_changed).
+void overview_search_view_refresh_plugins (GtkWidget *view);
+
 // Cancel pending async searches and clear displayed results.
 void overview_search_view_reset (GtkWidget *view);
 

@@ -1086,7 +1086,11 @@ bool apply_config_kv_default(const std::string& key, const std::string& val) {
       cfg.tray_location = val;
       ok = true;
     }
-  } else if (key == "clock_show_seconds")
+  } else if (key == "clock_show_date")
+    ok = parse_bool_str(&cfg.clock_show_date);
+  else if (key == "clock_show_weekday")
+    ok = parse_bool_str(&cfg.clock_show_weekday);
+  else if (key == "clock_show_seconds")
     ok = parse_bool_str(&cfg.clock_show_seconds);
   else if (key == "show_battery_percentage")
     ok = parse_bool_str(&cfg.show_battery_percentage);

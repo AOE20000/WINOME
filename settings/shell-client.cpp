@@ -176,6 +176,8 @@ bool apply_local_kv(WinomeConfig* cfg,
   }
   if (!parse_bool_val(val, &b))
     return false;
+  if (key == "clock_show_date")               { cfg->clock_show_date = b; return true; }
+  if (key == "clock_show_weekday")            { cfg->clock_show_weekday = b; return true; }
   if (key == "clock_show_seconds")            { cfg->clock_show_seconds = b; return true; }
   if (key == "show_battery_percentage")       { cfg->show_battery_percentage = b; return true; }
   if (key == "hot_corner_enabled")            { cfg->hot_corner_enabled = b; return true; }

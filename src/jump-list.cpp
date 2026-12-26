@@ -23,6 +23,7 @@
 #include <cwctype>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -231,34 +232,80 @@ void parse_automatic_destinations_file(const std::wstring& file_path,
   if (FAILED(hr) || stg == nullptr)
     return;
 
-  IEnumSTATSTG* en = nullptr;
-  if (SUCCEEDED(stg->EnumElements(0, nullptr, 0, &en)) && en != nullptr) {
-    STATSTG stat{};
-    while (out->size() < max_items && en->Next(1, &stat, nullptr) == S_OK) {
-      if (stat.pwcsName != nullptr) {
-        if (stat.type == STGTY_STREAM &&
-            _wcsicmp(stat.pwcsName, L"DestList") != 0 &&
-            stat.cbSize.QuadPart > 76 && stat.cbSize.QuadPart < 512 * 1024) {
-          IStream* stream = nullptr;
-          if (SUCCEEDED(stg->OpenStream(stat.pwcsName, nullptr,
-                                        STGM_READ | STGM_SHARE_EXCLUSIVE, 0,
-                                        &stream)) &&
-              stream != nullptr) {
-            JumpListEntry entry;
-            if (extract_entry_from_shell_link_stream(stream, false, &entry)) {
-              std::wstring dedup = entry.target_path + L"|" + entry.arguments;
-              std::transform(dedup.begin(), dedup.end(), dedup.begin(),
-                             [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
-              if (seen->insert(dedup).second)
-                out->push_back(std::move(entry));
-            }
-            stream->Release();
-          }
+  std::unordered_set<std::wstring> tried_streams;
+
+  auto try_open_entry_stream = [&](const wchar_t* stream_name, bool is_pinned) {
+    if (stream_name == nullptr || out->size() >= max_items)
+      return;
+    std::wstring key(stream_name);
+    std::transform(key.begin(), key.end(), key.begin(),
+                   [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+    if (!tried_streams.insert(key).second)
+      return;
+    IStream* stream = nullptr;
+    if (SUCCEEDED(stg->OpenStream(stream_name, nullptr,
+                                  STGM_READ | STGM_SHARE_EXCLUSIVE, 0,
+                                  &stream)) &&
+        stream != nullptr) {
+      JumpListEntry entry;
+      if (extract_entry_from_shell_link_stream(stream, false, &entry)) {
+        entry.is_pinned = is_pinned;
+        std::wstring dedup = entry.target_path + L"|" + entry.arguments;
+        std::transform(dedup.begin(), dedup.end(), dedup.begin(),
+                       [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
+        if (seen->insert(dedup).second)
+          out->push_back(std::move(entry));
+      }
+      stream->Release();
+    }
+  };
+
+  // Prefer DestList ordering (pinned entries first, then MRU by FILETIME desc).
+  IStream* dest_stream = nullptr;
+  if (SUCCEEDED(stg->OpenStream(L"DestList", nullptr,
+                                STGM_READ | STGM_SHARE_EXCLUSIVE, 0,
+                                &dest_stream)) &&
+      dest_stream != nullptr) {
+    STATSTG dstat{};
+    if (SUCCEEDED(dest_stream->Stat(&dstat, STATFLAG_NONAME)) &&
+        dstat.cbSize.QuadPart >= 32 &&
+        dstat.cbSize.QuadPart <= 2 * 1024 * 1024) {
+      std::vector<uint8_t> dbuf(static_cast<size_t>(dstat.cbSize.QuadPart));
+      ULONG got = 0;
+      if (SUCCEEDED(dest_stream->Read(
+              dbuf.data(), static_cast<ULONG>(dbuf.size()), &got)) &&
+          got >= 32) {
+        const auto dest_entries = jump_list_parse_destlist(dbuf.data(), got);
+        for (const auto& de : dest_entries) {
+          if (out->size() >= max_items)
+            break;
+          wchar_t sname[32] = {};
+          std::swprintf(sname, 32, L"%llx",
+                        static_cast<unsigned long long>(de.entry_id));
+          try_open_entry_stream(sname, de.pin_status >= 0);
         }
-        CoTaskMemFree(stat.pwcsName);
       }
     }
-    en->Release();
+    dest_stream->Release();
+  }
+
+  // Fallback: scan any remaining streams not indexed by DestList.
+  if (out->size() < max_items) {
+    IEnumSTATSTG* en = nullptr;
+    if (SUCCEEDED(stg->EnumElements(0, nullptr, 0, &en)) && en != nullptr) {
+      STATSTG stat{};
+      while (out->size() < max_items && en->Next(1, &stat, nullptr) == S_OK) {
+        if (stat.pwcsName != nullptr) {
+          if (stat.type == STGTY_STREAM &&
+              _wcsicmp(stat.pwcsName, L"DestList") != 0 &&
+              stat.cbSize.QuadPart > 76 && stat.cbSize.QuadPart < 512 * 1024) {
+            try_open_entry_stream(stat.pwcsName, false);
+          }
+          CoTaskMemFree(stat.pwcsName);
+        }
+      }
+      en->Release();
+    }
   }
   stg->Release();
 }
@@ -470,6 +517,87 @@ std::unordered_map<std::string, CachedJumpList> g_jl_cache;
 
 }  // namespace
 
+std::vector<JumpListDestEntry> jump_list_parse_destlist(const uint8_t* data,
+                                                        size_t len) {
+  std::vector<JumpListDestEntry> out;
+  if (data == nullptr || len < 32)
+    return out;
+
+  auto read_u16 = [&](size_t off) -> uint16_t {
+    uint16_t v = 0;
+    std::memcpy(&v, data + off, sizeof(v));
+    return v;
+  };
+  auto read_u32 = [&](size_t off) -> uint32_t {
+    uint32_t v = 0;
+    std::memcpy(&v, data + off, sizeof(v));
+    return v;
+  };
+  auto read_i32 = [&](size_t off) -> int32_t {
+    int32_t v = 0;
+    std::memcpy(&v, data + off, sizeof(v));
+    return v;
+  };
+  auto read_u64 = [&](size_t off) -> uint64_t {
+    uint64_t v = 0;
+    std::memcpy(&v, data + off, sizeof(v));
+    return v;
+  };
+
+  const uint32_t version = read_u32(0);
+  const uint32_t total_entries = read_u32(4);
+  if ((version != 1u && version != 3u && version != 4u) || total_entries == 0u)
+    return out;
+
+  const size_t fixed_prefix = (version == 1u) ? 112u : 128u;
+  const size_t trailing_bytes = (version == 1u) ? 0u : 4u;
+  const uint32_t capped = std::min<uint32_t>(total_entries, 512u);
+
+  size_t pos = 32u;
+  for (uint32_t i = 0; i < capped; ++i) {
+    if (pos + fixed_prefix + 2u > len)
+      break;
+    const uint64_t entry_id = read_u64(pos + 88u);
+    const uint64_t last_time = read_u64(pos + 100u);
+    const int32_t pin_status = read_i32(pos + 108u);
+    const uint16_t path_chars = read_u16(pos + fixed_prefix);
+    const size_t path_bytes = static_cast<size_t>(path_chars) * 2u;
+    const size_t path_off = pos + fixed_prefix + 2u;
+    if (path_off + path_bytes + trailing_bytes > len)
+      break;
+
+    JumpListDestEntry de;
+    de.entry_id = entry_id;
+    de.last_recorded_time = last_time;
+    de.pin_status = pin_status;
+    if (path_chars > 0) {
+      de.path.resize(path_chars);
+      std::memcpy(&de.path[0], data + path_off, path_bytes);
+      while (!de.path.empty() && de.path.back() == L'\0')
+        de.path.pop_back();
+    }
+    if (entry_id != 0)
+      out.push_back(std::move(de));
+
+    pos = path_off + path_bytes + trailing_bytes;
+  }
+
+  // Sort: pinned entries first (by pin_status asc), then unpinned MRU (by
+  // last_recorded_time desc, preserving relative order on ties).
+  std::stable_sort(
+      out.begin(), out.end(),
+      [](const JumpListDestEntry& a, const JumpListDestEntry& b) {
+        const bool ap = (a.pin_status >= 0);
+        const bool bp = (b.pin_status >= 0);
+        if (ap != bp)
+          return ap;
+        if (ap && bp)
+          return a.pin_status < b.pin_status;
+        return a.last_recorded_time > b.last_recorded_time;
+      });
+  return out;
+}
+
 std::wstring jump_list_resolve_indirect_string(const std::wstring& raw) {
   std::wstring trimmed = trim_ws_wide(raw);
   if (trimmed.empty())
@@ -649,21 +777,28 @@ std::vector<JumpListEntry> jump_list_query_for_app(const std::string& app_id,
 bool jump_list_launch_entry(const JumpListEntry& entry) {
   if (entry.target_path.empty())
     return false;
-  if (should_deelevate_launch(is_process_elevated(), false,
-                              get_config().deelevate_launched_apps)) {
-    if (shell_execute_deelevated(entry.target_path, entry.arguments, L"",
-                                 SW_SHOWNORMAL)) {
-      return true;
+  const bool deelevate = should_deelevate_launch(
+      is_process_elevated(), false, get_config().deelevate_launched_apps);
+  std::thread([target = entry.target_path, args = entry.arguments,
+               deelevate]() {
+    if (deelevate &&
+        launch_deelevated_best_effort(target, args, L"", SW_SHOWNORMAL)) {
+      return;
     }
-  }
-  SHELLEXECUTEINFOW sei{};
-  sei.cbSize = sizeof(sei);
-  sei.fMask = SEE_MASK_FLAG_NO_UI;
-  sei.lpVerb = L"open";
-  sei.lpFile = entry.target_path.c_str();
-  sei.lpParameters = entry.arguments.empty() ? nullptr : entry.arguments.c_str();
-  sei.nShow = SW_SHOWNORMAL;
-  return ShellExecuteExW(&sei) != FALSE;
+    HRESULT hr = CoInitializeEx(
+        nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    SHELLEXECUTEINFOW sei{};
+    sei.cbSize = sizeof(sei);
+    sei.fMask = SEE_MASK_FLAG_NO_UI;
+    sei.lpVerb = L"open";
+    sei.lpFile = target.c_str();
+    sei.lpParameters = args.empty() ? nullptr : args.c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    ShellExecuteExW(&sei);
+    if (SUCCEEDED(hr))
+      CoUninitialize();
+  }).detach();
+  return true;
 }
 
 }  // namespace winome

@@ -26,6 +26,7 @@ winome_sources = files(
   'osd-window.cpp',
   'appbar-worker.cpp',
   'tray-host.cpp',
+  'touchpad-gestures.cpp',
   'fullscreen-watcher.cpp',
   'monitor-manager.cpp',
   'hot-corner.cpp',

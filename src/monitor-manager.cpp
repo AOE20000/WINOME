@@ -265,8 +265,10 @@ void apply_secondary_monitor_workarea(SecondaryPanelSlot* slot,
   if (phys_h <= 0)
     return;
   const bool preserve_external_edges =
-      NativeTaskbar::is_cloak_fallback_active() ||
-      (slot != nullptr && slot->workarea_guard.consecutive_backoff_count > 0) ||
+      (slot != nullptr
+           ? slot->workarea_guard.should_preserve_external_edges(
+                 NativeTaskbar::is_cloak_fallback_active())
+           : NativeTaskbar::is_cloak_fallback_active()) ||
       has_visible_secondary_taskbar_on_monitor(hmon);
   RECT want = compute_desired_secondary_workarea_rect(
       mrc, mi.rcWork, phys_h, preserve_external_edges);
@@ -1131,8 +1133,8 @@ bool monitor_manager_any_secondary_workarea_drifted() {
     if (phys_h <= 0)
       continue;
     const bool preserve_external_edges =
-        NativeTaskbar::is_cloak_fallback_active() ||
-        slot.workarea_guard.consecutive_backoff_count > 0 ||
+        slot.workarea_guard.should_preserve_external_edges(
+            NativeTaskbar::is_cloak_fallback_active()) ||
         has_visible_secondary_taskbar_on_monitor(slot.hmonitor);
     const RECT want = compute_desired_secondary_workarea_rect(
         mi.rcMonitor, mi.rcWork, phys_h, preserve_external_edges);

@@ -245,6 +245,12 @@ compute_centered_thumbs_shift (int monitor_w_phys, int thumbs_w_logical,
 void overview_thumbs_set_remote_targets (
     GtkWidget *thumbs,
     const std::vector<RemoteMonitorThumbTarget> &targets);
+void overview_thumbs_update_remote_wallpapers (
+    GtkWidget *thumbs,
+    const std::vector<GdkTexture *> &wallpapers);
+std::string overview_thumbs_get_remote_badge (GtkWidget *thumbs,
+                                              int remote_index,
+                                              bool *out_is_activate_orig = nullptr);
 void overview_thumbs_clear_remote_targets_immediate (GtkWidget *thumbs);
 void overview_thumbs_set_size_changed_cb (GtkWidget *thumbs,
                                           void (*cb) (void *data),

@@ -867,6 +867,158 @@ struct RawTouchFrameTracker {
     }
     return cnt;
   }
+
+  bool first_start_point(POINT* out_pt) const {
+    for (const auto& c : contacts) {
+      if (c.seen_in_gesture) {
+        if (out_pt != nullptr)
+          *out_pt = c.start_pt;
+        return true;
+      }
+    }
+    return false;
+  }
 };
+
+// Desktop-level global touchscreen gestures recognized via Raw HID Digitizer
+// (UsagePage 0x0D / Usage 0x04) while Overview is closed (#26).
+enum class DesktopTouchGestureAction {
+  None = 0,
+  OpenOverview,       // 3-finger swipe up, bottom-edge 1-finger up, or top-left 1-finger down
+  ShowDesktop,        // 3-finger swipe down on desktop
+  WorkspaceNext,      // 3-finger or 4-finger swipe left (natural GNOME direction)
+  WorkspacePrev,      // 3-finger or 4-finger swipe right (natural GNOME direction)
+  OpenCalendar,       // top-center 1-finger swipe down
+  OpenQuickSettings,  // top-right 1-finger swipe down
+};
+
+// Pure host-testable classifier for global desktop touchscreen gestures.
+inline DesktopTouchGestureAction resolve_desktop_touchscreen_gesture(
+    int max_fingers,
+    int active_fingers,
+    double avg_dx,
+    double avg_dy,
+    POINT first_start_pt,
+    const RECT& mon_rect,
+    int panel_h_px,
+    int64_t elapsed_us,
+    bool is_gesture_end) {
+  const int mon_w = std::max<int>(mon_rect.right - mon_rect.left, 1);
+  const int mon_h = std::max<int>(mon_rect.bottom - mon_rect.top, 1);
+  const int min_dim = std::min(mon_w, mon_h);
+  const double adx = std::fabs(avg_dx);
+  const double ady = std::fabs(avg_dy);
+
+  // 3-finger & 4-finger gestures: trigger live as soon as fingers cross the
+  // displacement threshold (or on lift within 1.8s).
+  if (max_fingers == 3 || max_fingers == 4) {
+    if (!is_gesture_end && active_fingers < 3)
+      return DesktopTouchGestureAction::None;
+    if (is_gesture_end && elapsed_us > 1800000)
+      return DesktopTouchGestureAction::None;
+
+    const double thresh =
+        std::clamp(static_cast<double>(min_dim) * 0.055, 56.0, 120.0);
+    if (max_fingers == 3 && ady >= thresh && ady > adx * 1.15) {
+      return (avg_dy < 0.0) ? DesktopTouchGestureAction::OpenOverview
+                            : DesktopTouchGestureAction::ShowDesktop;
+    }
+    if (adx >= thresh && adx > ady * 1.15) {
+      return (avg_dx < 0.0) ? DesktopTouchGestureAction::WorkspaceNext
+                            : DesktopTouchGestureAction::WorkspacePrev;
+    }
+    return DesktopTouchGestureAction::None;
+  }
+
+  // 1-finger edge swipes (bottom-edge up -> Overview; top-edge down ->
+  // Overview / Calendar / Quick Settings by horizontal third). Never fire if
+  // 2+ fingers ever touched during this gesture.
+  if (max_fingers == 1 && elapsed_us <= 800000) {
+    const int top_zone = std::max(panel_h_px + 12, 44);
+    const int bottom_zone = std::max(28, mon_h / 45);
+    const double edge_thresh =
+        std::clamp(static_cast<double>(min_dim) * 0.045, 48.0, 96.0);
+
+    if (first_start_pt.y >= mon_rect.bottom - bottom_zone &&
+        avg_dy <= -edge_thresh && ady > adx * 1.35) {
+      return DesktopTouchGestureAction::OpenOverview;
+    }
+    if (first_start_pt.y <= mon_rect.top + top_zone &&
+        avg_dy >= edge_thresh && ady > adx * 1.35) {
+      const double rel_x =
+          static_cast<double>(first_start_pt.x - mon_rect.left) /
+          static_cast<double>(mon_w);
+      if (rel_x < 0.33)
+        return DesktopTouchGestureAction::OpenOverview;
+      if (rel_x < 0.67)
+        return DesktopTouchGestureAction::OpenCalendar;
+      return DesktopTouchGestureAction::OpenQuickSettings;
+    }
+  }
+
+  return DesktopTouchGestureAction::None;
+}
+
+// Pure host-testable classifier for 3-finger swipes while Overview is open.
+inline OverviewTouchSwipeAction resolve_overview_three_finger_swipe(
+    double avg_dx,
+    double avg_dy,
+    int scale,
+    bool app_grid_mode) {
+  const double s = static_cast<double>(std::max(scale, 1));
+  const double thresh = 54.0 * s;
+  const double adx = std::fabs(avg_dx);
+  const double ady = std::fabs(avg_dy);
+  if (ady >= thresh && ady > adx * 1.15) {
+    if (avg_dy < 0.0) {
+      return app_grid_mode ? OverviewTouchSwipeAction::None
+                           : OverviewTouchSwipeAction::OpenAppGrid;
+    }
+    return app_grid_mode ? OverviewTouchSwipeAction::CloseAppGrid
+                         : OverviewTouchSwipeAction::DismissOverview;
+  }
+  if (adx >= thresh && adx > ady * 1.15) {
+    if (app_grid_mode) {
+      return (avg_dx < 0.0) ? OverviewTouchSwipeAction::AppGridNextPage
+                            : OverviewTouchSwipeAction::AppGridPrevPage;
+    }
+    return (avg_dx < 0.0) ? OverviewTouchSwipeAction::WorkspaceNext
+                          : OverviewTouchSwipeAction::WorkspacePrev;
+  }
+  return OverviewTouchSwipeAction::None;
+}
+
+// Pure lockstep multi-monitor tick dedup helper: when the master (foreground /
+// highest-Hz) OverviewView drives peer OverviewViews in lockstep on its own
+// VBlank, each peer's fallback GdkFrameClock callback skips duplicate ticks
+// arriving within 55% of one frame budget of the last driven timestamp.
+inline bool should_skip_duplicate_synced_tick(int64_t now_us,
+                                              int64_t last_step_us,
+                                              int64_t frame_budget_us) {
+  if (last_step_us <= 0 || frame_budget_us <= 0)
+    return false;
+  const int64_t dt = now_us - last_step_us;
+  return dt >= 0 && dt < (frame_budget_us * 55) / 100;
+}
+
+// Pure lockstep peer deferral helper: when a master OverviewView is actively
+// animating, peer views should yield to master's VBlank cadence instead of
+// firing ahead on their own out-of-phase GdkFrameClock (which causes 12ms/21ms
+// clock-beat jitter), falling back to self-drive only if master has not driven
+// the peer for > 1.5 frame budgets (or > 40ms from animation start).
+inline bool should_defer_peer_tick_to_master(bool has_active_master,
+                                             int64_t now_us,
+                                             int64_t last_step_us,
+                                             int64_t anim_start_us,
+                                             int64_t frame_budget_us) {
+  if (!has_active_master || frame_budget_us <= 0)
+    return false;
+  if (last_step_us <= 0) {
+    const int64_t since_start = now_us - anim_start_us;
+    return since_start < 40000;
+  }
+  const int64_t since_last = now_us - last_step_us;
+  return since_last < (frame_budget_us * 3) / 2;
+}
 
 }  // namespace winome

@@ -13,6 +13,8 @@ namespace winome {
 struct WinomeConfig {
   std::string language = "auto";      // "auto", "zh", "en"
   std::string clock_format = "auto";  // "auto", "24h", "12h"
+  bool clock_show_date = true;        // #44 GNOME default: show date alongside time in top bar
+  bool clock_show_weekday = false;    // #44 optional weekday alongside date in top bar
   bool clock_show_seconds = false;
   bool show_battery_percentage = false;
   std::string tray_location = "panel";  // "panel", "quick_settings"

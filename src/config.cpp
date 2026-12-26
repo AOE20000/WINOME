@@ -376,6 +376,18 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += ",";
   out += nl;
   out += ind;
+  out += "\"clock_show_date\":";
+  out += sp;
+  out += cfg.clock_show_date ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"clock_show_weekday\":";
+  out += sp;
+  out += cfg.clock_show_weekday ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
   out += "\"clock_show_seconds\":";
   out += sp;
   out += cfg.clock_show_seconds ? "true" : "false";
@@ -649,6 +661,10 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_string(json, &pos, &cfg.language);
     else if (key == "clock_format")
       ok = parse_json_string(json, &pos, &cfg.clock_format);
+    else if (key == "clock_show_date")
+      ok = parse_json_bool(json, &pos, &cfg.clock_show_date);
+    else if (key == "clock_show_weekday")
+      ok = parse_json_bool(json, &pos, &cfg.clock_show_weekday);
     else if (key == "clock_show_seconds")
       ok = parse_json_bool(json, &pos, &cfg.clock_show_seconds);
     else if (key == "show_battery_percentage")

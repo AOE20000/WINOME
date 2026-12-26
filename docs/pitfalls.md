@@ -79,6 +79,10 @@
 - **概览悬停辅助窗（`Chrome`/`Icon`/`Caption`）与顶栏必须在 `WM_WINDOWPOSCHANGING` 锁定几何并在绘制后解除 `DWMWA_CLOAK`**：GDK4 Win32 在 `gtk_widget_set_visible(win, TRUE)` 后的帧时钟阶段才延迟调用 `ShowWindow(SW_SHOWNORMAL)`，会以旧坐标/默认尺寸临时触发 `WM_WINDOWPOSCHANGING` 与 `WM_ACTIVATE`，使关闭按钮闪现错位残影并抖动概览焦点；顶栏在 `ShowWindow(SW_HIDE/SW_SHOWNOACTIVATE)` 恢复或会话解锁后若未重排 Z 序并触发 GTK DComp 重绘也会位置漂移或视觉不可见。已在 `overview.cpp` 为悬停浮窗锁定 `want_rect` 与首帧 `after-paint` 解遮罩，并在 `fullscreen-watcher.cpp` 为顶栏安装 `panel_subclass_wndproc` 锁定带区、解遮罩置顶并触发延迟重绘。
 - **Windows Named Pipe `DisconnectNamedPipe` 丢弃未读数据与无界 `FlushFileBuffers` 死锁**：`WriteFile` 后若直接 `DisconnectNamedPipe`，内核会立刻丢弃客户端尚未读完的回复字节；而直接调用 `FlushFileBuffers` 在客户端挂起不读时会永久阻塞 IPC 线程。正确做法是在 `FILE_FLAG_OVERLAPPED` 管道上投递 1 字节异步 `ReadFile` 并等待至多 `300ms`（正常客户端读完 `CloseHandle` 会立刻以 `ERROR_BROKEN_PIPE` 唤醒），超时再 `CancelIo` + `DisconnectNamedPipe`。
 - **分离线程严禁引用函数内 `static` 对象**：任何 `.detach()` 后台线程若捕获函数内局部 `static` 引用，在进程 `exit(0)` 销毁静态对象时会竞态崩溃或导致测试退出挂死（如 `winome-tests` 30s 超时）；必须改用堆分配的 `std::shared_ptr` 延长共享状态生命周期。
+- **GTK 4.18+ 在 Windows 上尝试拉起 XDG Portal 导致 13–16s 启动挂死**：GTK 4.18+ 默认尝试经 `gdbus.exe` 连接 XDG Desktop Portal，在 Windows 环境下会阻塞主线程长达 13–16 秒。`src/main.cpp` 与 `settings/main.cpp` 必须在 `gtk_init()` / `g_application_run()` 前显式关闭 Windows 下的 XDG Portal 探测。
+- **跨线程同步派发到 GTK 主循环（`run_on_gtk_main_sync`）严禁在栈上存放共享状态**：当工作线程等待 `g_idle_add` 回调超时返回后，若回调仍晚到并在主线程解引用调用方栈上的状态结构，会直接引发 Stack UAF `SIGSEGV`。`src/dev-channel.cpp` 已改为 `std::shared_ptr` 托管四态状态机（`Pending` / `Running` / `Done` / `Cancelled`），超时仅原子置 `Cancelled` 并安全放弃写回。
+- **原生任务栏恢复与崩溃自愈顺序（先解裁切/解隐藏再 `ABM_SETSTATE`）**：隐藏原生任务栏时使用了 `0×0` `SetWindowRgn` 裁切与 `DWMWA_CLOAK`，恢复时必须先清除裁剪区域并同步 `SW_SHOW`，再对可见的 `Shell_TrayWnd` 调用 `ABM_SETSTATE`（否则 Win11 Explorer 退出自动隐藏后仍停留在空区域或未滑回屏幕）；同时进程内崩溃信号处理器严禁同步调用 `SHAppBarMessage`（此时进程自建 `TrayHost` 可能仍存在引发自锁），应仅做无锁解裁切与显窗，由独立 `--watchdog` 进程在目标退出后执行完整 `ABM_SETSTATE` 与全屏工作区还原。
+- **副屏运行期工作区恢复禁传 `SPIF_SENDCHANGE`**：运行期切屏或副屏全屏退出时，若对 `SPI_SETWORKAREA` 传入 `SPIF_SENDCHANGE`，任意挂起顶层窗都会阻塞调用方数秒；仅允许在进程退出清理阶段按需传 `SPIF_SENDCHANGE`，运行期一律传 `0` 并走非阻塞按屏限流的异步定向通知。
 
 ---
 

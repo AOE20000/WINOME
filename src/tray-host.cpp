@@ -422,6 +422,14 @@ void stop_explorer_watcher(const std::shared_ptr<TrayHostState>& st) {
   st->watched_explorer_pid = 0;
 }
 
+std::atomic<TrayHostExplorerStatusCb> g_explorer_status_cb{nullptr};
+
+void notify_explorer_status_cb(bool online) {
+  auto cb = g_explorer_status_cb.load(std::memory_order_acquire);
+  if (cb != nullptr)
+    cb(online);
+}
+
 void start_explorer_watcher(const std::shared_ptr<TrayHostState>& st,
                             HWND explorer_tray) {
   if (st == nullptr || explorer_tray == nullptr ||
@@ -450,6 +458,7 @@ void start_explorer_watcher(const std::shared_ptr<TrayHostState>& st,
     const bool explorer_exited =
         (count == 2u) ? (wr == WAIT_OBJECT_0 + 1) : (wr == WAIT_OBJECT_0);
     if (explorer_exited && !st->stopping.load(std::memory_order_acquire)) {
+      notify_explorer_status_cb(false);
       HWND ctrl = st->ctrl_hwnd.load(std::memory_order_acquire);
       if (ctrl != nullptr)
         PostMessageW(ctrl, kMsgExplorerGone, 0, 0);
@@ -1171,6 +1180,8 @@ LRESULT CALLBACK tray_ctrl_wndproc(HWND hwnd,
       st->host_wait_was_ready = ready;
       if ((ready && was) || mono_ms_u64() >= st->host_wait_due_ms) {
         KillTimer(hwnd, kTimerHostBack);
+        if (ready)
+          notify_explorer_status_cb(true);
         create_tray_host_window(st, st_ptr);
         announce_taskbar_created(st, true);
       }
@@ -1397,8 +1408,48 @@ bool tray_host_is_recent_self_announce() {
 
 void tray_host_broadcast_taskbar_created() {
   const UINT msg = RegisterWindowMessageW(L"TaskbarCreated");
-  if (msg != 0)
-    PostMessageW(HWND_BROADCAST, msg, 0, 0);
+  if (msg == 0)
+    return;
+
+  // Notify every third-party top-level AND HWND_MESSAGE tray window so apps
+  // migrate their icons back to Explorer cleanly, while skipping our own PID
+  // and Explorer's Shell_TrayWnd PID (avoiding poking Win11 Taskbar.dll /
+  // DesktopWindowXamlSource with a synthetic self-TaskbarCreated broadcast).
+  const DWORD self_pid = GetCurrentProcessId();
+  DWORD explorer_pid = 0;
+  if (HWND exp = find_explorer_shell_tray(nullptr))
+    GetWindowThreadProcessId(exp, &explorer_pid);
+
+  struct HandbackCtx {
+    UINT msg;
+    DWORD self_pid;
+    DWORD explorer_pid;
+  } ctx{msg, self_pid, explorer_pid};
+
+  EnumWindows(
+      [](HWND hwnd, LPARAM lp) -> BOOL {
+        auto* c = reinterpret_cast<HandbackCtx*>(lp);
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (pid == 0 || pid == c->self_pid ||
+            (c->explorer_pid != 0 && pid == c->explorer_pid)) {
+          return TRUE;
+        }
+        PostMessageW(hwnd, c->msg, 0, 0);
+        return TRUE;
+      },
+      reinterpret_cast<LPARAM>(&ctx));
+
+  HWND cur = nullptr;
+  while ((cur = FindWindowExW(HWND_MESSAGE, cur, nullptr, nullptr)) != nullptr) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(cur, &pid);
+    if (pid == 0 || pid == self_pid ||
+        (explorer_pid != 0 && pid == explorer_pid)) {
+      continue;
+    }
+    PostMessageW(cur, msg, 0, 0);
+  }
 }
 
 std::vector<TrayIconEntry> tray_host_get_items() {
@@ -1719,6 +1770,10 @@ std::vector<std::string> tray_host_read_windows_promoted_exes() {
   }
   RegCloseKey(root);
   return out;
+}
+
+void tray_host_set_explorer_status_cb(TrayHostExplorerStatusCb cb) {
+  g_explorer_status_cb.store(cb, std::memory_order_release);
 }
 
 }  // namespace winome

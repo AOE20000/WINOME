@@ -151,6 +151,9 @@ struct WinomeDash {
   void *changed_data = nullptr;
   DashWorkspaceDropCb ws_drop_cb = nullptr;
   void *ws_drop_data = nullptr;
+  DashLabelShowCb label_show_cb = nullptr;
+  DashLabelHideCb label_hide_cb = nullptr;
+  void *label_host_data = nullptr;
   guint notify_changed_timer = 0;
   uint64_t icon_load_gen = 0;
 
@@ -545,6 +548,18 @@ place_label (WinomeDash *self, int index, const char *override_text = nullptr)
 
   graphene_point_t src_pt = GRAPHENE_POINT_INIT (0.f, 0.f);
   graphene_point_t dst_pt = GRAPHENE_POINT_INIT (0.f, 0.f);
+  if (self->label_show_cb != nullptr && self->root_fixed != nullptr &&
+      gtk_widget_compute_point (GTK_WIDGET (self), self->root_fixed,
+                                &src_pt, &dst_pt)) {
+    // Route hover label to Overview's topmost overlay window so it sits above
+    // DCompWallpaperLayer and DWM window thumbnails (#52).
+    if (gtk_widget_get_visible (self->label))
+      gtk_widget_set_visible (self->label, FALSE);
+    self->label_show_cb (text, dst_pt.x + tile_cx, dst_pt.y + tile_top,
+                         self->label_host_data);
+    return;
+  }
+
   if (gtk_widget_get_parent (self->label) == self->root_fixed &&
       gtk_widget_compute_point (GTK_WIDGET (self), self->root_fixed,
                                 &src_pt, &dst_pt)) {
@@ -584,6 +599,9 @@ hide_label (WinomeDash *self)
   if (self->label_timeout != 0) {
     g_source_remove (self->label_timeout);
     self->label_timeout = 0;
+  }
+  if (self->label_hide_cb != nullptr) {
+    self->label_hide_cb (self->label_host_data);
   }
   if (self->label == nullptr || !gtk_widget_get_visible (self->label))
     return;
@@ -695,12 +713,21 @@ launch_new_window_for_app (WinomeDash *self, const std::string &app_id,
   bool launched = app_index_launch_id (app_id, as_admin, target_mon);
   if (!launched && !exe_path.empty ()) {
     watch_launched_window_for_monitor (target_mon);
-    if (should_deelevate_launch (is_process_elevated (), as_admin,
-                                 get_config ().deelevate_launched_apps)) {
-      launched =
-          launch_deelevated_best_effort (exe_path, L"", L"", SW_SHOWNORMAL);
-    }
-    if (!launched) {
+    const bool deelevate = should_deelevate_launch (
+        is_process_elevated (), as_admin,
+        get_config ().deelevate_launched_apps);
+    std::thread ([exe = exe_path, target_mon, as_admin, deelevate] () {
+      if (deelevate &&
+          launch_deelevated_best_effort (exe, L"", L"", SW_SHOWNORMAL)) {
+        return;
+      }
+      if (deelevate) {
+        g_print ("[dash] de-elevated launch fallback failed (gle=%lu); "
+                 "falling back to ShellExecuteExW\n",
+                 static_cast<unsigned long> (GetLastError ()));
+      }
+      HRESULT hr = CoInitializeEx (
+          nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
       SHELLEXECUTEINFOW sei {};
       sei.cbSize = sizeof (sei);
       sei.fMask = SEE_MASK_FLAG_NO_UI;
@@ -709,10 +736,13 @@ launch_new_window_for_app (WinomeDash *self, const std::string &app_id,
         sei.hMonitor = target_mon;
       }
       sei.lpVerb = as_admin ? L"runas" : L"open";
-      sei.lpFile = exe_path.c_str ();
+      sei.lpFile = exe.c_str ();
       sei.nShow = SW_SHOWNORMAL;
-      launched = ShellExecuteExW (&sei) != FALSE;
-    }
+      ShellExecuteExW (&sei);
+      if (SUCCEEDED (hr))
+        CoUninitialize ();
+    }).detach ();
+    launched = true;
   }
   if (launched)
     dismiss_overview_from_dash (self, reason);
@@ -1283,6 +1313,8 @@ show_dash_context_menu (WinomeDash *self, int index)
       self);
   g_signal_connect (
       popover, "map", G_CALLBACK (+[] (GtkWidget *p, gpointer G_GNUC_UNUSED) {
+        gtk_widget_set_opacity (p, 0.0);
+        tween_opacity (p, 0.0, 1.0, 140, Ease::ease_out_quad);
         promote_dash_popover_hwnd_topmost (p);
         g_object_ref (p);
         g_idle_add_full (
@@ -1445,6 +1477,8 @@ show_dash_scope_menu (WinomeDash *self, double x, double y)
       self);
   g_signal_connect (
       popover, "map", G_CALLBACK (+[] (GtkWidget *p, gpointer G_GNUC_UNUSED) {
+        gtk_widget_set_opacity (p, 0.0);
+        tween_opacity (p, 0.0, 1.0, 140, Ease::ease_out_quad);
         promote_dash_popover_hwnd_topmost (p);
       }),
       nullptr);
@@ -2959,6 +2993,18 @@ overview_dash_repopulate (
     gtk_widget_queue_resize (dash);
   else
     gtk_widget_queue_draw (dash);
+}
+
+void
+overview_dash_set_label_host_cb (GtkWidget *dash, DashLabelShowCb show_cb,
+                                 DashLabelHideCb hide_cb, void *user_data)
+{
+  if (dash == nullptr)
+    return;
+  WinomeDash *self = WINOME_DASH (dash);
+  self->label_show_cb = show_cb;
+  self->label_hide_cb = hide_cb;
+  self->label_host_data = user_data;
 }
 
 int

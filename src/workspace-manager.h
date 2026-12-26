@@ -171,6 +171,13 @@ class IndependentWorkspaceModel {
     }
   }
 
+  bool is_in_move_grace(uintptr_t hwnd, uint64_t now_ms) const {
+    if (hwnd == 0 || now_ms == 0)
+      return false;
+    auto it = move_grace_until_ms_.find(hwnd);
+    return it != move_grace_until_ms_.end() && now_ms < it->second;
+  }
+
   void mark_sticky(uintptr_t hwnd) {
     if (hwnd != 0)
       sticky_.insert(hwnd);
@@ -628,6 +635,8 @@ inline RECT compute_cross_monitor_window_rect(const RECT& src_win,
 // Query or move a specific window's workspace.
 int window_workspace(HWND hwnd, HMONITOR mon_hint = nullptr);
 bool window_belongs_to_monitor(HWND hwnd, HMONITOR mon);
+HMONITOR window_model_monitor(HWND hwnd);
+bool is_window_in_move_grace(HWND hwnd);
 bool window_on_active_workspace(HWND hwnd, HMONITOR mon_hint = nullptr);
 bool move_window_to_workspace(HWND hwnd, HMONITOR mon, int target_index);
 

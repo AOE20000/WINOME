@@ -224,6 +224,15 @@ bool plugin_host_emit_ui_event(const std::string& plugin_id,
                                const std::string& value_json);
 
 std::vector<PluginSearchItemSpec> plugin_host_snapshot_search_items();
+// Snapshot dynamic real-time search results submitted by plugins via
+// {"type":"search.results","query":"...","items":[...]} matching @query.
+std::vector<PluginSearchItemSpec> plugin_host_snapshot_dynamic_search_items(
+    const std::string& query);
+// Pure JSON parser for plugin {"type":"search.results",...} frames.
+bool parse_plugin_search_results_json(
+    const std::string& json_line,
+    std::string* out_query,
+    std::vector<PluginSearchItemSpec>* out_items);
 void plugin_host_emit_search_activate(const std::string& plugin_id,
                                       const std::string& item_id);
 

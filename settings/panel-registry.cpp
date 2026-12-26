@@ -741,6 +741,22 @@ GtkWidget* create_multitasking_panel(SettingsContext* ctx) {
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(bar_group),
       make_switch_row(
+          ctx, "Show Date in Clock", "顶栏显示日期",
+          "Display the current month and day next to the top bar clock",
+          "在顶栏时钟旁显示当前月日（默认对齐 GNOME）",
+          "clock_show_date", ctx->config.clock_show_date));
+
+  adw_preferences_group_add(
+      ADW_PREFERENCES_GROUP(bar_group),
+      make_switch_row(
+          ctx, "Show Weekday in Clock", "顶栏显示星期",
+          "Include the day of the week in the top bar clock",
+          "在顶栏时钟中显示星期几",
+          "clock_show_weekday", ctx->config.clock_show_weekday));
+
+  adw_preferences_group_add(
+      ADW_PREFERENCES_GROUP(bar_group),
+      make_switch_row(
           ctx, "Show Seconds in Clock", "时钟显示秒数",
           "Include seconds in the top bar clock",
           "在顶栏时钟中显示秒数",

@@ -162,6 +162,15 @@ using DashWorkspaceDropCb = bool (*) (const std::string &app_id,
                                       double root_x, double root_y, bool commit,
                                       void *user_data);
 
+// Optional floating topmost overlay host for `.dash-label` so the hover pill
+// is never occluded by DCompWallpaperLayer or DWM thumbnails (#52).
+using DashLabelShowCb = void (*) (const char *text, double root_cx,
+                                  double root_tile_top, void *user_data);
+using DashLabelHideCb = void (*) (void *user_data);
+
+void overview_dash_set_label_host_cb (GtkWidget *dash, DashLabelShowCb show_cb,
+                                      DashLabelHideCb hide_cb, void *user_data);
+
 // Track HSHELL_FLASH (0x8006) window attention state so non-Toast Win32 apps
 // (e.g. WeChat, WeCom, QQ) display an attention badge on the Dash (#22).
 void note_window_flash (HWND hwnd, bool flashing);

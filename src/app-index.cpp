@@ -3191,11 +3191,9 @@ shell_execute_async (std::wstring verb,
                                  get_config ().deelevate_launched_apps)) {
       if (launch_deelevated_best_effort (f, p, L"", SW_SHOWNORMAL))
         return;
-      if (is_explorer_or_shell_target (f)) {
-        g_print ("[launch] de-elevated explorer/shell launch failed (gle=%lu); "
-                 "falling back to ShellExecuteExW\n",
-                 static_cast<unsigned long> (GetLastError ()));
-      }
+      g_print ("[launch] de-elevated launch failed (gle=%lu); "
+               "falling back to ShellExecuteExW\n",
+               static_cast<unsigned long> (GetLastError ()));
     }
     HRESULT hr = CoInitializeEx (
         nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);

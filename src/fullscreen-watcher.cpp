@@ -887,8 +887,8 @@ bool apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
   }
 
   const bool preserve_external_edges =
-      NativeTaskbar::is_cloak_fallback_active() ||
-      g_workarea_guard.consecutive_backoff_count > 0;
+      g_workarea_guard.should_preserve_external_edges(
+          NativeTaskbar::is_cloak_fallback_active());
   RECT want_work = compute_desired_workarea_rect(
       mi.rcMonitor, current, canonical_h, preserve_external_edges);
   const int64_t now_ms = monotonic_ms();
@@ -1145,11 +1145,14 @@ int query_system_metric_for_dpi(int metric, UINT dpi) {
 // explorer.exe shell infrastructure windows (preserving pitfalls #15 ping-pong
 // immunity and avoiding system-wide DWM/Explorer storms).
 void notify_app_windows_workarea_changed(HMONITOR target_mon) {
-  static int64_t s_last_notify_ms = 0;
+  static std::unordered_map<HMONITOR, int64_t> s_last_notify_by_mon;
   const int64_t now_ms = monotonic_ms();
-  if (s_last_notify_ms > 0 && (now_ms - s_last_notify_ms) < 250)
+  auto it = s_last_notify_by_mon.find(target_mon);
+  if (it != s_last_notify_by_mon.end() && (now_ms - it->second) < 250)
     return;
-  s_last_notify_ms = now_ms;
+  if (s_last_notify_by_mon.size() > 16)
+    s_last_notify_by_mon.clear();
+  s_last_notify_by_mon[target_mon] = now_ms;
 
   const DWORD self_pid = GetCurrentProcessId();
   int guard = 0;
@@ -1507,8 +1510,21 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
   if (!primary_panel_hidden_or_hiding() && !is_overview_blocking_workarea()) {
     reassert_primary_workarea_and_styles();
   }
-  if (event == EVENT_SYSTEM_FOREGROUND)
+  if (event == EVENT_SYSTEM_FOREGROUND) {
+    // Opportunistically clamp rcNormalPosition when a previously background
+    // maximized window becomes foreground (zero focus-steal risk, #268).
+    if (hwnd != nullptr && IsWindow(hwnd) && !IsHungAppWindow(hwnd) &&
+        IsZoomed(hwnd) && !is_overview_blocking_workarea()) {
+      HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+      if (mon != nullptr && !panel_hidden_or_hiding_for_monitor(mon)) {
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(mon, &mi) != FALSE)
+          fit_normal_placement_for_window(hwnd, mi);
+      }
+    }
     schedule_fg_plugin_emit();
+  }
 }
 
 gboolean workarea_drift_tick(gpointer G_GNUC_UNUSED user_data) {

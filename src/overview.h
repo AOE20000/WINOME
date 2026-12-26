@@ -68,6 +68,19 @@ bool overview_switch_workspace_delta(HMONITOR monitor, int delta);
 // workspace mode change, or Shell Primary switch).
 void overview_refresh_all_open();
 
+// Refresh plugin search results in any open Overview search view (e.g. when a
+// plugin returns async search.results in response to overview.search_changed).
+void overview_refresh_search_plugins();
+
+// Global Raw HID Touchscreen listener (HID_USAGE_PAGE_DIGITIZER 0x0D /
+// HID_USAGE_DIGITIZER_TOUCH_SCREEN 0x04) attached to the persistent shell
+// control HWND so 3-finger / 4-finger / edge touchscreen gestures work both on
+// the desktop (Overview closed) and inside Overview (#26).
+void overview_touchscreen_attach(HWND ctrl_hwnd);
+void overview_touchscreen_set_enabled(bool enabled);
+void overview_touchscreen_detach();
+bool overview_touchscreen_handle_wm_input(LPARAM lParam);
+
 // Activate @target (switching workspace if needed, animating minimized windows
 // smoothly to their restored rect, and deferring SW_RESTORE until hide with DWM
 // transitions suppressed) and close the overview.

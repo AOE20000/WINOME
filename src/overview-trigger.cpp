@@ -1462,4 +1462,19 @@ void simulate_os_win_tap(int hold_ms) {
   simulate_os_key_tap(VK_LWIN, hold_ms);
 }
 
+void send_synthetic_escape_bypassing_hook() {
+  INPUT in[2] = {};
+  const WORD scan = static_cast<WORD>(MapVirtualKeyW(VK_ESCAPE, MAPVK_VK_TO_VSC));
+  in[0].type = INPUT_KEYBOARD;
+  in[0].ki.wVk = VK_ESCAPE;
+  in[0].ki.wScan = scan;
+  in[0].ki.dwExtraInfo = kSyntheticWinExtra;
+  in[1].type = INPUT_KEYBOARD;
+  in[1].ki.wVk = VK_ESCAPE;
+  in[1].ki.wScan = scan;
+  in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  in[1].ki.dwExtraInfo = kSyntheticWinExtra;
+  SendInput(2, in, sizeof(INPUT));
+}
+
 }  // namespace winome

@@ -1345,6 +1345,25 @@ bool window_belongs_to_monitor(HWND hwnd, HMONITOR mon) {
   return cur_mon == nullptr || cur_mon == mon;
 }
 
+HMONITOR window_model_monitor(HWND hwnd) {
+  if (hwnd == nullptr)
+    return nullptr;
+  if (effective_mode() != MultiMonitorWorkspaceMode::Independent)
+    return nullptr;
+  std::lock_guard<std::mutex> lk(g_ws.mu);
+  WindowPlacement wp{};
+  if (g_ws.model.find_window(hwnd_key(hwnd), &wp) && wp.monitor != 0)
+    return reinterpret_cast<HMONITOR>(wp.monitor);
+  return nullptr;
+}
+
+bool is_window_in_move_grace(HWND hwnd) {
+  if (hwnd == nullptr)
+    return false;
+  std::lock_guard<std::mutex> lk(g_ws.mu);
+  return g_ws.model.is_in_move_grace(hwnd_key(hwnd), GetTickCount64());
+}
+
 void set_defer_dynamic_prune(bool defer) {
   g_ws.defer_dynamic_prune.store(defer, std::memory_order_release);
 }

@@ -13,6 +13,7 @@
 #include "app-grid-layout.h"
 #include "app-index.h"
 #include "config.h"
+#include "easing.h"
 #include "fonts.h"
 #include "host-utils.h"
 #include "i18n.h"
@@ -795,7 +796,7 @@ on_tile_action_pin (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
   if (self->index_loaded) {
     const std::vector<std::string> pinned = get_config ().pinned_apps;
     reconcile_app_grid_layout (&self->layout, self->all_apps,
-                               self->current_page_size, pinned);
+                               std::max (self->current_page_size, 24), pinned);
     self->last_synced_pins = pinned;
     const bool keep_folder =
         had_folder && !open_fid.empty () &&
@@ -833,8 +834,9 @@ on_tile_action_remove_from_folder (GtkButton *btn G_GNUC_UNUSED,
   std::string aid = ctx->entry.id;
   int fpage = self->folder_page;
   app_grid_close_menu (GTK_WIDGET (self));
-  if (app_grid_layout_remove_from_folder (&self->layout, fid, aid, -1, -1,
-                                          self->current_page_size)) {
+  if (app_grid_layout_remove_from_folder (
+          &self->layout, fid, aid, -1, -1,
+          std::max (self->current_page_size, 24))) {
     const bool still_exists =
         app_grid_layout_find_folder (self->layout, fid) != nullptr;
     commit_layout_and_rebuild (self, still_exists, fid, fpage);
@@ -963,6 +965,8 @@ finalize_context_popover (WinomeAppGrid *self, GtkWidget *tile,
 
   g_signal_connect (
       popover, "map", G_CALLBACK (+[] (GtkWidget *p, gpointer G_GNUC_UNUSED) {
+        gtk_widget_set_opacity (p, 0.0);
+        tween_opacity (p, 0.0, 1.0, 140, Ease::ease_out_quad);
         promote_popover_hwnd_topmost (p);
         g_object_ref (p);
         g_idle_add_full (
@@ -994,8 +998,8 @@ show_tile_context_menu (GtkWidget *tile, WinomeAppGrid *self,
   gtk_widget_add_css_class (popover, "winome-context-popover");
   gtk_widget_set_parent (popover, tile);
   gtk_popover_set_has_arrow (GTK_POPOVER (popover), TRUE);
-  gtk_popover_set_position (GTK_POPOVER (popover), GTK_POS_BOTTOM);
-  gtk_popover_set_offset (GTK_POPOVER (popover), 0, 4);
+  gtk_popover_set_position (GTK_POPOVER (popover), GTK_POS_RIGHT);
+  gtk_popover_set_offset (GTK_POPOVER (popover), 4, 0);
   gtk_popover_set_autohide (GTK_POPOVER (popover), TRUE);
 
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
@@ -1164,8 +1168,8 @@ on_folder_menu_ungroup (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
   WinomeAppGrid *self = ctx->self;
   std::string fid = ctx->item.id;
   app_grid_close_menu (GTK_WIDGET (self));
-  if (app_grid_layout_ungroup_folder (&self->layout, fid,
-                                      self->current_page_size)) {
+  if (app_grid_layout_ungroup_folder (
+          &self->layout, fid, std::max (self->current_page_size, 24))) {
     commit_layout_and_rebuild (self, false);
   }
 }
@@ -1182,8 +1186,8 @@ show_folder_context_menu (GtkWidget *tile, WinomeAppGrid *self,
   gtk_widget_add_css_class (popover, "winome-context-popover");
   gtk_widget_set_parent (popover, tile);
   gtk_popover_set_has_arrow (GTK_POPOVER (popover), TRUE);
-  gtk_popover_set_position (GTK_POPOVER (popover), GTK_POS_BOTTOM);
-  gtk_popover_set_offset (GTK_POPOVER (popover), 0, 4);
+  gtk_popover_set_position (GTK_POPOVER (popover), GTK_POS_RIGHT);
+  gtk_popover_set_offset (GTK_POPOVER (popover), 4, 0);
   gtk_popover_set_autohide (GTK_POPOVER (popover), TRUE);
 
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
@@ -2494,9 +2498,9 @@ on_folder_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
   if (outside) {
     // Dragged out of folder dialog onto the main App Grid (inserts next to folder;
     // dissolves folder automatically if <= 1 app remains, matching GNOME Shell).
-    if (app_grid_layout_remove_from_folder (&self->layout, fid, aid,
-                                            -1, -1,
-                                            self->current_page_size)) {
+    if (app_grid_layout_remove_from_folder (
+            &self->layout, fid, aid, -1, -1,
+            std::max (self->current_page_size, 24))) {
       commit_layout_and_rebuild (self, false);
     }
     return;
@@ -3568,13 +3572,29 @@ on_main_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
   bool changed = false;
   std::string created_fid;
   switch (action) {
-    case GridDropAction::MoveSlot:
-      changed = app_grid_layout_move_slot (&self->layout, src_page, src_idx,
-                                           dst_page, dst_idx,
-                                           self->current_page_size);
+    case GridDropAction::MoveSlot: {
+      // Locate the true source position in the persistent layout (which may
+      // differ from view-paginated render pages on compact/high-DPI viewports).
+      int model_src_page = src_page;
+      int model_src_idx = src_idx;
+      for (int p = 0; p < static_cast<int> (self->layout.pages.size ()); ++p) {
+        const auto &pg = self->layout.pages[p];
+        for (int i = 0; i < static_cast<int> (pg.size ()); ++i) {
+          if (pg[i].is_folder == is_folder && pg[i].id == item_id) {
+            model_src_page = p;
+            model_src_idx = i;
+            break;
+          }
+        }
+      }
+      const int model_ps = std::max (self->current_page_size, 24);
+      changed = app_grid_layout_move_slot (&self->layout, model_src_page,
+                                           model_src_idx, dst_page, dst_idx,
+                                           model_ps);
       if (changed)
         self->page = dst_page;
       break;
+    }
     case GridDropAction::CreateFolder:
       changed = app_grid_layout_create_folder (
           &self->layout, item_id, target_id,
@@ -3680,7 +3700,10 @@ sync_layout_with_index (WinomeAppGrid *self, int page_size)
 {
   if (self == nullptr)
     return;
-  const int eff_ps = std::max (page_size, 1);
+  // Never let a compact secondary/portrait/prewarm viewport (e.g. 4x3=12)
+  // truncate the persistent 6x4=24 logical page layout (#55).
+  constexpr int kCanonicalLayoutPageSize = 24;
+  const int eff_ps = std::max (page_size, kCanonicalLayoutPageSize);
   if (self->all_apps.empty ()) {
     self->resolved_pages.clear ();
     return;
@@ -3796,14 +3819,17 @@ rebuild_all_pages (WinomeAppGrid *self)
       }
     }
   } else {
-    // Match GNOME IconGridLayout._updatePages / _relocateSurplusItems
-    // (iconGrid.js:433-436, 508-524): never render more than dim.page_size
-    // items on a single page when viewport dimensions reduce cols*rows.
-    if (app_grid_layout_enforce_page_size (&self->layout, dim.page_size)) {
-      self->resolved_pages = resolve_app_grid_pages (
-          self->layout, self->all_apps, get_config ().pinned_apps);
+    // View-only pagination (#55): when a compact/high-DPI/prewarm viewport has
+    // fewer slots than the persistent 6x4 logical page, paginate a temporary
+    // view copy so self->layout (and app-grid-layout.json) is NEVER truncated
+    // in place.
+    AppGridLayout view_layout = self->layout;
+    if (app_grid_layout_enforce_page_size (&view_layout, dim.page_size)) {
+      render_pages = resolve_app_grid_pages (
+          view_layout, self->all_apps, get_config ().pinned_apps);
+    } else {
+      render_pages = self->resolved_pages;
     }
-    render_pages = self->resolved_pages;
   }
 
   bool empty = render_pages.empty ();
@@ -5000,11 +5026,12 @@ app_grid_external_drag_drop (GtkWidget *grid, const std::string &app_id,
   set_app_id_pinned (entry_id, false);
   set_app_id_pinned (app_id, false);
 
+  const int model_ps = std::max (self->current_page_size, 24);
   bool changed = false;
   switch (action) {
     case GridDropAction::MoveSlot:
       changed = app_grid_layout_insert_external_app (
-          &self->layout, entry_id, dst_page, dst_idx, self->current_page_size);
+          &self->layout, entry_id, dst_page, dst_idx, model_ps);
       break;
     case GridDropAction::AddToFolder:
       changed = app_grid_layout_insert_external_into_folder (
@@ -5020,7 +5047,7 @@ app_grid_external_drag_drop (GtkWidget *grid, const std::string &app_id,
   }
   if (!changed) {
     reconcile_app_grid_layout (&self->layout, self->all_apps,
-                               self->current_page_size,
+                               model_ps,
                                get_config ().pinned_apps);
   }
   commit_layout_and_rebuild (self, false);

@@ -72,8 +72,10 @@ flowchart LR
      - **Windows 11 幻灯片真值壁纸同步**：概览壁纸管线引入 `PaintDesktop(HDC)` 桌面真值捕获并原子导出 `%LOCALAPPDATA%\WINOME\active-wallpaper.png` 供插件（如 `overview-blur v2.0.1`）共享，配合 Themes 目录韧性监听与 `CachedImage` 定期校核，彻底消除幻灯片预缓存导致的概览与模糊背景不同步；
      - **Win11 硬件音量/亮度 OSD 零闪出压制**：对 `explorer.exe` 底部居中硬件 OSD `XamlExplorerHostIslandWindow` 采用同步 `DWMWA_CLOAK` + `0×0` `SetWindowRgn` + 离屏停靠并保留 `WS_VISIBLE`（避免长按 F7/F8/F2 连发时反复 `SW_HIDE` 引发 30Hz 重现竞态），结合新建候选窗定位拦截与 `WH_KEYBOARD_LL` 提前唤醒，退出时完整还原；
      - **通知中心堆叠分组与媒体控件实时刷新**：重构堆叠通知分组卡片、深浅色样式与折叠态可点击堆叠提示条，修复点击回调同步自毁及分组清除 UAF；打通 `system.notifications` 推送即时唤醒、`winrt.media_control` 后 250ms/750ms 延迟稳态复查、SMTC RPC 断连自动重建与弹窗尺寸/重绘同步。
-   - **v0.5.2 – 当前（原生工作区预留、混合系统托盘、多屏触屏概览交互与 GNOME 主题色对齐）**：
-     - **任务栏抑制与工作区预留稳定性强化**：引入独立 `appbar-worker.cpp` 托管 `SHAppBarMessage` 原生工作区预留并按显示器边界校核全屏状态，彻底解决副屏全屏窗口反复跳动、副屏任务栏冒出及阻塞导致的鼠标卡顿；
-     - **混合系统托盘与后台应用重构**：采用 `tray-host` 托管与 Explorer 回退图标融合策略（补全提权/先启驱动托盘图标及可用右键菜单），托盘闪烁提醒改为 `.tray-attention` 语义着色；控制中心后台应用按进程数降序聚合显示（`后台应用 · N 个进程`），排除系统/可见/托盘进程树，关闭操作统一为单按钮渐进升级颜色区分；
-     - **多屏概览跨屏交互、触屏手势与动画打磨**：支持跨显示器非循环工作区预览（Shift + 滚轮 / 触屏双指滑动，含移入窗口平滑滑入与最大宽/高双界等比缩放）、拖拽窗口 4 向空间甩动跨屏迁移与缩略图跨屏追加（「在原屏幕激活」）、新建空白工作区同屏壁纸回退及切离后自然消失，并修复触摸屏双指滑动与 1 指拖拽手势冲突、`WM_GESTURE (GID_PAN)` 回退及应用网格工作区栏顶部间距（对齐上游 GNOME Shell `overviewControls.js`）；
-     - **GNOME 9 色 Adwaita 强调色统一**：壳体在 OKLab 色彩空间将 Windows 系统主题色吸附至 9 个原生 GNOME/Adwaita 调色板色系，并让 `winome-settings.exe` 默认保持标准 Adwaita Blue（不跟随 Windows 主题色，仅在手动开启后使用 libadwaita 原生 9 色吸附）。后续演进规划参见 [long-term-plan.md](long-term-plan.md)。
+   - **v0.5.2 – v0.6.3+（原生工作区预留、混合系统托盘、多屏触屏/触控板手势、插件全槽位与稳定性加固）**：
+     - **任务栏抑制、工作区预留与恢复加固**：引入独立 `appbar-worker.cpp` 托管 `SHAppBarMessage` 原生工作区预留并按显示器边界校核全屏状态，随后补齐常态 `200ms` 合并、连续退避 ≥2 次触发外部边缘礼让、副屏按 `HMONITOR` 独立通知限流与前台切换顺手修正 `fit_normal`；恢复原生任务栏改为先解 `0×0` 裁切与隐藏再执行 `ABM_SETSTATE`，并在 `--watchdog`/`--restore` 清除全屏残留工作区；
+     - **混合系统托盘、Explorer 离线感知与后台应用重构**：采用 `tray-host` 托管与 Explorer 回退图标融合策略（63-bit ID 隔离、`cb=0` 回退、`.tray-attention` 语义着色），并增加 2s 防抖顶栏非侵入式 Explorer 离线提示与重启入口；控制中心后台应用按进程数降序聚合显示（`后台应用 · N 个进程`），关闭操作统一为单按钮渐进升级颜色区分；
+     - **多屏概览交互、触控/触控板手势与原生键盘兼容**：支持跨显示器非循环工作区预览（Shift + 滚轮 / 触屏双指滑动）、4 向甩动跨屏迁移与概览卡片右键/长按「移至屏幕 N」；新增 Raw Input 精准触控板三指手势（`touchpad-gestures.cpp`）与全局桌面/概览 Raw HID 触摸屏多指及顶底边缘手势，同时在概览中豁免 `TextInputHost.exe`/`TabTip.exe` 失焦并支持触控点搜索框调 `ITipInvocation::Toggle` 唤起原生触摸键盘；Jump List 补齐 `.automaticDestinations-ms` `DestList` v1/v3/v4 固定项优先与 `FILETIME` MRU 排序；
+     - **插件全槽位与实时搜索回填**：接通 `winx.menu`、`overview.window_menu`、`run.providers` 与 `background_apps.actions` 全部扩展槽位，并上线 `overview.search_changed` → `search.results` 异步动态结果回填；
+     - **稳定性与启动/多屏瓶颈根治（`dd38728`）**：禁用 Windows 下 GTK 4.18+ XDG Portal 消除 13–16s `gdbus.exe` 冷启动卡顿；为 `dev-channel` `run_on_gtk_main_sync` 引入四态状态机消除超时栈 UAF 崩溃；将运行期 VD `unpin`/批量迁移迁出 GTK 主线程、取消副屏运行期 `SPIF_SENDCHANGE` 同步阻塞、优化 `Independent` 多屏概览单次共享快照与 Worker 冷启动超时自动恢复；
+     - **GNOME 9 色 Adwaita 强调色统一**：壳体在 OKLab 色彩空间将 Windows 系统主题色吸附至 9 个原生 GNOME/Adwaita 调色板色系，`winome-settings.exe` 默认保持标准 Adwaita Blue。后续演进规划参见 [long-term-plan.md](long-term-plan.md)。

@@ -26,6 +26,33 @@ void win_event_hook_set_session_locked(bool locked);
 void win_event_hook_allow_native_flyout(DWORD duration_ms = 10000);
 bool win_event_hook_is_native_flyout_allowed();
 
+// Briefly suppress Windows 11 native Task View (MultitaskingViewFrame /
+// fullscreen Explorer XamlExplorerHostIslandWindow) right after WINOME handles
+// a 3-finger touchscreen swipe-up so native Task View doesn't hijack it (#60).
+void win_event_hook_suppress_native_taskview(DWORD duration_ms = 900);
+bool win_event_hook_is_taskview_suppressed();
+void win_event_hook_uncloak_suppressed_taskview();
+
+// Pure helper: returns true for Win10/11 native Task View class/title pairs.
+inline bool is_native_task_view_class_or_title(const wchar_t* cls,
+                                               const wchar_t* title) {
+  if (cls == nullptr || cls[0] == L'\0')
+    return false;
+  if (_wcsicmp(cls, L"MultitaskingViewFrame") == 0)
+    return true;
+  if (_wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0 ||
+      _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0) {
+    if (title != nullptr && title[0] != L'\0') {
+      if (_wcsicmp(title, L"Task View") == 0 ||
+          _wcsicmp(title, L"任务视图") == 0 ||
+          _wcsicmp(title, L"Multitasking View") == 0) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 // Trigger a brief high-priority hardware OSD suppression burst on the WinEvent
 // hook thread (non-blocking). Called when WINOME displays its own volume or
 // brightness OSD so rapid F7/F8/F2 key repeats cannot flash Explorer's

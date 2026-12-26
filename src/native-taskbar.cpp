@@ -33,26 +33,14 @@ std::unordered_map<HWND, uint64_t> g_per_hwnd_hide_ms;
 std::mutex g_clip_mu;
 std::unordered_set<HWND> g_clipped_taskbars;
 
-// Attach a 0x0 empty clip region to Explorer's taskbar HWND while hidden so
-// even if Explorer re-shows Shell_TrayWnd / Shell_SecondaryTrayWnd during a
-// heavy automatic wallpaper slideshow / ImmersiveColorSet reload (before our
-// async SW_HIDE is dequeued), DWM composites 0 pixels and 0 clicks are caught.
-void clip_taskbar_region(HWND hwnd) {
-  if (hwnd == nullptr || !IsWindow(hwnd))
-    return;
-  {
-    std::lock_guard<std::mutex> lk(g_clip_mu);
-    if (g_clipped_taskbars.count(hwnd) > 0)
-      return;
-  }
-  if (HRGN empty_rgn = CreateRectRgn(0, 0, 0, 0)) {
-    if (SetWindowRgn(hwnd, empty_rgn, FALSE) != 0) {
-      std::lock_guard<std::mutex> lk(g_clip_mu);
-      g_clipped_taskbars.insert(hwnd);
-    } else {
-      DeleteObject(empty_rgn);
-    }
-  }
+// Do NOT apply a legacy GDI 0x0 SetWindowRgn to Shell_TrayWnd /
+// Shell_SecondaryTrayWnd while hiding: on Windows 11 22H2+, Shell_TrayWnd
+// hosts DirectComposition / XAML (Taskbar.dll / DesktopWindowXamlSource), and
+// setting a 0x0 GDI window region desyncs DWM/XAML composition on restore
+// (leaving Shell_TrayWnd WS_VISIBLE=True with 0 rendered pixels after ~1s).
+// We still clear any pre-existing region on restore via unclip_taskbar_region()
+// in case an older build or third-party tool clipped the taskbar.
+void clip_taskbar_region(HWND /*hwnd*/) {
 }
 
 void unclip_taskbar_region(HWND hwnd) {
@@ -327,24 +315,28 @@ bool NativeTaskbar::set_visibility(HWND hwnd, bool visible, int restore_state) {
   abd.hWnd = hwnd;
   bool changed = false;
   if (visible) {
-    // Always remove our 0x0 clip region BEFORE re-showing the taskbar so
-    // normal exit, crash watchdog, and --restore bring back full pixels.
+    // 1. Clear our 0x0 clip region and DWM cloak FIRST, and synchronously show
+    // the taskbar so Explorer finishes making it visible BEFORE ABM_SETSTATE.
     unclip_taskbar_region(hwnd);
-    // Always restore as visible non-autohide unless caller preserves an
-    // explicit state; crash recovery defaults to ABS_ALWAYSONTOP so user
-    // immediately sees the taskbar. Only the primary Shell_TrayWnd owns the
-    // global ABM_SETSTATE setting.
+    BOOL uncloak = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+    ShowWindow(hwnd, SW_SHOW);
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                     SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+    // 2. Restore global AppBar auto-hide state on primary Shell_TrayWnd AFTER
+    // marking it visible so Win11 Explorer reliably exits auto-hide mode and
+    // slides the taskbar back on-screen.
     if (is_primary) {
       abd.lParam = (restore_state >= 0) ? restore_state : ABS_ALWAYSONTOP;
       SHAppBarMessage(ABM_SETSTATE, &abd);
     }
-    ShowWindowAsync(hwnd, SW_SHOWNORMAL);
-    // Ensure taskbar is never left DWM-cloaked on restore or emergency exit.
-    BOOL uncloak = FALSE;
-    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
-    SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-                     SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+    // 3. Re-clear clip region & trigger full redraw in case Explorer restored
+    // an empty region while transitioning out of hidden/auto-hide state.
+    unclip_taskbar_region(hwnd);
+    ShowWindow(hwnd, SW_SHOW);
+    RedrawWindow(hwnd, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
     changed = true;
   } else {
     // Always clip to 0x0 and post non-blocking SW_HIDE FIRST so a busy
@@ -849,9 +841,11 @@ void NativeTaskbar::restore() {
   }
 
   const int state = original_state_.load(std::memory_order_acquire);
-  for (HWND hwnd : find_taskbars())
-    set_visibility(hwnd, true, state);
-  clear_clipped_taskbars_tracking();
+  // Use the full multi-pass synchronous verification loop (unclip + sync
+  // SW_SHOW + ABM_SETSTATE + WM_SETTINGCHANGE + all_bars_restored() check) so
+  // clean shutdowns (including `./build.sh test` hot-swap) reliably bring back
+  // Win11 primary & secondary taskbars without leaving them clipped or hidden.
+  (void)force_restore_all(state);
 }
 
 void NativeTaskbar::restore_emergency_no_join() {
@@ -860,8 +854,18 @@ void NativeTaskbar::restore_emergency_no_join() {
   autohide_applied_pid_.store(0, std::memory_order_release);
   if (stop_event_ != nullptr)
     SetEvent(stop_event_);
-  for (HWND hwnd : find_taskbars())
-    set_visibility(hwnd, true, ABS_ALWAYSONTOP);
+  // Lock/RPC-free best-effort unclip + show inside crash/signal handlers:
+  // never call synchronous SHAppBarMessage while our own TrayHost Shell_TrayWnd
+  // may still exist in this crashing process; the detached --watchdog process
+  // performs full ABM_SETSTATE + workarea restoration immediately after exit.
+  for (HWND hwnd : find_taskbars()) {
+    if (hwnd == nullptr || !IsWindow(hwnd))
+      continue;
+    SetWindowRgn(hwnd, nullptr, TRUE);
+    BOOL uncloak = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+    ShowWindowAsync(hwnd, SW_SHOW);
+  }
 }
 
 bool NativeTaskbar::is_any_taskbar_visible() {
@@ -905,24 +909,253 @@ bool NativeTaskbar::force_restore_all(int desired_state) {
 
   const int target_state =
       (desired_state >= 0) ? desired_state : ABS_ALWAYSONTOP;
+  const bool want_non_autohide = ((target_state & ABS_AUTOHIDE) == 0);
 
-  for (int attempt = 0; attempt < 8; ++attempt) {
-    auto bars = find_taskbars();
-    for (HWND hwnd : bars)
-      set_visibility(hwnd, true, target_state);
+  auto is_taskbar_on_screen = [](HWND hwnd) -> bool {
+    RECT tb{};
+    if (!GetWindowRect(hwnd, &tb))
+      return false;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(mon, &mi))
+      return true;
+    RECT inter{};
+    if (!IntersectRect(&inter, &tb, &mi.rcMonitor))
+      return false;
+    return (inter.right - inter.left) >= 16 && (inter.bottom - inter.top) >= 16;
+  };
 
-    if (attempt == 0) {
+  auto restore_workarea_for_visible_taskbars =
+      [&](const std::vector<HWND>& bars) {
+        if (!want_non_autohide)
+          return;
+        for (HWND hwnd : bars) {
+          if (hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd))
+            continue;
+          RECT tb{};
+          if (!GetWindowRect(hwnd, &tb))
+            continue;
+          HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+          MONITORINFO mi{};
+          mi.cbSize = sizeof(mi);
+          if (!GetMonitorInfoW(mon, &mi))
+            continue;
+          if (!is_taskbar_rect_docked_to_monitor_edge(tb, mi.rcMonitor))
+            continue;
+          RECT inter{};
+          if (!IntersectRect(&inter, &tb, &mi.rcMonitor))
+            continue;
+          const LONG iw = inter.right - inter.left;
+          const LONG ih = inter.bottom - inter.top;
+          if (iw < 16 || ih < 16)
+            continue;
+          RECT work = mi.rcWork;
+          bool need_update = false;
+          const LONG mon_w = mi.rcMonitor.right - mi.rcMonitor.left;
+          const LONG mon_h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+          if (iw >= ih && ih < mon_h / 2) {
+            // Horizontal taskbar (bottom or top edge).
+            const LONG mid_y = (mi.rcMonitor.top + mi.rcMonitor.bottom) / 2;
+            if ((inter.top + inter.bottom) / 2 >= mid_y) {
+              if (work.bottom > inter.top) {
+                work.bottom = inter.top;
+                need_update = true;
+              }
+            } else {
+              if (work.top < inter.bottom) {
+                work.top = inter.bottom;
+                need_update = true;
+              }
+            }
+          } else if (ih > iw && iw < mon_w / 2) {
+            // Vertical taskbar (left or right edge).
+            const LONG mid_x = (mi.rcMonitor.left + mi.rcMonitor.right) / 2;
+            if ((inter.left + inter.right) / 2 >= mid_x) {
+              if (work.right > inter.left) {
+                work.right = inter.left;
+                need_update = true;
+              }
+            } else {
+              if (work.left < inter.right) {
+                work.left = inter.right;
+                need_update = true;
+              }
+            }
+          }
+          if (need_update && work.right > work.left && work.bottom > work.top) {
+            SystemParametersInfoW(SPI_SETWORKAREA, 0, &work, SPIF_SENDCHANGE);
+          }
+        }
+      };
+
+  auto wake_xaml_taskbar_composition = [&](HWND primary,
+                                           const std::vector<HWND>& bars) {
+    // Win11 Taskbar.dll / DesktopWindowXamlSource renders via DirectComposition
+    // and ignores WM_PAINT / RedrawWindow. Send TraySettings + WM_DISPLAYCHANGE
+    // directly to primary Shell_TrayWnd (never HWND_BROADCAST for display
+    // change) plus a 1px WM_SIZE bounce on edge-docked taskbars so XAML
+    // re-measures, re-anchors, and commits a fresh visible visual frame.
+    if (primary != nullptr && IsWindow(primary)) {
+      DWORD_PTR res = 0;
+      SendMessageTimeoutW(primary, WM_SETTINGCHANGE, 0,
+                          reinterpret_cast<LPARAM>(L"TraySettings"),
+                          SMTO_ABORTIFHUNG, 500, &res);
+
+      HDC screen_dc = GetDC(nullptr);
+      const int bpp =
+          (screen_dc != nullptr) ? GetDeviceCaps(screen_dc, BITSPIXEL) : 32;
+      if (screen_dc != nullptr)
+        ReleaseDC(nullptr, screen_dc);
+      const int cx = GetSystemMetrics(SM_CXSCREEN);
+      const int cy = GetSystemMetrics(SM_CYSCREEN);
+      if (cx > 0 && cy > 0) {
+        SendMessageTimeoutW(primary, WM_DISPLAYCHANGE,
+                            static_cast<WPARAM>(bpp),
+                            MAKELPARAM(cx, cy),
+                            SMTO_ABORTIFHUNG, 500, &res);
+      }
+    }
+
+    for (HWND hwnd : bars) {
+      if (hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd))
+        continue;
+      RECT tb{};
+      if (!GetWindowRect(hwnd, &tb))
+        continue;
+      HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+      MONITORINFO mi{};
+      mi.cbSize = sizeof(mi);
+      if (!GetMonitorInfoW(mon, &mi) ||
+          !is_taskbar_rect_docked_to_monitor_edge(tb, mi.rcMonitor)) {
+        continue;
+      }
+      const int w = tb.right - tb.left;
+      const int h = tb.bottom - tb.top;
+      if (w < 64 || h < 20)
+        continue;
+      const int nudge_w = (w >= h) ? w : (w - 1);
+      const int nudge_h = (w >= h) ? (h - 1) : h;
+      SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, nudge_w, nudge_h,
+                   SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+      SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, w, h,
+                   SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW |
+                       SWP_FRAMECHANGED);
+    }
+  };
+
+  auto all_bars_restored = [&]() -> bool {
+    HWND primary = nullptr;
+    auto bars = find_taskbars(&primary);
+    if (bars.empty())
+      return true;
+    for (HWND hwnd : bars) {
+      if (!IsWindowVisible(hwnd))
+        return false;
+      RECT rgn_box{};
+      if (GetWindowRgnBox(hwnd, &rgn_box) == NULLREGION)
+        return false;
+      if (is_taskbar_cloaked(hwnd))
+        return false;
+    }
+    if (want_non_autohide && primary != nullptr) {
+      APPBARDATA check_abd{};
+      check_abd.cbSize = sizeof(APPBARDATA);
+      check_abd.hWnd = primary;
+      const UINT_PTR st = SHAppBarMessage(ABM_GETSTATE, &check_abd);
+      if ((st & ABS_AUTOHIDE) != 0)
+        return false;
+      if (!is_taskbar_on_screen(primary))
+        return false;
+    }
+    return true;
+  };
+
+  for (int attempt = 0; attempt < 10; ++attempt) {
+    HWND primary = nullptr;
+    auto bars = find_taskbars(&primary);
+    // 1. Unclip, uncloak, synchronously show, and raise every taskbar to
+    // HWND_TOPMOST FIRST so Win11 Explorer sees live visible taskbars.
+    for (HWND hwnd : bars) {
+      unclip_taskbar_region(hwnd);
+      BOOL uncloak = FALSE;
+      DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+      ShowWindow(hwnd, SW_SHOW);
+      SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                       SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+    }
+    // 2. Apply ABM_SETSTATE on visible primary Shell_TrayWnd. If Explorer
+    // already had ABS_AUTOHIDE == 0 (making ABM_SETSTATE(ABS_ALWAYSONTOP) a
+    // no-op inside CTray), perform a brief ABS_AUTOHIDE -> target_state
+    // transition ONLY when no other HWND occupies that edge on any monitor
+    // (avoiding Explorer's multi-monitor duplicate auto-hide modal dialog).
+    if (primary != nullptr) {
+      APPBARDATA pos_abd{};
+      pos_abd.cbSize = sizeof(APPBARDATA);
+      pos_abd.hWnd = primary;
+      const bool pos_ok = (SHAppBarMessage(ABM_GETTASKBARPOS, &pos_abd) != 0);
+
+      APPBARDATA abd{};
+      abd.cbSize = sizeof(APPBARDATA);
+      abd.hWnd = primary;
+      if (want_non_autohide && (attempt == 0 || attempt == 3)) {
+        const UINT_PTR cur_st = SHAppBarMessage(ABM_GETSTATE, &abd);
+        const bool cur_autohide = (cur_st & ABS_AUTOHIDE) != 0;
+        const EdgeAutoHideProbe edge_probe =
+            probe_taskbar_edge_autohide(primary, pos_ok ? pos_abd.uEdge : ABE_BOTTOM);
+        if (should_nudge_taskbar_autohide_on_restore(
+                want_non_autohide, cur_autohide, edge_probe.other_occupied)) {
+          abd.lParam = ABS_AUTOHIDE;
+          SHAppBarMessage(ABM_SETSTATE, &abd);
+          Sleep(80);
+        }
+      }
+      abd.lParam = target_state;
+      SHAppBarMessage(ABM_SETSTATE, &abd);
+    }
+
+    // 3. Force Win11 Taskbar.dll / DesktopWindowXamlSource to re-layout and
+    // commit its DirectComposition visual tree (WM_PAINT alone is ignored).
+    if (attempt == 0 || attempt == 2)
+      wake_xaml_taskbar_composition(primary, bars);
+
+    // 4. Re-clear any 0x0 clip region, re-assert visibility & TOPMOST, and
+    // force repaint across primary + all secondary taskbars.
+    for (HWND hwnd : bars) {
+      unclip_taskbar_region(hwnd);
+      BOOL uncloak = FALSE;
+      DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+      ShowWindow(hwnd, SW_SHOW);
+      SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
+                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                       SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+      RedrawWindow(hwnd, nullptr, nullptr,
+                   RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME | RDW_UPDATENOW);
+    }
+
+    // 5. Ensure every monitor's workarea reserves space for its restored
+    // edge-docked non-autohide taskbar (in case Explorer treated ABM_SETSTATE
+    // as a no-op after WINOME released the top strip to full monitor bounds).
+    restore_workarea_for_visible_taskbars(bars);
+
+    if (attempt == 0 || attempt == 2) {
       DWORD_PTR res = 0;
       SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA,
                           reinterpret_cast<LPARAM>(L"Environment"),
                           SMTO_ABORTIFHUNG, 300, &res);
     }
 
-    if (is_any_taskbar_visible())
-      return true;
-    Sleep(90);
+    Sleep(attempt == 0 ? 120 : 120);
+    if (all_bars_restored()) {
+      // Confirm Explorer did not bounce the taskbar back hidden right after
+      // workarea/TraySettings settled.
+      Sleep(160);
+      if (all_bars_restored())
+        return true;
+    }
   }
-  return is_any_taskbar_visible();
+  return all_bars_restored() || is_any_taskbar_visible();
 }
 
 }  // namespace winome

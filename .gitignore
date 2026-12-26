@@ -40,5 +40,3 @@ __pycache__/
 # Local internal audit & reference diff notes (kept locally, excluded from git)
 docs/open-source-reference-audit.md
 docs/review-backlog-audit.md
-docs/winrust-taskbar-systray-diff.md
-docs/winrust-workarea-reservation-diff.md

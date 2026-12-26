@@ -667,3 +667,12 @@ format_ime_short_label (uint16_t lang_id, bool ime_open)
 
 // Toggle the opt-in GNOME-styled Win+X power user menu (when custom_win_x_menu=true).
 void winome_shell_panel_toggle_win_x_menu (void);
+
+// Show or hide a non-invasive "Explorer stopped · Restart" pill on the primary
+// top bar when explorer.exe unexpectedly exits (#20).
+void winome_shell_panel_set_explorer_offline (bool offline);
+
+// Open a top-bar popover ("calendar" or "quick_settings") on the panel covering
+// @hmonitor (or primary panel when nullptr), used by desktop top-edge touch swipe.
+void winome_shell_panel_open_popover_for_monitor (void *hmonitor,
+                                                  const char *kind);

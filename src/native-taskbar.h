@@ -29,6 +29,55 @@ inline bool should_send_taskbar_autohide_state(
          !already_autohide && !edge_occupied_by_other;
 }
 
+// Pure helper: during restore(), when the user wants a non-autohide taskbar
+// but Explorer already reports ABS_AUTOHIDE == 0, ABM_SETSTATE(ABS_ALWAYSONTOP)
+// is a no-op inside CTray. A brief ABS_AUTOHIDE -> target_state transition
+// forces Explorer to re-run its docked-taskbar layout/XAML show pipeline, but
+// is ONLY safe when no other HWND (third-party AppBar or stale secondary tray)
+// occupies that edge on any monitor (otherwise Explorer pops up a modal dialog).
+inline bool should_nudge_taskbar_autohide_on_restore(
+    bool want_non_autohide,
+    bool currently_autohide,
+    bool edge_occupied_by_other) {
+  return want_non_autohide && !currently_autohide && !edge_occupied_by_other;
+}
+
+// Pure helper: returns true only when @tb_rect is genuinely docked along one
+// of the four edges of @mon_rect (within @tolerance_px) and thinner than half
+// the monitor along its docking axis. Prevents stale/off-edge secondary tray
+// HWNDs (left over by Explorer after DPI/monitor changes) from corrupting a
+// monitor's workarea during restoration.
+inline bool is_taskbar_rect_docked_to_monitor_edge(const RECT& tb_rect,
+                                                   const RECT& mon_rect,
+                                                   int tolerance_px = 8) {
+  const LONG mon_w = mon_rect.right - mon_rect.left;
+  const LONG mon_h = mon_rect.bottom - mon_rect.top;
+  if (mon_w <= 0 || mon_h <= 0)
+    return false;
+
+  const LONG il = (tb_rect.left > mon_rect.left) ? tb_rect.left : mon_rect.left;
+  const LONG it = (tb_rect.top > mon_rect.top) ? tb_rect.top : mon_rect.top;
+  const LONG ir = (tb_rect.right < mon_rect.right) ? tb_rect.right : mon_rect.right;
+  const LONG ib = (tb_rect.bottom < mon_rect.bottom) ? tb_rect.bottom : mon_rect.bottom;
+  const LONG iw = ir - il;
+  const LONG ih = ib - it;
+  if (iw < 16 || ih < 16)
+    return false;
+
+  auto abs_diff = [](LONG a, LONG b) -> LONG { return (a >= b) ? (a - b) : (b - a); };
+  if (iw >= ih && ih < mon_h / 2) {
+    const bool on_bottom = abs_diff(tb_rect.bottom, mon_rect.bottom) <= tolerance_px;
+    const bool on_top = abs_diff(tb_rect.top, mon_rect.top) <= tolerance_px;
+    return on_bottom || on_top;
+  }
+  if (ih > iw && iw < mon_w / 2) {
+    const bool on_right = abs_diff(tb_rect.right, mon_rect.right) <= tolerance_px;
+    const bool on_left = abs_diff(tb_rect.left, mon_rect.left) <= tolerance_px;
+    return on_right || on_left;
+  }
+  return false;
+}
+
 enum class TaskbarRehideAction {
   ApplyHide,
   CloakOnly,

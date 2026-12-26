@@ -1297,18 +1297,86 @@ update_clock (gpointer data)
 
   now = g_date_time_new_now_local ();
 
-  // Matches gnome-shell formatTime(): %H:%M (24h) or %l:%M %p (12h), with
-  // optional seconds when enabled in WINOME config.
-  // GDateTime.format() produces UTF-8 (unlike strftime, whose %p emits the
-  // locale's GBK "上午/下午" on Chinese Windows and trips Pango).
+  // Matches gnome-shell DateMenu clock formatting: date + time (e.g.
+  // "12月26日 13:15" / "Dec 26  1:15 PM"), with optional weekday & seconds (#44).
+  // GDateTime.format() emits UTF-8 directly (avoiding Windows GBK strftime issues).
   const auto &cfg = winome::get_config ();
+  const bool use_24h = is_24h_clock ();
+  const bool zh = winome::is_zh ();
+
+  std::string out_text;
+  if (cfg.clock_show_date) {
+    const int mon = g_date_time_get_month (now);
+    const int day = g_date_time_get_day_of_month (now);
+    if (zh) {
+      char dbuf[48];
+      std::snprintf (dbuf, sizeof (dbuf), "%d\xE6\x9C\x88%d\xE6\x97\xA5", mon, day);
+      out_text += dbuf;
+      if (cfg.clock_show_weekday) {
+        static const char *const kZhWd[7] = {
+            "\xE5\x91\xA8\xE4\xB8\x80", "\xE5\x91\xA8\xE4\xBA\x8C",
+            "\xE5\x91\xA8\xE4\xB8\x89", "\xE5\x91\xA8\xE5\x9B\x9B",
+            "\xE5\x91\xA8\xE4\xBA\x94", "\xE5\x91\xA8\xE5\x85\xAD",
+            "\xE5\x91\xA8\xE6\x97\xA5"};
+        const int dow = g_date_time_get_day_of_week (now);  // 1=Mon..7=Sun
+        if (dow >= 1 && dow <= 7) {
+          out_text += " ";
+          out_text += kZhWd[dow - 1];
+        }
+      }
+      out_text += " ";
+    } else {
+      static const char *const kEnMon[12] = {
+          "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+      static const char *const kEnWd[7] = {
+          "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+      if (cfg.clock_show_weekday) {
+        const int dow = g_date_time_get_day_of_week (now);
+        if (dow >= 1 && dow <= 7) {
+          out_text += kEnWd[dow - 1];
+          out_text += " ";
+        }
+      }
+      if (mon >= 1 && mon <= 12) {
+        char dbuf[32];
+        std::snprintf (dbuf, sizeof (dbuf), "%s %d  ", kEnMon[mon - 1], day);
+        out_text += dbuf;
+      }
+    }
+  } else if (cfg.clock_show_weekday) {
+    const int dow = g_date_time_get_day_of_week (now);
+    if (dow >= 1 && dow <= 7) {
+      if (zh) {
+        static const char *const kZhWd[7] = {
+            "\xE5\x91\xA8\xE4\xB8\x80", "\xE5\x91\xA8\xE4\xBA\x8C",
+            "\xE5\x91\xA8\xE4\xB8\x89", "\xE5\x91\xA8\xE5\x9B\x9B",
+            "\xE5\x91\xA8\xE4\xBA\x94", "\xE5\x91\xA8\xE5\x85\xAD",
+            "\xE5\x91\xA8\xE6\x97\xA5"};
+        out_text += kZhWd[dow - 1];
+        out_text += " ";
+      } else {
+        static const char *const kEnWd[7] = {
+            "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+        out_text += kEnWd[dow - 1];
+        out_text += " ";
+      }
+    }
+  }
+
   const char *fmt_24 = cfg.clock_show_seconds ? "%H:%M:%S" : "%H:%M";
   const char *fmt_12 = cfg.clock_show_seconds ? "%l:%M:%S %p" : "%l:%M %p";
-  text = g_date_time_format (now, is_24h_clock () ? fmt_24 : fmt_12);
+  text = g_date_time_format (now, use_24h ? fmt_24 : fmt_12);
+  if (text != nullptr) {
+    const char *trimmed = text;
+    while (*trimmed == ' ')
+      ++trimmed;
+    out_text += trimmed;
+  }
 
   const char *cur = gtk_label_get_text (clock);
-  if (text != nullptr && g_strcmp0 (cur, text) != 0)
-    gtk_label_set_text (clock, text);
+  if (!out_text.empty () && g_strcmp0 (cur, out_text.c_str ()) != 0)
+    gtk_label_set_text (clock, out_text.c_str ());
 
   g_free (text);
   g_date_time_unref (now);
@@ -1808,8 +1876,8 @@ draw_popover_arrow (GtkDrawingArea *area, cairo_t *cr, int width, int height,
   if (scale <= 0)
     scale = 1;
 
-  // .quick-settings-popover-shadow-wrap adds 6px left padding around the area.
-  double wrap_pad = 6.0;
+  // .quick-settings-popover-shadow-wrap adds 16px horizontal padding around the area (#51).
+  double wrap_pad = 16.0;
   double anchor_cx =
       ((pp->anchor_rect.left + pp->anchor_rect.right) * 0.5 - pp->win_x) /
           scale -
@@ -3400,6 +3468,8 @@ typedef struct PanelStatus {
   GtkWidget *tray_inline_box;
   GtkWidget *plugin_box;
   GtkWidget *plugin_left_box;
+  GtkWidget *explorer_offline_btn;
+  GtkWidget *explorer_offline_lbl;
   GtkWidget *plugin_center_box;
   GtkWidget *plugin_right_slots_box;
   GtkWidget *tray_menu;
@@ -4629,14 +4699,41 @@ build_light_shell_overlay_css (void)
       "}\n"
       ".quick-toggle,\n"
       ".quick-toggle-has-menu .quick-toggle-menu-button,\n"
-      ".icon-button,\n"
+      ".icon-button {\n"
+      "  background-color: rgba(0, 0, 0, 0.06);\n"
+      "  color: #1e1e22;\n"
+      "}\n"
       ".message,\n"
       ".events-button,\n"
       ".world-clocks-button,\n"
-      ".weather-button,\n"
-      ".datemenu-today-button {\n"
-      "  background-color: rgba(0, 0, 0, 0.06);\n"
+      ".weather-button {\n"
+      "  background-color: #ffffff;\n"
+      "  border: 1px solid rgba(0, 0, 0, 0.08);\n"
       "  color: #1e1e22;\n"
+      "}\n"
+      ".datemenu-today-button,\n"
+      ".datemenu-today-button:hover,\n"
+      ".datemenu-today-button:focus {\n"
+      "  background-color: transparent;\n"
+      "  box-shadow: none;\n"
+      "  color: #1e1e22;\n"
+      "}\n"
+      ".datemenu-today-button:active:not(.today-selected) {\n"
+      "  background-color: rgba(0, 0, 0, 0.10);\n"
+      "}\n"
+      ".datemenu-today-button .day-label,\n"
+      ".datemenu-today-button .date-label {\n"
+      "  color: #111114;\n"
+      "}\n"
+      ".datemenu-today-button.today-selected .day-label,\n"
+      ".datemenu-today-button.today-selected .date-label {\n"
+      "  color: rgba(30, 30, 34, 0.68);\n"
+      "}\n"
+      ".calendar .calendar-day.selected,\n"
+      ".calendar .calendar-day:selected {\n"
+      "  background-color: rgba(0, 0, 0, 0.08);\n"
+      "  box-shadow: inset 0 0 0 2px rgba(30, 30, 34, 0.65);\n"
+      "  color: #111114;\n"
       "}\n"
       ".quick-toggle:hover,\n"
       ".quick-toggle-has-menu .quick-toggle-menu-button:hover,\n"
@@ -6161,7 +6258,189 @@ build_win_x_menu_box (void)
         const_cast<char *> (it.action));
     gtk_box_append (GTK_BOX (box), btn);
   }
+
+  // Plugin-contributed Win+X menu slot (`winx.menu`: context actions + UI slots).
+  GtkWidget *plugin_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+  gtk_widget_set_visible (plugin_box, FALSE);
+  g_object_set_data (G_OBJECT (box), "winx-plugin-box", plugin_box);
+  gtk_box_append (GTK_BOX (box), plugin_box);
   return box;
+}
+
+static void
+refresh_win_x_plugin_box (GtkWidget *menu_box)
+{
+  if (menu_box == nullptr)
+    return;
+  GtkWidget *pbox = GTK_WIDGET (
+      g_object_get_data (G_OBJECT (menu_box), "winx-plugin-box"));
+  if (pbox == nullptr)
+    return;
+  while (GtkWidget *ch = gtk_widget_get_first_child (pbox))
+    gtk_box_remove (GTK_BOX (pbox), ch);
+
+  const auto actions =
+      winome::plugin_host_get_context_actions ("winx.menu", "", "");
+  const auto slots = winome::plugin_host_snapshot_ui_slots ("winx.menu");
+  if (actions.empty () && slots.empty ()) {
+    gtk_widget_set_visible (pbox, FALSE);
+    return;
+  }
+
+  GtkWidget *sep = gtk_separator_new (GTK_ORIENTATION_HORIZONTAL);
+  gtk_widget_add_css_class (sep, "winome-menu-sep");
+  gtk_box_append (GTK_BOX (pbox), sep);
+
+  struct WinXPluginAct {
+    std::string plugin_id;
+    std::string action_id;
+  };
+  for (const auto &act : actions) {
+    GtkWidget *btn = gtk_button_new ();
+    gtk_widget_add_css_class (btn, "flat");
+    gtk_widget_add_css_class (btn, "winome-menu-row");
+    gtk_widget_set_focus_on_click (btn, FALSE);
+
+    GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 10);
+    gtk_widget_set_valign (row, GTK_ALIGN_CENTER);
+
+    GtkWidget *ic = gtk_image_new_from_icon_name (
+        act.icon.empty () ? "application-x-addon-symbolic" : act.icon.c_str ());
+    gtk_image_set_pixel_size (GTK_IMAGE (ic), 16);
+    gtk_widget_add_css_class (ic, "winome-menu-row-icon");
+    gtk_widget_set_size_request (ic, 16, 16);
+    gtk_box_append (GTK_BOX (row), ic);
+
+    GtkWidget *lbl = gtk_label_new (act.title.c_str ());
+    gtk_label_set_xalign (GTK_LABEL (lbl), 0.0f);
+    gtk_widget_set_hexpand (lbl, TRUE);
+    gtk_box_append (GTK_BOX (row), lbl);
+
+    gtk_button_set_child (GTK_BUTTON (btn), row);
+    auto *ctx = new WinXPluginAct{act.plugin_id, act.action_id};
+    g_object_set_data_full (
+        G_OBJECT (btn), "winx-plugin-act", ctx,
+        [] (gpointer p) { delete static_cast<WinXPluginAct *> (p); });
+    g_signal_connect (
+        btn, "clicked",
+        G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+          auto *c = static_cast<WinXPluginAct *> (ud);
+          winome_shell_panel_close_popovers_immediate ();
+          if (c != nullptr) {
+            winome::plugin_host_emit_context_action (
+                c->plugin_id, "winx.menu", c->action_id, "", "");
+          }
+        }),
+        ctx);
+    gtk_box_append (GTK_BOX (pbox), btn);
+  }
+
+  if (!slots.empty ()) {
+    GtkWidget *slot_host = gtk_box_new (GTK_ORIENTATION_VERTICAL, 4);
+    winome::rebuild_plugin_slot_box_gtk (
+        slot_host, "winx.menu", slots, winome::PluginUiSurface::PopoverCard,
+        [] (const std::string &pid, const std::string &sl,
+            const std::string &wid, const std::string &ev,
+            const std::string &val) {
+          winome::plugin_host_emit_ui_event (pid, sl, wid, ev, val);
+        });
+    gtk_box_append (GTK_BOX (pbox), slot_host);
+  }
+  gtk_widget_set_visible (pbox, TRUE);
+}
+
+static guint g_explorer_offline_show_timer = 0;
+static bool g_explorer_offline_state = false;
+
+static void
+apply_explorer_offline_banner_visible (bool visible)
+{
+  for (GtkWidget *panel : g_registered_panels) {
+    if (panel == nullptr)
+      continue;
+    auto *st = static_cast<PanelStatus *> (
+        g_object_get_data (G_OBJECT (panel), "panel-status"));
+    if (st == nullptr || st->destroyed || !st->is_primary ||
+        st->explorer_offline_btn == nullptr) {
+      continue;
+    }
+    if (st->explorer_offline_lbl != nullptr) {
+      gtk_label_set_text (
+          GTK_LABEL (st->explorer_offline_lbl),
+          winome::tr ("Explorer stopped · Restart",
+                      "资源管理器已停止 · 点击重启"));
+    }
+    gtk_widget_set_visible (st->explorer_offline_btn,
+                            visible ? TRUE : FALSE);
+  }
+}
+
+void
+winome_shell_panel_set_explorer_offline (bool offline)
+{
+  g_explorer_offline_state = offline;
+  if (g_explorer_offline_show_timer != 0) {
+    g_source_remove (g_explorer_offline_show_timer);
+    g_explorer_offline_show_timer = 0;
+  }
+  if (!offline) {
+    apply_explorer_offline_banner_visible (false);
+    return;
+  }
+  // Debounce 2s so normal fast Explorer restarts never flash the notice pill.
+  g_explorer_offline_show_timer = g_timeout_add (
+      2000,
+      +[] (gpointer) -> gboolean {
+        g_explorer_offline_show_timer = 0;
+        if (g_explorer_offline_state)
+          apply_explorer_offline_banner_visible (true);
+        return G_SOURCE_REMOVE;
+      },
+      nullptr);
+}
+
+void
+winome_shell_panel_open_popover_for_monitor (void *hmonitor, const char *kind)
+{
+  if (kind == nullptr || g_registered_panels.empty ())
+    return;
+  GtkWidget *target_panel = nullptr;
+  HMONITOR want = static_cast<HMONITOR> (hmonitor);
+  for (GtkWidget *p : g_registered_panels) {
+    if (p == nullptr)
+      continue;
+    if (want != nullptr) {
+      HMONITOR pmon = winome::monitor_manager_monitor_for_widget (p);
+      if (pmon == want) {
+        target_panel = p;
+        break;
+      }
+    }
+    if (target_panel == nullptr)
+      target_panel = p;
+  }
+  if (target_panel == nullptr)
+    return;
+  auto *st = static_cast<PanelStatus *> (
+      g_object_get_data (G_OBJECT (target_panel), "panel-status"));
+  if (st == nullptr || st->destroyed)
+    return;
+
+  GtkWidget *content = nullptr;
+  if (strcmp (kind, "calendar") == 0)
+    content = st->date_menu;
+  else if (strcmp (kind, "quick_settings") == 0)
+    content = st->quick_settings;
+  if (content == nullptr)
+    return;
+
+  GtkRoot *root = gtk_widget_get_root (content);
+  if (root == nullptr)
+    return;
+  auto *pp = static_cast<PanelPopover *> (
+      g_object_get_data (G_OBJECT (root), "panel-popover"));
+  if (pp != nullptr && !pp->open)
+    panel_popover_open (pp);
 }
 
 void
@@ -6191,6 +6470,7 @@ winome_shell_panel_toggle_win_x_menu (void)
   if (st->win_x_pp->open) {
     panel_popover_close (st->win_x_pp, "winx-toggle");
   } else {
+    refresh_win_x_plugin_box (st->win_x_pp->child);
     panel_popover_open (st->win_x_pp);
   }
 }
@@ -6293,6 +6573,34 @@ build_shell_panel (bool primary)
     gtk_widget_set_visible (left_slots, FALSE);
     gtk_box_append (GTK_BOX (left_box), left_slots);
     track_panel_widget (&status->plugin_left_box, left_slots);
+  }
+  if (primary) {
+    GtkWidget *exp_btn = gtk_button_new ();
+    gtk_widget_add_css_class (exp_btn, "panel-button");
+    gtk_widget_add_css_class (exp_btn, "tray-attention");
+    gtk_widget_set_focus_on_click (exp_btn, FALSE);
+    gtk_widget_set_visible (exp_btn, FALSE);
+    GtkWidget *exp_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+    GtkWidget *exp_ic =
+        gtk_image_new_from_icon_name ("dialog-warning-symbolic");
+    gtk_image_set_pixel_size (GTK_IMAGE (exp_ic), 14);
+    GtkWidget *exp_lbl = gtk_label_new (
+        winome::tr ("Explorer stopped · Restart",
+                    "资源管理器已停止 · 点击重启"));
+    gtk_label_set_single_line_mode (GTK_LABEL (exp_lbl), TRUE);
+    gtk_box_append (GTK_BOX (exp_row), exp_ic);
+    gtk_box_append (GTK_BOX (exp_row), exp_lbl);
+    gtk_button_set_child (GTK_BUTTON (exp_btn), exp_row);
+    g_signal_connect (
+        exp_btn, "clicked",
+        G_CALLBACK (+[] (GtkButton *, gpointer) {
+          winome::restart_explorer_shell_async ();
+          winome_shell_panel_set_explorer_offline (false);
+        }),
+        nullptr);
+    gtk_box_append (GTK_BOX (left_box), exp_btn);
+    track_panel_widget (&status->explorer_offline_btn, exp_btn);
+    track_panel_widget (&status->explorer_offline_lbl, exp_lbl);
   }
   sync_activities_dots (status);
   winome::ws::add_change_listener (on_panel_desktop_changed, status);

@@ -405,7 +405,7 @@ GTK4_BUTTON_OVERRIDE = """
   transition-timing-function: ease-out;
 }
 .quick-settings-grid .quick-settings-dimmed {
-  opacity: 0.4;
+  opacity: 0.65;
 }
 
 /* Quick slider: rendered by the custom WinomeQuickSlider widget (GNOME
@@ -428,21 +428,21 @@ window.quick-settings-popover-window {
   background-color: transparent;
 }
 .quick-settings-popover-shadow-wrap {
-  padding: 6px;
+  padding: 4px 16px 20px 16px;
 }
 .quick-settings-popover-card {
   background-color: #36363a;
   color: #ffffff;
   border-radius: 36px;
   border: 1px solid #424247;
-  box-shadow: 0 2px 4px 0 rgba(0, 0, 0, 0.2);
+  box-shadow: 0 6px 18px 0 rgba(0, 0, 0, 0.45), 0 1px 4px 0 rgba(0, 0, 0, 0.28);
   font: 11pt "Cantarell";
 }
 /* The calendar popover keeps its own radius (.datemenu-popover) plus outer
-   padding matching upstream .popup-menu-content (16px around #calendarArea). */
+   padding matching upstream .popup-menu-content (10px around #calendarArea). */
 .quick-settings-popover-card.datemenu-card {
   border-radius: 30px;
-  padding: 14px;
+  padding: 10px;
 }
 /* The quick-settings box itself adds the GNOME 18px padding. */
 .quick-settings {
@@ -779,10 +779,65 @@ window#winomeAppFolderWindow popover.background.winome-context-popover > content
   color: #ffffff;
   font: 11pt "Cantarell";
   border-radius: 20px;
-  border: 1px solid rgba(255, 255, 255, 0.07);
-  box-shadow: 0 2px 4px 0 rgba(0, 0, 0, 0.2);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: 0 6px 18px 0 rgba(0, 0, 0, 0.45), 0 1px 4px 0 rgba(0, 0, 0, 0.28);
   padding: 6px;
-  margin: 0;
+  margin: 12px;
+}
+
+/* Floating HUD Action Bar for Overview window cards (Item 61: non-menu pill overlay). */
+window.winome-overview popover.background.winome-window-hud {
+  background-color: transparent;
+  font: 11pt "Cantarell";
+}
+window.winome-overview popover.background.winome-window-hud > contents {
+  background-color: rgba(34, 34, 38, 0.96);
+  color: #ffffff;
+  border-radius: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 8px 24px 0 rgba(0, 0, 0, 0.52), 0 2px 6px 0 rgba(0, 0, 0, 0.30);
+  padding: 12px 14px;
+  margin: 14px;
+}
+.winome-window-hud-header {
+  padding: 0 2px;
+}
+.winome-window-hud-title {
+  color: rgba(255, 255, 255, 0.84);
+  font-size: 0.91em;
+  font-weight: 700;
+}
+.winome-window-hud-pill {
+  background-color: rgba(255, 255, 255, 0.11);
+  background-image: none;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 999px;
+  padding: 6px 13px;
+  min-height: 30px;
+  box-shadow: none;
+  font-weight: 600;
+  font-size: 0.92em;
+}
+.winome-window-hud-pill:hover {
+  background-color: rgba(255, 255, 255, 0.20);
+  color: #ffffff;
+}
+.winome-window-hud-pill:active {
+  background-color: rgba(255, 255, 255, 0.28);
+}
+.winome-window-hud-pill.destructive {
+  background-color: rgba(224, 27, 36, 0.24);
+  border-color: rgba(246, 97, 81, 0.35);
+  color: #ff8e83;
+}
+.winome-window-hud-pill.destructive:hover {
+  background-color: rgba(224, 27, 36, 0.42);
+  color: #ffffff;
+}
+.winome-window-hud-sep {
+  background-color: rgba(255, 255, 255, 0.10);
+  min-height: 1px;
 }
 window.winome-overview popover.winome-context-popover button.popup-menu-item,
 window.winome-overview popover.winome-context-popover button.popup-menu-item label,
@@ -840,7 +895,8 @@ window#winomeToastWindow {
   font: 11pt "Cantarell";
 }
 window#winomeToastWindow .notification-banner {
-  margin: 8px 10px 12px 10px;
+  margin: 10px 16px 20px 16px;
+  box-shadow: 0 6px 18px 0 rgba(0, 0, 0, 0.45), 0 1px 4px 0 rgba(0, 0, 0, 0.28);
 }
 
 /* Workspace switcher OSD toplevel (workspaceSwitcherPopup.js) stays completely
@@ -1298,57 +1354,91 @@ window#winomeEndSessionLightbox {
 }
 
 /* Upstream .message-list sets `border: solid ...; border-right-width: 1px;`
-   intending only a vertical divider on the calendar-facing edge. */
+   intending only a vertical divider on the calendar-facing edge. Match GNOME
+   DateMenu portrait-balanced proportions (~360px message list vs ~276px calendar). */
 .message-list {
+  min-width: 24.5em;
   border-top-width: 0;
   border-bottom-width: 0;
   border-left-width: 0;
-  border-right: 1px solid rgba(255, 255, 255, 0.1);
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
   margin-right: 4px;
   padding-right: 12px;
 }
 .message-list .message-list-placeholder,
 .message-list .message-list-placeholder label,
 .message-list .message-list-placeholder image {
-  color: rgba(255, 255, 255, 0.45);
+  color: rgba(255, 255, 255, 0.42);
 }
 .message-list .message-list-placeholder label {
-  font-size: 1.182em;
+  font-size: 1.364em;
   font-weight: 700;
 }
 .message-list-controls {
   padding: 12px 6px 4px 6px;
 }
 .message-list-controls .message-list-clear-button {
-  padding: 5px 16px;
+  padding: 4px 20px;
   min-height: 30px;
-  border-radius: 999px;
+  border-radius: 8px;
+  background-color: #47474c;
+}
+.message-list-controls .message-list-clear-button:hover {
+  background-color: #525258;
 }
 /* Upstream DateMenu calendar column precision (_calendar.scss). */
 .datemenu-calendar-column {
   margin-left: 6px;
 }
-.datemenu-today-button {
+/* Today button: never paint a box/range highlight on rest, focus, or hover
+   after switching dates/months — only brighten the text; paint the rounded
+   range highlight strictly when pressed (:active) to jump back to Today. */
+.datemenu-today-button,
+.datemenu-today-button:hover,
+.datemenu-today-button:focus,
+.datemenu-today-button:focus:hover,
+.datemenu-today-button:focus-visible,
+.datemenu-today-button:focus-visible:hover {
   margin: 0;
-  padding: 9px;
+  padding: 8px 9px;
   border-radius: 12px;
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  outline: none;
+}
+.datemenu-today-button:active:not(.today-selected),
+.datemenu-today-button:active:hover:not(.today-selected),
+.datemenu-today-button:active:focus:not(.today-selected) {
+  background-color: rgba(255, 255, 255, 0.14);
 }
 .datemenu-today-button.today-selected,
 .datemenu-today-button.today-selected:hover,
 .datemenu-today-button.today-selected:active,
 .datemenu-today-button.today-selected:active:hover,
 .datemenu-today-button.today-selected:active:focus,
+.datemenu-today-button.today-selected:focus,
 .datemenu-today-button.today-selected:focus:hover {
   background-color: transparent;
+  box-shadow: none;
 }
 .datemenu-today-button .day-label {
-  color: #ffffff;
-  font-weight: 700;
+  color: rgba(255, 255, 255, 0.90);
+  font-weight: 600;
+  font-size: 0.95em;
+}
+.datemenu-today-button.today-selected .day-label {
+  color: rgba(255, 255, 255, 0.62);
+  font-weight: 500;
 }
 .datemenu-today-button .date-label {
   font-size: 1.364em;
   font-weight: 800;
   color: #ffffff;
+}
+.datemenu-today-button.today-selected .date-label {
+  color: #b8b8bc;
 }
 .calendar {
   margin: 0;
@@ -1362,24 +1452,24 @@ window#winomeEndSessionLightbox {
 }
 .calendar .calendar-month-header .pager-button {
   border-radius: 999px;
-  min-width: 36px;
-  min-height: 36px;
+  min-width: 34px;
+  min-height: 34px;
   margin: 0 2px;
   padding: 0;
   background-color: transparent;
   color: #ffffff;
 }
 .calendar .calendar-month-header .pager-button:hover {
-  background-color: #47474c;
+  background-color: #3e3e43;
 }
 .calendar .calendar-month-header .pager-button:active {
-  background-color: #5d5d63;
+  background-color: #505056;
 }
 .calendar .calendar-day-heading {
   background-color: transparent;
-  color: #ffffff;
+  color: rgba(255, 255, 255, 0.55);
   font-size: 0.818em;
-  font-weight: 700;
+  font-weight: 600;
   margin: 4px 2px;
   padding: 3px 0;
 }
@@ -1387,9 +1477,9 @@ window#winomeEndSessionLightbox {
   background-color: transparent;
   color: #ffffff;
   border-radius: 999px;
-  min-width: 36px;
-  min-height: 36px;
-  margin: 2px;
+  min-width: 34px;
+  min-height: 34px;
+  margin: 1.5px;
   padding: 0;
   font-size: 0.818em;
   font-weight: 700;
@@ -1399,28 +1489,31 @@ window#winomeEndSessionLightbox {
 }
 .calendar .calendar-day.calendar-other-month,
 .calendar .calendar-day.calendar-other-month.calendar-weekend {
-  color: rgba(255, 255, 255, 0.5);
+  color: rgba(255, 255, 255, 0.38);
   font-weight: 400;
 }
 .calendar .calendar-day:hover {
-  background-color: #47474c;
+  background-color: #3e3e43;
   color: #ffffff;
 }
 .calendar .calendar-day:active,
 .calendar .calendar-day.selected,
 .calendar .calendar-day:selected {
-  background-color: #4c4c51;
+  background-color: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 0 0 2px rgba(120, 174, 237, 0.85);
   color: #ffffff;
 }
 .calendar .calendar-day.selected:hover,
 .calendar .calendar-day:selected:hover {
-  background-color: #5d5d63;
+  background-color: rgba(255, 255, 255, 0.22);
+  box-shadow: inset 0 0 0 2px rgba(133, 185, 245, 0.95);
   color: #ffffff;
 }
 .calendar .calendar-day.calendar-today,
 .calendar .calendar-day.calendar-today:selected,
 .calendar .calendar-day.calendar-today.selected {
   background-color: #3584e4;
+  box-shadow: none;
   color: #ffffff;
 }
 .calendar .calendar-day.calendar-today:hover,
@@ -1435,8 +1528,17 @@ window#winomeEndSessionLightbox {
 .events-button,
 .world-clocks-button {
   margin: 0;
-  padding: 12px;
+  padding: 11px 12px;
   border-radius: 12px;
+  background-color: #47474c;
+}
+.events-button:hover,
+.world-clocks-button:hover {
+  background-color: #515157;
+}
+.events-button .event-placeholder {
+  font-style: italic;
+  color: rgba(255, 255, 255, 0.55);
 }
 
 /* Floating AppFolderDialog toplevel sits cleanly above DWM miniature workspace

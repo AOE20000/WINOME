@@ -415,4 +415,9 @@ std::string tray_host_debug_inspect_json();
 // Read Win11 HKCU\Control Panel\NotifyIconSettings\*\IsPromoted == 1 exe names.
 std::vector<std::string> tray_host_read_windows_promoted_exes();
 
+// Register a callback notified when Explorer's Shell_TrayWnd exits (online=false)
+// or comes back online (online=true), used for non-invasive offline UI notice (#20).
+using TrayHostExplorerStatusCb = void (*)(bool online);
+void tray_host_set_explorer_status_cb(TrayHostExplorerStatusCb cb);
+
 }  // namespace winome

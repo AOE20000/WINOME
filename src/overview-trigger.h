@@ -440,4 +440,9 @@ void simulate_bare_win_tap();
 void simulate_os_win_tap(int hold_ms = 25);
 void simulate_os_key_tap(unsigned vk, int hold_ms = 20);
 
+// Inject a synthetic VK_ESCAPE tagged with WINOME's internal bypass marker so
+// WH_KEYBOARD_LL passes it straight to the foreground OS surface (e.g. Win11
+// native XamlExplorerHostIslandWindow Task View) without closing Overview (#60).
+void send_synthetic_escape_bypassing_hook();
+
 }  // namespace winome

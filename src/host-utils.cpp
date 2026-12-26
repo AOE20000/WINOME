@@ -9,6 +9,7 @@
 #include <exdisp.h>
 #include <objbase.h>
 #include <oleauto.h>
+#include <propsys.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <shldisp.h>
@@ -44,6 +45,45 @@ using SetProcessDpiAwarenessFn = HRESULT(WINAPI*)(PROCESS_DPI_AWARENESS);
 std::mutex g_medium_tok_mu;
 HANDLE g_cached_medium_primary_token = nullptr;
 
+bool is_token_elevated_handle(HANDLE token) {
+  if (token == nullptr)
+    return false;
+  TOKEN_ELEVATION elev{};
+  DWORD ret_len = 0;
+  const BOOL ok = GetTokenInformation(token, TokenElevation, &elev,
+                                      sizeof(elev), &ret_len);
+  return ok != FALSE && elev.TokenIsElevated != 0;
+}
+
+// Extract the unelevated Medium-IL linked token directly from our own split-UAC
+// admin token (works even when explorer.exe is stopped, restarting, or elevated).
+HANDLE duplicate_linked_medium_token_from_self() {
+  constexpr DWORD kAccess = TOKEN_QUERY | TOKEN_DUPLICATE |
+                            TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT |
+                            TOKEN_ADJUST_SESSIONID;
+  HANDLE h_self = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &h_self) ||
+      h_self == nullptr) {
+    return nullptr;
+  }
+  TOKEN_LINKED_TOKEN linked{};
+  DWORD ret_len = 0;
+  HANDLE h_primary = nullptr;
+  if (GetTokenInformation(h_self, TokenLinkedToken, &linked, sizeof(linked),
+                          &ret_len) &&
+      linked.LinkedToken != nullptr) {
+    if (!is_token_elevated_handle(linked.LinkedToken)) {
+      if (!DuplicateTokenEx(linked.LinkedToken, kAccess, nullptr,
+                            SecurityImpersonation, TokenPrimary, &h_primary)) {
+        h_primary = nullptr;
+      }
+    }
+    CloseHandle(linked.LinkedToken);
+  }
+  CloseHandle(h_self);
+  return h_primary;
+}
+
 HANDLE duplicate_medium_primary_token_from_shell_locked() {
   constexpr DWORD kAccess = TOKEN_QUERY | TOKEN_DUPLICATE |
                             TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT |
@@ -58,9 +98,12 @@ HANDLE duplicate_medium_primary_token_from_shell_locked() {
       if (h_shell != nullptr) {
         HANDLE h_shell_tok = nullptr;
         HANDLE h_primary = nullptr;
-        if (OpenProcessToken(h_shell, TOKEN_DUPLICATE, &h_shell_tok) &&
+        if (OpenProcessToken(h_shell, TOKEN_DUPLICATE | TOKEN_QUERY,
+                             &h_shell_tok) &&
             h_shell_tok != nullptr) {
-          if (DuplicateTokenEx(h_shell_tok, kAccess, nullptr,
+          // Guard against an elevated explorer.exe returning a High-IL token (#58).
+          if (!is_token_elevated_handle(h_shell_tok) &&
+              DuplicateTokenEx(h_shell_tok, kAccess, nullptr,
                                SecurityImpersonation, TokenPrimary,
                                &h_primary) &&
               h_primary != nullptr) {
@@ -82,7 +125,7 @@ HANDLE duplicate_medium_primary_token_from_shell_locked() {
       }
     }
   }
-  // Explorer is stopped/unavailable: duplicate our cached Medium-IL token!
+  // Explorer is stopped/unavailable or elevated: use cached Medium-IL token.
   if (g_cached_medium_primary_token != nullptr) {
     HANDLE h_primary = nullptr;
     if (DuplicateTokenEx(g_cached_medium_primary_token, kAccess, nullptr,
@@ -91,7 +134,131 @@ HANDLE duplicate_medium_primary_token_from_shell_locked() {
       return h_primary;
     }
   }
+  // Final fallback: extract the split-UAC Medium-IL linked token from self.
+  HANDLE h_linked = duplicate_linked_medium_token_from_self();
+  if (h_linked != nullptr) {
+    HANDLE h_cache_copy = nullptr;
+    if (DuplicateTokenEx(h_linked, kAccess, nullptr, SecurityImpersonation,
+                         TokenPrimary, &h_cache_copy) &&
+        h_cache_copy != nullptr) {
+      if (g_cached_medium_primary_token != nullptr)
+        CloseHandle(g_cached_medium_primary_token);
+      g_cached_medium_primary_token = h_cache_copy;
+    }
+    return h_linked;
+  }
   return nullptr;
+}
+
+struct ResolvedShortcut {
+  std::wstring target_path;
+  std::wstring arguments;
+  std::wstring working_dir;
+  std::wstring aumid;
+  int show_cmd = SW_SHOWNORMAL;
+};
+
+bool resolve_shell_link_for_launch(const std::wstring& lnk_path,
+                                   ResolvedShortcut* out) {
+  if (out == nullptr || lnk_path.empty())
+    return false;
+  *out = ResolvedShortcut{};
+
+  const HRESULT hr_co = CoInitializeEx(
+      nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  const bool need_uninit = SUCCEEDED(hr_co);
+  if (FAILED(hr_co) && hr_co != RPC_E_CHANGED_MODE)
+    return false;
+
+  bool resolved = false;
+  IShellLinkW* psl = nullptr;
+  if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER,
+                                 IID_IShellLinkW,
+                                 reinterpret_cast<void**>(&psl))) &&
+      psl != nullptr) {
+    IPersistFile* ppf = nullptr;
+    if (SUCCEEDED(psl->QueryInterface(IID_IPersistFile,
+                                      reinterpret_cast<void**>(&ppf))) &&
+        ppf != nullptr) {
+      if (SUCCEEDED(ppf->Load(lnk_path.c_str(), STGM_READ))) {
+        wchar_t path_buf[MAX_PATH * 2] = {};
+        WIN32_FIND_DATAW wfd{};
+        if (SUCCEEDED(psl->GetPath(path_buf, static_cast<int>(
+                                                 sizeof(path_buf) /
+                                                 sizeof(path_buf[0])),
+                                   &wfd, 0)) &&
+            path_buf[0] != L'\0') {
+          wchar_t expanded[MAX_PATH * 2] = {};
+          const DWORD exp_n = ExpandEnvironmentStringsW(
+              path_buf, expanded,
+              static_cast<DWORD>(sizeof(expanded) / sizeof(expanded[0])));
+          out->target_path = (exp_n > 0 && exp_n < sizeof(expanded) / sizeof(expanded[0]))
+                                 ? std::wstring(expanded)
+                                 : std::wstring(path_buf);
+          resolved = true;
+        }
+        wchar_t args_buf[2048] = {};
+        if (SUCCEEDED(psl->GetArguments(args_buf, 2048)) &&
+            args_buf[0] != L'\0') {
+          out->arguments = args_buf;
+        }
+        wchar_t dir_buf[MAX_PATH * 2] = {};
+        if (SUCCEEDED(psl->GetWorkingDirectory(
+                dir_buf, static_cast<int>(sizeof(dir_buf) / sizeof(dir_buf[0])))) &&
+            dir_buf[0] != L'\0') {
+          out->working_dir = dir_buf;
+        }
+        int sc = SW_SHOWNORMAL;
+        if (SUCCEEDED(psl->GetShowCmd(&sc)) && sc > 0)
+          out->show_cmd = sc;
+
+        // Also read PKEY_AppUserModel_ID for packaged/UWP .lnk shortcuts.
+        static constexpr PROPERTYKEY kPkeyAppUserModelId = {
+            {0x9F4C2855,
+             0x9F79,
+             0x4B39,
+             {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}},
+            5};
+        IPropertyStore* pps = nullptr;
+        if (SUCCEEDED(psl->QueryInterface(IID_IPropertyStore,
+                                          reinterpret_cast<void**>(&pps))) &&
+            pps != nullptr) {
+          PROPVARIANT pv{};
+          PropVariantInit(&pv);
+          if (SUCCEEDED(pps->GetValue(kPkeyAppUserModelId, &pv))) {
+            if (pv.vt == VT_LPWSTR && pv.pwszVal != nullptr &&
+                pv.pwszVal[0] != L'\0') {
+              out->aumid = pv.pwszVal;
+              resolved = true;
+            }
+            PropVariantClear(&pv);
+          }
+          pps->Release();
+        }
+      }
+      ppf->Release();
+    }
+    psl->Release();
+  }
+
+  if (need_uninit)
+    CoUninitialize();
+  return resolved;
+}
+
+bool has_extension_ci(const std::wstring& path, const wchar_t* ext) {
+  if (ext == nullptr)
+    return false;
+  const size_t elen = wcslen(ext);
+  return path.size() >= elen &&
+         _wcsicmp(path.c_str() + path.size() - elen, ext) == 0;
+}
+
+std::wstring windows_explorer_exe_path() {
+  wchar_t win_dir[MAX_PATH] = {};
+  const UINT n = GetWindowsDirectoryW(win_dir, MAX_PATH);
+  return (n > 0 && n < MAX_PATH) ? (std::wstring(win_dir, n) + L"\\explorer.exe")
+                                 : L"C:\\Windows\\explorer.exe";
 }
 
 }  // namespace
@@ -299,6 +466,21 @@ bool create_process_deelevated(const std::wstring& exe_path,
     ok = true;
   } else {
     last_err = GetLastError();
+    // Fallback when Secondary Logon (seclogon) service is disabled/stopped (#58).
+    (void)enable_privilege(L"SeAssignPrimaryTokenPrivilege");
+    std::wstring cmdline_as_user = cmdline;
+    PROCESS_INFORMATION pi2{};
+    if (CreateProcessAsUserW(
+            h_primary, exe_path.c_str(), &cmdline_as_user[0], nullptr, nullptr,
+            FALSE, 0, nullptr,
+            working_dir.empty() ? nullptr : working_dir.c_str(), &si, &pi2)) {
+      AllowSetForegroundWindow(pi2.dwProcessId);
+      AllowSetForegroundWindow(ASFW_ANY);
+      CloseHandle(pi2.hThread);
+      CloseHandle(pi2.hProcess);
+      ok = true;
+      last_err = 0;
+    }
   }
   CloseHandle(h_primary);
   if (!ok && last_err != 0)
@@ -349,30 +531,73 @@ bool launch_deelevated_best_effort(const std::wstring& file,
   if (shell_execute_deelevated(file, params, working_dir, show_cmd))
     return true;
 
+  const std::wstring explorer_exe = windows_explorer_exe_path();
   if (is_explorer_or_shell_target(file)) {
-    wchar_t win_dir[MAX_PATH] = {};
-    const UINT n = GetWindowsDirectoryW(win_dir, MAX_PATH);
-    std::wstring explorer_exe =
-        (n > 0 && n < MAX_PATH) ? (std::wstring(win_dir, n) + L"\\explorer.exe")
-                                : L"C:\\Windows\\explorer.exe";
     const std::wstring exp_args = build_explorer_deelevated_args(file, params);
-    if (create_process_deelevated(explorer_exe, exp_args, working_dir,
-                                  show_cmd)) {
+    return create_process_deelevated(explorer_exe, exp_args, working_dir,
+                                     show_cmd);
+  }
+
+  // Resolve .lnk shortcuts (most Dash / Start Menu entries) so a transient
+  // IShellDispatch2 failure never silently falls through to High-IL
+  // ShellExecuteExW (#58).
+  if (has_extension_ci(file, L".lnk")) {
+    ResolvedShortcut sc;
+    if (resolve_shell_link_for_launch(file, &sc)) {
+      const std::wstring eff_dir =
+          !working_dir.empty() ? working_dir : sc.working_dir;
+      const int eff_show = (show_cmd > 0) ? show_cmd : sc.show_cmd;
+      if (!sc.target_path.empty() && has_extension_ci(sc.target_path, L".exe")) {
+        const DWORD attrs = GetFileAttributesW(sc.target_path.c_str());
+        if (attrs != INVALID_FILE_ATTRIBUTES &&
+            (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+          std::wstring merged_args = sc.arguments;
+          if (!params.empty()) {
+            if (!merged_args.empty())
+              merged_args.push_back(L' ');
+            merged_args += params;
+          }
+          if (create_process_deelevated(sc.target_path, merged_args, eff_dir,
+                                        eff_show)) {
+            return true;
+          }
+        }
+      }
+      if (!sc.aumid.empty()) {
+        const std::wstring apps_arg = L"shell:AppsFolder\\" + sc.aumid;
+        if (create_process_deelevated(explorer_exe, apps_arg, eff_dir,
+                                      eff_show)) {
+          return true;
+        }
+      }
+    }
+    // Last Medium-IL fallback for .lnk: ask Medium-IL explorer.exe to open it.
+    if (params.empty() &&
+        create_process_deelevated(explorer_exe, L"\"" + file + L"\"",
+                                  working_dir, show_cmd)) {
       return true;
     }
     return false;
   }
 
-  // For direct .exe paths, fall back to Explorer's Medium-IL token via
-  // CreateProcessWithTokenW before callers fall back to elevated ShellExecute.
-  if (file.size() >= 4 &&
-      _wcsicmp(file.c_str() + file.size() - 4, L".exe") == 0) {
+  // For direct .exe paths, fall back to Medium-IL token creation before
+  // callers ever consider elevated ShellExecuteExW.
+  if (has_extension_ci(file, L".exe")) {
     const DWORD attrs = GetFileAttributesW(file.c_str());
     if (attrs != INVALID_FILE_ATTRIBUTES &&
         (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
       if (create_process_deelevated(file, params, working_dir, show_cmd))
         return true;
     }
+    return false;
+  }
+
+  // For non-exe documents, folders, .url, or protocol URIs without extra
+  // params, delegate to Medium-IL explorer.exe so they open unelevated (#58).
+  if (params.empty() &&
+      create_process_deelevated(explorer_exe, L"\"" + file + L"\"", working_dir,
+                                show_cmd)) {
+    return true;
   }
   return false;
 }
