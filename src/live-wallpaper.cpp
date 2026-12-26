@@ -1258,6 +1258,40 @@ static bool is_known_live_wallpaper_engine_exe(const std::wstring& proc_lower) {
 }
 
 LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
+  // Short-TTL per-monitor + negative desktop cache: avoids running synchronous
+  // Progman/WorkerW tree walks + full-desktop EnumWindows + OpenProcess twice
+  // on the GTK main thread on every dual-monitor Overview open (~24ms setup)
+  // while still detecting newly launched wallpaper engines within 3 seconds.
+  struct DetectCacheEntry {
+    RECT mon_rect{};
+    LiveWallpaperTarget target{};
+    ULONGLONG stamp_ms = 0;
+  };
+  static std::mutex s_detect_mu;
+  static std::vector<DetectCacheEntry> s_detect_cache;
+  static ULONGLONG s_neg_all_stamp_ms = 0;
+  constexpr ULONGLONG kPositiveTtlMs = 2000;
+  constexpr ULONGLONG kNegativeTtlMs = 3000;
+  const ULONGLONG now_ms = GetTickCount64();
+  {
+    std::lock_guard<std::mutex> lk(s_detect_mu);
+    if (s_neg_all_stamp_ms != 0 &&
+        (now_ms - s_neg_all_stamp_ms) < kNegativeTtlMs) {
+      return LiveWallpaperTarget{};
+    }
+    for (const auto& entry : s_detect_cache) {
+      if (EqualRect(&entry.mon_rect, &monitor_rect) &&
+          (now_ms - entry.stamp_ms) < kPositiveTtlMs) {
+        if (!entry.target.active ||
+            (entry.target.capture_hwnd != nullptr &&
+             IsWindow(entry.target.capture_hwnd) &&
+             IsWindowVisible(entry.target.capture_hwnd))) {
+          return entry.target;
+        }
+      }
+    }
+  }
+
   LiveWallpaperTarget best;
   long long best_area = 0;
 
@@ -1417,6 +1451,32 @@ LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
           return TRUE;
         },
         reinterpret_cast<LPARAM>(&scan));
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(s_detect_mu);
+    if (!best.active) {
+      // EnumWindows already inspected the entire desktop; cache negative result
+      // briefly across all monitors so the sibling monitor skips the scan too.
+      s_neg_all_stamp_ms = now_ms;
+      s_detect_cache.clear();
+    } else {
+      s_neg_all_stamp_ms = 0;
+      bool updated = false;
+      for (auto& entry : s_detect_cache) {
+        if (EqualRect(&entry.mon_rect, &monitor_rect)) {
+          entry.target = best;
+          entry.stamp_ms = now_ms;
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        if (s_detect_cache.size() >= 8)
+          s_detect_cache.erase(s_detect_cache.begin());
+        s_detect_cache.push_back(DetectCacheEntry{monitor_rect, best, now_ms});
+      }
+    }
   }
 
   return best;

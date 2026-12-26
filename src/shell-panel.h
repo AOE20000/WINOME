@@ -446,9 +446,13 @@ winome_shell_build_accent_override_css (uint32_t rgb)
   const char *sep = (luma > 0.62) ? "rgba(28, 28, 31, 0.25)"
                                   : "rgba(255, 255, 255, 0.30)";
 
-  char css[4096];
+  char css[5120];
   std::snprintf (
       css, sizeof (css),
+      "@define-color winome_accent_color rgb(%d, %d, %d);\n"
+      "@define-color winome_focus_ring rgba(%d, %d, %d, 0.800);\n"
+      "@define-color winome_focus_ring_strong rgba(%d, %d, %d, 0.850);\n"
+      "@define-color winome_focus_ring_subtle rgba(%d, %d, %d, 0.350);\n"
       ".quick-toggle:checked,\n"
       ".icon-button:checked,\n"
       "switch.toggle-switch:checked,\n"
@@ -493,13 +497,14 @@ winome_shell_build_accent_override_css (uint32_t rgb)
       ".quick-toggle-has-menu:checked .quick-toggle-separator {\n"
       "  background-color: %s;\n"
       "}\n"
-      ".icon-button:focus,\n"
-      ".quick-toggle:focus,\n"
-      ".quick-toggle:checked:focus,\n"
-      ".quick-toggle-has-menu .quick-toggle-menu-button:focus,\n"
-      ".quick-toggle-has-menu .quick-toggle-menu-button:checked:focus,\n"
-      ".quick-slider .slider-bin:focus,\n"
-      ".modal-dialog .modal-dialog-button-box .modal-dialog-button:focus {\n"
+      ".icon-button:focus-visible,\n"
+      ".quick-toggle:focus-visible,\n"
+      ".quick-toggle:checked:focus-visible,\n"
+      ".quick-toggle-has-menu .quick-toggle-menu-button:focus-visible,\n"
+      ".quick-toggle-has-menu .quick-toggle-menu-button:checked:focus-visible,\n"
+      ".quick-slider .slider-bin:focus-visible,\n"
+      ".calendar .calendar-day:focus-visible,\n"
+      ".modal-dialog .modal-dialog-button-box .modal-dialog-button:focus-visible {\n"
       "  box-shadow: inset 0 0 0 2px rgba(%d, %d, %d, 0.80);\n"
       "}\n"
       ".winome-menu-row.active {\n"
@@ -518,6 +523,10 @@ winome_shell_build_accent_override_css (uint32_t rgb)
       "  background-color: rgba(%d, %d, %d, 0.24);\n"
       "  box-shadow: inset 0 0 0 2px rgba(%d, %d, %d, 0.85);\n"
       "}\n",
+      r, g, b,
+      fr, fg_c, fb,
+      r, g, b,
+      r, g, b,
       r, g, b, fg,
       hr, hg, hb, fg,
       ar, ag, ab, fg,

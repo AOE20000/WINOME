@@ -227,7 +227,7 @@ void ensure_settings_css() {
   transition: background-color 150ms ease;
 }
 #winomeSettingsWindow switch:checked {
-  background-color: #3584e4;
+  background-color: @winome_accent_color;
 }
 #winomeSettingsWindow switch > slider {
   min-width: 20px;
@@ -260,7 +260,7 @@ void ensure_settings_css() {
 }
 #winomeSettingsWindow entry:focus-within,
 #winomeSettingsWindow spinbutton:focus-within {
-  border-color: #3584e4;
+  border-color: @winome_accent_color;
 }
 #winomeSettingsWindow dropdown popover > contents {
   background-color: #2c2c2c;

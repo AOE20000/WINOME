@@ -340,7 +340,8 @@ GTK4_BUTTON_OVERRIDE = """
 .quick-toggle-has-menu .quick-toggle-menu-button:focus-visible,
 .icon-button:focus-visible,
 .quick-settings-system-item .icon-button:focus-visible {
-  box-shadow: inset 0 0 0 2px rgba(134, 181, 239, 0.800);
+  box-shadow: inset 0 0 0 2px @winome_focus_ring;
+  outline: none;
 }
 .quick-toggle > box {
   /* Native: .quick-toggle > StBoxLayout { padding: 0 12px; } plus the :ltr
@@ -389,8 +390,9 @@ GTK4_BUTTON_OVERRIDE = """
 .quick-toggle-menu:focus:hover,
 .quick-toggle-menu:active:hover,
 .quick-toggle-menu:active:focus {
-  background-color: #47474c;
-  box-shadow: none;
+  background-color: #3c3c40;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
   outline: none;
 }
 /* Non-active grid rows dim softly while an inline QuickToggleMenu drawer is open.
@@ -405,7 +407,7 @@ GTK4_BUTTON_OVERRIDE = """
   transition-timing-function: ease-out;
 }
 .quick-settings-grid .quick-settings-dimmed {
-  opacity: 0.65;
+  opacity: 0.4;
 }
 
 /* Quick slider: rendered by the custom WinomeQuickSlider widget (GNOME
@@ -437,12 +439,21 @@ window.quick-settings-popover-window {
   border: 1px solid #424247;
   box-shadow: 0 6px 18px 0 rgba(0, 0, 0, 0.45), 0 1px 4px 0 rgba(0, 0, 0, 0.28);
   font: 11pt "Cantarell";
+  transition-property: background-color, border-color;
+  transition-duration: 200ms;
+  transition-timing-function: ease-out;
+}
+/* Dim the Quick Settings card backdrop when an inline collapsible menu drawer
+   is expanded (matching GNOME Shell QuickSettings menu-open backdrop shade). */
+.quick-settings-popover-card.quick-settings-menu-open {
+  background-color: #222226;
+  border-color: #2e2e33;
 }
 /* The calendar popover keeps its own radius (.datemenu-popover) plus outer
-   padding matching upstream .popup-menu-content (10px around #calendarArea). */
+   padding matching upstream .popup-menu-content (16px around #calendarArea). */
 .quick-settings-popover-card.datemenu-card {
   border-radius: 30px;
-  padding: 10px;
+  padding: 14px;
 }
 /* The quick-settings box itself adds the GNOME 18px padding. */
 .quick-settings {
@@ -529,7 +540,7 @@ entry.search-entry.search-active {
   color: #fafafb;
   border: none;
   outline: none;
-  box-shadow: inset 0 0 0 2px rgba(133, 181, 238, 0.800);
+  box-shadow: inset 0 0 0 2px @winome_focus_ring;
 }
 entry.search-entry:focus:not(.search-dormant) image,
 entry.search-entry:focus-within:not(.search-dormant) image,
@@ -640,6 +651,55 @@ entry.search-entry.search-dormant text {
   outline-style: none;
   outline-width: 0;
   box-shadow: none;
+}
+
+/* Override GTK4 Default/Default-dark hardcoded blue focus outline colors so
+   every keyboard focus outline follows the active WINOME accent color. */
+*:focus-visible,
+button:focus:focus-visible,
+switch:focus:focus-visible,
+checkbutton:focus:focus-visible,
+row:focus:focus-visible,
+label:focus:focus-visible,
+link:focus:focus-visible,
+scale:focus:focus-visible > trough,
+entry:focus-within,
+spinbutton:focus-within:not(.vertical),
+spinbutton.vertical > text:focus-within,
+flowbox > flowboxchild:focus:focus-visible,
+gridview > child:focus:focus-visible,
+iconview:focus:focus-visible,
+columnview.view:focus:focus-visible,
+treeview.view:focus:focus-visible,
+notebook > header > tabs > arrow:focus:focus-visible,
+notebook:focus:focus-visible > header > tabs > tab:checked {
+  outline-color: @winome_focus_ring;
+}
+
+/* GNOME Shell controls that already draw an inset box-shadow focus ring must
+   not also paint GTK4's outer outline on :focus-visible (prevents double rings
+   and Default-theme blue outline bleed). */
+.calendar .calendar-day:focus-visible,
+.calendar .calendar-month-header .pager-button:focus-visible,
+.datemenu-today-button:focus-visible,
+.events-button:focus-visible,
+.world-clocks-button:focus-visible,
+.weather-button:focus-visible,
+.message:focus-visible,
+.message .message-header .message-close-button:focus-visible,
+.message .message-header .message-expand-button:focus-visible,
+.message-media-control:focus-visible,
+.message-list-clear-button:focus-visible,
+.overview-tile:focus-visible,
+.page-navigation-arrow:focus-visible,
+.page-indicator:focus-visible,
+.modal-dialog-button:focus-visible,
+.modal-dialog-linked-button:focus-visible,
+.cancel-button:focus-visible,
+.window-close:focus-visible,
+.quick-slider .slider-bin:focus-visible {
+  outline-style: none;
+  outline-width: 0;
 }
 
 .popup-menu-item {
@@ -1074,8 +1134,8 @@ label.popup-menu-item.popup-inactive-menu-item:disabled {
 .overview-tile.drop-target,
 .overview-tile.app-folder.drop-target,
 .app-folder-dialog .overview-tile.drop-target {
-  background-color: rgba(53, 132, 228, 0.24);
-  box-shadow: inset 0 0 0 2px rgba(53, 132, 228, 0.85);
+  background-color: alpha(@winome_accent_color, 0.24);
+  box-shadow: inset 0 0 0 2px @winome_focus_ring_strong;
 }
 .app-grid-drag-ghost {
   border-radius: 24px;
@@ -1087,8 +1147,8 @@ label.popup-menu-item.popup-inactive-menu-item:disabled {
 .app-grid-drop-indicator {
   min-width: 4px;
   border-radius: 999px;
-  background-color: #3584e4;
-  box-shadow: 0 0 10px rgba(53, 132, 228, 0.75);
+  background-color: @winome_accent_color;
+  box-shadow: 0 0 10px alpha(@winome_accent_color, 0.75);
 }
 .app-grid-running-dot {
   min-width: 5px;
@@ -1126,8 +1186,8 @@ label.popup-menu-item.popup-inactive-menu-item:disabled {
   background-color: rgba(255, 255, 255, 0.07);
 }
 .page-navigation-hint.dnd.active-edge {
-  background-color: rgba(53, 132, 228, 0.24);
-  box-shadow: inset 0 0 0 2px rgba(53, 132, 228, 0.72);
+  background-color: alpha(@winome_accent_color, 0.24);
+  box-shadow: inset 0 0 0 2px alpha(@winome_accent_color, 0.72);
 }
 
 /* Match upstream Message.expand()/unexpand() 180-degree chevron rotation. */
@@ -1212,7 +1272,7 @@ window#winomeEndSessionLightbox {
   border: none;
   outline-style: none;
   outline-width: 0;
-  box-shadow: inset 0 0 0 2px rgba(133, 181, 238, 0.800);
+  box-shadow: inset 0 0 0 2px @winome_focus_ring;
 }
 .modal-dialog.run-dialog .run-dialog-description {
   color: #cccccc;
@@ -1354,10 +1414,8 @@ window#winomeEndSessionLightbox {
 }
 
 /* Upstream .message-list sets `border: solid ...; border-right-width: 1px;`
-   intending only a vertical divider on the calendar-facing edge. Match GNOME
-   DateMenu portrait-balanced proportions (~360px message list vs ~276px calendar). */
+   intending only a vertical divider on the calendar-facing edge. */
 .message-list {
-  min-width: 24.5em;
   border-top-width: 0;
   border-bottom-width: 0;
   border-left-width: 0;
@@ -1452,8 +1510,8 @@ window#winomeEndSessionLightbox {
 }
 .calendar .calendar-month-header .pager-button {
   border-radius: 999px;
-  min-width: 34px;
-  min-height: 34px;
+  min-width: 36px;
+  min-height: 36px;
   margin: 0 2px;
   padding: 0;
   background-color: transparent;
@@ -1477,9 +1535,9 @@ window#winomeEndSessionLightbox {
   background-color: transparent;
   color: #ffffff;
   border-radius: 999px;
-  min-width: 34px;
-  min-height: 34px;
-  margin: 1.5px;
+  min-width: 36px;
+  min-height: 36px;
+  margin: 2px;
   padding: 0;
   font-size: 0.818em;
   font-weight: 700;
@@ -1500,14 +1558,20 @@ window#winomeEndSessionLightbox {
 .calendar .calendar-day.selected,
 .calendar .calendar-day:selected {
   background-color: rgba(255, 255, 255, 0.14);
-  box-shadow: inset 0 0 0 2px rgba(120, 174, 237, 0.85);
+  box-shadow: none;
+  outline: none;
   color: #ffffff;
 }
 .calendar .calendar-day.selected:hover,
 .calendar .calendar-day:selected:hover {
   background-color: rgba(255, 255, 255, 0.22);
-  box-shadow: inset 0 0 0 2px rgba(133, 185, 245, 0.95);
+  box-shadow: none;
+  outline: none;
   color: #ffffff;
+}
+.calendar .calendar-day:focus-visible {
+  box-shadow: inset 0 0 0 2px @winome_focus_ring;
+  outline: none;
 }
 .calendar .calendar-day.calendar-today,
 .calendar .calendar-day.calendar-today:selected,
@@ -1574,7 +1638,7 @@ window#winomeAppFolderWindow {
   font-size: 1.45em;
   border: none;
   outline: none;
-  box-shadow: inset 0 0 0 2px rgba(53, 132, 228, 0.85);
+  box-shadow: inset 0 0 0 2px @winome_focus_ring_strong;
 }
 .app-folder-dialog .folder-name-container .folder-name-entry > text {
   color: #fafafb;
@@ -1882,6 +1946,32 @@ def process_declaration(prop, value):
         m = re.match(r'^inset 0 0 0 100px (.+)$', value)
         if m:
             return [('background-color', m.group(1))]
+        # Keep GNOME focus/drop rings dynamic via @winome_focus_ring* tokens
+        # instead of baking ACCENT_COLOR (#3584e4) at build time.
+        if '-st-accent-color' in value:
+            v = value
+            v = v.replace(
+                'st-transparentize(st-mix(-st-accent-color, #ffffff, 60%), 0.2)',
+                '@winome_focus_ring')
+            v = v.replace(
+                'st-transparentize(st-lighten(-st-accent-color, 30%), 0.2)',
+                '@winome_focus_ring')
+            v = v.replace(
+                'st-transparentize(-st-accent-color, 0.2)',
+                '@winome_focus_ring_strong')
+            v = v.replace(
+                'st-transparentize(-st-accent-color, 0.65)',
+                '@winome_focus_ring_subtle')
+            v = v.replace(
+                'st-lighten(-st-accent-color, 20%)',
+                '@winome_focus_ring')
+            if v != value:
+                return [('box-shadow', v)]
+
+    if prop in ('border', 'border-color') and '-st-accent-color' in value:
+        if 'st-' not in value.replace('-st-accent-color', ''):
+            return [(prop, value.replace('-st-accent-color',
+                                         '@winome_accent_color'))]
 
     if prop == 'icon-shadow':
         return [('filter', f'drop-shadow({eval_color_value(value)})')]
@@ -2060,6 +2150,12 @@ def main():
     with open(sys.argv[2], 'w', encoding='utf-8') as f:
         f.write('/* SPDX-License-Identifier: GPL-2.0-only */\n')
         f.write('/* Converted for GTK4 from gnome-shell-dark.css. */\n')
+        f.write('/* Dynamic accent & focus-ring tokens (overridden at runtime by\n')
+        f.write('   g_dynamic_theme_provider when following Windows accent). */\n')
+        f.write('@define-color winome_accent_color #3584e4;\n')
+        f.write('@define-color winome_focus_ring rgba(134, 181, 239, 0.800);\n')
+        f.write('@define-color winome_focus_ring_strong rgba(53, 132, 228, 0.850);\n')
+        f.write('@define-color winome_focus_ring_subtle rgba(53, 132, 228, 0.350);\n\n')
         f.write(out)
 
     print('Wrote %s' % sys.argv[2])

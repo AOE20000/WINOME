@@ -242,6 +242,22 @@ inline bool should_block_overlay_syscommand(WPARAM wParam, bool block_close) {
 // (when @block_close is true) against Alt+F4 / SC_CLOSE termination.
 void harden_shell_overlay_hwnd(HWND hwnd, bool block_close = true);
 
+// Acquire Win32 foreground & keyboard focus for an interactive WINOME shell
+// window (panel popover, Run dialog, End Session dialog, Overview, App Folder
+// rename, context menu parent) without blocking the GTK main loop on hung or
+// fullscreen foreign processes. Returns true when GetForegroundWindow() == hwnd.
+bool acquire_shell_foreground(HWND hwnd, bool current_fg_is_fullscreen = false);
+
+// True for the synthetic VK=0xFF keyboard pulse emitted by
+// acquire_shell_foreground() to release Windows' foreground lock. Filtering it
+// in shell WndProcs prevents GTK4 from mistaking it for user keyboard input
+// and turning on :focus-visible rings on mouse-opened windows.
+inline bool should_filter_synthetic_unlock_key(UINT msg, WPARAM wParam) {
+  return (msg == WM_KEYDOWN || msg == WM_KEYUP || msg == WM_SYSKEYDOWN ||
+          msg == WM_SYSKEYUP) &&
+         wParam == 0xFFu;
+}
+
 // Detach, cloak, and make click-through GTK4's internal GdkWin32GL backing
 // swapchain HWNDs (created when GDK_WIN32_FORCE_DCOMP=1) so owner DWM uncloak
 // or SetWindowPos/BringWindowToTop can never expose them fullscreen above UI.

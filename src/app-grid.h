@@ -84,5 +84,10 @@ void app_grid_set_host_bounds (GtkWidget *grid, int mon_x_px, int mon_y_px,
                                int mon_w_px, int mon_h_px, int panel_h_px,
                                int dash_top_px);
 void *app_grid_get_folder_hwnd (GtkWidget *grid);
+void app_grid_set_overview_animating_probe (bool (*probe) ());
+// Clear transient pointer/focus visual states (PRELIGHT/ACTIVE/FOCUSED/
+// FOCUS_VISIBLE) on all grid tiles before capturing a static GPU transition
+// snapshot so an incidental hover/focus is never baked into enter/exit frames.
+void app_grid_clear_transient_tile_states (GtkWidget *grid);
 
 }  // namespace winome

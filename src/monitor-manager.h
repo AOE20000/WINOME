@@ -155,6 +155,19 @@ inline bool should_complete_popover_open_uncloak(bool pending_uncloak,
   return frame_painted && raise_done;
 }
 
+// Pure 2-phase popover uncloak gate: after Frame 0 overwrites any stale
+// pre-hide opacity=1.0 swapchain buffer with transparent 0.0 while cloaked
+// (and final size + foreground focus are applied), keep the HWND cloaked for
+// one more painted frame so DWM flips Frame 0 cleanly and reveals Frame 1 of
+// the fade-in with zero bright flash.
+inline bool should_uncloak_popover_after_fade_frame(bool pending_fade_uncloak,
+                                                    bool cloaked_for_open,
+                                                    bool fallback_timed_out) {
+  if (!pending_fade_uncloak)
+    return false;
+  return cloaked_for_open || fallback_timed_out;
+}
+
 // Pure helper for popover WM_WINDOWPOSCHANGING: while a popover is open (and
 // not fading out), pin GDK's deferred map/resize requests to the anchor-derived
 // target rect so the window never flashes at GTK's default position or stale

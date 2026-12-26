@@ -10,6 +10,7 @@
 
 #include "easing.h"
 #include "fonts.h"
+#include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
 
@@ -89,8 +90,7 @@ void place_fullscreen_lightbox(GtkWidget* win, const RECT& mon_rc,
   UINT flags = SWP_SHOWWINDOW | (activate ? 0u : SWP_NOACTIVATE);
   SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, flags);
   if (activate) {
-    AllowSetForegroundWindow(ASFW_ANY);
-    SetForegroundWindow(hwnd);
+    winome::acquire_shell_foreground(hwnd);
   }
 }
 
@@ -663,7 +663,10 @@ void show_end_session_dialog(EndSessionAction action,
   place_fullscreen_lightbox(dlg, primary_desc.monitor_rect, true);
   gtk_widget_set_visible(dlg, TRUE);
   gtk_window_present(GTK_WINDOW(dlg));
-  gtk_widget_grab_focus(cancel_btn);
+  // Do not light up a :focus-visible ring on Cancel immediately on mouse open
+  // or screenshot; Escape cancels and Tab/Arrow focuses starting from Cancel.
+  gtk_window_set_focus(GTK_WINDOW(dlg), nullptr);
+  gtk_window_set_focus_visible(GTK_WINDOW(dlg), FALSE);
 
   for (GtkWidget* extra : g_dlg.extra_lightboxes) {
     if (extra != nullptr && GTK_IS_WIDGET(extra))

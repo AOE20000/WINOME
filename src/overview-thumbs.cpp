@@ -1144,11 +1144,14 @@ overview_thumbs_get_scale (GtkWidget *thumbs)
 void
 overview_thumbs_set_indicator_value (GtkWidget *thumbs, double value)
 {
+  if (thumbs == nullptr)
+    return;
   WinomeThumbs *self = WINOME_THUMBS (thumbs);
   if (std::abs (self->indicator_value - value) < 1e-4)
     return;
   self->indicator_value = value;
-  gtk_widget_queue_draw (thumbs);
+  if (gtk_widget_get_visible (thumbs))
+    gtk_widget_queue_draw (thumbs);
 }
 
 void

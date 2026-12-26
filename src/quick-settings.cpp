@@ -1710,6 +1710,17 @@ static void
 grid_set_dimmed (WinomeQuickSettingsGrid *self, GtkWidget *keep_clear,
                  GtkWidget *highlight = NULL)
 {
+  const bool menu_open = (keep_clear != NULL);
+  for (GtkWidget *cur = GTK_WIDGET (self); cur != NULL;
+       cur = gtk_widget_get_parent (cur)) {
+    if (gtk_widget_has_css_class (cur, "quick-settings-popover-card")) {
+      if (menu_open)
+        gtk_widget_add_css_class (cur, "quick-settings-menu-open");
+      else
+        gtk_widget_remove_css_class (cur, "quick-settings-menu-open");
+      break;
+    }
+  }
   for (guint i = 0; i < self->children->len; i++) {
     QuickGridChild *c =
         static_cast<QuickGridChild *> (g_ptr_array_index (self->children, i));

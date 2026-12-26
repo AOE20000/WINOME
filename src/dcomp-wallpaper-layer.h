@@ -238,6 +238,24 @@ class DCompWallpaperLayer {
   bool update_cards(const std::vector<DCompCardDesc>& cards,
                     bool commit = true);
 
+  // Restrict cards_layer (workspace cards + shadows) to a viewport sub-rect
+  // during vertical remote-monitor peek slides so sliding workspace cards
+  // never cover the search bar, workspace thumbnails strip, or dash on m_hwnd.
+  void set_cards_clip_rect(float left,
+                           float top,
+                           float right,
+                           float bottom,
+                           bool commit = false);
+  void clear_cards_clip_rect(bool commit = false);
+
+  // Pre-upload cached App Grid / Thumbs surfaces to DirectComposition at idle
+  // (without attaching their visuals) so double Win-key -> App Grid never pays
+  // a multi-megabyte GPU upload mid-animation.
+  bool preupload_app_grid_overlay(cairo_surface_t* cairo_surface,
+                                  uint64_t surface_version);
+  bool preupload_thumbs_overlay(cairo_surface_t* cairo_surface,
+                                uint64_t surface_version);
+
   // Hardware-accelerated App Grid transition quad (slides & fades a cached
   // premultiplied ARGB32 Cairo surface behind the workspace cards on GPU so
   // WINDOW_PICKER <-> APP_GRID and APP_GRID -> HIDDEN avoid 10-14ms/frame
@@ -276,6 +294,31 @@ class DCompWallpaperLayer {
   bool has_live_dwm_wallpaper() const;
   // Release any registered live-wallpaper DWM thumbnails and hide live_hwnd().
   void clear_live_dwm_wallpaper();
+
+ private:
+  struct Impl;
+  Impl* impl_ = nullptr;
+};
+
+// Lightweight hardware-accelerated DirectComposition fade-out surface for
+// transient popovers (e.g. Calendar / Quick Settings / Tray menus) so their
+// 150ms fade-out animates purely on GPU (~0.02ms/frame) instead of re-rasterizing
+// an 800x600 GTK4 Cairo widget tree on CPU concurrently with Overview animations.
+class DCompFadeOverlay {
+ public:
+  DCompFadeOverlay();
+  ~DCompFadeOverlay();
+  DCompFadeOverlay(const DCompFadeOverlay&) = delete;
+  DCompFadeOverlay& operator=(const DCompFadeOverlay&) = delete;
+
+  bool show_surface(cairo_surface_t* cairo_surface,
+                    const RECT& screen_rect,
+                    float opacity,
+                    HWND insert_after = HWND_TOPMOST);
+  bool set_opacity(float opacity);
+  void hide();
+  void destroy();
+  bool is_visible() const;
 
  private:
   struct Impl;

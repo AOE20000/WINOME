@@ -1233,6 +1233,19 @@ calendar_rebuild (CalendarData *data)
 
   update_today_button_reactive (data);
   update_events_heading (data);
+
+  // Rebuilding day buttons destroys the clicked GtkButton; keep Windows-native
+  // UISF_HIDEFOCUS behavior when focus-visible was off so clicking dates/months
+  // never causes GTK4 to fall back onto a visible focus ring on another control.
+  if (data->root != nullptr) {
+    if (GtkRoot *root = gtk_widget_get_root (data->root)) {
+      if (GTK_IS_WINDOW (root) &&
+          !gtk_window_get_focus_visible (GTK_WINDOW (root))) {
+        gtk_window_set_focus (GTK_WINDOW (root), nullptr);
+        gtk_window_set_focus_visible (GTK_WINDOW (root), FALSE);
+      }
+    }
+  }
 }
 
 GtkWidget *
@@ -1383,9 +1396,6 @@ winome_calendar_new (void)
   GtkWidget *cal_col = gtk_box_new (GTK_ORIENTATION_VERTICAL,
                                   cal_col_spacing ());
   gtk_widget_add_css_class (cal_col, "datemenu-calendar-column");
-  // Match upstream CalendarColumnLayout: lock right column width to the 7-day
-  // calendar grid (~276px) so events/world clocks never stretch the popover (#45).
-  gtk_widget_set_size_request (cal_col, 276, -1);
 
   GtkWidget *today_btn = gtk_button_new ();
   gtk_widget_add_css_class (today_btn, "datemenu-today-button");

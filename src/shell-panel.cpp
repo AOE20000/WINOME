@@ -17,6 +17,7 @@
 
 #include "shell-panel.h"
 #include "config.h"
+#include "dcomp-wallpaper-layer.h"
 #include "easing.h"
 #include "host-utils.h"
 #include "i18n.h"
@@ -51,8 +52,12 @@
 #include <string.h>
 #include <math.h>
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -1101,7 +1106,7 @@ winome_panel_layout_size_allocate (GtkWidget *widget,
   }
 }
 
-static void
+static bool
 panel_mirror_present_node (WinomePanelLayout *self,
                            GtkWidget *widget,
                            GskRenderNode *node,
@@ -1110,34 +1115,34 @@ panel_mirror_present_node (WinomePanelLayout *self,
 {
   if (self == nullptr || widget == nullptr || node == nullptr ||
       logical_w <= 0 || logical_h <= 0) {
-    return;
+    return false;
   }
   GtkWidget *root = GTK_WIDGET (gtk_widget_get_root (widget));
   if (root == nullptr || !GTK_IS_NATIVE (root))
-    return;
+    return false;
   GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (root));
   if (surf == nullptr)
-    return;
+    return false;
   HWND panel_hwnd = static_cast<HWND> (gdk_win32_surface_get_handle (surf));
   if (panel_hwnd == nullptr || !IsWindow (panel_hwnd))
-    return;
+    return false;
 
   RECT pr {};
   if (!GetWindowRect (panel_hwnd, &pr))
-    return;
+    return false;
   const int phys_w = pr.right - pr.left;
   const int phys_h = pr.bottom - pr.top;
   if (phys_w <= 0 || phys_h <= 0)
-    return;
+    return false;
 
   if (self->mirror == nullptr) {
     self->mirror = new PanelMirrorHost ();
     g_panel_mirrors.push_back (self->mirror);
   }
   if (!panel_mirror_ensure_hwnd (self->mirror, panel_hwnd))
-    return;
+    return false;
   if (!panel_mirror_ensure_dib (self->mirror, phys_w, phys_h))
-    return;
+    return false;
 
   cairo_t *cr = cairo_create (self->mirror->cairo_surf);
   if (cr != nullptr) {
@@ -1149,9 +1154,30 @@ panel_mirror_present_node (WinomePanelLayout *self,
     cairo_destroy (cr);
   }
   cairo_surface_flush (self->mirror->cairo_surf);
-  GdiFlush ();
+
+  // Fast path during Overview open/close animation: when the opaque Plane-0
+  // mirror HWND is already visible at exact panel geometry, blit directly
+  // without redundant per-frame DwmGetWindowAttribute/GetWindow Z-order probes
+  // or synchronous GdiFlush().
+  const bool fast_blit =
+      self->overview_anim.animating && self->mirror->has_painted_frame &&
+      self->mirror->mirror_hwnd != nullptr &&
+      IsWindowVisible (self->mirror->mirror_hwnd) &&
+      self->mirror->mem_dc != nullptr &&
+      self->mirror->dib_w == phys_w && self->mirror->dib_h == phys_h;
   self->mirror->has_painted_frame = true;
+  if (fast_blit) {
+    HDC wdc = GetDC (self->mirror->mirror_hwnd);
+    if (wdc != nullptr) {
+      BitBlt (wdc, 0, 0, phys_w, phys_h, self->mirror->mem_dc, 0, 0, SRCCOPY);
+      ReleaseDC (self->mirror->mirror_hwnd, wdc);
+      ValidateRect (self->mirror->mirror_hwnd, nullptr);
+    }
+    return true;
+  }
   panel_mirror_sync_geometry (self->mirror, true);
+  return self->mirror->mirror_hwnd != nullptr &&
+         IsWindowVisible (self->mirror->mirror_hwnd) != FALSE;
 }
 
 static void
@@ -1174,8 +1200,14 @@ winome_panel_layout_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
     GTK_WIDGET_CLASS (winome_panel_layout_parent_class)->snapshot (widget, sub);
     GskRenderNode *node = gtk_snapshot_free_to_node (sub);
     if (node != nullptr) {
-      gtk_snapshot_append_node (snapshot, node);
-      panel_mirror_present_node (self, widget, node, w, h);
+      const bool mirror_presented =
+          panel_mirror_present_node (self, widget, node, w, h);
+      // While opaque Plane-0 mirror_hwnd covers panel_hwnd 100% during
+      // intermediate Overview animation frames, skip redundant second CPU
+      // rasterization + GDK DComp swap on hidden panel_hwnd; always paint
+      // panel_hwnd normally on the settled frame (!overview_anim.animating).
+      if (!self->overview_anim.animating || !mirror_presented)
+        gtk_snapshot_append_node (snapshot, node);
       gsk_render_node_unref (node);
     }
     return;
@@ -1414,7 +1446,9 @@ typedef struct {
   int want_px_h;           // desired physical height for WM_GETMINMAXINFO / WM_WINDOWPOSCHANGING
   gboolean has_want_pos;   // true once want_x/want_y are populated
   gboolean cloaked_for_open;     // true while DWMWA_CLOAK hides pre-first-paint map
-  gboolean pending_open_uncloak; // armed to uncloak once Frame 0 paints + raise completes
+  gboolean pending_open_uncloak; // armed to finish Frame 0 setup + start fade-in
+  gboolean pending_fade_uncloak; // armed to uncloak on Frame 1 after-paint (zero flash)
+  gboolean suppress_initial_focus; // suppress auto-focus highlight on mouse/IPC open until Tab
   gboolean open_frame_painted;   // set by GdkFrameClock::after-paint for current open
   gboolean open_raise_done;      // set by popover_raise_idle #0 for current open
   GdkFrameClock *frame_clock;    // connected frame clock for after-paint uncloak gate
@@ -1444,6 +1478,10 @@ popover_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
   if (msg == WM_ERASEBKGND)
     return 1;
+  if (winome::should_filter_synthetic_unlock_key (msg, wParam))
+    return 0;
+  if (msg == WM_MOUSEACTIVATE)
+    return MA_ACTIVATE;
 
   if (msg == WM_STYLECHANGING && wParam == static_cast<WPARAM> (GWL_EXSTYLE) &&
       lParam != 0) {
@@ -1591,10 +1629,42 @@ panel_popover_uncloak_if_needed (PanelPopover *pp)
 }
 
 static void
+panel_popover_clear_initial_focus (PanelPopover *pp)
+{
+  if (pp == nullptr || pp->window == nullptr || !GTK_IS_WINDOW (pp->window))
+    return;
+  gtk_window_set_focus (GTK_WINDOW (pp->window), nullptr);
+  gtk_window_set_focus_visible (GTK_WINDOW (pp->window), FALSE);
+}
+
+static gboolean popover_uncloak_fallback_cb (gpointer data);
+
+static void
+finish_popover_fade_uncloak (PanelPopover *pp, gboolean fallback_timed_out)
+{
+  if (pp == nullptr)
+    return;
+  if (!winome::should_uncloak_popover_after_fade_frame (
+          pp->pending_fade_uncloak != FALSE,
+          pp->cloaked_for_open != FALSE,
+          fallback_timed_out != FALSE)) {
+    return;
+  }
+  pp->pending_fade_uncloak = FALSE;
+  panel_popover_cancel_uncloak_fallback (pp);
+  panel_popover_disconnect_after_paint (pp);
+  panel_popover_uncloak_if_needed (pp);
+}
+
+static void
 complete_popover_open_uncloak (PanelPopover *pp, gboolean fallback_timed_out)
 {
   if (pp == nullptr)
     return;
+  if (pp->pending_fade_uncloak) {
+    finish_popover_fade_uncloak (pp, fallback_timed_out);
+    return;
+  }
   if (!winome::should_complete_popover_open_uncloak (
           pp->pending_open_uncloak != FALSE,
           pp->open_frame_painted != FALSE,
@@ -1607,38 +1677,58 @@ complete_popover_open_uncloak (PanelPopover *pp, gboolean fallback_timed_out)
   pp->open_frame_painted = FALSE;
   pp->open_raise_done = FALSE;
   panel_popover_cancel_uncloak_fallback (pp);
-  panel_popover_disconnect_after_paint (pp);
 
   if (!pp->open || pp->fading_out || pp->window == nullptr ||
       !gtk_widget_get_visible (pp->window)) {
+    pp->pending_fade_uncloak = FALSE;
+    panel_popover_disconnect_after_paint (pp);
     panel_popover_uncloak_if_needed (pp);
     return;
   }
 
-  // Finalize exact size/position/Z-order while still cloaked in case Frame 0
-  // layout adjusted natural bounds, then uncloak a clean transparent Frame 0
-  // and begin the smooth opacity fade-in.
+  // Finalize exact size/position/Z-order AND acquire Win32 foreground focus
+  // while STILL cloaked so :backdrop never flickers and click 1 is always
+  // active before the popover becomes visible.
   panel_popover_sync_size_ex (pp, TRUE);
   winome::overview_restack ();
-  panel_popover_uncloak_if_needed (pp);
-
   HWND hwnd = panel_popover_hwnd (pp);
-  if (hwnd != nullptr && IsWindow (hwnd) && GetForegroundWindow () != hwnd)
-    SetForegroundWindow (hwnd);
+  if (hwnd != nullptr && IsWindow (hwnd))
+    winome::acquire_shell_foreground (hwnd);
+  panel_popover_clear_initial_focus (pp);
 
+  // Start the smooth opacity fade-in while still cloaked, then uncloak on the
+  // next after-paint (Frame 1) so DWM has already flipped Frame 0's clean 0.0
+  // transparent buffer and overwritten any stale opacity=1.0 swapchain frame
+  // left by the previous GPU fade-out — eliminating 100% of open flashes.
   if (pp->wrap != nullptr) {
     const double cur_op = gtk_widget_get_opacity (pp->wrap);
     winome::tween_opacity (pp->wrap, cur_op, 1.0,
                            winome::BOXPOPOVER_ANIMATION_TIME,
                            winome::Ease::ease_out_quad);
   }
+  if (!fallback_timed_out && pp->cloaked_for_open && pp->frame_clock != nullptr) {
+    pp->pending_fade_uncloak = TRUE;
+    pp->uncloak_fallback_id = g_timeout_add_full (
+        G_PRIORITY_DEFAULT_IDLE, 60, popover_uncloak_fallback_cb, pp, nullptr);
+    gtk_widget_queue_draw (pp->window);
+    return;
+  }
+  pp->pending_fade_uncloak = FALSE;
+  panel_popover_disconnect_after_paint (pp);
+  panel_popover_uncloak_if_needed (pp);
 }
 
 static void
 on_popover_after_paint (GdkFrameClock *clock G_GNUC_UNUSED, gpointer data)
 {
   PanelPopover *pp = static_cast<PanelPopover *> (data);
-  if (pp == nullptr || !pp->pending_open_uncloak)
+  if (pp == nullptr)
+    return;
+  if (pp->pending_fade_uncloak) {
+    finish_popover_fade_uncloak (pp, FALSE);
+    return;
+  }
+  if (!pp->pending_open_uncloak)
     return;
   pp->open_frame_painted = TRUE;
   complete_popover_open_uncloak (pp, FALSE);
@@ -1655,12 +1745,16 @@ popover_uncloak_fallback_cb (gpointer data)
     return G_SOURCE_REMOVE;
   }
   pp->uncloak_fallback_id = 0;
+  if (pp->pending_fade_uncloak) {
+    finish_popover_fade_uncloak (pp, TRUE);
+    return G_SOURCE_REMOVE;
+  }
   // Guarantee raise#0 (geometry clamp + HWND_TOPMOST + overview_restack) runs
   // BEFORE uncloaking even when the first layout/paint stalled > fallback ms.
   if (pp->open && !pp->open_raise_done) {
     panel_popover_cancel_raise (pp);
     popover_raise_idle (pp);
-    if (!pp->pending_open_uncloak)
+    if (!pp->pending_open_uncloak && !pp->pending_fade_uncloak)
       return G_SOURCE_REMOVE;
   }
   complete_popover_open_uncloak (pp, TRUE);
@@ -1954,6 +2048,7 @@ panel_popover_hide_now (PanelPopover *pp)
 {
   pp->fading_out = FALSE;
   pp->pending_open_uncloak = FALSE;
+  pp->pending_fade_uncloak = FALSE;
   pp->open_frame_painted = FALSE;
   pp->open_raise_done = FALSE;
   panel_popover_cancel_uncloak_fallback (pp);
@@ -1974,6 +2069,146 @@ panel_popover_hide_now (PanelPopover *pp)
       winome::overview_active ()) {
     winome::overview_restore_focus_if_active ();
   }
+}
+
+struct PopoverGpuFadeState {
+  winome::DCompFadeOverlay overlay;
+  GtkWidget *tick_host = nullptr;
+  guint tick_id = 0;
+  gint64 start_us = 0;
+  double start_opacity = 1.0;
+};
+
+static PopoverGpuFadeState &
+popover_gpu_fade ()
+{
+  static auto *s_fade = new PopoverGpuFadeState ();
+  return *s_fade;
+}
+
+static void
+cancel_popover_gpu_fade (void)
+{
+  auto &st = popover_gpu_fade ();
+  if (st.tick_id != 0 && st.tick_host != nullptr && GTK_IS_WIDGET (st.tick_host)) {
+    gtk_widget_remove_tick_callback (st.tick_host, st.tick_id);
+  }
+  st.tick_id = 0;
+  st.tick_host = nullptr;
+  st.overlay.hide ();
+}
+
+static gboolean
+on_popover_gpu_fade_tick (GtkWidget *widget G_GNUC_UNUSED,
+                          GdkFrameClock *clock,
+                          gpointer user_data G_GNUC_UNUSED)
+{
+  auto &st = popover_gpu_fade ();
+  const gint64 now_us = (clock != nullptr) ? gdk_frame_clock_get_frame_time (clock)
+                                           : g_get_monotonic_time ();
+  if (st.start_us == 0)
+    st.start_us = now_us;
+  const double dur_us =
+      static_cast<double> (winome::BOXPOPOVER_ANIMATION_TIME) * 1000.0;
+  const double t =
+      std::clamp (static_cast<double> (now_us - st.start_us) / dur_us, 0.0, 1.0);
+  // Ease::ease_out_quad: 1 - (1 - t)^2
+  const double eased = 1.0 - (1.0 - t) * (1.0 - t);
+  const float op =
+      static_cast<float> (std::clamp (st.start_opacity * (1.0 - eased), 0.0, 1.0));
+  if (t >= 1.0 || op <= 0.004f || !st.overlay.set_opacity (op)) {
+    st.overlay.hide ();
+    st.tick_id = 0;
+    st.tick_host = nullptr;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+// Snapshot the closing popover ONCE and fade it purely on DirectComposition GPU
+// (~0.02ms/frame) so dismissing an 800x600 Calendar/QuickSettings menu never
+// runs 9 full-surface CPU Cairo paints concurrently with Overview animations.
+static bool
+try_start_popover_gpu_fade_out (PanelPopover *pp, double start_opacity)
+{
+  if (pp == nullptr || pp->window == nullptr || pp->wrap == nullptr ||
+      !gtk_widget_get_visible (pp->window) || start_opacity <= 0.01) {
+    return false;
+  }
+  HWND hwnd = panel_popover_hwnd (pp);
+  if (hwnd == nullptr || !IsWindow (hwnd) || !IsWindowVisible (hwnd))
+    return false;
+  RECT wrc{};
+  if (!GetWindowRect (hwnd, &wrc) ||
+      wrc.right <= wrc.left || wrc.bottom <= wrc.top) {
+    return false;
+  }
+  const int w = gtk_widget_get_width (pp->window);
+  const int h = gtk_widget_get_height (pp->window);
+  if (w <= 0 || h <= 0)
+    return false;
+  GtkNative *native = gtk_widget_get_native (pp->window);
+  GskRenderer *renderer =
+      native != nullptr ? gtk_native_get_renderer (native) : nullptr;
+  GtkWidget *root_child = gtk_window_get_child (GTK_WINDOW (pp->window));
+  if (renderer == nullptr || root_child == nullptr)
+    return false;
+
+  const int scale = std::clamp (gtk_widget_get_scale_factor (pp->window), 1, 2);
+  GtkSnapshot *cap = gtk_snapshot_new ();
+  if (scale > 1)
+    gtk_snapshot_scale (cap, static_cast<float> (scale), static_cast<float> (scale));
+  gtk_widget_snapshot_child (pp->window, root_child, cap);
+  GskRenderNode *node = gtk_snapshot_free_to_node (cap);
+  if (node == nullptr)
+    return false;
+  graphene_rect_t bounds = GRAPHENE_RECT_INIT (
+      0.0f, 0.0f, static_cast<float> (w * scale), static_cast<float> (h * scale));
+  GdkTexture *tex = gsk_renderer_render_texture (renderer, node, &bounds);
+  gsk_render_node_unref (node);
+  if (tex == nullptr)
+    return false;
+
+  const int tw = gdk_texture_get_width (tex);
+  const int th = gdk_texture_get_height (tex);
+  cairo_surface_t *surf =
+      (tw > 0 && th > 0)
+          ? cairo_image_surface_create (CAIRO_FORMAT_ARGB32, tw, th)
+          : nullptr;
+  if (surf == nullptr || cairo_surface_status (surf) != CAIRO_STATUS_SUCCESS) {
+    if (surf != nullptr)
+      cairo_surface_destroy (surf);
+    g_object_unref (tex);
+    return false;
+  }
+  const int stride = cairo_image_surface_get_stride (surf);
+  unsigned char *dst = cairo_image_surface_get_data (surf);
+  gdk_texture_download (tex, dst, static_cast<gsize> (stride));
+  cairo_surface_mark_dirty (surf);
+  g_object_unref (tex);
+
+  GtkWidget *tick_host = nullptr;
+  if (pp->button != nullptr)
+    tick_host = GTK_WIDGET (gtk_widget_get_root (pp->button));
+  if (tick_host == nullptr) {
+    cairo_surface_destroy (surf);
+    return false;
+  }
+
+  cancel_popover_gpu_fade ();
+  auto &st = popover_gpu_fade ();
+  const bool shown = st.overlay.show_surface (
+      surf, wrc, static_cast<float> (start_opacity), HWND_TOPMOST);
+  cairo_surface_destroy (surf);
+  if (!shown)
+    return false;
+
+  st.start_us = 0;
+  st.start_opacity = start_opacity;
+  st.tick_host = tick_host;
+  st.tick_id = gtk_widget_add_tick_callback (
+      tick_host, on_popover_gpu_fade_tick, nullptr, nullptr);
+  return true;
 }
 
 static void
@@ -2042,6 +2277,13 @@ panel_popover_close_ex (PanelPopover *pp, const char *reason, gboolean immediate
 
   const double cur_op = pp->wrap != nullptr ? gtk_widget_get_opacity (pp->wrap) : 0.0;
   if (immediate || pp->wrap == nullptr || cur_op <= 0.01) {
+    cancel_popover_gpu_fade ();
+    pp->fading_out = FALSE;
+    panel_popover_hide_now (pp);
+    return;
+  }
+
+  if (try_start_popover_gpu_fade_out (pp, cur_op)) {
     pp->fading_out = FALSE;
     panel_popover_hide_now (pp);
     return;
@@ -2148,10 +2390,11 @@ panel_popover_sync_size_ex (PanelPopover *pp, gboolean raise_topmost)
       !has_cur || cur.left != x || cur.top != y ||
       (cur.right - cur.left) != px_w || (cur.bottom - cur.top) != px_h;
   if (raise_topmost) {
-    UINT flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    if (geom_changed)
-      flags |= SWP_FRAMECHANGED;
-    SetWindowPos (hwnd, HWND_TOPMOST, x, y, px_w, px_h, flags);
+    // Omit SWP_FRAMECHANGED here: window styles were already hardened before
+    // map, and forcing a non-client frame recompute right before uncloak causes
+    // a visible 1-frame flash on borderless DComp surfaces.
+    SetWindowPos (hwnd, HWND_TOPMOST, x, y, px_w, px_h,
+                  SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
   } else if (geom_changed) {
     SetWindowPos (hwnd, nullptr, x, y, px_w, px_h,
                   SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
@@ -2280,6 +2523,8 @@ panel_popover_open (PanelPopover *pp)
   ++pp->anim_gen;
   pp->raise_attempts = 0;
   pp->pending_open_uncloak = FALSE;
+  pp->pending_fade_uncloak = FALSE;
+  pp->suppress_initial_focus = TRUE;
   pp->open_frame_painted = FALSE;
   pp->open_raise_done = FALSE;
   panel_popover_cancel_uncloak_fallback (pp);
@@ -2374,6 +2619,7 @@ panel_popover_open (PanelPopover *pp)
   }
 
   if (use_cloak_gate) {
+    cancel_popover_gpu_fade ();
     pp->pending_open_uncloak = TRUE;
     pp->open_frame_painted = FALSE;
     pp->open_raise_done = FALSE;
@@ -2389,7 +2635,11 @@ panel_popover_open (PanelPopover *pp)
     panel_popover_ensure_after_paint_hook (pp);
     gtk_widget_queue_draw (pp->window);
   } else {
+    cancel_popover_gpu_fade ();
     panel_popover_uncloak_if_needed (pp);
+    if (hwnd != nullptr && IsWindow (hwnd))
+      winome::acquire_shell_foreground (hwnd);
+    panel_popover_clear_initial_focus (pp);
     if (pp->wrap != nullptr) {
       const double start_op =
           was_visible ? gtk_widget_get_opacity (pp->wrap) : 0.0;
@@ -2450,6 +2700,13 @@ on_popover_key (GtkEventControllerKey *controller G_GNUC_UNUSED,
                 gpointer data)
 {
   PanelPopover *pp = static_cast<PanelPopover *> (data);
+  if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab ||
+      keyval == GDK_KEY_Up || keyval == GDK_KEY_Down ||
+      keyval == GDK_KEY_Left || keyval == GDK_KEY_Right) {
+    pp->suppress_initial_focus = FALSE;
+    if (pp->window != nullptr && GTK_IS_WINDOW (pp->window))
+      gtk_window_set_focus_visible (GTK_WINDOW (pp->window), TRUE);
+  }
   if (keyval == GDK_KEY_Escape) {
     if (pp->child != nullptr &&
         winome_quick_settings_close_menu (pp->child, TRUE))
@@ -2654,8 +2911,6 @@ sync_panel_visual_progress (GtkWidget *panel, double p)
     winome_activities_btn_set_overview_progress (act_btn, p);
 }
 
-static bool panel_widget_is_primary (GtkWidget *panel);
-
 static gboolean
 on_panel_overview_tick (GtkWidget *layout, GdkFrameClock *clock,
                         gpointer user_data)
@@ -2677,21 +2932,7 @@ on_panel_overview_tick (GtkWidget *layout, GdkFrameClock *clock,
       half_frame_us = refresh_us / 2;
   }
   const bool more = pl->overview_anim.advance (now_us, half_frame_us);
-  // On multi-monitor setups, secondary top bars share the single GTK4 Win32
-  // main thread with primary panel + multiple Overview surfaces; painting two
-  // separate panel DXGI swapchains on every VSync serializes Present1 waits
-  // and drops secondary Overview animations to 30fps (33.3ms/frame). Keep the
-  // primary panel at full native cadence and step secondary panels cleanly at
-  // >= 0.25 progress deltas + endpoints.
-  bool allow_draw = true;
-  if (more && g_registered_panels.size () > 1 && !panel_widget_is_primary (panel)) {
-    double delta = pl->overview_anim.current - pl->overview_progress;
-    if (delta < 0.0)
-      delta = -delta;
-    allow_draw = (delta >= 0.25);
-  }
-  if (allow_draw || !more)
-    sync_panel_visual_progress (panel, pl->overview_anim.current);
+  sync_panel_visual_progress (panel, pl->overview_anim.current);
   if (!more) {
     pl->overview_tick_id = 0;
     return G_SOURCE_REMOVE;
@@ -3260,6 +3501,7 @@ on_popover_button_destroy (GtkWidget *button, gpointer data)
   pp->open = FALSE;
   pp->fading_out = FALSE;
   pp->pending_open_uncloak = FALSE;
+  pp->pending_fade_uncloak = FALSE;
   pp->open_frame_painted = FALSE;
   pp->open_raise_done = FALSE;
   ++pp->anim_gen;
@@ -3387,8 +3629,39 @@ make_panel_popover (GtkWidget *button,
       pp);
 
   GtkEventController *keys = gtk_event_controller_key_new ();
+  gtk_event_controller_set_propagation_phase (keys, GTK_PHASE_CAPTURE);
   g_signal_connect (keys, "key-pressed", G_CALLBACK (on_popover_key), pp);
   gtk_widget_add_controller (pp->window, keys);
+
+  // Prevent GTK4's WM_ACTIVATE -> gtk_window_focus_default() from lighting up
+  // button #1 with a :focus-visible ring when a popover is opened via mouse or
+  // winome-ctl screenshot; pressing Tab starts keyboard focus from item #1.
+  g_signal_connect (
+      pp->window, "notify::is-active",
+      G_CALLBACK (+[] (GtkWindow *w, GParamSpec * G_GNUC_UNUSED, gpointer ud) {
+        PanelPopover *p = static_cast<PanelPopover *> (ud);
+        if (p == nullptr || !p->open || !p->suppress_initial_focus)
+          return;
+        if (gtk_window_is_active (w)) {
+          panel_popover_clear_initial_focus (p);
+          g_idle_add_full (
+              G_PRIORITY_HIGH_IDLE,
+              [] (gpointer d) -> gboolean {
+                auto *pp_idle = static_cast<PanelPopover *> (d);
+                if (std::find (g_live_popovers.begin (), g_live_popovers.end (),
+                               pp_idle) == g_live_popovers.end ()) {
+                  return G_SOURCE_REMOVE;
+                }
+                if (pp_idle->open && pp_idle->suppress_initial_focus) {
+                  panel_popover_clear_initial_focus (pp_idle);
+                  pp_idle->suppress_initial_focus = FALSE;
+                }
+                return G_SOURCE_REMOVE;
+              },
+              p, nullptr);
+        }
+      }),
+      pp);
 
   return pp->window;
 }
@@ -3485,19 +3758,62 @@ typedef struct PanelStatus {
   GtkWidget *ime_menu;
   GtkWidget *ime_list_box;
   guint ime_timer_id;
+  guint deferred_refresh_id;
+  bool deferred_status;
+  bool deferred_tray;
+  bool deferred_notif;
   HWND last_external_fg;
   PanelPopover *win_x_pp;
   char last_lang[16];
 } PanelStatus;
 
-static bool
-panel_widget_is_primary (GtkWidget *panel)
+static void rebuild_tray_views (PanelStatus *st);
+static void update_messages_indicator (PanelStatus *st);
+static gboolean refresh_status (gpointer data);
+
+static gboolean
+on_deferred_panel_refresh (gpointer data)
 {
-  if (panel == nullptr)
-    return true;
-  PanelStatus *st = static_cast<PanelStatus *> (
-      g_object_get_data (G_OBJECT (panel), "panel-status"));
-  return st == nullptr || st->is_primary;
+  PanelStatus *st = static_cast<PanelStatus *> (data);
+  if (st == nullptr || st->destroyed)
+    return G_SOURCE_REMOVE;
+  if (winome::overview_is_animating ()) {
+    st->deferred_refresh_id =
+        g_timeout_add (120, on_deferred_panel_refresh, st);
+    return G_SOURCE_REMOVE;
+  }
+  st->deferred_refresh_id = 0;
+  const bool do_status = st->deferred_status;
+  const bool do_tray = st->deferred_tray;
+  const bool do_notif = st->deferred_notif;
+  st->deferred_status = false;
+  st->deferred_tray = false;
+  st->deferred_notif = false;
+  if (do_status)
+    refresh_status (st);
+  if (do_tray)
+    rebuild_tray_views (st);
+  if (do_notif)
+    update_messages_indicator (st);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_deferred_panel_refresh (PanelStatus *st, bool status, bool tray,
+                                 bool notif)
+{
+  if (st == nullptr || st->destroyed)
+    return;
+  if (status)
+    st->deferred_status = true;
+  if (tray)
+    st->deferred_tray = true;
+  if (notif)
+    st->deferred_notif = true;
+  if (st->deferred_refresh_id == 0) {
+    st->deferred_refresh_id =
+        g_timeout_add (120, on_deferred_panel_refresh, st);
+  }
 }
 
 // Sync Activities workspace dots with active Windows virtual desktops
@@ -3897,6 +4213,10 @@ refresh_status (gpointer data)
     if (st != nullptr)
       st->status_timer_id = 0;
     return G_SOURCE_REMOVE;
+  }
+  if (winome::overview_is_animating ()) {
+    schedule_deferred_panel_refresh (st, true, false, false);
+    return G_SOURCE_CONTINUE;
   }
 
   if (st->clock_label != nullptr && GTK_IS_LABEL (st->clock_label))
@@ -4308,7 +4628,14 @@ rebuild_tray_views (PanelStatus *st)
 static void
 on_systray_changed (void *data)
 {
-  rebuild_tray_views (static_cast<PanelStatus *> (data));
+  PanelStatus *st = static_cast<PanelStatus *> (data);
+  if (st == nullptr || st->destroyed)
+    return;
+  if (winome::overview_is_animating ()) {
+    schedule_deferred_panel_refresh (st, false, true, false);
+    return;
+  }
+  rebuild_tray_views (st);
 }
 
 static void
@@ -4670,7 +4997,7 @@ build_light_shell_overlay_css (void)
       "  background-color: rgba(0, 0, 0, 0.13);\n"
       "}\n"
       ".winome-menu-row.active {\n"
-      "  background-color: rgba(53, 132, 228, 0.14);\n"
+      "  background-color: alpha(@winome_accent_color, 0.14);\n"
       "}\n"
       ".winome-ime-code-badge,\n"
       ".winome-key-badge {\n"
@@ -4692,10 +5019,10 @@ build_light_shell_overlay_css (void)
       "  background-color: rgba(0, 0, 0, 0.16);\n"
       "  color: #111114;\n"
       "}\n"
-      ".modal-dialog .modal-dialog-button-box .modal-dialog-button:focus {\n"
+      ".modal-dialog .modal-dialog-button-box .modal-dialog-button:focus-visible {\n"
       "  color: #111114;\n"
-      "  box-shadow: inset 0 0 0 2px rgba(53, 132, 228, 0.80);\n"
-      "  background-color: rgba(53, 132, 228, 0.12);\n"
+      "  box-shadow: inset 0 0 0 2px @winome_focus_ring;\n"
+      "  background-color: alpha(@winome_accent_color, 0.12);\n"
       "}\n"
       ".quick-toggle,\n"
       ".quick-toggle-has-menu .quick-toggle-menu-button,\n"
@@ -4731,8 +5058,16 @@ build_light_shell_overlay_css (void)
       "}\n"
       ".calendar .calendar-day.selected,\n"
       ".calendar .calendar-day:selected {\n"
-      "  background-color: rgba(0, 0, 0, 0.08);\n"
-      "  box-shadow: inset 0 0 0 2px rgba(30, 30, 34, 0.65);\n"
+      "  background-color: rgba(0, 0, 0, 0.10);\n"
+      "  box-shadow: none;\n"
+      "  outline: none;\n"
+      "  color: #111114;\n"
+      "}\n"
+      ".calendar .calendar-day.selected:hover,\n"
+      ".calendar .calendar-day:selected:hover {\n"
+      "  background-color: rgba(0, 0, 0, 0.15);\n"
+      "  box-shadow: none;\n"
+      "  outline: none;\n"
       "  color: #111114;\n"
       "}\n"
       ".quick-toggle:hover,\n"
@@ -5311,6 +5646,10 @@ on_panel_notifications_event (void *data)
   auto *st = static_cast<PanelStatus *> (data);
   if (st == nullptr || st->destroyed)
     return;
+  if (winome::overview_is_animating ()) {
+    schedule_deferred_panel_refresh (st, false, false, true);
+    return;
+  }
   update_messages_indicator (st);
 }
 
@@ -5505,6 +5844,7 @@ on_panel_destroy (GtkWidget *panel, gpointer user_data G_GNUC_UNUSED)
     clear_glib_source (&st->status_timer_id);
     clear_glib_source (&st->clock_timer_id);
     clear_glib_source (&st->ime_timer_id);
+    clear_glib_source (&st->deferred_refresh_id);
     winome::ws::remove_change_listener (on_panel_desktop_changed, st);
     winome::remove_config_listener (on_panel_config_changed, st);
     winome::notifications_remove_listener (on_panel_notifications_event, st);
@@ -6046,6 +6386,92 @@ rebuild_ime_popover_list (PanelStatus *st)
   gtk_box_append (GTK_BOX (st->ime_list_box), cfg_btn);
 }
 
+// Single persistent background worker for cross-process WM_IME_CONTROL probing
+// so SendMessageTimeoutW(..., SMTO_BLOCK, 50) never blocks the GTK UI thread
+// during Overview animations (especially on CJK layouts across dual panels).
+struct SharedImeProbeWorker {
+  std::mutex mu;
+  std::condition_variable cv;
+  HWND pending_hwnd = nullptr;
+  bool has_request = false;
+  bool started = false;
+  std::atomic<uint16_t> cached_lid{0x0409u};
+  std::atomic<bool> cached_ime_open{false};
+  std::atomic<bool> has_result{false};
+
+  void request (HWND probe_hwnd)
+  {
+    if (probe_hwnd == nullptr || !IsWindow (probe_hwnd))
+      return;
+    std::lock_guard<std::mutex> lk (mu);
+    if (!started) {
+      started = true;
+      std::thread ([this] () { run (); }).detach ();
+    }
+    pending_hwnd = probe_hwnd;
+    has_request = true;
+    cv.notify_one ();
+  }
+
+  void run ()
+  {
+    for (;;) {
+      HWND target = nullptr;
+      {
+        std::unique_lock<std::mutex> lk (mu);
+        cv.wait (lk, [this] () { return has_request; });
+        target = pending_hwnd;
+        has_request = false;
+      }
+      if (target == nullptr || !IsWindow (target))
+        continue;
+      uint16_t lid = 0x0409u;
+      bool ime_open = false;
+      query_window_ime_state (target, &lid, &ime_open);
+      const uint16_t prev_lid = cached_lid.exchange (lid, std::memory_order_acq_rel);
+      const bool prev_open = cached_ime_open.exchange (ime_open, std::memory_order_acq_rel);
+      const bool first = !has_result.exchange (true, std::memory_order_acq_rel);
+      if (first || prev_lid != lid || prev_open != ime_open) {
+        g_idle_add (
+            +[] (gpointer) -> gboolean {
+              if (winome::overview_is_animating ())
+                return G_SOURCE_REMOVE;
+              auto &w = *s_ime_probe_worker_instance ();
+              const std::string txt = winome::format_ime_short_label (
+                  w.cached_lid.load (std::memory_order_acquire),
+                  w.cached_ime_open.load (std::memory_order_acquire));
+              for (GtkWidget *panel : g_registered_panels) {
+                if (panel == nullptr)
+                  continue;
+                PanelStatus *ps = static_cast<PanelStatus *> (
+                    g_object_get_data (G_OBJECT (panel), "panel-status"));
+                if (ps == nullptr || ps->destroyed ||
+                    ps->ime_button == nullptr || ps->ime_label == nullptr) {
+                  continue;
+                }
+                if (!winome::get_config ().show_ime_indicator)
+                  continue;
+                if (!gtk_widget_get_visible (ps->ime_button))
+                  gtk_widget_set_visible (ps->ime_button, TRUE);
+                if (g_strcmp0 (gtk_label_get_text (GTK_LABEL (ps->ime_label)),
+                               txt.c_str ()) != 0) {
+                  gtk_label_set_text (GTK_LABEL (ps->ime_label), txt.c_str ());
+                }
+              }
+              return G_SOURCE_REMOVE;
+            },
+            nullptr);
+      }
+    }
+  }
+
+  static SharedImeProbeWorker *s_ime_probe_worker_instance ()
+  {
+    static auto *inst = new SharedImeProbeWorker ();
+    return inst;
+  }
+};
+
 static gboolean
 update_ime_indicator (gpointer data)
 {
@@ -6060,6 +6486,9 @@ update_ime_indicator (gpointer data)
       gtk_widget_set_visible (st->ime_button, FALSE);
     return G_SOURCE_CONTINUE;
   }
+  if (winome::overview_is_animating ())
+    return G_SOURCE_CONTINUE;
+
   HWND fg = GetForegroundWindow ();
   if (fg != nullptr) {
     DWORD pid = 0;
@@ -6070,14 +6499,19 @@ update_ime_indicator (gpointer data)
   HWND probe = (st->last_external_fg != nullptr && IsWindow (st->last_external_fg))
                    ? st->last_external_fg
                    : fg;
-  uint16_t lid = 0x0409u;
-  bool ime_open = false;
-  query_window_ime_state (probe, &lid, &ime_open);
-  const std::string txt = winome::format_ime_short_label (lid, ime_open);
-  if (!gtk_widget_get_visible (st->ime_button))
-    gtk_widget_set_visible (st->ime_button, TRUE);
-  if (g_strcmp0 (gtk_label_get_text (GTK_LABEL (st->ime_label)), txt.c_str ()) != 0)
-    gtk_label_set_text (GTK_LABEL (st->ime_label), txt.c_str ());
+  // Trigger off-thread WM_IME_CONTROL probe (zero main-thread blocking).
+  auto *worker = SharedImeProbeWorker::s_ime_probe_worker_instance ();
+  if (probe != nullptr)
+    worker->request (probe);
+  if (worker->has_result.load (std::memory_order_acquire)) {
+    const std::string txt = winome::format_ime_short_label (
+        worker->cached_lid.load (std::memory_order_acquire),
+        worker->cached_ime_open.load (std::memory_order_acquire));
+    if (!gtk_widget_get_visible (st->ime_button))
+      gtk_widget_set_visible (st->ime_button, TRUE);
+    if (g_strcmp0 (gtk_label_get_text (GTK_LABEL (st->ime_label)), txt.c_str ()) != 0)
+      gtk_label_set_text (GTK_LABEL (st->ime_label), txt.c_str ());
+  }
   if (st->ime_menu != nullptr && is_panel_child_popover_open (st->ime_menu))
     rebuild_ime_popover_list (st);
   return G_SOURCE_CONTINUE;

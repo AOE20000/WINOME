@@ -5112,6 +5112,14 @@ void test_p1_p2_theming_accent_and_vd_abi() {
         std::string::npos);
   CHECK(blue_css.find(".quick-toggle-menu .header .icon.active") !=
         std::string::npos);
+  CHECK(blue_css.find("@define-color winome_accent_color rgb(26, 95, 180);") !=
+        std::string::npos);
+  CHECK(blue_css.find("@define-color winome_focus_ring rgba(") !=
+        std::string::npos);
+  CHECK(blue_css.find("@define-color winome_focus_ring_strong rgba(26, 95, 180, 0.850);") !=
+        std::string::npos);
+  CHECK(blue_css.find("@define-color winome_focus_ring_subtle rgba(26, 95, 180, 0.350);") !=
+        std::string::npos);
   CHECK(blue_css.find(".icon-button:focus") != std::string::npos);
   CHECK(blue_css.find(".calendar .calendar-day.calendar-today") !=
         std::string::npos);
@@ -10205,6 +10213,53 @@ int main() {
       CHECK(!winome::should_defer_peer_tick_to_master(true, 126000, 100000, 90000, kBudget60));
       // No active master -> peer drives itself immediately.
       CHECK(!winome::should_defer_peer_tick_to_master(false, 105000, 100000, 90000, kBudget60));
+
+      // Multi-monitor close coordination: defer heavy finish_hide() while a
+      // sibling monitor is still running its closing animation.
+      CHECK(winome::should_defer_finish_hide_for_closing_sibling(true));
+      CHECK(!winome::should_defer_finish_hide_for_closing_sibling(false));
+
+      // Linked multi-monitor open pre-paint barrier: wait until all cloaked
+      // views finish initial Cairo paint0 (or fallback timeout fires).
+      CHECK(!winome::should_complete_linked_open_uncloak(false, false));
+      CHECK(winome::should_complete_linked_open_uncloak(true, false));
+      CHECK(winome::should_complete_linked_open_uncloak(false, true));
+
+      // DComp App Grid overlay Z-order guard: never render App Grid on
+      // dcomp_hwnd() above live GTK m_thumbs (m_hwnd) or live-wallpaper cards
+      // (live_wp_hwnd).
+      CHECK(winome::should_use_dcomp_app_grid_overlay(true, false, false));
+      CHECK(!winome::should_use_dcomp_app_grid_overlay(false, false, false));
+      CHECK(!winome::should_use_dcomp_app_grid_overlay(true, true, false));
+      CHECK(!winome::should_use_dcomp_app_grid_overlay(true, false, true));
+
+      // Stationary GTK m_thumbs visibility guard: skip redundant full-screen
+      // Cairo redraws on OPEN/CLOSE when opaque DComp cards already occlude it.
+      CHECK(!winome::should_toggle_gtk_thumbs_visibility_mid_anim(true, false));
+      CHECK(winome::should_toggle_gtk_thumbs_visibility_mid_anim(true, true));
+      CHECK(winome::should_toggle_gtk_thumbs_visibility_mid_anim(false, false));
+
+      // 2-phase zero-flash popover uncloak gate (Frame 0 clears stale buffer,
+      // Frame 1 uncloaks cleanly on first fade-in paint or safety timeout).
+      CHECK(!winome::should_uncloak_popover_after_fade_frame(false, true, false));
+      CHECK(!winome::should_uncloak_popover_after_fade_frame(true, false, false));
+      CHECK(winome::should_uncloak_popover_after_fade_frame(true, true, false));
+      CHECK(winome::should_uncloak_popover_after_fade_frame(true, false, true));
+
+      // Synthetic VK=0xFF foreground-unlock key filtering (must never flip
+      // GTK4 :focus-visible rings on mouse-opened windows).
+      CHECK(winome::should_filter_synthetic_unlock_key(WM_KEYDOWN, 0xFF));
+      CHECK(winome::should_filter_synthetic_unlock_key(WM_KEYUP, 0xFF));
+      CHECK(!winome::should_filter_synthetic_unlock_key(WM_KEYDOWN, VK_TAB));
+      CHECK(!winome::should_filter_synthetic_unlock_key(WM_LBUTTONDOWN, 0xFF));
+
+      // Zero-latency multi-monitor co-stepping predicate: matching-Hz peers
+      // co-step atomically once per VBlank; mixed-Hz peers run independently.
+      CHECK(winome::should_costep_peer_overview_view(60.0, 60.0, 100000, 0, 16667));
+      CHECK(!winome::should_costep_peer_overview_view(60.0, 60.0, 105000, 100000, 16667));
+      CHECK(winome::should_costep_peer_overview_view(60.0, 60.0, 116667, 100000, 16667));
+      CHECK(!winome::should_costep_peer_overview_view(60.0, 60.0, 99000, 100000, 16667));
+      CHECK(!winome::should_costep_peer_overview_view(120.0, 60.0, 116667, 100000, 16667));
     }
   }
 

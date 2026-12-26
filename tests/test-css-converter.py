@@ -245,6 +245,26 @@ def verify_full_theme_with_gtk4(converter):
             assert 'background-color: #36363a;' not in body, \
                 f'unexpected opaque arrow background in context popover: {body}'
 
+        # Focus rings must reference dynamic @winome_focus_ring* tokens so
+        # runtime accent overrides recolor every focus ring (never baked blue).
+        for token_decl in (
+            '@define-color winome_accent_color #3584e4;',
+            '@define-color winome_focus_ring rgba(134, 181, 239, 0.800);',
+            '@define-color winome_focus_ring_strong rgba(53, 132, 228, 0.850);',
+            '@define-color winome_focus_ring_subtle rgba(53, 132, 228, 0.350);',
+            'outline-color: @winome_focus_ring;',
+        ):
+            assert token_decl in full_text, f'missing focus-ring token rule: {token_decl}'
+        assert full_text.count('inset 0 0 0 2px @winome_focus_ring') >= 25, \
+            'expected upstream GNOME focus rings to emit @winome_focus_ring'
+        hardcoded_focus_shadows = re.findall(
+            r'box-shadow:\s*[^;]*(?:134,\s*181,\s*239|133,\s*181,\s*238|53,\s*132,\s*228)[^;]*;',
+            full_text,
+        )
+        assert not hardcoded_focus_shadows, (
+            f'hardcoded blue focus/drop box-shadow leaked into gnome-shell-gtk4.css: '
+            f'{hardcoded_focus_shadows[:5]}')
+
         gresource_xml = os.path.join(theme_dir, 'winome.gresource.xml')
         tree = ET.parse(gresource_xml)
         bundled_icons = []

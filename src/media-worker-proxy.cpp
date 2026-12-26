@@ -728,7 +728,7 @@ LiveWallpaperTarget live_wallpaper_detect_target(const RECT& monitor_rect) {
   static NegCacheEntry s_neg_cache[8]{};
   const ULONGLONG now_ms = GetTickCount64();
   for (const auto& entry : s_neg_cache) {
-    if (entry.ms != 0 && (now_ms - entry.ms) < 2000 &&
+    if (entry.ms != 0 && (now_ms - entry.ms) < 5000 &&
         EqualRect(&entry.rect, &monitor_rect)) {
       return LiveWallpaperTarget{};
     }

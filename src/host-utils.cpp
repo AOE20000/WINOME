@@ -1050,4 +1050,96 @@ bool apply_dwm_mpo_disabled(bool disable_mpo, HWND parent_hwnd) {
   return query_dwm_mpo_disabled() == disable_mpo;
 }
 
+namespace {
+
+bool is_uwp_or_shell_focus_hwnd(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return false;
+  wchar_t cls[128] = L"";
+  if (GetClassNameW(hwnd, cls, 128) <= 0)
+    return false;
+  return _wcsicmp(cls, L"Windows.UI.Core.CoreWindow") == 0 ||
+         _wcsicmp(cls, L"ApplicationFrameWindow") == 0 ||
+         _wcsicmp(cls, L"Shell_TrayWnd") == 0 ||
+         _wcsicmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
+         _wcsicmp(cls, L"XamlExplorerHostIslandWindow") == 0;
+}
+
+}  // namespace
+
+bool acquire_shell_foreground(HWND hwnd, bool current_fg_is_fullscreen) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return false;
+  if (GetForegroundWindow() == hwnd)
+    return true;
+
+  AllowSetForegroundWindow(ASFW_ANY);
+  if (SetForegroundWindow(hwnd))
+    return GetForegroundWindow() == hwnd;
+
+  // 1) Non-blocking Win32 foreground lock release FIRST: avoid AttachThreadInput
+  // against fullscreen DirectX games or busy/hung processes.
+  constexpr ULONG_PTR kSyntheticBypassExtra = 0x574E4F31u;
+  INPUT unlock_up = {};
+  unlock_up.type = INPUT_KEYBOARD;
+  unlock_up.ki.wVk = 0xFF;
+  unlock_up.ki.dwExtraInfo = kSyntheticBypassExtra;
+  unlock_up.ki.dwFlags = KEYEVENTF_KEYUP;
+  SendInput(1, &unlock_up, sizeof(INPUT));
+  AllowSetForegroundWindow(ASFW_ANY);
+  if (SetForegroundWindow(hwnd))
+    return GetForegroundWindow() == hwnd;
+
+  INPUT pair[2] = {};
+  pair[0].type = INPUT_KEYBOARD;
+  pair[0].ki.wVk = 0xFF;
+  pair[0].ki.dwExtraInfo = kSyntheticBypassExtra;
+  pair[1].type = INPUT_KEYBOARD;
+  pair[1].ki.wVk = 0xFF;
+  pair[1].ki.dwExtraInfo = kSyntheticBypassExtra;
+  pair[1].ki.dwFlags = KEYEVENTF_KEYUP;
+  SendInput(2, pair, sizeof(INPUT));
+  AllowSetForegroundWindow(ASFW_ANY);
+  BringWindowToTop(hwnd);
+  if (SetForegroundWindow(hwnd))
+    return GetForegroundWindow() == hwnd;
+
+  // 2) Responsive non-UWP, non-fullscreen Win32 AttachThreadInput fallback.
+  HWND fg = GetForegroundWindow();
+  if (!current_fg_is_fullscreen && fg != nullptr && IsWindow(fg) &&
+      !IsHungAppWindow(fg) && !is_uwp_or_shell_focus_hwnd(fg)) {
+    DWORD fg_tid = GetWindowThreadProcessId(fg, nullptr);
+    DWORD cur_tid = GetCurrentThreadId();
+    if (fg_tid != 0 && fg_tid != cur_tid &&
+        AttachThreadInput(cur_tid, fg_tid, TRUE)) {
+      BringWindowToTop(hwnd);
+      SetForegroundWindow(hwnd);
+      SetActiveWindow(hwnd);
+      AttachThreadInput(cur_tid, fg_tid, FALSE);
+    }
+  }
+
+  // 3) UWP/AppContainer CoreWindow fallback (Start/Search/QuickSettings).
+  if (GetForegroundWindow() != hwnd) {
+    if (!current_fg_is_fullscreen)
+      SwitchToThisWindow(hwnd, TRUE);
+    if (GetForegroundWindow() != hwnd &&
+        is_uwp_or_shell_focus_hwnd(GetForegroundWindow())) {
+      INPUT alt_pair[2] = {};
+      alt_pair[0].type = INPUT_KEYBOARD;
+      alt_pair[0].ki.wVk = VK_MENU;
+      alt_pair[0].ki.dwExtraInfo = kSyntheticBypassExtra;
+      alt_pair[1].type = INPUT_KEYBOARD;
+      alt_pair[1].ki.wVk = VK_MENU;
+      alt_pair[1].ki.dwExtraInfo = kSyntheticBypassExtra;
+      alt_pair[1].ki.dwFlags = KEYEVENTF_KEYUP;
+      SendInput(2, alt_pair, sizeof(INPUT));
+      AllowSetForegroundWindow(ASFW_ANY);
+      BringWindowToTop(hwnd);
+      SetForegroundWindow(hwnd);
+    }
+  }
+  return GetForegroundWindow() == hwnd;
+}
+
 }  // namespace winome

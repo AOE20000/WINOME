@@ -323,18 +323,19 @@ inline bool compute_dwm_thumbnail_source_rect(const RECT &win_rect,
   return true;
 }
 
-// Clip a thumbnail's destination rect to the Overview client viewport
-// [0, view_w] x [0, view_h] and proportionally crop @base_src so DWM never
-// receives negative coordinates (e.g. a fullscreen window extending behind the
-// 32px top panel or a workspace sliding off-screen) while preserving 1:1 scale.
-inline bool clip_dwm_thumbnail_to_viewport(const RECT &dest,
-                                           const RECT &base_src,
-                                           int view_w,
-                                           int view_h,
-                                           RECT *out_dest,
-                                           RECT *out_src) {
-  if (out_dest == nullptr || out_src == nullptr || view_w <= 0 || view_h <= 0)
+// Clip a thumbnail's destination rect to an arbitrary viewport clip rectangle
+// @clip_rect and proportionally crop @base_src so DWM never renders outside
+// the allowed band (e.g. during vertical remote-monitor peek slides over the
+// search bar, workspace thumbnails bar, or dash) while preserving 1:1 scale.
+inline bool clip_dwm_thumbnail_to_rect(const RECT &dest,
+                                       const RECT &base_src,
+                                       const RECT &clip_rect,
+                                       RECT *out_dest,
+                                       RECT *out_src) {
+  if (out_dest == nullptr || out_src == nullptr ||
+      clip_rect.right <= clip_rect.left || clip_rect.bottom <= clip_rect.top) {
     return false;
+  }
   const LONG dw = dest.right - dest.left;
   const LONG dh = dest.bottom - dest.top;
   const LONG sw = base_src.right - base_src.left;
@@ -343,10 +344,10 @@ inline bool clip_dwm_thumbnail_to_viewport(const RECT &dest,
     return false;
 
   RECT vis{
-      std::max<LONG>(dest.left, 0),
-      std::max<LONG>(dest.top, 0),
-      std::min<LONG>(dest.right, static_cast<LONG>(view_w)),
-      std::min<LONG>(dest.bottom, static_cast<LONG>(view_h)),
+      std::max<LONG>(dest.left, clip_rect.left),
+      std::max<LONG>(dest.top, clip_rect.top),
+      std::min<LONG>(dest.right, clip_rect.right),
+      std::min<LONG>(dest.bottom, clip_rect.bottom),
   };
   if (vis.right <= vis.left || vis.bottom <= vis.top)
     return false;
@@ -372,6 +373,22 @@ inline bool clip_dwm_thumbnail_to_viewport(const RECT &dest,
   src.bottom = std::clamp<LONG>(src.bottom, src.top + 1, base_src.bottom);
   *out_src = src;
   return true;
+}
+
+// Clip a thumbnail's destination rect to the Overview client viewport
+// [0, view_w] x [0, view_h] and proportionally crop @base_src so DWM never
+// receives negative coordinates (e.g. a fullscreen window extending behind the
+// 32px top panel or a workspace sliding off-screen) while preserving 1:1 scale.
+inline bool clip_dwm_thumbnail_to_viewport(const RECT &dest,
+                                           const RECT &base_src,
+                                           int view_w,
+                                           int view_h,
+                                           RECT *out_dest,
+                                           RECT *out_src) {
+  if (view_w <= 0 || view_h <= 0)
+    return false;
+  const RECT clip{0, 0, static_cast<LONG>(view_w), static_cast<LONG>(view_h)};
+  return clip_dwm_thumbnail_to_rect(dest, base_src, clip, out_dest, out_src);
 }
 
 // Compute bounded aspect-preserving decode dimensions for a wallpaper image so
@@ -1019,6 +1036,73 @@ inline bool should_defer_peer_tick_to_master(bool has_active_master,
   }
   const int64_t since_last = now_us - last_step_us;
   return since_last < (frame_budget_us * 3) / 2;
+}
+
+// Pure multi-monitor close coordination helper: when one OverviewView finishes
+// its closing animation (t >= 1.0 -> HIDDEN) while a sibling monitor is still
+// animating its closing frames, defer heavy synchronous teardown (focus
+// transfer, DXGI swapchain hide, DWM thumbnail unregister, fullscreen re-eval,
+// live-watch unhook) until the last closing sibling reaches t >= 1.0 so the
+// sibling's final frames never suffer a 30-46ms main-thread stall.
+inline bool should_defer_finish_hide_for_closing_sibling(
+    bool any_sibling_closing_anim) {
+  return any_sibling_closing_anim;
+}
+
+// Pure multi-monitor open pre-paint barrier helper: when linked OverviewViews
+// are cloaked while performing their initial full-screen GTK4 Cairo paint0,
+// hold uncloak + animation start until every cloaked view has painted (or the
+// fallback timeout expires) so Frame 0 -> Frame 1 never collides with a second
+// monitor's full-screen CPU Cairo rasterization.
+inline bool should_complete_linked_open_uncloak(bool all_cloaked_views_painted,
+                                                bool fallback_timed_out) {
+  return all_cloaked_views_painted || fallback_timed_out;
+}
+
+// Pure DComp App Grid overlay Z-order guard: DCompWallpaperLayer::hwnd() sits
+// above m_hwnd (where live GTK m_thumbs + m_mini_slots live) and above
+// live_wp_hwnd (where live-wallpaper DWM cards live). Only allow the GPU App
+// Grid quad on dcomp_hwnd() when it cannot paint on top of live GTK workspace
+// thumbnails or live-wallpaper cards.
+inline bool should_use_dcomp_app_grid_overlay(
+    bool dcomp_wallpaper_active,
+    bool has_live_dwm_wallpaper,
+    bool live_thumbs_visible_on_gtk_hwnd) {
+  return dcomp_wallpaper_active && !has_live_dwm_wallpaper &&
+         !live_thumbs_visible_on_gtk_hwnd;
+}
+
+// Pure mid-animation GTK thumbs visibility guard: when DCompWallpaperLayer is
+// active on dcomp_hwnd() (opaque layer above m_hwnd) and workspace thumbnails
+// are stationary (OPEN / CLOSE transitions), toggling gtk_widget_set_visible on
+// m_thumbs mid-animation is visually redundant (the opaque DComp workspace card
+// already covers/reveals m_thumbs on GPU) and would trigger full-screen CPU
+// Cairo redraws across every monitor under GSK_DEBUG=full-redraw.
+inline bool should_toggle_gtk_thumbs_visibility_mid_anim(
+    bool dcomp_wallpaper_active,
+    bool thumbs_animating) {
+  return !dcomp_wallpaper_active || thumbs_animating;
+}
+
+// Pure zero-latency multi-monitor co-step predicate: when two OverviewViews
+// are animating simultaneously on displays with matching refresh rates, the
+// first GdkFrameClock to fire steps both views and commits both monitors in a
+// single atomic DirectComposition transaction (zero wait_tick0 deferral, zero
+// secondary-clock timer-quantization drops, and independent native rates for
+// mixed-Hz setups like 120Hz + 60Hz).
+inline bool should_costep_peer_overview_view(double self_refresh_hz,
+                                             double peer_refresh_hz,
+                                             int64_t now_us,
+                                             int64_t peer_last_step_us,
+                                             int64_t peer_frame_budget_us) {
+  if (self_refresh_hz <= 0.0 || peer_refresh_hz <= 0.0)
+    return false;
+  if (std::fabs(self_refresh_hz - peer_refresh_hz) >= 2.0)
+    return false;
+  if (peer_last_step_us > 0 && now_us <= peer_last_step_us)
+    return false;
+  return !should_skip_duplicate_synced_tick(now_us, peer_last_step_us,
+                                            peer_frame_budget_us);
 }
 
 }  // namespace winome

@@ -234,6 +234,7 @@ GdkTexture *hicon_to_texture (HICON icon);
 GdkTexture *texture_from_hbitmap (HBITMAP bmp);
 
 GdkTexture *app_icon_cache_lookup (const std::string &cache_key, int size);
+bool app_icon_cache_contains (const std::string &cache_key, int size);
 void app_icon_cache_store (const std::string &cache_key, int size,
                            GdkTexture *texture);
 bool app_icon_is_neg_cached (const std::string &cache_key, int size);

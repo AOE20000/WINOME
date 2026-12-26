@@ -126,32 +126,54 @@ void apply_dwm_to_hwnd(HWND hwnd, bool set_dark, bool reset_dark,
   if (hwnd == nullptr || !IsWindow(hwnd))
     return;
 
+  constexpr uint8_t kFlagSkipped = 0x80u;
   const uint8_t want_mask =
       (set_dark ? kFlagDark : 0u) |
       (set_corners ? kFlagCorners : 0u) |
       (set_border ? kFlagBorder : 0u);
   const bool any_reset = reset_dark || reset_corners || reset_border;
 
-  // Fast path: if we already applied the exact requested flags to this HWND
-  // and nothing is being reset, skip Win32 style queries and DWM RPCs.
+  // Fast path: skip own-process HWNDs before locking or querying Win32 styles,
+  // and skip HWNDs already applied with the exact mask (or permanently skipped
+  // tool/shell/non-caption windows).
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == GetCurrentProcessId())
+    return;
+
   if (!any_reset) {
     std::lock_guard<std::mutex> lock(g_theming.mu);
     auto it = g_theming.applied_flags.find(hwnd);
-    if (it != g_theming.applied_flags.end() && it->second == want_mask)
+    if (it != g_theming.applied_flags.end() &&
+        (it->second == want_mask || it->second == kFlagSkipped)) {
       return;
+    }
   }
 
-  DWORD pid = 0;
-  GetWindowThreadProcessId(hwnd, &pid);
-  const bool own = (pid == GetCurrentProcessId());
   const bool visible = IsWindowVisible(hwnd) != FALSE;
+  if (!visible)
+    return;
   const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
   const LONG_PTR ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
   wchar_t cls[128] = {};
   GetClassNameW(hwnd, cls, 128);
 
-  if (!should_apply_dwm_theming_to_hwnd_info(cls, style, ex_style, visible, own))
+  if (!should_apply_dwm_theming_to_hwnd_info(cls, style, ex_style, visible, false)) {
+    if (!any_reset) {
+      std::lock_guard<std::mutex> lock(g_theming.mu);
+      g_theming.applied_flags[hwnd] = kFlagSkipped;
+      if (g_theming.applied_flags.size() > 512) {
+        for (auto it = g_theming.applied_flags.begin();
+             it != g_theming.applied_flags.end();) {
+          if (!IsWindow(it->first))
+            it = g_theming.applied_flags.erase(it);
+          else
+            ++it;
+        }
+      }
+    }
     return;
+  }
 
   uint8_t next_mask = 0;
   bool touched = false;

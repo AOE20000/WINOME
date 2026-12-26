@@ -164,8 +164,20 @@ on_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer data)
 
   const gint64 now = clock != nullptr ? gdk_frame_clock_get_frame_time (clock)
                                       : g_get_monotonic_time ();
-  if (st->start_us == 0)
-    st->start_us = now;
+  if (st->start_us == 0) {
+    gint64 lead_us = 0;
+    if (st->duration_us >= 60000) {
+      gint64 refresh_us = 16667;
+      if (clock != nullptr) {
+        gint64 r = 0, p = 0;
+        gdk_frame_clock_get_refresh_info (clock, now, &r, &p);
+        if (r > 2000 && r < 50000)
+          refresh_us = r;
+      }
+      lead_us = std::min<gint64> (8000, std::max<gint64> (1000, refresh_us / 2));
+    }
+    st->start_us = now - lead_us;
+  }
 
   double progress = 1.0;
   if (st->duration_us > 0) {

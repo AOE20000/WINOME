@@ -29,9 +29,12 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <new>
 #include <string>
 #include <thread>
@@ -344,6 +347,8 @@ struct AppGridAsyncState {
       std::make_shared<std::atomic<uint64_t>> (0);
   std::vector<PendingIconJob> pending_jobs;
   std::unordered_map<std::string, std::vector<GtkWidget *>> icon_targets;
+  std::unordered_set<std::string> folder_target_ids;
+  std::vector<std::string> deferred_apply_ids;
 
   ~AppGridAsyncState ()
   {
@@ -359,12 +364,14 @@ struct AppGridAsyncState {
 
 void
 add_icon_target (AppGridAsyncState *st, const std::string &id,
-                 GtkWidget *icon_w)
+                 GtkWidget *icon_w, bool in_folder = false)
 {
   if (st == nullptr || icon_w == nullptr)
     return;
   st->icon_targets[id].push_back (
       static_cast<GtkWidget *> (g_object_ref (icon_w)));
+  if (in_folder)
+    st->folder_target_ids.insert (id);
 }
 
 void
@@ -379,14 +386,19 @@ clear_icon_targets (AppGridAsyncState *st)
     }
   }
   st->icon_targets.clear ();
+  st->folder_target_ids.clear ();
+  st->deferred_apply_ids.clear ();
 }
 
 void
 prune_detached_icon_targets (AppGridAsyncState *st)
 {
-  if (st == nullptr)
+  if (st == nullptr || st->folder_target_ids.empty ())
     return;
-  for (auto it = st->icon_targets.begin (); it != st->icon_targets.end ();) {
+  for (const std::string &id : st->folder_target_ids) {
+    auto it = st->icon_targets.find (id);
+    if (it == st->icon_targets.end ())
+      continue;
     auto &vec = it->second;
     size_t write_idx = 0;
     for (size_t i = 0; i < vec.size (); ++i) {
@@ -400,10 +412,9 @@ prune_detached_icon_targets (AppGridAsyncState *st)
     }
     vec.resize (write_idx);
     if (vec.empty ())
-      it = st->icon_targets.erase (it);
-    else
-      ++it;
+      st->icon_targets.erase (it);
   }
+  st->folder_target_ids.clear ();
 }
 
 void
@@ -940,11 +951,60 @@ promote_popover_hwnd_topmost (GtkWidget *popover)
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
 
+static void
+clear_popover_initial_focus (GtkWidget *popover)
+{
+  if (popover == nullptr || !GTK_IS_WIDGET (popover))
+    return;
+  GtkRoot *root = gtk_widget_get_root (popover);
+  if (root != nullptr && GTK_IS_WINDOW (root)) {
+    GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
+    if (cur != nullptr &&
+        (cur == popover || gtk_widget_is_ancestor (cur, popover))) {
+      gtk_window_set_focus (GTK_WINDOW (root), nullptr);
+    }
+    gtk_window_set_focus_visible (GTK_WINDOW (root), FALSE);
+  }
+}
+
 void
 finalize_context_popover (WinomeAppGrid *self, GtkWidget *tile,
                           GtkWidget *popover, GtkWidget *box)
 {
   gtk_popover_set_child (GTK_POPOVER (popover), box);
+  GtkEventController *pk = gtk_event_controller_key_new ();
+  gtk_event_controller_set_propagation_phase (pk, GTK_PHASE_CAPTURE);
+  g_signal_connect (
+      pk, "key-pressed",
+      G_CALLBACK (+[] (GtkEventControllerKey *, guint keyval, guint,
+                       GdkModifierType, gpointer ud) -> gboolean {
+        GtkWidget *pop = GTK_WIDGET (ud);
+        if (keyval == GDK_KEY_Escape) {
+          gtk_popover_popdown (GTK_POPOVER (pop));
+          return GDK_EVENT_STOP;
+        }
+        if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab ||
+            keyval == GDK_KEY_Down || keyval == GDK_KEY_Up) {
+          if (GtkRoot *root = gtk_widget_get_root (pop)) {
+            if (GTK_IS_WINDOW (root)) {
+              gtk_window_set_focus_visible (GTK_WINDOW (root), TRUE);
+              GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
+              if (cur == nullptr ||
+                  (cur != pop && !gtk_widget_is_ancestor (cur, pop))) {
+                gtk_widget_child_focus (
+                    pop, (keyval == GDK_KEY_Up || keyval == GDK_KEY_ISO_Left_Tab)
+                             ? GTK_DIR_TAB_BACKWARD
+                             : GTK_DIR_TAB_FORWARD);
+                return GDK_EVENT_STOP;
+              }
+            }
+          }
+        }
+        return GDK_EVENT_PROPAGATE;
+      }),
+      popover);
+  gtk_widget_add_controller (popover, pk);
+
   g_signal_connect (
       popover, "closed", G_CALLBACK (+[] (GtkPopover *p, gpointer d) {
         auto *g = WINOME_APP_GRID (d);
@@ -968,12 +1028,14 @@ finalize_context_popover (WinomeAppGrid *self, GtkWidget *tile,
         gtk_widget_set_opacity (p, 0.0);
         tween_opacity (p, 0.0, 1.0, 140, Ease::ease_out_quad);
         promote_popover_hwnd_topmost (p);
+        clear_popover_initial_focus (p);
         g_object_ref (p);
         g_idle_add_full (
             G_PRIORITY_HIGH_IDLE,
             [] (gpointer data) -> gboolean {
               GtkWidget *pop = GTK_WIDGET (data);
               promote_popover_hwnd_topmost (pop);
+              clear_popover_initial_focus (pop);
               g_object_unref (pop);
               return G_SOURCE_REMOVE;
             },
@@ -982,8 +1044,16 @@ finalize_context_popover (WinomeAppGrid *self, GtkWidget *tile,
       nullptr);
 
   self->active_menu = popover;
+  if (GtkRoot *root = gtk_widget_get_root (tile)) {
+    if (GdkSurface *ps = gtk_native_get_surface (GTK_NATIVE (root))) {
+      HWND ph = static_cast<HWND> (gdk_win32_surface_get_handle (ps));
+      if (ph != nullptr && IsWindow (ph))
+        winome::acquire_shell_foreground (ph);
+    }
+  }
   gtk_popover_popup (GTK_POPOVER (popover));
   promote_popover_hwnd_topmost (popover);
+  clear_popover_initial_focus (popover);
 }
 
 void
@@ -1000,7 +1070,9 @@ show_tile_context_menu (GtkWidget *tile, WinomeAppGrid *self,
   gtk_popover_set_has_arrow (GTK_POPOVER (popover), TRUE);
   gtk_popover_set_position (GTK_POPOVER (popover), GTK_POS_RIGHT);
   gtk_popover_set_offset (GTK_POPOVER (popover), 4, 0);
-  gtk_popover_set_autohide (GTK_POPOVER (popover), TRUE);
+  // Disable modal autohide grab so right-clicking another app tile closes this
+  // menu AND opens the new menu immediately in a single click.
+  gtk_popover_set_autohide (GTK_POPOVER (popover), FALSE);
 
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
 
@@ -1188,7 +1260,9 @@ show_folder_context_menu (GtkWidget *tile, WinomeAppGrid *self,
   gtk_popover_set_has_arrow (GTK_POPOVER (popover), TRUE);
   gtk_popover_set_position (GTK_POPOVER (popover), GTK_POS_RIGHT);
   gtk_popover_set_offset (GTK_POPOVER (popover), 4, 0);
-  gtk_popover_set_autohide (GTK_POPOVER (popover), TRUE);
+  // Disable modal autohide grab so right-clicking another app tile closes this
+  // menu AND opens the new menu immediately in a single click.
+  gtk_popover_set_autohide (GTK_POPOVER (popover), FALSE);
 
   GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
   auto *ctx = new FolderMenuCtx{self, folder};
@@ -1534,7 +1608,11 @@ struct IconBatchPayload {
   int size = 0;
   bool worker_done = false;
   std::vector<RawDecodedIcon> items;
+  std::vector<std::string> cached_ids;
 };
+
+using OverviewAnimatingProbe = bool (*) ();
+static std::atomic<OverviewAnimatingProbe> g_overview_animating_probe{nullptr};
 
 gboolean
 on_icon_batch_idle (gpointer user_data)
@@ -1543,9 +1621,17 @@ on_icon_batch_idle (gpointer user_data)
   bool alive =
       payload->alive && payload->alive->load (std::memory_order_acquire);
   if (alive && payload->self != nullptr && payload->self->async != nullptr) {
+    OverviewAnimatingProbe probe =
+        g_overview_animating_probe.load (std::memory_order_acquire);
+    if (probe != nullptr && probe ()) {
+      g_timeout_add_full (G_PRIORITY_LOW, 45, on_icon_batch_idle, payload,
+                          nullptr);
+      return G_SOURCE_REMOVE;
+    }
     AppGridAsyncState *st = payload->self->async;
     const bool matching_gen =
         (payload->gen == st->icon_gen && payload->size == st->built_load_px);
+    const bool frozen = payload->self->transition_frozen;
     for (RawDecodedIcon &raw : payload->items) {
       if (raw.bytes == nullptr)
         continue;
@@ -1553,12 +1639,28 @@ on_icon_batch_idle (gpointer user_data)
       if (tex != nullptr) {
         app_icon_cache_store (raw.id, raw.size, tex);
         if (matching_gen) {
-          apply_texture_to_targets (st, raw.id, tex);
-          ++payload->self->visual_version;
-          if (payload->self->transition_frozen)
+          if (frozen) {
+            st->deferred_apply_ids.push_back (raw.id);
             payload->self->frozen_dirty_icons = true;
+          } else {
+            apply_texture_to_targets (st, raw.id, tex);
+            ++payload->self->visual_version;
+          }
         }
         g_object_unref (tex);
+      }
+    }
+    if (matching_gen) {
+      for (const std::string &cid : payload->cached_ids) {
+        if (frozen) {
+          st->deferred_apply_ids.push_back (cid);
+          payload->self->frozen_dirty_icons = true;
+        } else if (GdkTexture *tex =
+                       app_icon_cache_lookup (cid, payload->size)) {
+          apply_texture_to_targets (st, cid, tex);
+          ++payload->self->visual_version;
+          g_object_unref (tex);
+        }
       }
     }
     if (payload->worker_done) {
@@ -1572,6 +1674,110 @@ on_icon_batch_idle (gpointer user_data)
     app_icon_raw_clear (raw);
   delete payload;
   return G_SOURCE_REMOVE;
+}
+
+struct IconWorkPacket {
+  WinomeAppGrid *self = nullptr;
+  std::vector<PendingIconJob> jobs;
+  uint64_t gen = 0;
+  int load_px = 0;
+  std::shared_ptr<std::atomic<bool>> alive;
+  std::shared_ptr<std::atomic<uint64_t>> shared_gen;
+};
+
+// Single persistent STA COM worker thread shared across all WinomeAppGrid
+// instances (eliminating repeated OS thread spawn + COM apartment setup/teardown
+// and preventing duplicate concurrent icon decodes across multi-monitor grids).
+struct SharedIconDecodeWorker {
+  std::mutex mu;
+  std::condition_variable cv;
+  std::deque<IconWorkPacket> queue;
+  bool started = false;
+
+  void enqueue (IconWorkPacket pkt)
+  {
+    std::lock_guard<std::mutex> lk (mu);
+    if (!started) {
+      started = true;
+      std::thread ([this] () { run (); }).detach ();
+    }
+    queue.push_back (std::move (pkt));
+    cv.notify_one ();
+  }
+
+  void run ()
+  {
+    HRESULT hr = CoInitializeEx (
+        nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    bool did_co = SUCCEEDED (hr);
+    constexpr size_t kBatchSize = 12;
+
+    for (;;) {
+      IconWorkPacket pkt;
+      {
+        std::unique_lock<std::mutex> lk (mu);
+        cv.wait (lk, [this] () { return !queue.empty (); });
+        pkt = std::move (queue.front ());
+        queue.pop_front ();
+      }
+
+      std::vector<RawDecodedIcon> batch;
+      std::vector<std::string> cached_ids;
+      batch.reserve (kBatchSize);
+
+      auto flush_batch = [&] (bool done) {
+        if (batch.empty () && cached_ids.empty () && !done)
+          return;
+        auto *payload = new IconBatchPayload ();
+        payload->self = pkt.self;
+        payload->alive = pkt.alive;
+        payload->gen = pkt.gen;
+        payload->size = pkt.load_px;
+        payload->worker_done = done;
+        payload->items = std::move (batch);
+        payload->cached_ids = std::move (cached_ids);
+        batch.clear ();
+        cached_ids.clear ();
+        g_idle_add_full (G_PRIORITY_LOW, on_icon_batch_idle, payload, nullptr);
+      };
+
+      for (const PendingIconJob &job : pkt.jobs) {
+        if (!pkt.alive->load (std::memory_order_acquire) ||
+            pkt.shared_gen->load (std::memory_order_acquire) != pkt.gen) {
+          break;
+        }
+        if (app_icon_cache_contains (job.entry.id, pkt.load_px)) {
+          cached_ids.push_back (job.entry.id);
+          if (batch.size () + cached_ids.size () >= kBatchSize)
+            flush_batch (false);
+          continue;
+        }
+        if (app_icon_is_neg_cached (job.entry.id, pkt.load_px))
+          continue;
+        RawDecodedIcon raw =
+            app_icon_decode_entry_raw (job.entry, pkt.load_px);
+        if (raw.bytes != nullptr) {
+          batch.push_back (std::move (raw));
+          if (batch.size () + cached_ids.size () >= kBatchSize)
+            flush_batch (false);
+        } else {
+          app_icon_raw_clear (raw);
+          app_icon_store_neg_cache (job.entry.id, pkt.load_px);
+        }
+      }
+      flush_batch (true);
+    }
+
+    if (did_co)
+      CoUninitialize ();
+  }
+};
+
+SharedIconDecodeWorker &
+shared_icon_worker ()
+{
+  static auto *s_worker = new SharedIconDecodeWorker ();
+  return *s_worker;
 }
 
 void
@@ -1590,7 +1796,7 @@ maybe_start_icon_worker (WinomeAppGrid *self)
     if (GdkTexture *tex = app_icon_cache_lookup (job.entry.id, load_px)) {
       apply_texture_to_targets (st, job.entry.id, tex);
       g_object_unref (tex);
-    } else {
+    } else if (!app_icon_is_neg_cached (job.entry.id, load_px)) {
       remaining.push_back (job);
     }
   }
@@ -1600,7 +1806,7 @@ maybe_start_icon_worker (WinomeAppGrid *self)
 
   if (!gtk_widget_get_realized (GTK_WIDGET (self)) && !st->prewarm_active)
     return;
-  if (st->active_workers >= 2)
+  if (st->active_workers >= 1)
     return;
 
   int active_page = self->page;
@@ -1625,52 +1831,14 @@ maybe_start_icon_worker (WinomeAppGrid *self)
       });
 
   ++st->active_workers;
-  uint64_t gen = st->icon_gen;
-  std::shared_ptr<std::atomic<bool>> alive = st->alive;
-  std::shared_ptr<std::atomic<uint64_t>> shared_gen = st->shared_gen;
-  std::thread ([self, jobs = std::move (jobs), gen, load_px, alive,
-                shared_gen] () {
-    HRESULT hr = CoInitializeEx (
-        nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    bool did_co = SUCCEEDED (hr);
-
-    constexpr size_t kBatchSize = 4;
-    std::vector<RawDecodedIcon> batch;
-    batch.reserve (kBatchSize);
-
-    auto flush_batch = [&] (bool done) {
-      if (batch.empty () && !done)
-        return;
-      auto *payload = new IconBatchPayload ();
-      payload->self = self;
-      payload->alive = alive;
-      payload->gen = gen;
-      payload->size = load_px;
-      payload->worker_done = done;
-      payload->items = std::move (batch);
-      batch.clear ();
-      g_idle_add_full (G_PRIORITY_LOW, on_icon_batch_idle, payload, nullptr);
-    };
-
-    for (const PendingIconJob &job : jobs) {
-      if (!alive->load (std::memory_order_acquire) ||
-          shared_gen->load (std::memory_order_acquire) != gen) {
-        break;
-      }
-      RawDecodedIcon raw = app_icon_decode_entry_raw (job.entry, load_px);
-      if (raw.bytes != nullptr) {
-        batch.push_back (std::move (raw));
-        if (batch.size () >= kBatchSize)
-          flush_batch (false);
-      } else {
-        app_icon_raw_clear (raw);
-      }
-    }
-    flush_batch (true);
-
-    if (did_co)
-      CoUninitialize ();
-  }).detach ();
+  IconWorkPacket pkt;
+  pkt.self = self;
+  pkt.jobs = std::move (jobs);
+  pkt.gen = st->icon_gen;
+  pkt.load_px = load_px;
+  pkt.alive = st->alive;
+  pkt.shared_gen = st->shared_gen;
+  shared_icon_worker ().enqueue (std::move (pkt));
 }
 
 void
@@ -1688,6 +1856,7 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
   GtkWidget *btn = gtk_button_new ();
   gtk_widget_set_name (btn, "winome-app-tile");
   gtk_widget_add_css_class (btn, "overview-tile");
+  gtk_widget_set_focus_on_click (btn, FALSE);
   gtk_widget_set_size_request (btn, tile_w, tile_h);
   gtk_widget_set_halign (btn, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (btn, GTK_ALIGN_CENTER);
@@ -1718,7 +1887,7 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
     g_object_unref (tex);
   } else if (self->async != nullptr) {
     self->async->pending_jobs.push_back (PendingIconJob{entry, page_idx});
-    add_icon_target (self->async, entry.id, icon_w);
+    add_icon_target (self->async, entry.id, icon_w, !in_folder_id.empty ());
   }
   gtk_widget_set_halign (icon_w, GTK_ALIGN_CENTER);
   gtk_box_append (GTK_BOX (content), icon_w);
@@ -2123,7 +2292,7 @@ folder_enter_rename_mode (WinomeAppGrid *self)
   }
   folder_set_hwnd_activatable (self, true);
   if (self->folder_hwnd != nullptr && IsWindow (self->folder_hwnd))
-    SetForegroundWindow (self->folder_hwnd);
+    winome::acquire_shell_foreground (self->folder_hwnd);
   gtk_widget_grab_focus (self->folder_name_entry);
   gtk_editable_select_region (GTK_EDITABLE (self->folder_name_entry), 0, -1);
 }
@@ -2153,6 +2322,10 @@ on_folder_window_key_pressed (GtkEventControllerKey *ctrl G_GNUC_UNUSED,
 {
   auto *self = WINOME_APP_GRID (user_data);
   if (keyval == GDK_KEY_Escape) {
+    if (self->active_menu != nullptr) {
+      app_grid_close_menu (GTK_WIDGET (self));
+      return GDK_EVENT_STOP;
+    }
     if (self->folder_editing_name) {
       folder_exit_rename_mode (self, false);
       return GDK_EVENT_STOP;
@@ -2684,6 +2857,31 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
                     G_CALLBACK (on_folder_window_key_pressed), self);
   gtk_widget_add_controller (win, keys);
 
+  // Dismiss any open tile context menu on press outside the popover's own
+  // GdkSurface WITHOUT swallowing the event so right-clicking another tile
+  // inside the folder switches menus immediately in one click.
+  GtkGesture *folder_menu_dismiss = gtk_gesture_click_new ();
+  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (folder_menu_dismiss), 0);
+  gtk_event_controller_set_propagation_phase (
+      GTK_EVENT_CONTROLLER (folder_menu_dismiss), GTK_PHASE_CAPTURE);
+  g_signal_connect (
+      folder_menu_dismiss, "pressed",
+      G_CALLBACK (+[] (GtkGestureClick *g, int, double, double, gpointer ud) {
+        auto *s = WINOME_APP_GRID (ud);
+        if (s == nullptr || s->active_menu == nullptr || s->folder_window == nullptr)
+          return;
+        GdkEvent *ev = gtk_event_controller_get_current_event (
+            GTK_EVENT_CONTROLLER (g));
+        GdkSurface *ev_surf = ev != nullptr ? gdk_event_get_surface (ev) : nullptr;
+        GdkSurface *win_surf =
+            gtk_native_get_surface (GTK_NATIVE (s->folder_window));
+        if (ev_surf != nullptr && win_surf != nullptr && ev_surf != win_surf)
+          return;
+        app_grid_close_menu (GTK_WIDGET (s));
+      }),
+      self);
+  gtk_widget_add_controller (win, GTK_EVENT_CONTROLLER (folder_menu_dismiss));
+
   g_signal_connect (win, "realize", G_CALLBACK (on_folder_window_realize),
                     self);
   g_signal_connect (win, "map", G_CALLBACK (on_folder_window_map), self);
@@ -2909,6 +3107,7 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
     for (int p = 0; p < self->folder_total_pages; ++p) {
       GtkWidget *dot_btn = gtk_button_new ();
       gtk_widget_add_css_class (dot_btn, "page-indicator");
+      gtk_widget_set_focus_on_click (dot_btn, FALSE);
       GtkWidget *dot = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
       gtk_widget_add_css_class (dot, "page-indicator-icon");
       gtk_widget_set_size_request (dot, 10, 10);
@@ -3028,6 +3227,7 @@ build_folder_tile (WinomeAppGrid *self, const AppGridItem &folder,
   gtk_widget_set_name (btn, "winome-app-folder-tile");
   gtk_widget_add_css_class (btn, "overview-tile");
   gtk_widget_add_css_class (btn, "app-folder");
+  gtk_widget_set_focus_on_click (btn, FALSE);
   gtk_widget_set_size_request (btn, tile_w, tile_h);
   gtk_widget_set_halign (btn, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (btn, GTK_ALIGN_CENTER);
@@ -3855,6 +4055,7 @@ rebuild_all_pages (WinomeAppGrid *self)
       GtkWidget *dot_btn = gtk_button_new ();
       gtk_widget_set_name (dot_btn, "winome-page-dot");
       gtk_widget_add_css_class (dot_btn, "page-indicator");
+      gtk_widget_set_focus_on_click (dot_btn, FALSE);
       GtkWidget *dot = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
       gtk_widget_add_css_class (dot, "page-indicator-icon");
       gtk_widget_set_size_request (dot, dot_size, dot_size);
@@ -4643,6 +4844,18 @@ app_grid_set_transition_opacity (GtkWidget *grid, bool frozen, double opacity)
 
   if (was_frozen && !frozen && self->frozen_dirty_icons) {
     self->frozen_dirty_icons = false;
+    if (self->async != nullptr && !self->async->deferred_apply_ids.empty ()) {
+      AppGridAsyncState *st = self->async;
+      std::vector<std::string> ids = std::move (st->deferred_apply_ids);
+      st->deferred_apply_ids.clear ();
+      for (const std::string &id : ids) {
+        if (GdkTexture *tex = app_icon_cache_lookup (id, st->built_load_px)) {
+          apply_texture_to_targets (st, id, tex);
+          ++self->visual_version;
+          g_object_unref (tex);
+        }
+      }
+    }
     gtk_widget_queue_draw (grid);
   }
 }
@@ -5086,6 +5299,46 @@ app_grid_cancel_drag (GtkWidget *grid)
   if (grid == nullptr || !GTK_IS_WIDGET (grid))
     return;
   cancel_main_drag (WINOME_APP_GRID (grid));
+}
+
+void
+app_grid_set_overview_animating_probe (bool (*probe) ())
+{
+  g_overview_animating_probe.store (probe, std::memory_order_release);
+}
+
+static void
+clear_widget_tree_transient_states (GtkWidget *w)
+{
+  if (w == nullptr || !GTK_IS_WIDGET (w))
+    return;
+  const GtkStateFlags kTransient = static_cast<GtkStateFlags> (
+      GTK_STATE_FLAG_PRELIGHT | GTK_STATE_FLAG_ACTIVE |
+      GTK_STATE_FLAG_FOCUSED | GTK_STATE_FLAG_FOCUS_VISIBLE |
+      GTK_STATE_FLAG_FOCUS_WITHIN);
+  gtk_widget_unset_state_flags (w, kTransient);
+  for (GtkWidget *c = gtk_widget_get_first_child (w); c != nullptr;
+       c = gtk_widget_get_next_sibling (c)) {
+    clear_widget_tree_transient_states (c);
+  }
+}
+
+void
+app_grid_clear_transient_tile_states (GtkWidget *grid)
+{
+  if (grid == nullptr || !GTK_IS_WIDGET (grid))
+    return;
+  if (GtkRoot *root = gtk_widget_get_root (grid)) {
+    if (GTK_IS_WINDOW (root)) {
+      GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
+      if (cur != nullptr &&
+          (cur == grid || gtk_widget_is_ancestor (cur, grid))) {
+        gtk_window_set_focus (GTK_WINDOW (root), nullptr);
+      }
+      gtk_window_set_focus_visible (GTK_WINDOW (root), FALSE);
+    }
+  }
+  clear_widget_tree_transient_states (grid);
 }
 
 }  // namespace winome

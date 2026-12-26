@@ -158,6 +158,8 @@ void on_run_notify_is_active(GObject* obj, GParamSpec* ps G_GNUC_UNUSED,
 
 LRESULT CALLBACK run_dialog_subclass_wndproc(HWND hwnd, UINT msg,
                                              WPARAM wParam, LPARAM lParam) {
+  if (winome::should_filter_synthetic_unlock_key(msg, wParam))
+    return 0;
   if (msg == WM_ACTIVATE) {
     if (LOWORD(wParam) == WA_INACTIVE) {
       schedule_run_focus_loss_close(reinterpret_cast<HWND>(lParam));
@@ -277,7 +279,7 @@ void keep_run_dialog_visible_on_active_vd(int reported_active_index,
   SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
   if (restore_focus) {
-    SetForegroundWindow(hwnd);
+    winome::acquire_shell_foreground(hwnd);
     gtk_window_present(GTK_WINDOW(g_run.window));
     if (g_run.entry != nullptr)
       gtk_widget_grab_focus(g_run.entry);
@@ -631,7 +633,8 @@ void position_run_dialog(GtkWidget* dlg, int dlg_w, int dlg_h) {
   const int h = (wr.bottom - wr.top) > 32 ? (wr.bottom - wr.top) : dlg_h * scale;
   const RECT want = compute_run_dialog_centered_rect(mon_rect, w, h);
   SetWindowPos(hwnd, HWND_TOPMOST, want.left, want.top, 0, 0,
-               SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+               SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+  winome::acquire_shell_foreground(hwnd);
   vd::pin_window_async(hwnd);
 }
 

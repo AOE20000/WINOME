@@ -1753,6 +1753,58 @@ bool get_bluetooth_status(bool* present, bool* enabled,
   if (!api.loaded)
     return false;
 
+  // For lightweight top-bar status polls (connected_name == nullptr), serve a
+  // cached radio status and refresh BluetoothFindFirstRadio() asynchronously on
+  // a worker thread so PnP/BT driver IOCTLs (5-30ms+) never stall the GTK UI
+  // thread during Overview animations.
+  if (connected_name == nullptr) {
+    struct RadioStatusCache {
+      std::mutex mu;
+      bool valid = false;
+      bool present = false;
+      bool enabled = false;
+      ULONGLONG updated_ms = 0;
+      std::atomic<bool> in_flight{false};
+    };
+    static auto* s_radio_cache = new RadioStatusCache();
+    const ULONGLONG now_ms = GetTickCount64();
+    bool has_cached = false;
+    bool c_pres = false;
+    bool c_en = false;
+    bool stale = true;
+    {
+      std::lock_guard<std::mutex> lk(s_radio_cache->mu);
+      has_cached = s_radio_cache->valid;
+      c_pres = s_radio_cache->present;
+      c_en = s_radio_cache->enabled;
+      stale = (!has_cached || (now_ms - s_radio_cache->updated_ms) >= 8000);
+    }
+    if (stale && !s_radio_cache->in_flight.exchange(true, std::memory_order_acq_rel)) {
+      std::thread([]() {
+        bool p = false;
+        bool e = false;
+        char dummy[2] = {};
+        const bool ok = get_bluetooth_status(&p, &e, dummy, 1);
+        {
+          std::lock_guard<std::mutex> lk(s_radio_cache->mu);
+          s_radio_cache->valid = ok;
+          s_radio_cache->present = p;
+          s_radio_cache->enabled = e;
+          s_radio_cache->updated_ms = GetTickCount64();
+        }
+        s_radio_cache->in_flight.store(false, std::memory_order_release);
+      }).detach();
+    }
+    if (has_cached) {
+      if (present != nullptr)
+        *present = c_pres;
+      if (enabled != nullptr)
+        *enabled = c_en;
+      return true;
+    }
+    return false;
+  }
+
   BLUETOOTH_FIND_RADIO_PARAMS rfp{};
   rfp.dwSize = sizeof(rfp);
   HANDLE radio = nullptr;
@@ -1763,7 +1815,7 @@ bool get_bluetooth_status(bool* present, bool* enabled,
     if (enabled != nullptr)
       *enabled = true;
 
-    if (connected_name != nullptr && name_size > 0 && radio != nullptr) {
+    if (connected_name != nullptr && name_size > 1 && radio != nullptr) {
       BLUETOOTH_DEVICE_SEARCH_PARAMS sp{};
       sp.dwSize = sizeof(sp);
       sp.fReturnAuthenticated = TRUE;

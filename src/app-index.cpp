@@ -803,9 +803,24 @@ load_shell_image_raw_for_path (const std::wstring &path, int size,
   }
   return fn != nullptr ? fn (path, size, out) : false;
 #else
-  HRESULT hr = CoInitializeEx (
-      nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-  bool did_co = SUCCEEDED (hr);
+  // Keep a single STA COM apartment per worker thread instead of calling
+  // CoInitializeEx/CoUninitialize on every single icon decode.
+  struct ThreadComApartmentGuard {
+    bool did_co = false;
+    ThreadComApartmentGuard ()
+    {
+      HRESULT hr = CoInitializeEx (
+          nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+      did_co = SUCCEEDED (hr);
+    }
+    ~ThreadComApartmentGuard ()
+    {
+      if (did_co)
+        CoUninitialize ();
+    }
+  };
+  thread_local ThreadComApartmentGuard tl_com;
+  (void)tl_com;
 
   bool ok = false;
   IShellItem *item = nullptr;
@@ -851,9 +866,6 @@ load_shell_image_raw_for_path (const std::wstring &path, int size,
       }
     }
   }
-
-  if (did_co)
-    CoUninitialize ();
 
   if (ok)
     return true;
@@ -3525,6 +3537,17 @@ app_icon_cache_lookup (const std::string &cache_key, int size)
   if (it->second->texture == nullptr)
     return nullptr;
   return GDK_TEXTURE (g_object_ref (it->second->texture));
+}
+
+bool
+app_icon_cache_contains (const std::string &cache_key, int size)
+{
+  if (cache_key.empty () || size <= 0)
+    return false;
+  std::string skey = make_sized_key (cache_key, size);
+  std::lock_guard<std::mutex> lock (g_cache_mu);
+  auto it = g_cache_map.find (skey);
+  return it != g_cache_map.end () && it->second->texture != nullptr;
 }
 
 void
