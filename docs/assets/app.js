@@ -47,13 +47,13 @@
       "Start typing as soon as Overview opens to match desktop apps, Store apps, open windows, and Start Menu entries.",
     ov_f2_t: "Synced Start Menu & App Grid",
     ov_f2_d:
-      "Imports pinned apps and folders from your Start Menu and taskbar, with drag-to-organize pages, unread badges, and right-click Jump Lists.",
-    ov_f3_t: "Keeps Windows shortcuts",
+      "Imports pinned apps and folders from your Start Menu and taskbar, with source-icon zoom folders, live reorder nudge, unread badges, and Jump Lists; on touchscreens, swipe directly over icons to flip pages and long-press to drag.",
+    ov_f3_t: "Keeps Windows shortcuts & Snap",
     ov_f3_d:
-      "Non-conflicting system keys pass straight to Windows—<code>Win+Arrows</code> Snap, <code>Alt+Tab</code>, <code>Win+V</code>, and <code>Win+Shift+S</code> work as usual.",
-    ov_f4_t: "Gestures & live wallpapers",
+      "Non-conflicting system keys pass straight to Windows—<code>Win+Arrows</code>, <code>Alt+Tab</code>, <code>Win+V</code>, <code>Win+Shift+S</code>, and Win11's optional top Snap Layouts bar work as usual.",
+    ov_f4_t: "1:1 touch gestures & live wallpapers",
     ov_f4_d:
-      "Supports Precision Touchpad and multi-touch gestures, plus live wallpapers like Wallpaper Engine and Lively.",
+      "Unified VBlank animation and velocity-preserving spring driver across Precision Touchpad, 3/2-finger swipes, bottom-edge Overview scrub, top-left corner inward swipe, and live wallpapers like Wallpaper Engine & Lively.",
     jump_arch_ov: "Overview design doc",
     jump_shortcuts: "Shortcuts",
     ws_eyebrow: "02 — Multi-monitor Workspaces",
@@ -69,12 +69,12 @@
       "<strong>Primary Only:</strong> Switches only the active primary display while other screens stay put. Picking this on a secondary monitor promotes it to primary.",
     mode_desc_span:
       "<strong>Sync All:</strong> Every monitor switches together with Windows virtual desktops while keeping a Dash on each screen.",
-    ws_f1_t: "Full bar & Dash on every screen",
+    ws_f1_t: "Per-display scaling, bar & Dash",
     ws_f1_d:
-      "Each monitor gets its own top bar, top-left hot corner, and Dash; open Overview per screen or linked across displays.",
-    ws_f2_t: "Peek & drag across displays",
+      "Independent per-monitor fractional DPI and tablet-mode scaling with a top bar, hot corner, and Dash on every screen; apps launched from a secondary tray open on that screen.",
+    ws_f2_t: "1:1 cross-display peek & drag",
     ws_f2_d:
-      "Use <code>Shift + Scroll</code> (or a 2-finger vertical swipe) in Overview to peek into another screen's workspaces, or drag and flick windows directly across monitors.",
+      "Use <code>Shift + Scroll</code> (or a 2-finger 1:1 vertical swipe with live mid-flight re-grab) in Overview to peek another screen's workspaces, or drag and flick windows across monitors.",
     ws_f3_t: "Works across Windows versions",
     ws_f3_d:
       "Uses native virtual desktops on Win11 and automatically switches to built-in workspaces on Win10 or when system APIs are unavailable.",
@@ -86,15 +86,15 @@
     sys_f1_t: "Calendar, notifications & media",
     sys_f1_d:
       "Notifications group by app, open the source app on click, and clear in sync with Windows; pause or skip tracks directly from the panel.",
-    sys_f2_t: "Audio, Bluetooth & quick toggles",
+    sys_f2_t: "Audio, Bluetooth, rotation & toggles",
     sys_f2_d:
-      "Switch audio outputs, connect or disconnect paired Bluetooth devices, adjust brightness and power modes, plus Wi-Fi, Do Not Disturb, and Night Light.",
+      "Switch audio outputs, connect Bluetooth devices, adjust brightness and power modes, and rotate any display (0°/90°/180°/270°) directly from Quick Settings alongside Wi-Fi, DND, and Night Light.",
     sys_f3_t: "System tray & background apps",
     sys_f3_d:
-      "Keeps your full system tray with native right-click menus and pinning, plus a list of windowless background apps you can close in one click.",
-    sys_f4_t: "Standalone Settings & theming",
+      "Keeps your full system tray with native right-click menus, pinning, and secondary-screen window routing, plus a one-click background app manager.",
+    sys_f4_t: "Standalone Settings & live sync",
     sys_f4_d:
-      "Includes a native GTK4 Settings app for displays, appearance, input methods, and plugins; toggle app and system dark mode separately.",
+      "Includes a native GTK4 Settings app that stays live-synced with the top bar for displays, appearance, touch, and plugins; toggle app and system dark mode separately.",
     shot_alt:
       "WINOME desktop screenshot showing top bar, Activities overview, workspaces, Dash and Quick Settings",
     shot_zoom: "Click for full size ⤢",
@@ -107,9 +107,9 @@
     sf_1_t: "Launched apps stay un-elevated",
     sf_1_d:
       "Hiding the taskbar needs Administrator rights, but apps you open from WINOME automatically drop back to standard user privileges.",
-    sf_2_t: "Standalone crash recovery",
+    sf_2_t: "Out-of-process Alt+F2 & crash recovery",
     sf_2_d:
-      "If the shell exits unexpectedly, the watchdog opens a recovery window to restore the taskbar, restart in safe mode, or export logs.",
+      "The <code>Alt+F2</code> Run Dialog runs in its own isolated process so you can always summon it and type <code>r</code> to restart even if the main shell stalls; the watchdog also handles unexpected exits.",
     sf_3_t: "Stays out of fullscreen games",
     sf_3_d:
       "Fullscreen games automatically hide that display's bar and hot corner and silence popups so nothing steals focus.",
@@ -169,8 +169,9 @@
     k4: "Switch workspace (+ Shift with window)",
     k5: "Peek another monitor's workspaces",
     k5k: "Shift + Scroll",
-    k6: "Trigger Overview",
-    k6k: "↖ Top-left hot corner",
+    k6: "Trigger Overview (pointer / touch)",
+    k6k: "↖ Hot corner · Bottom / Top-left swipe",
+    k7: "Isolated Run Dialog (type r to restart)",
     cmd_lang: "Rescue & Safe Mode",
     copy: "Copy",
     copied: "Copied",

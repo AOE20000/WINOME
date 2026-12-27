@@ -287,4 +287,17 @@ inline AppGridTouchIntent classify_app_grid_tile_motion(bool is_touch,
   return AppGridTouchIntent::CancelPress;
 }
 
+// Unified long-press-to-context-menu delay (milliseconds) shared by App Grid,
+// Folder Dialog, Dash, and Overview window thumbnails for both mouse and touch:
+// holding still opens the context menu without cancelling the active press;
+// continuing to drag past the threshold dismisses the menu and enters drag.
+inline constexpr unsigned int kLongPressMenuDelayMs = 380u;
+
+inline bool should_transition_long_press_menu_to_drag(bool menu_opened,
+                                                      double dx,
+                                                      double dy,
+                                                      double threshold_px) {
+  return menu_opened && std::hypot(dx, dy) >= threshold_px;
+}
+
 }  // namespace winome

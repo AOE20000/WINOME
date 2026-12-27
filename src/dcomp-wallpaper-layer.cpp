@@ -1772,9 +1772,23 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
     }
   }
 
-  impl_->live_dwm_active = any_live_dwm;
+  // Keep live_hwnd continuously visible while Overview is visible and any slot
+  // still holds a registered live-wallpaper DWM thumbnail so transient
+  // off-screen frames during rapid touch workspace switching or peeking never
+  // thrash SW_HIDE -> SW_SHOWWINDOW (which causes a 1-frame DWM rebind black
+  // flash).
+  bool any_live_thumb_registered = any_live_dwm;
+  if (!any_live_thumb_registered) {
+    for (const auto& s : impl_->slots) {
+      if (s.live_thumb != nullptr) {
+        any_live_thumb_registered = true;
+        break;
+      }
+    }
+  }
+  impl_->live_dwm_active = any_live_thumb_registered;
   if (impl_->live_hwnd != nullptr) {
-    const bool want_live_vis = (impl_->visible && any_live_dwm);
+    const bool want_live_vis = (impl_->visible && any_live_thumb_registered);
     const bool cur_live_vis = (IsWindowVisible(impl_->live_hwnd) != FALSE);
     if (want_live_vis != cur_live_vis) {
       if (want_live_vis) {

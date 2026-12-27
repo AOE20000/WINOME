@@ -827,11 +827,16 @@ struct RawTouchFrameTracker {
     POINT start_pt{};
     POINT cur_pt{};
     int64_t last_us = 0;
+    int64_t missing_since_us = 0;
     bool active = false;
+    bool missing = false;
     bool seen_in_gesture = false;
   };
 
   static constexpr size_t kMaxContacts = 16;
+  // Brief capacitive micro-dropout hold while sibling contacts remain active
+  // (absorbs 1-3 dropped HID frames on 2/3-finger swipes without breaking count).
+  static constexpr int64_t kPartialDropoutHoldUs = 55000;
   Contact contacts[kMaxContacts]{};
   int max_fingers = 0;
   int active_fingers = 0;
@@ -858,8 +863,11 @@ struct RawTouchFrameTracker {
     }
 
     if (frame_active.empty()) {
-      for (auto& c : contacts)
+      for (auto& c : contacts) {
         c.active = false;
+        c.missing = false;
+        c.missing_since_us = 0;
+      }
       active_fingers = 0;
       return 0;
     }
@@ -914,15 +922,27 @@ struct RawTouchFrameTracker {
         c.cur_pt = s.pt;
       }
       c.active = true;
+      c.missing = false;
+      c.missing_since_us = 0;
       c.last_us = now_us;
       present[static_cast<size_t>(match)] = true;
     }
 
     int act = 0;
     for (size_t i = 0; i < kMaxContacts; ++i) {
-      if (!present[i])
-        contacts[i].active = false;
-      if (contacts[i].active)
+      auto& c = contacts[i];
+      if (!present[i] && c.active) {
+        if (!c.missing) {
+          c.missing = true;
+          c.missing_since_us = now_us;
+        }
+        if ((now_us - c.missing_since_us) >= kPartialDropoutHoldUs) {
+          c.active = false;
+          c.missing = false;
+          c.missing_since_us = 0;
+        }
+      }
+      if (c.active)
         ++act;
     }
     active_fingers = act;
@@ -1317,6 +1337,50 @@ inline bool should_take_pending_activate_on_hide(bool has_pending,
     return false;
   return same_monitor || was_overview_fg ||
          (!other_view_open && !other_view_visible);
+}
+
+// Pure brief touch-dropout grace policy for active continuous swipes:
+// capacitive digitizers frequently drop 1-3 HID packets (8-35ms) on dry
+// fingertips or light edge pressure. Holding active swipe state across these
+// brief dropouts prevents premature snapbacks, double-triggered workspace
+// switches, and broken multi-finger peek gestures while still feeling snappy
+// on genuine lifts.
+inline constexpr int64_t kSwipePartialDropoutGraceUs = 55000;  // 55 ms
+inline constexpr int64_t kSwipeFullDropoutGraceUs = 36000;     // 36 ms
+inline constexpr double kSwipeDropoutRecoveryMaxJumpPx = 220.0;
+
+inline bool should_defer_swipe_lift_for_dropout(bool has_remaining_contacts,
+                                                int64_t elapsed_us) {
+  const int64_t grace_us = has_remaining_contacts ? kSwipePartialDropoutGraceUs
+                                                  : kSwipeFullDropoutGraceUs;
+  return elapsed_us >= 0 && elapsed_us < grace_us;
+}
+
+inline bool is_swipe_dropout_recovery_coherent(double prev_x, double prev_y,
+                                               double cur_x, double cur_y) {
+  return std::hypot(cur_x - prev_x, cur_y - prev_y) <=
+         kSwipeDropoutRecoveryMaxJumpPx;
+}
+
+// Pure swipe-open uncloak safety policy: when an opening vertical swipe ends
+// (quick flick up from bottom edge / 3-finger swipe) while Overview is still
+// DWM-cloaked awaiting GTK4 Frame 0 paint, NEVER force an early uncloak (which
+// exposes an unpainted solid-black GTK4 surface). If the swipe cancelled back
+// to HIDDEN, hide immediately while still cloaked; otherwise defer starting
+// the spring settle until after Frame 0 paint completes.
+enum class SwipeEndCloakAction {
+  NormalUncloaked = 0,     // Already visible; run settle transition immediately
+  HideWhileCloaked,        // Cancelled to HIDDEN before Frame 0; hide without uncloaking
+  DeferUntilAfterPaint,    // Opening to Picker/AppGrid; wait for Frame 0 paint then settle
+};
+
+inline SwipeEndCloakAction resolve_swipe_end_cloak_action(
+    bool cloaked_for_open,
+    bool target_is_hidden) {
+  if (!cloaked_for_open)
+    return SwipeEndCloakAction::NormalUncloaked;
+  return target_is_hidden ? SwipeEndCloakAction::HideWhileCloaked
+                          : SwipeEndCloakAction::DeferUntilAfterPaint;
 }
 
 }  // namespace winome

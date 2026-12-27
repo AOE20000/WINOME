@@ -40,13 +40,118 @@ constexpr int kOffscreenParkY = -32000;
 
 std::atomic<DWORD> g_explorer_pid{0};
 std::atomic<bool> g_allow_snap_layouts_bar{true};
+std::atomic<uint64_t> g_hw_osd_burst_until_tick{0};
 std::atomic<HWND> g_hw_osd_hwnd{nullptr};
-std::atomic<HWND> g_hw_osd_candidate_hwnd{nullptr};
 std::atomic<HWND> g_hw_osd_rgn_hwnd{nullptr};
+constexpr size_t kMaxWatchedXamls = 8;
+std::atomic<HWND> g_watched_xamls[kMaxWatchedXamls]{};
+std::atomic<HWND> g_suppressed_snap_bars[kMaxWatchedXamls]{};
 std::mutex g_hw_osd_rect_mu;
 HWND g_hw_osd_rect_owner = nullptr;
 RECT g_hw_osd_orig_rect{0, 0, 0, 0};
 bool g_hw_osd_has_orig_rect = false;
+struct SavedSnapBarRect {
+  HWND hwnd = nullptr;
+  RECT rect{0, 0, 0, 0};
+};
+std::mutex g_snap_bar_rect_mu;
+SavedSnapBarRect g_snap_bar_orig_rects[kMaxWatchedXamls]{};
+
+bool is_hw_osd_burst_active() {
+  return GetTickCount64() <
+         g_hw_osd_burst_until_tick.load(std::memory_order_acquire);
+}
+
+void remember_watched_xaml(HWND hwnd) {
+  if (hwnd == nullptr)
+    return;
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    if (g_watched_xamls[i].load(std::memory_order_acquire) == hwnd)
+      return;
+  }
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    HWND cur = g_watched_xamls[i].load(std::memory_order_acquire);
+    if (cur == nullptr || !IsWindow(cur)) {
+      if (g_watched_xamls[i].compare_exchange_strong(
+              cur, hwnd, std::memory_order_acq_rel)) {
+        return;
+      }
+    }
+  }
+  g_watched_xamls[0].store(hwnd, std::memory_order_release);
+}
+
+bool is_watched_xaml_hwnd(HWND hwnd) {
+  if (hwnd == nullptr)
+    return false;
+  if (hwnd == g_hw_osd_hwnd.load(std::memory_order_acquire))
+    return true;
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    if (g_watched_xamls[i].load(std::memory_order_acquire) == hwnd ||
+        g_suppressed_snap_bars[i].load(std::memory_order_acquire) == hwnd) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool is_suppressed_snap_bar_hwnd(HWND hwnd) {
+  if (hwnd == nullptr)
+    return false;
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    if (g_suppressed_snap_bars[i].load(std::memory_order_acquire) == hwnd)
+      return true;
+  }
+  return false;
+}
+
+void remember_suppressed_snap_bar(HWND hwnd) {
+  if (hwnd == nullptr)
+    return;
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    if (g_suppressed_snap_bars[i].load(std::memory_order_acquire) == hwnd)
+      return;
+  }
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    HWND cur = g_suppressed_snap_bars[i].load(std::memory_order_acquire);
+    if (cur == nullptr || !IsWindow(cur)) {
+      if (g_suppressed_snap_bars[i].compare_exchange_strong(
+              cur, hwnd, std::memory_order_acq_rel)) {
+        return;
+      }
+    }
+  }
+  g_suppressed_snap_bars[0].store(hwnd, std::memory_order_release);
+}
+
+void save_snap_bar_orig_rect(HWND hwnd, const RECT& r) {
+  std::lock_guard<std::mutex> lk(g_snap_bar_rect_mu);
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    if (g_snap_bar_orig_rects[i].hwnd == hwnd)
+      return;
+  }
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    if (g_snap_bar_orig_rects[i].hwnd == nullptr ||
+        !IsWindow(g_snap_bar_orig_rects[i].hwnd)) {
+      g_snap_bar_orig_rects[i] = SavedSnapBarRect{hwnd, r};
+      return;
+    }
+  }
+  g_snap_bar_orig_rects[0] = SavedSnapBarRect{hwnd, r};
+}
+
+bool take_snap_bar_orig_rect(HWND hwnd, RECT* out_rect) {
+  std::lock_guard<std::mutex> lk(g_snap_bar_rect_mu);
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    if (g_snap_bar_orig_rects[i].hwnd == hwnd) {
+      if (out_rect != nullptr)
+        *out_rect = g_snap_bar_orig_rects[i].rect;
+      g_snap_bar_orig_rects[i].hwnd = nullptr;
+      return true;
+    }
+  }
+  return false;
+}
 
 std::wstring window_title(HWND hwnd) {
   wchar_t buffer[kClassBuffer] = {0};
@@ -131,42 +236,56 @@ bool is_top_snap_layout_bar_window(HWND hwnd) {
   return is_top_snap_layout_bar_rect(r, mi.rcMonitor);
 }
 
-// True when @hwnd is a fullscreen Alt-Tab/Task View switcher, a half-screen
-// Snap Assist overlay (Win+Left/Right), or (when enabled in Settings) Windows
-// 11's top-center Snap Layouts bar that must NOT be suppressed like small
-// Explorer volume/brightness/notification flyouts.
-bool should_preserve_xaml_island(HWND hwnd) {
-  RECT r;
+// Classify an Explorer XamlExplorerHostIslandWindow by its live screen rect.
+XamlIslandAction classify_xaml_island_window(HWND hwnd, bool allow_flyout) {
+  RECT r{};
   if (!GetWindowRect(hwnd, &r))
-    return false;
+    return XamlIslandAction::WaitForGeometry;
   if (is_offscreen_parked_rect(r))
-    return false;
+    return XamlIslandAction::WaitForGeometry;
 
   HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
   MONITORINFO mi{};
   mi.cbSize = sizeof(mi);
-  if (!GetMonitorInfoW(mon, &mi))
-    return false;
+  if (mon == nullptr || !GetMonitorInfoW(mon, &mi))
+    return XamlIslandAction::WaitForGeometry;
 
-  return should_preserve_xaml_island_rect(
-      r, mi.rcMonitor, g_allow_snap_layouts_bar.load(std::memory_order_acquire));
+  return classify_xaml_island_action(
+      r, mi.rcMonitor, g_allow_snap_layouts_bar.load(std::memory_order_acquire),
+      allow_flyout);
 }
 
-// Release any speculative 0x0 candidate cloak / region when a tracked XAML
-// island resolves to a preserved system overlay (such as Top Snap Layouts).
-void uncloak_preserved_xaml_island(HWND hwnd) {
-  if (hwnd == nullptr || !IsWindow(hwnd))
+// True when @hwnd is a fullscreen Alt-Tab/Task View switcher, a half-screen
+// Snap Assist overlay (Win+Left/Right), Maximize-hover Snap Layouts, or (when
+// enabled in Settings) Windows 11's top-center Snap Layouts bar.
+bool should_preserve_xaml_island(HWND hwnd) {
+  return classify_xaml_island_window(hwnd, false) == XamlIslandAction::Preserve;
+}
+
+void restore_suppressed_snap_bar_hwnd(HWND hwnd, bool restore_pos_if_parked) {
+  if (hwnd == nullptr)
     return;
-  HWND cand = hwnd;
-  g_hw_osd_candidate_hwnd.compare_exchange_strong(cand, nullptr,
-                                                  std::memory_order_acq_rel);
-  HWND tracked = hwnd;
-  g_hw_osd_hwnd.compare_exchange_strong(tracked, nullptr,
-                                        std::memory_order_acq_rel);
-  HWND rgn_owner = hwnd;
-  if (g_hw_osd_rgn_hwnd.compare_exchange_strong(rgn_owner, nullptr,
-                                                std::memory_order_acq_rel)) {
+  bool was_suppressed = false;
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    HWND cur = hwnd;
+    if (g_suppressed_snap_bars[i].compare_exchange_strong(
+            cur, nullptr, std::memory_order_acq_rel)) {
+      was_suppressed = true;
+    }
+  }
+  RECT saved_rc{};
+  const bool has_saved = take_snap_bar_orig_rect(hwnd, &saved_rc);
+  if (!IsWindow(hwnd))
+    return;
+  if (was_suppressed)
     SetWindowRgn(hwnd, nullptr, FALSE);
+  if (restore_pos_if_parked) {
+    RECT r{};
+    if (GetWindowRect(hwnd, &r) && is_offscreen_parked_rect(r) && has_saved) {
+      SetWindowPos(hwnd, nullptr, saved_rc.left, saved_rc.top, 0, 0,
+                   SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                       SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+    }
   }
   DWORD cloaked = 0;
   if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked,
@@ -175,6 +294,112 @@ void uncloak_preserved_xaml_island(HWND hwnd) {
     BOOL uncloak = FALSE;
     DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
   }
+}
+
+void restore_suppressed_snap_bar_windows() {
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    HWND h = g_suppressed_snap_bars[i].exchange(nullptr,
+                                                std::memory_order_acq_rel);
+    if (h != nullptr) {
+      RECT saved_rc{};
+      const bool has_saved = take_snap_bar_orig_rect(h, &saved_rc);
+      if (IsWindow(h)) {
+        SetWindowRgn(h, nullptr, FALSE);
+        RECT r{};
+        if (GetWindowRect(h, &r) && is_offscreen_parked_rect(r) && has_saved) {
+          SetWindowPos(h, nullptr, saved_rc.left, saved_rc.top, 0, 0,
+                       SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                           SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+        }
+        BOOL uncloak = FALSE;
+        DwmSetWindowAttribute(h, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+      }
+    }
+  }
+  // Also uncloak any watched or pre-existing Explorer XAML island currently
+  // cloaked as a Snap Bar / preserved surface (including one left cloaked by a
+  // prior run) so toggling allow_windows_snap_bar ON takes effect immediately.
+  EnumWindows(
+      [](HWND h, LPARAM) -> BOOL {
+        if (h == g_hw_osd_hwnd.load(std::memory_order_acquire))
+          return TRUE;
+        wchar_t cls[kClassBuffer] = {0};
+        if (GetClassNameW(h, cls, kClassBuffer) <= 0 ||
+            wcscmp(cls, kXamlIslandClass) != 0) {
+          return TRUE;
+        }
+        if (!belongs_to_explorer_fast(h))
+          return TRUE;
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked,
+                                            sizeof(cloaked))) &&
+            (cloaked & 0x1u) != 0) {
+          const XamlIslandAction act = classify_xaml_island_window(h, false);
+          if (act == XamlIslandAction::Preserve ||
+              act == XamlIslandAction::WaitForGeometry) {
+            BOOL uncloak = FALSE;
+            DwmSetWindowAttribute(h, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+          }
+        }
+        return TRUE;
+      },
+      0);
+}
+
+// Release any stale cloak / 0x0 region when a tracked XAML island resolves to
+// a preserved system overlay (such as Top Snap Layouts, Alt+Tab, Snap Assist).
+void uncloak_preserved_xaml_island(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+  HWND tracked = hwnd;
+  g_hw_osd_hwnd.compare_exchange_strong(tracked, nullptr,
+                                        std::memory_order_acq_rel);
+  HWND rgn_owner = hwnd;
+  if (g_hw_osd_rgn_hwnd.compare_exchange_strong(rgn_owner, nullptr,
+                                                std::memory_order_acq_rel)) {
+    SetWindowRgn(hwnd, nullptr, FALSE);
+  }
+  if (is_suppressed_snap_bar_hwnd(hwnd)) {
+    restore_suppressed_snap_bar_hwnd(hwnd, /*restore_pos_if_parked=*/false);
+    return;
+  }
+  DWORD cloaked = 0;
+  if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked,
+                                      sizeof(cloaked))) &&
+      (cloaked & 0x1u) != 0) {
+    BOOL uncloak = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+  }
+}
+
+// Suppress Windows 11's Top Snap Layouts drag bar when disabled in Settings:
+// unlike plain DWMWA_CLOAK (which leaves the window invisible yet still
+// hit-testable/triggerable on drag-to-top), attaching an empty 0x0 region and
+// parking it off-screen disables both visual rendering AND drag-zone hit-tests
+// while remaining cleanly reversible when toggled back ON or when WINOME exits.
+void suppress_top_snap_bar(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+  remember_watched_xaml(hwnd);
+  const bool already_tracked = is_suppressed_snap_bar_hwnd(hwnd);
+  remember_suppressed_snap_bar(hwnd);
+
+  BOOL cloak = TRUE;
+  DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+  if (!already_tracked) {
+    if (HRGN empty_rgn = CreateRectRgn(0, 0, 0, 0)) {
+      if (SetWindowRgn(hwnd, empty_rgn, FALSE) == 0)
+        DeleteObject(empty_rgn);
+    }
+  }
+  RECT r{};
+  if (GetWindowRect(hwnd, &r) && !is_offscreen_parked_rect(r)) {
+    save_snap_bar_orig_rect(hwnd, r);
+    SetWindowPos(hwnd, HWND_BOTTOM, kOffscreenParkX, kOffscreenParkY, 0, 0,
+                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                     SWP_ASYNCWINDOWPOS);
+  }
+  ShowWindowAsync(hwnd, SW_HIDE);
 }
 
 bool is_hardware_osd_window_rect(HWND hwnd, RECT* out_rect = nullptr) {
@@ -230,9 +455,7 @@ void suppress_hardware_osd(HWND hwnd) {
   DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
 
   g_hw_osd_hwnd.store(hwnd, std::memory_order_release);
-  HWND cand = hwnd;
-  g_hw_osd_candidate_hwnd.compare_exchange_strong(cand, nullptr,
-                                                  std::memory_order_acq_rel);
+  remember_watched_xaml(hwnd);
 
   if (g_hw_osd_rgn_hwnd.load(std::memory_order_acquire) != hwnd) {
     if (HRGN empty_rgn = CreateRectRgn(0, 0, 0, 0)) {
@@ -295,6 +518,9 @@ void sweep_hardware_osd_now(bool full_enum) {
       g_hw_osd_rgn_hwnd.compare_exchange_strong(rgn_owner, nullptr,
                                                 std::memory_order_acq_rel);
       tracked = nullptr;
+    } else if (classify_xaml_island_window(tracked, false) ==
+               XamlIslandAction::Preserve) {
+      uncloak_preserved_xaml_island(tracked);
     } else if (!should_preserve_xaml_island(tracked)) {
       RECT r{};
       const bool got_r = GetWindowRect(tracked, &r) != FALSE;
@@ -307,10 +533,13 @@ void sweep_hardware_osd_now(bool full_enum) {
       }
     }
   }
-  HWND cand = g_hw_osd_candidate_hwnd.load(std::memory_order_acquire);
-  if (cand != nullptr) {
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i) {
+    HWND cand = g_watched_xamls[i].load(std::memory_order_acquire);
+    if (cand == nullptr)
+      continue;
     if (!IsWindow(cand)) {
-      g_hw_osd_candidate_hwnd.store(nullptr, std::memory_order_release);
+      g_watched_xamls[i].compare_exchange_strong(cand, nullptr,
+                                                 std::memory_order_acq_rel);
     } else if (is_hardware_osd_window_rect(cand)) {
       suppress_hardware_osd(cand);
     }
@@ -561,33 +790,58 @@ void seed_tracked_explorer_taskbars() {
   }
 }
 
+void apply_xaml_island_policy(HWND hwnd, DWORD event, bool allow_flyout) {
+  const bool belongs_explorer = belongs_to_explorer_fast(hwnd);
+  const bool explorer_untitled = belongs_explorer && window_title(hwnd).empty();
+  if (belongs_explorer)
+    remember_watched_xaml(hwnd);
+
+  const XamlIslandAction action =
+      classify_xaml_island_window(hwnd, allow_flyout);
+  switch (action) {
+    case XamlIslandAction::Preserve:
+      uncloak_preserved_xaml_island(hwnd);
+      return;
+    case XamlIslandAction::SuppressHardwareOsd:
+      if (explorer_untitled)
+        suppress_hardware_osd(hwnd);
+      else if (!allow_flyout)
+        suppress_window(hwnd);
+      return;
+    case XamlIslandAction::SuppressTopSnapBar:
+      suppress_top_snap_bar(hwnd);
+      return;
+    case XamlIslandAction::SuppressShellFlyout:
+      if (!allow_flyout)
+        suppress_window(hwnd);
+      return;
+    case XamlIslandAction::WaitForGeometry:
+      // 0x0 or offscreen-parked rect: keep suppressing if this is the known
+      // hardware OSD singleton, and ONLY speculatively pre-cloak a newly
+      // created untitled Explorer island during an active volume/brightness
+      // OSD burst so Top Snap Bar / maximize-hover Snap Layouts are NEVER
+      // speculatively cloaked on creation.
+      if (explorer_untitled &&
+          hwnd == g_hw_osd_hwnd.load(std::memory_order_acquire)) {
+        suppress_hardware_osd(hwnd);
+      } else if (explorer_untitled && event == EVENT_OBJECT_CREATE &&
+                 !allow_flyout && is_hw_osd_burst_active()) {
+        BOOL cloak = TRUE;
+        DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+      }
+      return;
+  }
+}
+
 void on_window_event(DWORD event, HWND hwnd) {
   if (event == EVENT_OBJECT_LOCATIONCHANGE) {
-    HWND tracked = g_hw_osd_hwnd.load(std::memory_order_acquire);
-    HWND cand = g_hw_osd_candidate_hwnd.load(std::memory_order_acquire);
-    if (hwnd != tracked && hwnd != cand)
+    if (!is_watched_xaml_hwnd(hwnd))
       return;
     RECT r{};
     if (!GetWindowRect(hwnd, &r) || is_offscreen_parked_rect(r))
       return;
-    if (should_preserve_xaml_island(hwnd)) {
-      if (hwnd == tracked)
-        g_hw_osd_hwnd.compare_exchange_strong(tracked, nullptr,
-                                              std::memory_order_acq_rel);
-      if (hwnd == cand)
-        g_hw_osd_candidate_hwnd.compare_exchange_strong(
-            cand, nullptr, std::memory_order_acq_rel);
-      HWND rgn_owner = hwnd;
-      if (g_hw_osd_rgn_hwnd.compare_exchange_strong(rgn_owner, nullptr,
-                                                    std::memory_order_acq_rel)) {
-        SetWindowRgn(hwnd, nullptr, FALSE);
-      }
-      BOOL cloak = FALSE;
-      DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
-      return;
-    }
-    if (hwnd == tracked || is_hardware_osd_window_rect(hwnd))
-      suppress_hardware_osd(hwnd);
+    const bool allow_flyout = is_native_flyout_window_active();
+    apply_xaml_island_policy(hwnd, event, allow_flyout);
     return;
   }
 
@@ -644,26 +898,8 @@ void on_window_event(DWORD event, HWND hwnd) {
         dismiss_native_taskview_hwnd(hwnd);
         break;
       }
-      if (wcscmp(cls, kXamlIslandClass) == 0 &&
-          should_preserve_xaml_island(hwnd)) {
-        uncloak_preserved_xaml_island(hwnd);
-        break;
-      }
-      // Win11 singleton hardware volume/brightness OSD reappears via uncloak
-      // on explorer.exe's untitled XamlExplorerHostIslandWindow.
-      if (wcscmp(cls, kXamlIslandClass) == 0 &&
-          window_title(hwnd).empty() &&
-          !should_preserve_xaml_island(hwnd) &&
-          belongs_to_explorer_fast(hwnd)) {
-        RECT r{};
-        const bool is_hw_osd = is_hardware_osd_window_rect(hwnd, &r);
-        const bool is_tracked =
-            (hwnd == g_hw_osd_hwnd.load(std::memory_order_acquire));
-        if (is_hw_osd || is_tracked)
-          suppress_hardware_osd(hwnd);
-        else if (!allow_flyout)
-          suppress_window(hwnd);
-      }
+      if (wcscmp(cls, kXamlIslandClass) == 0)
+        apply_xaml_island_policy(hwnd, event, allow_flyout);
       break;
     }
     case EVENT_OBJECT_SHOW:
@@ -712,39 +948,8 @@ void on_window_event(DWORD event, HWND hwnd) {
         dismiss_native_taskview_hwnd(hwnd);
         break;
       }
-      if (wcscmp(cls, kXamlIslandClass) == 0 &&
-          should_preserve_xaml_island(hwnd)) {
-        uncloak_preserved_xaml_island(hwnd);
-        break;
-      }
-
-      // Suppress XAML islands (flyouts, notification center) EXCEPT fullscreen
-      // Alt-Tab/Task View, Snap Assist, and user-triggered Win+K/P/A flyouts.
-      if (wcscmp(cls, kXamlIslandClass) == 0 &&
-          !should_preserve_xaml_island(hwnd)) {
-        RECT r{};
-        const bool explorer_untitled =
-            window_title(hwnd).empty() && belongs_to_explorer_fast(hwnd);
-        const bool is_hw_osd =
-            explorer_untitled && is_hardware_osd_window_rect(hwnd, &r);
-        const bool is_tracked =
-            explorer_untitled &&
-            hwnd == g_hw_osd_hwnd.load(std::memory_order_acquire);
-        if (is_hw_osd || is_tracked) {
-          suppress_hardware_osd(hwnd);
-        } else if (explorer_untitled && event == EVENT_OBJECT_CREATE) {
-          // Track newly created untitled Explorer XAML islands (often 0x0 at
-          // creation time) so EVENT_OBJECT_LOCATIONCHANGE catches them the
-          // instant Explorer sizes/moves them to bottom-center, before Frame 1.
-          g_hw_osd_candidate_hwnd.store(hwnd, std::memory_order_release);
-          if (!allow_flyout) {
-            BOOL cloak = TRUE;
-            DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
-          }
-        } else if (!allow_flyout) {
-          suppress_window(hwnd);
-        }
-      }
+      if (wcscmp(cls, kXamlIslandClass) == 0)
+        apply_xaml_island_policy(hwnd, event, allow_flyout);
       break;
     }
     default:
@@ -782,9 +987,7 @@ void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
         NativeTaskbar::rehide_now(hwnd);
       return;
     }
-    HWND tracked = g_hw_osd_hwnd.load(std::memory_order_acquire);
-    HWND cand = g_hw_osd_candidate_hwnd.load(std::memory_order_acquire);
-    if (hwnd != tracked && hwnd != cand)
+    if (!is_watched_xaml_hwnd(hwnd))
       return;
   }
 
@@ -876,6 +1079,8 @@ void on_win_event_hook_config_changed(void*) {
 
 void win_event_hook_set_allow_snap_layouts_bar(bool allow) {
   g_allow_snap_layouts_bar.store(allow, std::memory_order_release);
+  if (allow)
+    restore_suppressed_snap_bar_windows();
 }
 
 bool win_event_hook_get_allow_snap_layouts_bar() {
@@ -950,6 +1155,13 @@ void win_event_hook_uncloak_suppressed_edge_popups() {
 void win_event_hook_suppress_hardware_osd_burst() {
   if (g_session_locked.load(std::memory_order_acquire))
     return;
+  const uint64_t until = GetTickCount64() + kHwOsdBurstDurationMs;
+  uint64_t prev = g_hw_osd_burst_until_tick.load(std::memory_order_relaxed);
+  while (until > prev &&
+         !g_hw_osd_burst_until_tick.compare_exchange_weak(
+             prev, until, std::memory_order_release,
+             std::memory_order_relaxed)) {
+  }
   const DWORD tid = g_hook_tid.load(std::memory_order_acquire);
   if (tid != 0)
     PostThreadMessageW(tid, kMsgSuppressHwOsdBurst, 0, 0);
@@ -966,10 +1178,12 @@ void start_win_event_hook() {
 void restore_suppressed_shell_windows() {
   win_event_hook_uncloak_suppressed_taskview();
   win_event_hook_uncloak_suppressed_edge_popups();
+  restore_suppressed_snap_bar_windows();
   EnumWindows(restore_xaml_top_proc, 0);
   g_hw_osd_hwnd.store(nullptr, std::memory_order_release);
-  g_hw_osd_candidate_hwnd.store(nullptr, std::memory_order_release);
   g_hw_osd_rgn_hwnd.store(nullptr, std::memory_order_release);
+  for (size_t i = 0; i < kMaxWatchedXamls; ++i)
+    g_watched_xamls[i].store(nullptr, std::memory_order_release);
   std::lock_guard<std::mutex> lk(g_hw_osd_rect_mu);
   g_hw_osd_rect_owner = nullptr;
   g_hw_osd_has_orig_rect = false;

@@ -63,7 +63,6 @@ constexpr double kDividerLeewayPx = 20.0;       // GNOME iconGrid.js LEFT/RIGHT_
 constexpr double kIconPositionDelayMs = 10.0;   // GNOME iconGrid.js ICON_POSITION_DELAY
 constexpr double kIconMoveDurationMs = 200.0;   // GNOME animateIconPosition EASE_OUT_QUAD
 constexpr double kFolderDialogAnimMs = 200.0;   // GNOME appDisplay.js FOLDER_DIALOG_ANIMATION_TIME
-constexpr guint kTouchTileLongPressMs = 280;    // touch hold before icon drag arms (short swipe flips pages)
 constexpr double kEdgeHintWidthPx = 72.0;
 
 inline AnimPolicy
@@ -417,6 +416,8 @@ struct WinomeFolderZoomBin {
   GtkWidget parent_instance;
   GtkWidget *child;
   double scale;
+  double offset_x;
+  double offset_y;
 };
 
 struct WinomeFolderZoomBinClass {
@@ -464,11 +465,14 @@ winome_folder_zoom_bin_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
   if (self->child == nullptr)
     return;
   const double s = std::clamp (self->scale, 0.05, 2.0);
-  if (std::abs (s - 1.0) > 1e-3) {
+  const float ox = static_cast<float> (self->offset_x);
+  const float oy = static_cast<float> (self->offset_y);
+  if (std::abs (s - 1.0) > 1e-3 || std::abs (ox) > 0.25f ||
+      std::abs (oy) > 0.25f) {
     const float cx = static_cast<float> (gtk_widget_get_width (widget)) * 0.5f;
     const float cy = static_cast<float> (gtk_widget_get_height (widget)) * 0.5f;
     gtk_snapshot_save (snapshot);
-    graphene_point_t p_in = GRAPHENE_POINT_INIT (cx, cy);
+    graphene_point_t p_in = GRAPHENE_POINT_INIT (cx + ox, cy + oy);
     graphene_point_t p_out = GRAPHENE_POINT_INIT (-cx, -cy);
     gtk_snapshot_translate (snapshot, &p_in);
     gtk_snapshot_scale (snapshot, static_cast<float> (s),
@@ -975,6 +979,8 @@ winome_folder_zoom_bin_init (WinomeFolderZoomBin *self)
 {
   self->child = nullptr;
   self->scale = 1.0;
+  self->offset_x = 0.0;
+  self->offset_y = 0.0;
   gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
 }
 
@@ -995,20 +1001,27 @@ winome_folder_zoom_bin_new (GtkWidget *child)
       g_object_new (WINOME_TYPE_FOLDER_ZOOM_BIN, nullptr));
   bin->child = child;
   bin->scale = 1.0;
+  bin->offset_x = 0.0;
+  bin->offset_y = 0.0;
   if (child != nullptr)
     gtk_widget_set_parent (child, GTK_WIDGET (bin));
   return GTK_WIDGET (bin);
 }
 
 void
-winome_folder_zoom_bin_set_scale (GtkWidget *bin_w, double scale)
+winome_folder_zoom_bin_set_transform (GtkWidget *bin_w, double scale,
+                                      double offset_x, double offset_y)
 {
   if (bin_w == nullptr)
     return;
   auto *bin = WINOME_FOLDER_ZOOM_BIN (bin_w);
   const double clamped = std::clamp (scale, 0.05, 2.0);
-  if (std::abs (bin->scale - clamped) > 1e-4) {
+  if (std::abs (bin->scale - clamped) > 1e-4 ||
+      std::abs (bin->offset_x - offset_x) > 0.25 ||
+      std::abs (bin->offset_y - offset_y) > 0.25) {
     bin->scale = clamped;
+    bin->offset_x = offset_x;
+    bin->offset_y = offset_y;
     gtk_widget_queue_draw (bin_w);
   }
 }
@@ -1186,6 +1199,7 @@ struct MainDragState {
   bool active = false;
   bool is_touch = false;
   bool long_press_armed = false;
+  bool long_press_menu_opened = false;
   guint long_press_timer = 0;
   bool is_folder = false;
   std::string item_id;
@@ -1225,6 +1239,10 @@ struct MainDragState {
 struct FolderDragState {
   bool pressed = false;
   bool active = false;
+  bool is_touch = false;
+  bool long_press_armed = false;
+  bool long_press_menu_opened = false;
+  guint long_press_timer = 0;
   std::string folder_id;
   AppEntry entry;
   int src_index = -1;
@@ -1307,6 +1325,8 @@ struct WinomeAppGrid {
   guint folder_pos_idle = 0;
   guint folder_fade_source = 0;
   gint64 folder_fade_start_us = 0;
+  double folder_fade_dur_ms = kFolderDialogAnimMs;
+  double folder_coord_div = 1.0;
   guint main_nudge_tick_id = 0;
   gint64 main_nudge_last_us = 0;
   guint folder_nudge_tick_id = 0;
@@ -2119,15 +2139,25 @@ show_folder_context_menu (GtkWidget *tile, WinomeAppGrid *self,
 void
 on_tile_clicked (GtkButton *btn, gpointer user_data)
 {
+  auto *ctx = static_cast<TileActionCtx *> (user_data);
+  if (ctx == nullptr || ctx->self == nullptr)
+    return;
+  if (ctx->self->active_menu != nullptr &&
+      ctx->self->menu_tile == GTK_WIDGET (btn)) {
+    return;
+  }
   const gint64 last_lp = static_cast<gint64> (reinterpret_cast<intptr_t> (
       g_object_get_data (G_OBJECT (btn), "winome-tile-lp-us")));
   if (last_lp > 0 && (g_get_monotonic_time () - last_lp) < 600000) {
     g_object_set_data (G_OBJECT (btn), "winome-tile-lp-us", nullptr);
     return;
   }
-  auto *ctx = static_cast<TileActionCtx *> (user_data);
-  if ((ctx->self->main_drag != nullptr && ctx->self->main_drag->active) ||
-      (ctx->self->folder_drag != nullptr && ctx->self->folder_drag->active)) {
+  if ((ctx->self->main_drag != nullptr &&
+       (ctx->self->main_drag->active ||
+        ctx->self->main_drag->long_press_menu_opened)) ||
+      (ctx->self->folder_drag != nullptr &&
+       (ctx->self->folder_drag->active ||
+        ctx->self->folder_drag->long_press_menu_opened))) {
     return;
   }
   bool ctrl = (GetKeyState (VK_CONTROL) & 0x8000) != 0;
@@ -2166,29 +2196,6 @@ on_tile_right_click (GtkGestureClick *gesture, int n_press G_GNUC_UNUSED,
 }
 
 void
-on_tile_long_press (GtkGestureLongPress *gesture, double x G_GNUC_UNUSED,
-                    double y G_GNUC_UNUSED, gpointer user_data)
-{
-  auto *ctx = static_cast<TileActionCtx *> (user_data);
-  if (ctx == nullptr || ctx->self == nullptr)
-    return;
-  if ((ctx->self->main_drag != nullptr && ctx->self->main_drag->active) ||
-      (ctx->self->folder_drag != nullptr && ctx->self->folder_drag->active)) {
-    return;
-  }
-  GtkWidget *tile =
-      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
-  cancel_main_drag (ctx->self, false);
-  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-  if (tile != nullptr) {
-    g_object_set_data (G_OBJECT (tile), "winome-tile-lp-us",
-                       reinterpret_cast<gpointer> (
-                           static_cast<intptr_t> (g_get_monotonic_time ())));
-  }
-  show_tile_context_menu (tile, ctx->self, ctx->entry, ctx->in_folder_id);
-}
-
-void
 on_folder_tile_right_click (GtkGestureClick *gesture, int n_press G_GNUC_UNUSED,
                             double x G_GNUC_UNUSED, double y G_GNUC_UNUSED,
                             gpointer user_data)
@@ -2197,27 +2204,6 @@ on_folder_tile_right_click (GtkGestureClick *gesture, int n_press G_GNUC_UNUSED,
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
   GtkWidget *tile =
       gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
-  show_folder_context_menu (tile, ctx->self, ctx->item);
-}
-
-void
-on_folder_tile_long_press (GtkGestureLongPress *gesture, double x G_GNUC_UNUSED,
-                           double y G_GNUC_UNUSED, gpointer user_data)
-{
-  auto *ctx = static_cast<FolderTileCtx *> (user_data);
-  if (ctx == nullptr || ctx->self == nullptr)
-    return;
-  if (ctx->self->main_drag != nullptr && ctx->self->main_drag->active)
-    return;
-  GtkWidget *tile =
-      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
-  cancel_main_drag (ctx->self, false);
-  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-  if (tile != nullptr) {
-    g_object_set_data (G_OBJECT (tile), "winome-tile-lp-us",
-                       reinterpret_cast<gpointer> (
-                           static_cast<intptr_t> (g_get_monotonic_time ())));
-  }
   show_folder_context_menu (tile, ctx->self, ctx->item);
 }
 
@@ -2784,11 +2770,6 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
   g_signal_connect (rclick, "released", G_CALLBACK (on_tile_right_click), ctx);
   gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (rclick));
 
-  GtkGesture *lpress = gtk_gesture_long_press_new ();
-  gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (lpress), FALSE);
-  g_signal_connect (lpress, "pressed", G_CALLBACK (on_tile_long_press), ctx);
-  gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (lpress));
-
   GtkEventController *keys = gtk_event_controller_key_new ();
   g_signal_connect (keys, "key-pressed", G_CALLBACK (on_tile_key_pressed), ctx);
   gtk_widget_add_controller (btn, keys);
@@ -2898,28 +2879,12 @@ folder_apply_window_want (WinomeAppGrid *self)
   const int h = self->folder_want.bottom - self->folder_want.top;
   if (w <= 0 || h <= 0)
     return;
-  int pos_x = self->folder_want.left;
-  int pos_y = self->folder_want.top;
-  if (self->folder_animating_open) {
-    const double elapsed_ms =
-        static_cast<double> (g_get_monotonic_time () -
-                             self->folder_fade_start_us) /
-        1000.0;
-    const AppFolderZoomFrame f = compute_app_folder_zoom_frame (
-        elapsed_ms / 200.0, true, self->folder_has_src_bounds,
-        self->folder_src_cx_px, self->folder_src_cy_px,
-        self->folder_src_size_px, self->folder_want);
-    pos_x = f.win_left;
-    pos_y = f.win_top;
-  }
-  RECT target_rc{pos_x, pos_y, pos_x + w, pos_y + h};
+  RECT target_rc = self->folder_want;
   HMONITOR fmon = MonitorFromRect (&target_rc, MONITOR_DEFAULTTONEAREST);
   ShellLayerManager::instance ().place_and_commit (
       hwnd, ShellLayerBand::L5_OverviewChrome, fmon, &target_rc,
       /*show_window=*/true, /*activate=*/self->folder_editing_name,
       shell_layer_sub::kL5FolderDialog, /*bump_activation=*/true);
-  if (self->on_folder_toggled != nullptr)
-    self->on_folder_toggled (true, self->folder_toggled_data);
 }
 
 gboolean
@@ -2936,6 +2901,10 @@ folder_schedule_pos_apply (WinomeAppGrid *self)
 {
   if (self == nullptr || self->folder_pos_idle != 0)
     return;
+  if (self->folder_show_pipeline != nullptr &&
+      self->folder_show_pipeline->is_cloaked ()) {
+    return;
+  }
   self->folder_pos_idle = g_idle_add_full (
       G_PRIORITY_HIGH_IDLE, folder_pos_idle_cb, self, nullptr);
 }
@@ -2947,7 +2916,10 @@ on_folder_surface_layout (GdkSurface *surface G_GNUC_UNUSED,
 {
   auto *self = WINOME_APP_GRID (user_data);
   if (self->folder_window != nullptr &&
-      gtk_widget_get_visible (self->folder_window)) {
+      gtk_widget_get_visible (self->folder_window) &&
+      !self->folder_animating_open &&
+      (self->folder_show_pipeline == nullptr ||
+       !self->folder_show_pipeline->is_cloaked ())) {
     folder_schedule_pos_apply (self);
   }
 }
@@ -2961,7 +2933,8 @@ on_folder_window_realize (GtkWidget *widget, gpointer user_data)
     return;
   self->folder_hwnd =
       static_cast<HWND> (gdk_win32_surface_get_handle (surface));
-  folder_apply_window_want (self);
+  if (self->folder_show_pipeline == nullptr)
+    folder_apply_window_want (self);
   g_signal_connect (surface, "layout", G_CALLBACK (on_folder_surface_layout),
                     self);
 }
@@ -2969,7 +2942,9 @@ on_folder_window_realize (GtkWidget *widget, gpointer user_data)
 void
 on_folder_window_map (GtkWidget *widget G_GNUC_UNUSED, gpointer user_data)
 {
-  folder_schedule_pos_apply (WINOME_APP_GRID (user_data));
+  auto *self = WINOME_APP_GRID (user_data);
+  if (self->folder_show_pipeline == nullptr)
+    folder_schedule_pos_apply (self);
 }
 
 gboolean
@@ -2981,26 +2956,26 @@ folder_fade_tick (GtkWidget *widget, GdkFrameClock *clock G_GNUC_UNUSED,
       widget != self->folder_window) {
     return G_SOURCE_REMOVE;
   }
+  const double dur_ms = std::max (self->folder_fade_dur_ms, 1.0);
   const double elapsed_ms =
       static_cast<double> (g_get_monotonic_time () -
                            self->folder_fade_start_us) /
       1000.0;
-  const double t = std::clamp (elapsed_ms / kFolderDialogAnimMs, 0.0, 1.0);
+  const double t = std::clamp (elapsed_ms / dur_ms, 0.0, 1.0);
   const AppFolderZoomFrame f = compute_app_folder_zoom_frame (
       t, true, self->folder_has_src_bounds, self->folder_src_cx_px,
       self->folder_src_cy_px, self->folder_src_size_px, self->folder_want);
-  if (self->folder_zoom_bin != nullptr)
-    winome_folder_zoom_bin_set_scale (self->folder_zoom_bin, f.scale);
+  const double inv_div = 1.0 / std::max (self->folder_coord_div, 0.25);
+  if (self->folder_zoom_bin != nullptr) {
+    winome_folder_zoom_bin_set_transform (
+        self->folder_zoom_bin, f.scale, f.in_window_dx_px * inv_div,
+        f.in_window_dy_px * inv_div);
+  }
   gtk_widget_set_opacity (self->folder_card, f.opacity);
   if (self->content_box != nullptr)
     gtk_widget_set_opacity (self->content_box, f.bg_opacity);
   if (self->folder_src_tile != nullptr && GTK_IS_WIDGET (self->folder_src_tile))
     gtk_widget_set_opacity (self->folder_src_tile, f.src_opacity);
-  if (self->folder_hwnd != nullptr && IsWindow (self->folder_hwnd)) {
-    SetWindowPos (self->folder_hwnd, nullptr, f.win_left, f.win_top, 0, 0,
-                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-                      SWP_NOOWNERZORDER);
-  }
   if (t >= 1.0) {
     self->folder_animating_open = false;
     self->folder_fade_source = 0;
@@ -3918,6 +3893,13 @@ cancel_folder_drag (WinomeAppGrid *self, bool restore_layout)
   if (self == nullptr || self->folder_drag == nullptr)
     return;
   FolderDragState *d = self->folder_drag;
+  if (d->long_press_timer != 0) {
+    g_source_remove (d->long_press_timer);
+    d->long_press_timer = 0;
+  }
+  d->is_touch = false;
+  d->long_press_armed = false;
+  d->long_press_menu_opened = false;
   cancel_folder_drag_delayed_move (self);
   if (d->edge_flip_timer != 0) {
     g_source_remove (d->edge_flip_timer);
@@ -3969,8 +3951,29 @@ on_folder_drag_edge_dwell (gpointer user_data)
   return G_SOURCE_REMOVE;
 }
 
+gboolean
+on_folder_drag_long_press_timeout (gpointer user_data)
+{
+  auto *self = WINOME_APP_GRID (user_data);
+  if (self == nullptr || self->folder_drag == nullptr)
+    return G_SOURCE_REMOVE;
+  FolderDragState *d = self->folder_drag;
+  d->long_press_timer = 0;
+  if (!d->pressed || d->active || d->src_tile == nullptr ||
+      !GTK_IS_WIDGET (d->src_tile)) {
+    return G_SOURCE_REMOVE;
+  }
+  d->long_press_armed = true;
+  d->long_press_menu_opened = true;
+  g_object_set_data (G_OBJECT (d->src_tile), "winome-tile-lp-us",
+                     reinterpret_cast<gpointer> (
+                         static_cast<intptr_t> (g_get_monotonic_time ())));
+  show_tile_context_menu (d->src_tile, self, d->entry, d->folder_id);
+  return G_SOURCE_REMOVE;
+}
+
 void
-on_folder_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
+on_folder_drag_begin (GtkGestureDrag *gesture, double start_x,
                       double start_y, gpointer user_data)
 {
   auto *self = WINOME_APP_GRID (user_data);
@@ -3979,6 +3982,17 @@ on_folder_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
     return;
   }
   cancel_folder_drag (self, false);
+  bool touch_input = false;
+  if (GdkEvent *ev = gtk_event_controller_get_current_event (
+          GTK_EVENT_CONTROLLER (gesture))) {
+    const GdkEventType et = gdk_event_get_event_type (ev);
+    touch_input = (et == GDK_TOUCH_BEGIN || et == GDK_TOUCH_UPDATE ||
+                   gdk_event_get_pointer_emulated (ev));
+  }
+  if (!touch_input) {
+    const ULONG_PTR extra = static_cast<ULONG_PTR> (GetMessageExtraInfo ());
+    touch_input = ((extra & 0xFFFFFF00UL) == 0xFF515700UL);
+  }
 
   GtkWidget *grid = get_active_folder_page_grid (self);
   if (grid == nullptr)
@@ -4000,6 +4014,9 @@ on_folder_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
       FolderDragState *d = self->folder_drag;
       d->pressed = true;
       d->active = false;
+      d->is_touch = touch_input;
+      d->long_press_armed = !touch_input;
+      d->long_press_menu_opened = false;
       d->layout_mutated = false;
       d->folder_id = self->open_folder_id;
       d->entry = tctx->entry;
@@ -4014,6 +4031,8 @@ on_folder_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
       d->src_tile = tile;
       g_object_add_weak_pointer (
           G_OBJECT (tile), reinterpret_cast<gpointer *> (&d->src_tile));
+      d->long_press_timer = g_timeout_add (
+          kLongPressMenuDelayMs, on_folder_drag_long_press_timeout, self);
       return;
     }
   }
@@ -4031,6 +4050,15 @@ on_folder_drag_update (GtkGestureDrag *gesture, double offset_x,
   if (!d->active) {
     if (dist < kDragStartThresholdPx)
       return;
+    if (d->is_touch && !d->long_press_armed) {
+      cancel_folder_drag (self, false);
+      return;
+    }
+    if (d->long_press_timer != 0) {
+      g_source_remove (d->long_press_timer);
+      d->long_press_timer = 0;
+    }
+    d->long_press_menu_opened = false;
     d->active = true;
     d->pre_drag_layout = self->layout;
     d->pre_drag_fpage = self->folder_page;
@@ -4161,6 +4189,14 @@ on_folder_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
   if (self->folder_drag == nullptr)
     return;
   if (!self->folder_drag->active) {
+    if (self->folder_drag->long_press_menu_opened &&
+        self->folder_drag->src_tile != nullptr &&
+        GTK_IS_WIDGET (self->folder_drag->src_tile)) {
+      g_object_set_data (G_OBJECT (self->folder_drag->src_tile),
+                         "winome-tile-lp-us",
+                         reinterpret_cast<gpointer> (
+                             static_cast<intptr_t> (g_get_monotonic_time ())));
+    }
     cancel_folder_drag (self, false);
     return;
   }
@@ -4264,6 +4300,7 @@ close_folder_dialog (WinomeAppGrid *self, bool immediate)
   const double src_cx = self->folder_src_cx_px;
   const double src_cy = self->folder_src_cy_px;
   const double src_sz = self->folder_src_size_px;
+  const double coord_div = std::max (self->folder_coord_div, 0.25);
   GtkWidget *src_tile = self->folder_src_tile;
   clear_folder_src_tile_weak (self, false);
 
@@ -4300,7 +4337,11 @@ close_folder_dialog (WinomeAppGrid *self, bool immediate)
   // via app_grid_get_folder_hwnd() BEFORE calling on_folder_toggled(false) so
   // Overview's restack_locked() keeps the closing dialog ABOVE Overview for
   // the entire transition!
-  if (!immediate && gtk_widget_get_visible (win) && gtk_widget_get_mapped (win)) {
+  const AnimPolicy policy = current_grid_anim_policy ();
+  const guint close_dur_ms =
+      policy.scale_duration_ms (static_cast<guint> (kFolderDialogAnimMs));
+  if (!immediate && close_dur_ms > 0 && gtk_widget_get_visible (win) &&
+      gtk_widget_get_mapped (win)) {
     gtk_widget_set_can_target (win, FALSE);
     self->closing_folder_window = win;
     self->closing_folder_hwnd = fhwnd;
@@ -4311,6 +4352,8 @@ close_folder_dialog (WinomeAppGrid *self, bool immediate)
     struct FolderCloseAnim {
       WinomeAppGrid *owner = nullptr;
       gint64 start_us = 0;
+      double dur_ms = kFolderDialogAnimMs;
+      double coord_div = 1.0;
       GtkWidget *zoom_bin = nullptr;
       GtkWidget *card = nullptr;
       GtkWidget *bg_box = nullptr;
@@ -4345,6 +4388,8 @@ close_folder_dialog (WinomeAppGrid *self, bool immediate)
     g_object_add_weak_pointer (G_OBJECT (self),
                                reinterpret_cast<gpointer *> (&anim->owner));
     anim->start_us = g_get_monotonic_time ();
+    anim->dur_ms = static_cast<double> (close_dur_ms);
+    anim->coord_div = coord_div;
     anim->zoom_bin = zoom_bin;
     anim->card = card;
     anim->hwnd = fhwnd;
@@ -4371,13 +4416,17 @@ close_folder_dialog (WinomeAppGrid *self, bool immediate)
           auto *a = static_cast<FolderCloseAnim *> (ud);
           const double t = std::clamp (
               static_cast<double> (g_get_monotonic_time () - a->start_us) /
-                  (kFolderDialogAnimMs * 1000.0),
+                  (std::max (a->dur_ms, 1.0) * 1000.0),
               0.0, 1.0);
           const AppFolderZoomFrame f = compute_app_folder_zoom_frame (
               t, false, a->has_src, a->src_cx, a->src_cy, a->src_sz,
               a->want_rc);
-          if (a->zoom_bin != nullptr)
-            winome_folder_zoom_bin_set_scale (a->zoom_bin, f.scale);
+          const double inv_div = 1.0 / std::max (a->coord_div, 0.25);
+          if (a->zoom_bin != nullptr) {
+            winome_folder_zoom_bin_set_transform (
+                a->zoom_bin, f.scale, f.in_window_dx_px * inv_div,
+                f.in_window_dy_px * inv_div);
+          }
           if (a->card != nullptr)
             gtk_widget_set_opacity (a->card, f.opacity);
           else
@@ -4386,11 +4435,6 @@ close_folder_dialog (WinomeAppGrid *self, bool immediate)
             gtk_widget_set_opacity (a->bg_box, f.bg_opacity);
           if (a->src_tile != nullptr)
             gtk_widget_set_opacity (a->src_tile, f.src_opacity);
-          if (a->hwnd != nullptr && IsWindow (a->hwnd)) {
-            SetWindowPos (a->hwnd, nullptr, f.win_left, f.win_top, 0, 0,
-                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
-                              SWP_NOOWNERZORDER);
-          }
           if (t >= 1.0) {
             if (a->bg_box != nullptr)
               gtk_widget_set_opacity (a->bg_box, 1.0);
@@ -4505,6 +4549,7 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   self->folder_want.top = mon_y + log_y * scale;
   self->folder_want.right = self->folder_want.left + win_log_size * scale;
   self->folder_want.bottom = self->folder_want.top + win_log_size * scale;
+  self->folder_coord_div = std::max (scale * folder_resid, 0.25);
   self->open_folder_id = folder.id;
 
   // Capture source folder icon screen bounds so _zoomAndFadeIn expands out of
@@ -4813,10 +4858,23 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   GtkWidget *zoom_bin = winome_folder_zoom_bin_new (card);
   gtk_widget_set_hexpand (zoom_bin, TRUE);
   gtk_widget_set_vexpand (zoom_bin, TRUE);
-  const AppFolderZoomFrame init_f = compute_app_folder_zoom_frame (
-      0.0, true, self->folder_has_src_bounds, self->folder_src_cx_px,
-      self->folder_src_cy_px, self->folder_src_size_px, self->folder_want);
-  winome_folder_zoom_bin_set_scale (zoom_bin, init_f.scale);
+  const AnimPolicy open_policy = current_grid_anim_policy ();
+  const guint open_dur_ms =
+      open_policy.scale_duration_ms (static_cast<guint> (kFolderDialogAnimMs));
+  self->folder_fade_dur_ms = static_cast<double> (open_dur_ms);
+  if (open_dur_ms > 0) {
+    const AppFolderZoomFrame init_f = compute_app_folder_zoom_frame (
+        0.0, true, self->folder_has_src_bounds, self->folder_src_cx_px,
+        self->folder_src_cy_px, self->folder_src_size_px, self->folder_want);
+    const double inv_div = 1.0 / std::max (self->folder_coord_div, 0.25);
+    winome_folder_zoom_bin_set_transform (zoom_bin, init_f.scale,
+                                          init_f.in_window_dx_px * inv_div,
+                                          init_f.in_window_dy_px * inv_div);
+    gtk_widget_set_opacity (card, 0.0);
+  } else {
+    winome_folder_zoom_bin_set_transform (zoom_bin, 1.0, 0.0, 0.0);
+    gtk_widget_set_opacity (card, 1.0);
+  }
   gtk_overlay_set_child (GTK_OVERLAY (f_overlay), zoom_bin);
 
   GtkWidget *fdrag_layer = gtk_fixed_new ();
@@ -4859,7 +4917,7 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   self->folder_drag_layer = fdrag_layer;
   self->folder_drop_indicator = fdrop_ind;
   self->folder_card = card;
-  self->folder_animating_open = true;
+  self->folder_animating_open = (open_dur_ms > 0);
   self->folder_title_stack = title_stack;
   self->folder_title_lbl = title_lbl;
   self->folder_name_entry = name_entry;
@@ -4871,8 +4929,12 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   folder_update_page_controls (self);
 
   if (self->content_box != nullptr) {
-    gtk_widget_set_opacity (self->content_box, 1.0);
+    gtk_widget_set_opacity (self->content_box, open_dur_ms > 0 ? 1.0 : 0.25);
     gtk_widget_set_can_target (self->content_box, FALSE);
+  }
+  if (open_dur_ms == 0 && self->folder_src_tile != nullptr &&
+      GTK_IS_WIDGET (self->folder_src_tile)) {
+    gtk_widget_set_opacity (self->folder_src_tile, 0.0);
   }
   if (self->on_folder_toggled != nullptr)
     self->on_folder_toggled (true, self->folder_toggled_data);
@@ -4898,28 +4960,32 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
       const int h = self->folder_want.bottom - self->folder_want.top;
       if (w <= 0 || h <= 0)
         return false;
-      const AppFolderZoomFrame f = compute_app_folder_zoom_frame (
-          0.0, true, self->folder_has_src_bounds, self->folder_src_cx_px,
-          self->folder_src_cy_px, self->folder_src_size_px, self->folder_want);
+      // Keep the folder HWND strictly stationary at folder_want so open/close
+      // zoom uses 100% atomic GPU snapshot transforms (zero SetWindowPos
+      // jitter or DWM/GTK frame-phase mismatch).
       if (out_rc != nullptr)
-        *out_rc = RECT{f.win_left, f.win_top, f.win_left + w, f.win_top + h};
+        *out_rc = self->folder_want;
       return true;
     };
-    show_cfg.on_revealed = [self, win] (HWND /*hwnd*/) {
+    show_cfg.on_revealed = [self, win, open_dur_ms] (HWND /*hwnd*/) {
       if (self->folder_window != win)
         return;
-      self->folder_fade_start_us = g_get_monotonic_time ();
-      if (self->folder_fade_source == 0) {
-        self->folder_fade_source =
-            gtk_widget_add_tick_callback (win, folder_fade_tick, self, nullptr);
+      if (open_dur_ms > 0) {
+        self->folder_fade_start_us = g_get_monotonic_time ();
+        if (self->folder_fade_source == 0) {
+          self->folder_fade_source =
+              gtk_widget_add_tick_callback (win, folder_fade_tick, self, nullptr);
+        }
+      } else {
+        self->folder_animating_open = false;
       }
-      if (self->on_folder_toggled != nullptr)
-        self->on_folder_toggled (true, self->folder_toggled_data);
     };
     self->folder_show_pipeline->begin_show (win, show_cfg);
   } else {
-    self->folder_fade_source =
-        gtk_widget_add_tick_callback (win, folder_fade_tick, self, nullptr);
+    if (open_dur_ms > 0) {
+      self->folder_fade_source =
+          gtk_widget_add_tick_callback (win, folder_fade_tick, self, nullptr);
+    }
     gtk_widget_set_visible (win, TRUE);
     folder_schedule_pos_apply (self);
   }
@@ -4943,15 +5009,24 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
 void
 on_folder_tile_clicked (GtkButton *btn, gpointer user_data)
 {
+  auto *fctx = static_cast<FolderTileCtx *> (user_data);
+  if (fctx == nullptr || fctx->self == nullptr)
+    return;
+  if (fctx->self->active_menu != nullptr &&
+      fctx->self->menu_tile == GTK_WIDGET (btn)) {
+    return;
+  }
   const gint64 last_lp = static_cast<gint64> (reinterpret_cast<intptr_t> (
       g_object_get_data (G_OBJECT (btn), "winome-tile-lp-us")));
   if (last_lp > 0 && (g_get_monotonic_time () - last_lp) < 600000) {
     g_object_set_data (G_OBJECT (btn), "winome-tile-lp-us", nullptr);
     return;
   }
-  auto *fctx = static_cast<FolderTileCtx *> (user_data);
-  if (fctx->self->main_drag != nullptr && fctx->self->main_drag->active)
+  if (fctx->self->main_drag != nullptr &&
+      (fctx->self->main_drag->active ||
+       fctx->self->main_drag->long_press_menu_opened)) {
     return;
+  }
   open_folder_dialog (fctx->self, fctx->item, false, 0);
 }
 
@@ -5082,12 +5157,6 @@ build_folder_tile (WinomeAppGrid *self, const AppGridItem &folder,
   g_signal_connect (rclick, "released", G_CALLBACK (on_folder_tile_right_click),
                     fctx);
   gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (rclick));
-
-  GtkGesture *lpress = gtk_gesture_long_press_new ();
-  gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (lpress), FALSE);
-  g_signal_connect (lpress, "pressed", G_CALLBACK (on_folder_tile_long_press),
-                    fctx);
-  gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (lpress));
 
   return winome_app_tile_slot_new (btn, tile_w, tile_h);
 }
@@ -5372,6 +5441,7 @@ cancel_main_drag (WinomeAppGrid *self, bool restore_layout)
   }
   d->is_touch = false;
   d->long_press_armed = false;
+  d->long_press_menu_opened = false;
   cancel_main_drag_delayed_move (self);
   clear_main_folder_preview (self);
   if (d->edge_flip_timer != 0) {
@@ -5489,11 +5559,19 @@ on_main_drag_long_press_timeout (gpointer user_data)
     return G_SOURCE_REMOVE;
   MainDragState *d = self->main_drag;
   d->long_press_timer = 0;
-  if (!d->pressed || d->active)
+  if (!d->pressed || d->active || d->src_tile == nullptr ||
+      !GTK_IS_WIDGET (d->src_tile)) {
     return G_SOURCE_REMOVE;
+  }
   d->long_press_armed = true;
-  if (d->src_tile != nullptr && GTK_IS_WIDGET (d->src_tile))
-    set_tile_scale_and_fade (self, d->src_tile, false, true, false);
+  d->long_press_menu_opened = true;
+  g_object_set_data (G_OBJECT (d->src_tile), "winome-tile-lp-us",
+                     reinterpret_cast<gpointer> (
+                         static_cast<intptr_t> (g_get_monotonic_time ())));
+  if (d->is_folder)
+    show_folder_context_menu (d->src_tile, self, d->item);
+  else
+    show_tile_context_menu (d->src_tile, self, d->item.app, std::string{});
   return G_SOURCE_REMOVE;
 }
 
@@ -5552,6 +5630,7 @@ on_main_drag_begin (GtkGestureDrag *gesture, double start_x,
       d->active = false;
       d->is_touch = touch_input;
       d->long_press_armed = !touch_input;
+      d->long_press_menu_opened = false;
       d->layout_mutated = false;
       d->start_x = start_x;
       d->start_y = start_y;
@@ -5562,10 +5641,11 @@ on_main_drag_begin (GtkGestureDrag *gesture, double start_x,
       d->src_tile = tile;
       g_object_add_weak_pointer (
           G_OBJECT (tile), reinterpret_cast<gpointer *> (&d->src_tile));
-      if (touch_input) {
-        d->long_press_timer = g_timeout_add (
-            kTouchTileLongPressMs, on_main_drag_long_press_timeout, self);
-      }
+      // Unified long-press menu -> drag flow for BOTH mouse and touch:
+      // holding still opens the context menu while keeping this drag gesture
+      // alive; continuing to drag dismisses the menu and enters tile drag.
+      d->long_press_timer = g_timeout_add (
+          kLongPressMenuDelayMs, on_main_drag_long_press_timeout, self);
       return;
     }
   }
@@ -5649,6 +5729,7 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
       g_source_remove (d->long_press_timer);
       d->long_press_timer = 0;
     }
+    d->long_press_menu_opened = false;
     d->active = true;
     d->pre_drag_layout = self->layout;
     d->pre_drag_page = self->page;
@@ -5862,6 +5943,14 @@ on_main_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
   if (self->main_drag == nullptr)
     return;
   if (!self->main_drag->active) {
+    if (self->main_drag->long_press_menu_opened &&
+        self->main_drag->src_tile != nullptr &&
+        GTK_IS_WIDGET (self->main_drag->src_tile)) {
+      g_object_set_data (G_OBJECT (self->main_drag->src_tile),
+                         "winome-tile-lp-us",
+                         reinterpret_cast<gpointer> (
+                             static_cast<intptr_t> (g_get_monotonic_time ())));
+    }
     cancel_main_drag (self, false);
     return;
   }

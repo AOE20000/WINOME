@@ -184,12 +184,14 @@ AppGridDragZone classify_tile_drag_zone_with_leeway (double local_x,
 // Per-frame interpolation for GNOME AppFolderDialog._zoomAndFadeIn /
 // _zoomAndFadeOut (200ms EASE_OUT_EXPO from source folder icon bounding box).
 struct AppFolderZoomFrame {
-  double scale = 1.0;        // Card scale around center (min_scale..1.0)
-  double opacity = 1.0;      // Card opacity (0..1)
-  double bg_opacity = 0.25;  // Background App Grid dim opacity (1.0 <-> 0.25)
-  double src_opacity = 0.0;  // Source folder icon opacity (first/second half)
-  int win_left = 0;          // Physical HWND left (SWP_NOSIZE move)
-  int win_top = 0;           // Physical HWND top
+  double scale = 1.0;           // Card scale around center (min_scale..1.0)
+  double opacity = 1.0;         // Card opacity (0..1)
+  double bg_opacity = 0.25;     // Background App Grid dim opacity (1.0 <-> 0.25)
+  double src_opacity = 0.0;     // Source folder icon opacity (first/second half)
+  int win_left = 0;             // Legacy physical HWND left (for reference/tests)
+  int win_top = 0;              // Legacy physical HWND top
+  double in_window_dx_px = 0.0; // Safe in-window GPU X offset (zero SetWindowPos)
+  double in_window_dy_px = 0.0; // Safe in-window GPU Y offset (zero SetWindowPos)
 };
 
 AppFolderZoomFrame compute_app_folder_zoom_frame (

@@ -10,6 +10,7 @@
 
 #include "overview-dash.h"
 #include "overview.h"
+#include "anim-driver.h"
 #include "app-index.h"
 #include "config.h"
 #include "easing.h"
@@ -111,6 +112,9 @@ struct WinomeDash {
   // Internal Dash drag-and-drop state (reorder / pin / unpin / workspace drop).
   bool drag_pressed = false;
   bool drag_active = false;
+  bool drag_on_pill_bg = false;
+  bool drag_long_press_menu_opened = false;
+  guint drag_long_press_timer = 0;
   int drag_src_index = -1;
   bool drag_src_pinned = false;
   std::string drag_app_id;
@@ -674,6 +678,12 @@ void
 cancel_dash_internal_drag (WinomeDash *self, bool notify_ws_clear)
 {
   const bool was_active = self->drag_active;
+  if (self->drag_long_press_timer != 0) {
+    g_source_remove (self->drag_long_press_timer);
+    self->drag_long_press_timer = 0;
+  }
+  self->drag_on_pill_bg = false;
+  self->drag_long_press_menu_opened = false;
   clear_dash_drag_ghost (self);
   if (notify_ws_clear && was_active && self->ws_drop_cb != nullptr) {
     self->ws_drop_cb (std::string{}, std::wstring{}, -10000.0, -10000.0, false,
@@ -1597,28 +1607,33 @@ on_dash_click_stopped (GtkGestureClick *gesture G_GNUC_UNUSED,
   }
 }
 
-void
-on_dash_long_press (GtkGestureLongPress *gesture, double x, double y,
-                    gpointer user_data)
+gboolean
+on_dash_long_press_timeout (gpointer user_data)
 {
   WinomeDash *self = WINOME_DASH (user_data);
-  if (self == nullptr || self->drag_active)
-    return;
-  int index = tile_at (self, x, y);
-  if (index >= 0 && index < (int)self->apps.size ()) {
+  if (self == nullptr)
+    return G_SOURCE_REMOVE;
+  self->drag_long_press_timer = 0;
+  if (self->drag_active)
+    return G_SOURCE_REMOVE;
+  if (self->drag_on_pill_bg) {
     self->long_press_us = g_get_monotonic_time ();
-    if (self->pressed_index != -1) {
-      self->pressed_index = -1;
-      gtk_widget_queue_draw (GTK_WIDGET (self));
-    }
-    gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-    show_dash_context_menu (self, index);
-  } else if (x >= self->pill_x && x < self->pill_x + self->pill_w &&
-             y >= self->pill_y && y < self->pill_y + self->pill_h) {
-    self->long_press_us = g_get_monotonic_time ();
-    gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-    show_dash_scope_menu (self, x, y);
+    self->drag_long_press_menu_opened = true;
+    show_dash_scope_menu (self, self->drag_start_x, self->drag_start_y);
+    return G_SOURCE_REMOVE;
   }
+  if (!self->drag_pressed || self->drag_src_index < 0 ||
+      self->drag_src_index >= (int)self->apps.size ()) {
+    return G_SOURCE_REMOVE;
+  }
+  self->long_press_us = g_get_monotonic_time ();
+  self->drag_long_press_menu_opened = true;
+  if (self->pressed_index != -1) {
+    self->pressed_index = -1;
+    gtk_widget_queue_draw (GTK_WIDGET (self));
+  }
+  show_dash_context_menu (self, self->drag_src_index);
+  return G_SOURCE_REMOVE;
 }
 
 void
@@ -1631,7 +1646,7 @@ on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
     self->pressed_index = -1;
     gtk_widget_queue_draw (GTK_WIDGET (self));
   }
-  if (self->drag_active)
+  if (self->drag_active || self->drag_long_press_menu_opened)
     return;
   if (self->long_press_us > 0 &&
       (g_get_monotonic_time () - self->long_press_us) < 600000) {
@@ -1705,8 +1720,18 @@ on_dash_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
   WinomeDash *self = WINOME_DASH (user_data);
   cancel_dash_internal_drag (self, false);
   int idx = tile_at (self, start_x, start_y);
-  if (idx < 0 || idx >= (int)self->apps.size ())
+  if (idx < 0 || idx >= (int)self->apps.size ()) {
+    if (idx < 0 && start_x >= self->pill_x &&
+        start_x < self->pill_x + self->pill_w && start_y >= self->pill_y &&
+        start_y < self->pill_y + self->pill_h) {
+      self->drag_on_pill_bg = true;
+      self->drag_start_x = start_x;
+      self->drag_start_y = start_y;
+      self->drag_long_press_timer = g_timeout_add (
+          kLongPressMenuDelayMs, on_dash_long_press_timeout, self);
+    }
     return;
+  }
 
   self->drag_pressed = true;
   self->drag_src_index = idx;
@@ -1718,6 +1743,8 @@ on_dash_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
   const DashTileRect &r = self->tile_rects[idx];
   self->drag_grab_off_x = start_x - (r.x + kTilePad);
   self->drag_grab_off_y = start_y - (r.y + kTilePad);
+  self->drag_long_press_timer =
+      g_timeout_add (kLongPressMenuDelayMs, on_dash_long_press_timeout, self);
 }
 
 void
@@ -1725,6 +1752,16 @@ on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
                      gpointer user_data)
 {
   WinomeDash *self = WINOME_DASH (user_data);
+  if (self->drag_on_pill_bg) {
+    if (std::hypot (dx, dy) >= kDashDragThresholdPx) {
+      if (self->drag_long_press_timer != 0) {
+        g_source_remove (self->drag_long_press_timer);
+        self->drag_long_press_timer = 0;
+      }
+      self->drag_on_pill_bg = false;
+    }
+    return;
+  }
   if (!self->drag_pressed || self->drag_src_index < 0 ||
       self->drag_src_index >= (int)self->apps.size ()) {
     return;
@@ -1733,6 +1770,12 @@ on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
   if (!self->drag_active) {
     if (std::hypot (dx, dy) < kDashDragThresholdPx)
       return;
+    if (self->drag_long_press_timer != 0) {
+      g_source_remove (self->drag_long_press_timer);
+      self->drag_long_press_timer = 0;
+    }
+    self->drag_long_press_menu_opened = false;
+    self->long_press_us = 0;
     self->drag_active = true;
     self->pressed_index = -1;
     self->hover_index = -1;
@@ -1845,6 +1888,8 @@ on_dash_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED, double dx, double dy,
 {
   WinomeDash *self = WINOME_DASH (user_data);
   if (!self->drag_active) {
+    if (self->drag_long_press_menu_opened)
+      self->long_press_us = g_get_monotonic_time ();
     cancel_dash_internal_drag (self, false);
     return;
   }
@@ -2356,11 +2401,6 @@ overview_dash_new (GtkWidget *root_fixed)
   g_signal_connect (click, "stopped", G_CALLBACK (on_dash_click_stopped), self);
   g_signal_connect (click, "released", G_CALLBACK (on_dash_click), self);
   gtk_widget_add_controller (GTK_WIDGET (self), GTK_EVENT_CONTROLLER (click));
-
-  GtkGesture *long_press = gtk_gesture_long_press_new ();
-  gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (long_press), FALSE);
-  g_signal_connect (long_press, "pressed", G_CALLBACK (on_dash_long_press), self);
-  gtk_widget_add_controller (GTK_WIDGET (self), GTK_EVENT_CONTROLLER (long_press));
 
   GtkGesture *drag = gtk_gesture_drag_new ();
   gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (drag), GDK_BUTTON_PRIMARY);

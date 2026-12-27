@@ -817,6 +817,8 @@ static gint64 g_suppress_native_taskview_until_us = 0;
 static gint64 g_suppress_native_edge_until_us = 0;
 static gint64 g_last_taskview_esc_us = 0;
 static guint g_taskview_suppress_timer = 0;
+static guint g_touch_lift_suppress_idle = 0;
+static bool g_touch_lift_need_taskview_dismiss = false;
 static HWND g_overview_cloaked_taskview_hwnd = nullptr;
 static HWND g_overview_cloaked_edge_hwnd = nullptr;
 static bool is_native_task_view_hwnd (HWND hwnd);
@@ -4274,6 +4276,10 @@ struct OverviewView {
   bool m_opening_in_progress = false;
   bool m_start_anim_on_uncloak = false;
   ControlsState m_pending_open_state = ControlsState::WINDOW_PICKER;
+  bool m_swipe_v_uncloak_spring = false;
+  double m_swipe_v_uncloak_start_p = 0.0;
+  double m_swipe_v_uncloak_vel = 0.0;
+  guint m_swipe_v_uncloak_dur = 180u;
   bool m_pending_finish_hide = false;
   guint m_finish_hide_backstop_timer = 0;
   bool m_overview_painted_for_open = false;
@@ -4329,6 +4335,11 @@ struct OverviewView {
   bool m_drag_active = false;
   bool m_drag_is_mouse = false;
   bool m_drag_polling_lmb = false;
+  bool m_drag_long_press_menu_opened = false;
+  gint64 m_drag_long_press_menu_us = 0;
+  guint m_drag_long_press_timer = 0;
+  double m_drag_press_lx = 0.0;
+  double m_drag_press_ly = 0.0;
   bool m_pending_post_drag_rebuild = false;
   gint64 m_drag_end_us = 0;
   HWND m_press_slot_hwnd = nullptr;
@@ -4722,6 +4733,7 @@ struct OverviewView {
   gint64 m_switch_start_us = 0;
   guint m_switch_duration_ms = kSwitchMs;
   double m_switch_from = -1.0, m_switch_to = -1.0, m_switch_cur_pos = 0.0;
+  double m_last_thumbs_indicator_pos = -1.0;
   bool m_switch_use_spring = false;
   CriticallyDampedSpring m_switch_spring;
   double m_switch_spring_max_t = swipe_const::kSpringMaxTimeSec;
@@ -4934,10 +4946,18 @@ struct OverviewView {
                static_cast<void *> (m_monitor));
       m_dcomp_failed = true;
       m_dcomp_layer.reset ();
-    } else if (!was_active) {
-      g_print ("[ov-dcomp] GPU wallpaper layer active mon=%p hwnd=%p\n",
-               static_cast<void *> (m_monitor),
-               static_cast<void *> (m_dcomp_layer->hwnd ()));
+    } else {
+      if (m_cloaked_for_open) {
+        if (HWND dh = dcomp_hwnd ())
+          set_hwnd_cloaked (dh, true);
+        if (HWND lh = live_wp_hwnd ())
+          set_hwnd_cloaked (lh, true);
+      }
+      if (!was_active) {
+        g_print ("[ov-dcomp] GPU wallpaper layer active mon=%p hwnd=%p\n",
+                 static_cast<void *> (m_monitor),
+                 static_cast<void *> (m_dcomp_layer->hwnd ()));
+      }
     }
   }
 
@@ -5669,21 +5689,54 @@ struct OverviewView {
     if (m_window == nullptr || !gtk_widget_get_visible (m_window) ||
         m_target_state == ControlsState::HIDDEN) {
       m_start_anim_on_uncloak = false;
+      m_swipe_v_uncloak_spring = false;
       return;
     }
     HMONITOR mon = resolve_monitor ();
     if (!skip_fs_eval && winome::panel_hidden_for_monitor (mon))
       winome::evaluate_fullscreen_state ();
+
+    // If an opening swipe is still live or just lifted before Frame 0 paint,
+    // snap GPU wallpaper + DWM thumbnails to the exact handoff progress BEFORE
+    // uncloaking so the first visible pixel has zero jump or black flash.
+    if (m_swipe_v_active && m_swipe_v_engine.active ()) {
+      m_swipe_v_smoother.snap (m_swipe_v_engine.progress ());
+      apply_vertical_overview_progress (m_swipe_v_smoother.value ());
+    } else if (m_swipe_v_uncloak_spring) {
+      apply_vertical_overview_progress (m_swipe_v_uncloak_start_p);
+    }
+
     uncloak_if_needed ();
     schedule_vd_cloak_guard (100);
     if (m_start_anim_on_uncloak) {
       m_start_anim_on_uncloak = false;
       const ControlsState open_target = m_pending_open_state;
+      const bool use_swipe_spring = m_swipe_v_uncloak_spring;
+      const double spring_start_p = m_swipe_v_uncloak_start_p;
+      const double spring_vel = m_swipe_v_uncloak_vel;
+      const guint spring_dur = m_swipe_v_uncloak_dur;
+      m_swipe_v_uncloak_spring = false;
       // Restore HIDDEN as prev_target so start_state_transition() selects the
       // opening easing curve (ease_out_sine) and anchors open-perf timing cleanly
       // AFTER cloaked paint0 has completed (zero Frame 0 -> Frame 1 collision).
       m_target_state = ControlsState::HIDDEN;
-      start_state_transition (open_target, kOpenMs, skip_restack);
+      start_state_transition (open_target, use_swipe_spring ? spring_dur : kOpenMs,
+                              skip_restack);
+      if (use_swipe_spring) {
+        const AnimPolicy policy = current_overview_anim_policy ();
+        const double target_p =
+            (open_target == ControlsState::APP_GRID) ? 2.0 : 1.0;
+        if (policy.enabled && m_anim.source != 0 &&
+            std::fabs (target_p - spring_start_p) >= 0.008) {
+          m_anim.use_spring = true;
+          m_anim.spring_from_p = spring_start_p;
+          m_anim.spring_to_p = target_p;
+          m_anim.spring_cur_p = spring_start_p;
+          m_anim_spring_max_t = policy.scale_spring_max_time_sec ();
+          m_anim.spring.start (spring_start_p, target_p, spring_vel,
+                               policy.scale_spring_omega (), true, 0.0, 2.0);
+        }
+      }
       apply_pending_open_ws_delta_if_any ();
     }
     // Focus was already acquired before Frame 0 in start_deferred_open_animation();
@@ -9072,7 +9125,7 @@ place_overview_locked (bool opening, int switch_dir = 0,
           }
         } else {
           apply_vertical_overview_progress (m_swipe_v_engine.progress ());
-          if (m_root != nullptr)
+          if (!m_cloaked_for_open && m_root != nullptr)
             gtk_widget_queue_draw (m_root);
         }
       } else {
@@ -9855,6 +9908,7 @@ switch_finish (bool restore_hover)
   const RECT &target_bg = m_app_grid_mode ? m_bg_grid : m_bg_picker;
   m_bg_final = target_bg;
   apply_ws_boxes (m_app_grid_mode ? m_ws_grid_boxes : m_ws_picker_boxes);
+  m_last_thumbs_indicator_pos = -1.0;
   overview_thumbs_set_indicator_value (m_thumbs, -1.0);
   winome_shell_panel_set_workspace_scroll_for_monitor (
       panel_scroll_target_monitor (),
@@ -9961,8 +10015,21 @@ apply_workspace_scroll_pos (double scroll_pos, bool allow_defer_dwm)
       m_dwm_frame_pending = true;
     }
   }
-  if (m_thumbs != nullptr && gtk_widget_get_visible (m_thumbs))
-    overview_thumbs_set_indicator_value (m_thumbs, scroll_pos);
+  if (m_thumbs != nullptr && gtk_widget_get_visible (m_thumbs)) {
+    // Throttle sub-pixel indicator updates during spring/EMA tails so we do
+    // not queue redundant full-window CPU Cairo redraws under full-redraw mode.
+    const bool near_integer =
+        std::fabs (scroll_pos - std::round (scroll_pos)) < 0.001;
+    const bool need_indicator =
+        (m_last_thumbs_indicator_pos < 0.0) ||
+        (std::fabs (scroll_pos - m_last_thumbs_indicator_pos) >= 0.008) ||
+        (near_integer &&
+         std::fabs (scroll_pos - m_last_thumbs_indicator_pos) > 1e-4);
+    if (need_indicator) {
+      m_last_thumbs_indicator_pos = scroll_pos;
+      overview_thumbs_set_indicator_value (m_thumbs, scroll_pos);
+    }
+  }
   winome_shell_panel_set_workspace_scroll_for_monitor (
       panel_scroll_target_monitor (), ws_count, scroll_pos);
 }
@@ -10089,7 +10156,14 @@ apply_vertical_overview_progress (double raw_p)
                       0, 255));
       apply_thumb_rect (s, r, op);
     }
-    if (std::fabs (t - m_last_swipe_panel_t) >= 0.004) {
+    // Throttle panel overview-progress updates during live scrubbing so the
+    // top bar does not incur a full GTK Cairo + GDI mirror redraw on every
+    // single 60/120Hz touch frame (which caused bottom-edge swipe-open stutter).
+    if (!m_cloaked_for_open &&
+        (m_last_swipe_panel_t < 0.0 ||
+         std::fabs (t - m_last_swipe_panel_t) >= 0.08 ||
+         ((t <= 0.01 || t >= 0.99) &&
+          std::fabs (t - m_last_swipe_panel_t) > 0.005))) {
       m_last_swipe_panel_t = t;
       winome_shell_panel_set_overview_progress_for_monitor (
           m_monitor != nullptr ? m_monitor : resolve_monitor (), t);
@@ -10176,7 +10250,9 @@ apply_vertical_overview_progress (double raw_p)
           0, 255));
       apply_thumb_rect (s, r, op);
     }
-    if (std::fabs (1.0 - m_last_swipe_panel_t) >= 0.004) {
+    if (!m_cloaked_for_open &&
+        (m_last_swipe_panel_t < 0.0 ||
+         std::fabs (1.0 - m_last_swipe_panel_t) >= 0.005)) {
       m_last_swipe_panel_t = 1.0;
       winome_shell_panel_set_overview_progress_for_monitor (
           m_monitor != nullptr ? m_monitor : resolve_monitor (), 1.0);
@@ -10232,6 +10308,11 @@ swipe_render_tick (GtkWidget *widget, GdkFrameClock *clock)
     return G_SOURCE_REMOVE;
   }
   if (!m_placed || !is_open ())
+    return G_SOURCE_CONTINUE;
+  // While cloaked awaiting GTK4 Frame 0 paint, avoid competing DComp/DWM
+  // thumbnail commits on invisible frames; complete_open_uncloak() snaps
+  // directly to the live finger progress right before uncloaking.
+  if (m_cloaked_for_open)
     return G_SOURCE_CONTINUE;
 
   const bool dirty_now = m_swipe_render_dirty;
@@ -10299,6 +10380,7 @@ cancel_active_swipes ()
   m_swipe_v_active = false;
   m_swipe_v_opening_scrub = false;
   m_swipe_v_pending_end = false;
+  m_swipe_v_uncloak_spring = false;
   m_swipe_v_grid_prepared = false;
   m_swipe_h_active = false;
   m_swipe_h_app_grid = false;
@@ -10410,9 +10492,8 @@ begin_vertical_swipe (bool is_touchpad, double distance_units,
     ensure_swipe_render_tick ();
   } else {
     m_swipe_v_opening_scrub = true;
+    m_swipe_v_uncloak_spring = false;
     sync_overview_active_state (true);
-    HMONITOR mon = (m_monitor != nullptr) ? m_monitor : resolve_monitor ();
-    winome_shell_panel_set_overview_progress_for_monitor (mon, 0.01);
     show_view (false, true);
     ensure_swipe_render_tick ();
   }
@@ -10475,11 +10556,31 @@ end_vertical_swipe (double time_ms, bool cancelled)
   }
   m_swipe_v_opening_scrub = false;
   if (is_open () && m_placed) {
-    if (m_cloaked_for_open) {
-      if (target != ControlsState::HIDDEN)
-        complete_open_uncloak (false, false);
-      else
-        uncloak_if_needed ();
+    const auto cloak_act = winome::resolve_swipe_end_cloak_action (
+        m_cloaked_for_open, target == ControlsState::HIDDEN);
+    if (cloak_act == winome::SwipeEndCloakAction::HideWhileCloaked) {
+      // Cancelled back to HIDDEN before Frame 0 paint even revealed Overview:
+      // hide immediately while still cloaked so an unpainted black surface can
+      // never flash on screen.
+      m_start_anim_on_uncloak = false;
+      m_swipe_v_uncloak_spring = false;
+      hide_view ();
+      return;
+    }
+    if (cloak_act == winome::SwipeEndCloakAction::DeferUntilAfterPaint) {
+      // Quick flick-up lifted before GTK4 Frame 0 paint completed: never
+      // uncloak an unpainted black surface early. Arm the velocity-matched
+      // spring settle to fire right inside complete_open_uncloak() once Frame 0
+      // is painted.
+      m_pending_open_state = target;
+      m_start_anim_on_uncloak = true;
+      m_swipe_v_uncloak_spring = true;
+      m_swipe_v_uncloak_start_p = start_p;
+      m_swipe_v_uncloak_vel = res.velocity_per_sec;
+      m_swipe_v_uncloak_dur = dur;
+      if (!m_uncloak_on_after_paint)
+        arm_uncloak_after_paint ();
+      return;
     }
     const AnimPolicy policy = current_overview_anim_policy ();
     start_state_transition (target, dur);
@@ -10658,6 +10759,7 @@ end_horizontal_swipe (double time_ms, bool cancelled)
     set_anim_high_res_timer (true);
   } else {
     apply_workspace_scroll_pos (static_cast<double> (target), false);
+    m_last_thumbs_indicator_pos = -1.0;
     if (m_thumbs != nullptr)
       overview_thumbs_set_indicator_value (m_thumbs, -1.0);
   }
@@ -10891,6 +10993,11 @@ begin_peek_swipe (int step, double initial_delta_px, double time_ms)
   update_search_placeholder ();
 
   m_swipe_peek_building = true;
+  // Batch place_overview_locked + initial apply_peek_swipe_progress into ONE
+  // atomic DirectComposition Commit() so outgoing & incoming monitor cards
+  // never commit half-built (eliminating 1-frame black flashes on peek start).
+  const bool prev_defer_peek = m_defer_dcomp_commit;
+  m_defer_dcomp_commit = true;
   // Call place_overview_locked directly so an in-flight relayout/open flag can
   // never cause rebuild_now() to silently defer and drop the peek swipe.
   place_overview_locked (false, 0);
@@ -10900,6 +11007,9 @@ begin_peek_swipe (int step, double initial_delta_px, double time_ms)
       static_cast<double> (m_bg_full.bottom - m_bg_full.top) * 0.50, 260.0);
   if (!m_swipe_peek_engine.confirm_swipe (dist_h, {0.0, 1.0}, 0.0, 0.0, false,
                                           time_ms)) {
+    m_defer_dcomp_commit = prev_defer_peek;
+    if (!m_defer_dcomp_commit && is_dcomp_wallpaper_active ())
+      dcomp_wallpaper_commit_all ();
     return false;
   }
   m_swipe_peek_active = true;
@@ -10908,6 +11018,9 @@ begin_peek_swipe (int step, double initial_delta_px, double time_ms)
     m_swipe_peek_engine.update (time_ms, initial_delta_px, 1.0);
   m_swipe_peek_smoother.snap (m_swipe_peek_engine.progress ());
   apply_peek_swipe_progress (m_swipe_peek_smoother.value ());
+  m_defer_dcomp_commit = prev_defer_peek;
+  if (!m_defer_dcomp_commit && is_dcomp_wallpaper_active ())
+    dcomp_wallpaper_commit_all ();
   ensure_swipe_render_tick ();
   return true;
 }
@@ -11117,7 +11230,7 @@ run_post_switch_dynamic_prune (void)
 {
   if (!is_open () || !overview_active () || !m_placed ||
       m_target_state == ControlsState::HIDDEN || m_drag_active ||
-      is_remote_peek_active ()) {
+      is_remote_peek_active () || is_any_swipe_active ()) {
     return;
   }
   if (m_ws_commit_timer != 0 || m_switch_source != 0 || m_anim.source != 0) {
@@ -11402,6 +11515,7 @@ switch_workspace_animated (int to, bool is_internal = false,
     // switch; do not misreport the combined duration as a slow_open.
     m_open_perf_pending = false;
     mark_ws_switch_settled_for_live_watch ();
+    m_last_thumbs_indicator_pos = -1.0;
     if (m_thumbs != nullptr)
       overview_thumbs_set_indicator_value (m_thumbs, -1.0);
     if (!is_remote_peek_active ()) {
@@ -11434,6 +11548,7 @@ switch_workspace_animated (int to, bool is_internal = false,
   const AnimPolicy policy = current_overview_anim_policy ();
   if (!policy.enabled) {
     apply_workspace_scroll_pos (static_cast<double> (to), false);
+    m_last_thumbs_indicator_pos = -1.0;
     if (m_thumbs != nullptr)
       overview_thumbs_set_indicator_value (m_thumbs, -1.0);
     if (!is_remote_peek_active ()) {
@@ -11472,6 +11587,7 @@ switch_workspace_animated (int to, bool is_internal = false,
     m_switch_spring.start (from_pos, m_switch_to, inherited_vel,
                            policy.scale_spring_omega (), false);
   }
+  m_last_thumbs_indicator_pos = from_pos;
   overview_thumbs_set_indicator_value (m_thumbs, from_pos);
   if (!is_remote_peek_active ()) {
     winome_shell_panel_set_workspace_scroll_for_monitor (
@@ -12552,6 +12668,11 @@ reset_drag_state (bool restore_visuals = true)
     SlotEntry &s = m_slots[static_cast<size_t> (m_drag_snapback_slot)];
     apply_thumb_rect (s, s.rect, 255);
   }
+  if (m_drag_long_press_timer != 0) {
+    g_source_remove (m_drag_long_press_timer);
+    m_drag_long_press_timer = 0;
+  }
+  m_drag_long_press_menu_opened = false;
   m_drag_snapback_slot = -1;
   m_drag_slot = -1;
   m_drag_hwnd = nullptr;
@@ -12856,6 +12977,26 @@ resolve_drag_drop_workspace (int px, int py, int scale, int *out_thumb_pill,
   return -1;
 }
 
+static gboolean
+slot_drag_long_press_timeout_cb (gpointer ud)
+{
+  auto *self = static_cast<OverviewView *> (ud);
+  if (self == nullptr)
+    return G_SOURCE_REMOVE;
+  self->m_drag_long_press_timer = 0;
+  if (!self->is_open () || self->m_search_mode || self->m_app_grid_mode ||
+      self->m_drag_active || self->m_drag_slot < 0 ||
+      self->m_drag_hwnd == nullptr || !IsWindow (self->m_drag_hwnd) ||
+      self->m_window == nullptr) {
+    return G_SOURCE_REMOVE;
+  }
+  self->m_drag_long_press_menu_opened = true;
+  self->m_drag_long_press_menu_us = g_get_monotonic_time ();
+  self->show_window_slot_context_menu (
+      self->m_drag_hwnd, self->m_drag_press_lx, self->m_drag_press_ly);
+  return G_SOURCE_REMOVE;
+}
+
 void
 on_drag_begin (GtkGestureDrag *drag, double x, double y,
                gpointer user_data G_GNUC_UNUSED)
@@ -12918,8 +13059,14 @@ on_drag_begin (GtkGestureDrag *drag, double x, double y,
       m_drag_orig_rect = m_slots[i].rect;
       m_drag_start_px = px;
       m_drag_start_py = py;
+      m_drag_press_lx = x;
+      m_drag_press_ly = y;
       m_drag_cur_px = px;
       m_drag_cur_py = py;
+      m_drag_long_press_menu_opened = false;
+      m_drag_long_press_menu_us = 0;
+      m_drag_long_press_timer = g_timeout_add (
+          kLongPressMenuDelayMs, slot_drag_long_press_timeout_cb, this);
       m_drag_offset_x = m_drag_orig_rect.left - px;
       m_drag_offset_y = m_drag_orig_rect.top - py;
       const int orig_w = m_drag_orig_rect.right - m_drag_orig_rect.left;
@@ -12960,6 +13107,15 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
   if (!m_drag_active) {
     if (!should_start_overview_slot_drag (dx, dy, 10.0))
       return;
+    if (m_drag_long_press_timer != 0) {
+      g_source_remove (m_drag_long_press_timer);
+      m_drag_long_press_timer = 0;
+    }
+    if (m_drag_long_press_menu_opened) {
+      close_window_slot_context_menu ();
+      m_drag_long_press_menu_opened = false;
+      m_drag_long_press_menu_us = 0;
+    }
     m_drag_active = true;
     update_search_placeholder ();
     // Match upstream dash.js _onWindowDragBegin(): dim Dash to 50% opacity.
@@ -13333,6 +13489,11 @@ on_drag_end (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
       m_drag_tick_source = gtk_widget_add_tick_callback (
           m_window, drag_scale_tick_cb, this, nullptr);
     }
+    return;
+  }
+  if (!m_drag_active && m_drag_long_press_menu_opened) {
+    m_drag_long_press_menu_us = g_get_monotonic_time ();
+    reset_drag_state (false);
     return;
   }
   const int scale =
@@ -13940,6 +14101,13 @@ on_click_released (GtkGestureClick *gesture, int n_press, double x, double y,
       gtk_gesture_single_get_current_button (GTK_GESTURE_SINGLE (gesture));
 
   if (m_drag_active) {
+    return;
+  }
+  if (m_drag_long_press_menu_opened ||
+      (m_drag_long_press_menu_us > 0 &&
+       (g_get_monotonic_time () - m_drag_long_press_menu_us) < 600000)) {
+    m_drag_long_press_menu_us = 0;
+    m_click_has_press = false;
     return;
   }
   if (should_suppress_post_drag_click (g_get_monotonic_time (), m_drag_end_us)) {
@@ -16230,43 +16398,6 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     g_signal_connect (click, "released", G_CALLBACK (on_click_released_cb), this);
     gtk_widget_add_controller (m_window, GTK_EVENT_CONTROLLER (click));
 
-    // Long-press on a window preview slot opens the same window context menu
-    // for touchscreens (mouse users right-click; keeping touch_only=TRUE ensures
-    // holding left-mouse-button while preparing to drag never hijacks GtkGestureDrag).
-    GtkGesture *slot_lp = gtk_gesture_long_press_new ();
-    gtk_gesture_single_set_touch_only (GTK_GESTURE_SINGLE (slot_lp), TRUE);
-    g_signal_connect (
-        slot_lp, "pressed",
-        G_CALLBACK (+[] (GtkGestureLongPress *g, double x, double y,
-                         gpointer ud) {
-          auto *self = static_cast<OverviewView *> (ud);
-          if (self == nullptr || !self->is_open () || self->m_search_mode ||
-              self->m_app_grid_mode || self->m_drag_active ||
-              self->m_window == nullptr) {
-            return;
-          }
-          const int scale = std::max (
-              gtk_widget_get_scale_factor (self->m_window), 1);
-          const int px = static_cast<int> (x * scale);
-          const int py = static_cast<int> (y * scale);
-          const int active_ws = std::max (self->m_desktop_active, 0);
-          for (int i = 0; i < static_cast<int> (self->m_slots.size ()); ++i) {
-            if (self->m_slots[i].desktop_index != active_ws)
-              continue;
-            const RECT r = self->slot_display_rect (i);
-            if (px >= r.left && px < r.right && py >= r.top && py < r.bottom) {
-              gtk_gesture_set_state (GTK_GESTURE (g),
-                                     GTK_EVENT_SEQUENCE_CLAIMED);
-              self->m_last_touch_swipe_us = g_get_monotonic_time ();
-              self->show_window_slot_context_menu (self->m_slots[i].target, x,
-                                                   y);
-              return;
-            }
-          }
-        }),
-        this);
-    gtk_widget_add_controller (m_window, GTK_EVENT_CONTROLLER (slot_lp));
-
     GtkEventController *keys = gtk_event_controller_key_new ();
     gtk_event_controller_set_propagation_phase (keys, GTK_PHASE_CAPTURE);
     g_signal_connect (keys, "key-pressed", G_CALLBACK (on_overview_key_pressed_cb), this);
@@ -16555,6 +16686,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
         m_peek_snap_source != 0 || !m_peek_leaving.empty () ||
         !m_ws_peek_out_cur.empty ();
     cancel_active_swipes ();
+    m_last_thumbs_indicator_pos = -1.0;
     m_opening_in_progress = false;
     m_pending_post_anim_rebuild = false;
     m_peek_monitor = nullptr;
@@ -17370,6 +17502,10 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     cancel_focus_verify ();
     cancel_settle_hover ();
 
+    if (m_drag_long_press_timer != 0) {
+      g_source_remove (m_drag_long_press_timer);
+      m_drag_long_press_timer = 0;
+    }
     if (m_drag_tick_source != 0 && w != nullptr) {
       gtk_widget_remove_tick_callback (w, m_drag_tick_source);
       m_drag_tick_source = 0;
@@ -19529,7 +19665,7 @@ handle_overview_win32_touch_pointer (OverviewView *v,
 
     if (was_wmptr_swipe) {
       const double now_ms = static_cast<double> (now_us) / 1000.0;
-      v->m_touch_multi_lock_until_us = now_us + 450000;
+      v->m_touch_multi_lock_until_us = now_us + 160000;
       if (was_wmptr_peek)
         v->end_peek_swipe (now_ms, false);
       else if (wmptr_ori == SwipeOrientation::Horizontal)
@@ -19541,11 +19677,9 @@ handle_overview_win32_touch_pointer (OverviewView *v,
     }
 
     if (max_fingers >= 2) {
-      v->m_touch_multi_lock_until_us = now_us + 450000;
+      v->m_touch_multi_lock_until_us = now_us + 160000;
       if (!already_dispatched && samples > 0 && start_us > 0 &&
-          (now_us - start_us) <= 1800000 &&
-          (v->m_last_touch_swipe_us == 0 ||
-           (now_us - v->m_last_touch_swipe_us) >= 220000)) {
+          (now_us - start_us) <= 1800000) {
         const auto action = resolve_overview_two_finger_swipe (
             avg_dx, avg_dy, scale, v->m_app_grid_mode);
         if (action != OverviewTouchSwipeAction::None) {
@@ -19631,6 +19765,7 @@ struct RawHidFingerSlotDesc {
 };
 
 struct RawHidTouchDevice {
+  HANDLE dev_handle = nullptr;
   bool valid = false;
   std::vector<BYTE> preparsed;
   bool has_contact_count = false;
@@ -19658,9 +19793,25 @@ struct RawHidTouchDevice {
   double swipe_last_dy = 0.0;
   int swipe_last_cnt = 0;
   int swipe_min_fingers = 1;
+  // Brief touch-dropout grace state (prevents 8-35ms capacitive packet drops
+  // from prematurely snapping back active workspace/peek/overview swipes).
+  gint64 swipe_dropout_since_us = 0;
+  double swipe_dropout_end_ms = 0.0;
+  guint swipe_dropout_timer = 0;
+
+  void cancel_dropout_timer ()
+  {
+    if (swipe_dropout_timer != 0) {
+      g_source_remove (swipe_dropout_timer);
+      swipe_dropout_timer = 0;
+    }
+    swipe_dropout_since_us = 0;
+    swipe_dropout_end_ms = 0.0;
+  }
 
   void reset_swipe ()
   {
+    cancel_dropout_timer ();
     swipe_axis.reset ();
     swipe_active = false;
     swipe_rejected = false;
@@ -19762,6 +19913,7 @@ get_or_init_raw_hid_touch_device (HANDLE h_dev)
     return it->second.valid ? &it->second : nullptr;
 
   RawHidTouchDevice &dev = g_raw_hid_devs[h_dev];
+  dev.dev_handle = h_dev;
   dev.valid = false;
   if (!g_hid_api.ensure ())
     return nullptr;
@@ -19951,6 +20103,55 @@ dispatch_desktop_touch_gesture_on_main (DesktopTouchGestureAction action,
 }
 
 void
+commit_hid_swipe_lift (RawHidTouchDevice &dev,
+                       double end_ms,
+                       gint64 now_us,
+                       int act)
+{
+  const SwipeOrientation ori = dev.swipe_ori;
+  const bool was_peek = dev.swipe_is_peek;
+  dev.reset_swipe ();
+  if (act == 0)
+    dev.tracker.reset ();
+  else
+    dev.tracker.dispatched = true;
+  OverviewView *ov =
+      (dev.monitor != nullptr ? find_open_view (dev.monitor) : nullptr);
+  if (was_peek) {
+    if (ov != nullptr)
+      ov->end_peek_swipe (end_ms, false);
+  } else {
+    overview_swipe_end (dev.monitor, ori, end_ms, false);
+  }
+  if (ov != nullptr) {
+    ov->m_touch_multi_lock_until_us = now_us + 160000;
+    ov->m_hid_touch_active_until_us = now_us + 90000;
+    ov->m_touch_swallowed = false;
+    ov->m_touch_multi_dispatched = false;
+  }
+}
+
+gboolean
+hid_swipe_dropout_timeout_cb (gpointer ud)
+{
+  HANDLE h_dev = reinterpret_cast<HANDLE> (ud);
+  auto it = g_raw_hid_devs.find (h_dev);
+  if (it == g_raw_hid_devs.end ())
+    return G_SOURCE_REMOVE;
+  RawHidTouchDevice &dev = it->second;
+  dev.swipe_dropout_timer = 0;
+  if (!dev.swipe_active || dev.swipe_dropout_since_us <= 0)
+    return G_SOURCE_REMOVE;
+  const gint64 now_us = g_get_monotonic_time ();
+  const double end_ms = (dev.swipe_dropout_end_ms > 0.0)
+                            ? dev.swipe_dropout_end_ms
+                            : static_cast<double> (now_us) / 1000.0;
+  const int act = dev.tracker.active_fingers;
+  commit_hid_swipe_lift (dev, end_ms, now_us, act);
+  return G_SOURCE_REMOVE;
+}
+
+void
 process_raw_hid_complete_frame (RawHidTouchDevice &dev,
                                 const std::vector<RawTouchSample> &frame_active,
                                 gint64 now_us)
@@ -20023,24 +20224,38 @@ process_raw_hid_complete_frame (RawHidTouchDevice &dev,
         nullptr);
   }
 
-  // When all fingers lift during an active 3-finger or edge suppression
-  // window, extend suppression by 900ms because Win11 often commits Start,
-  // Widgets, Action Center, or Task View right on finger lift (#60).
-  if (act == 0 && (prev_dispatched || prev_max >= 3) &&
-      (now_us <= g_suppress_native_taskview_until_us ||
-       now_us <= g_suppress_native_edge_until_us)) {
+  // When all fingers lift after a 3+ finger gesture or an active edge-popup
+  // gesture, coalesce a single idle cleanup so Win11 cannot commit Start,
+  // Widgets, Action Center, or Task View right on lift (#60). Critically,
+  // NEVER arm/extend Task View suppression or run synchronous EnumWindows() on
+  // 1-finger or 2-finger workspace/peek swipes — doing so previously caused a
+  // self-extending EnumWindows() storm that progressively added latency during
+  // rapid touchscreen switching.
+  if (act == 0 && !dev.swipe_active &&
+      ((prev_max >= 3 && now_us <= g_suppress_native_taskview_until_us) ||
+       (prev_dispatched && now_us <= g_suppress_native_edge_until_us))) {
+    const bool need_tv =
+        (prev_max >= 3 && now_us <= g_suppress_native_taskview_until_us);
+    if (need_tv)
+      g_touch_lift_need_taskview_dismiss = true;
     win_event_hook_suppress_edge_shell_popups (900);
-    g_idle_add (
-        +[] (gpointer) -> gboolean {
-          if (g_get_monotonic_time () <= g_suppress_native_taskview_until_us) {
-            arm_native_taskview_suppression (900);
-            dismiss_native_task_view_if_visible ();
-          }
-          arm_native_edge_popup_suppression (900);
-          dismiss_native_edge_popups_if_visible ();
-          return G_SOURCE_REMOVE;
-        },
-        nullptr);
+    if (g_touch_lift_suppress_idle == 0) {
+      g_touch_lift_suppress_idle = g_idle_add (
+          +[] (gpointer) -> gboolean {
+            g_touch_lift_suppress_idle = 0;
+            const bool do_tv = g_touch_lift_need_taskview_dismiss;
+            g_touch_lift_need_taskview_dismiss = false;
+            if (do_tv &&
+                g_get_monotonic_time () <= g_suppress_native_taskview_until_us) {
+              arm_native_taskview_suppression (900);
+              dismiss_native_task_view_if_visible ();
+            }
+            arm_native_edge_popup_suppression (900);
+            dismiss_native_edge_popups_if_visible ();
+            return G_SOURCE_REMOVE;
+          },
+          nullptr);
+    }
   }
 
   if (!get_config ().touch_gestures_enabled) {
@@ -20077,31 +20292,48 @@ process_raw_hid_complete_frame (RawHidTouchDevice &dev,
     const bool lifted =
         (act == 0) || (dev.swipe_min_fingers >= 2 && cur_cnt < 2);
     if (lifted) {
-      const SwipeOrientation ori = dev.swipe_ori;
-      const bool was_peek = dev.swipe_is_peek;
-      dev.reset_swipe ();
-      if (act == 0)
-        dev.tracker.reset ();
-      else
-        dev.tracker.dispatched = true;
-      OverviewView *ov =
-          (dev.monitor != nullptr ? find_open_view (dev.monitor) : nullptr);
-      if (was_peek) {
-        if (ov != nullptr)
-          ov->end_peek_swipe (now_ms, false);
-      } else {
-        overview_swipe_end (dev.monitor, ori, now_ms, false);
+      if (dev.swipe_dropout_since_us <= 0) {
+        dev.swipe_dropout_since_us = now_us;
+        dev.swipe_dropout_end_ms = now_ms;
       }
-      if (ov != nullptr) {
-        ov->m_touch_multi_lock_until_us = now_us + 160000;
-        ov->m_hid_touch_active_until_us = now_us + 90000;
-        ov->m_touch_swallowed = false;
-        ov->m_touch_multi_dispatched = false;
+      const gint64 elapsed_us = now_us - dev.swipe_dropout_since_us;
+      const bool has_remaining = (act > 0);
+      if (should_defer_swipe_lift_for_dropout (has_remaining, elapsed_us)) {
+        if (dev.swipe_dropout_timer == 0) {
+          const gint64 grace_us = has_remaining ? kSwipePartialDropoutGraceUs
+                                                : kSwipeFullDropoutGraceUs;
+          const guint rem_ms = static_cast<guint> (
+              std::max<gint64> (4, (grace_us - elapsed_us + 999) / 1000));
+          dev.swipe_dropout_timer = g_timeout_add (
+              rem_ms, hid_swipe_dropout_timeout_cb, dev.dev_handle);
+        }
+        return;
       }
+      const double end_ms = (dev.swipe_dropout_end_ms > 0.0)
+                                ? dev.swipe_dropout_end_ms
+                                : now_ms;
+      commit_hid_swipe_lift (dev, end_ms, now_us, act);
       return;
     }
+
     double cx = 0.0, cy = 0.0;
     const int n_act = compute_frame_active_centroid (&cx, &cy);
+    if (dev.swipe_dropout_since_us > 0) {
+      // Recovered from a brief capacitive packet dropout: verify spatial
+      // coherence before re-anchoring so a genuinely new tap far away within
+      // 36ms commits the previous swipe cleanly instead of merging into it.
+      if (dev.swipe_has_last && n_act > 0 &&
+          !is_swipe_dropout_recovery_coherent (dev.swipe_last_dx,
+                                               dev.swipe_last_dy, cx, cy)) {
+        const double end_ms = (dev.swipe_dropout_end_ms > 0.0)
+                                  ? dev.swipe_dropout_end_ms
+                                  : now_ms;
+        commit_hid_swipe_lift (dev, end_ms, now_us, 0);
+        return;
+      }
+      dev.cancel_dropout_timer ();
+      dev.swipe_has_last = false;  // Jump-free re-anchor on recovery
+    }
     if (OverviewView *ov =
             (dev.monitor != nullptr ? find_view (dev.monitor) : nullptr)) {
       // Continuously renew HID touch suppression while scrubbing so 1-finger
@@ -20231,6 +20463,14 @@ process_raw_hid_complete_frame (RawHidTouchDevice &dev,
               const double dist_h = std::clamp (
                   static_cast<double> (std::min (mon_w, mon_h)) * 0.32, 260.0,
                   460.0);
+              // Pre-lock HID touch suppression BEFORE overview_swipe_begin()
+              // maps m_hwnd so initial WM_POINTER traffic never leaks into
+              // GTK4 hover/focus during Frame 0 of bottom-edge opening.
+              if (OverviewView *pre_ov = find_view (dev.monitor)) {
+                pre_ov->m_swipe_from_hid = true;
+                pre_ov->m_hid_touch_active_until_us = now_us + 450000;
+                pre_ov->enter_multi_touch_lock (now_us);
+              }
               if (overview_swipe_begin (dev.monitor,
                                         SwipeOrientation::Vertical, false,
                                         dist_h, -dy, now_ms, false)) {
@@ -20584,7 +20824,9 @@ handle_overview_raw_hid_touch (LPARAM lParam)
            mi.rcMonitor.right != dev->mon_rect.right ||
            mi.rcMonitor.bottom != dev->mon_rect.bottom);
       dev->mon_rect = mi.rcMonitor;
-      if (rect_changed || (now_us - dev->last_orient_check_us) >= 1000000) {
+      if (rect_changed ||
+          (!dev->swipe_active &&
+           (now_us - dev->last_orient_check_us) >= 1000000)) {
         dev->display_orientation =
             query_monitor_display_orientation (dev->monitor, &dev->mon_rect);
         dev->last_orient_check_us = now_us;
@@ -23211,6 +23453,13 @@ overview_shutdown (void)
     g_source_remove (g_wallpaper_sync_defer_timer);
     g_wallpaper_sync_defer_timer = 0;
   }
+  if (g_touch_lift_suppress_idle != 0) {
+    g_source_remove (g_touch_lift_suppress_idle);
+    g_touch_lift_suppress_idle = 0;
+  }
+  g_touch_lift_need_taskview_dismiss = false;
+  for (auto &kv : g_raw_hid_devs)
+    kv.second.reset_swipe ();
   g_wallpaper_sync_defer_redraw = false;
   g_wallpaper_last_validated_us = 0;
 

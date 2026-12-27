@@ -1768,6 +1768,10 @@ compute_app_folder_zoom_frame (double progress_01,
                           : dlg_cy;
     out.win_left = static_cast<int> (std::lround (cx - dlg_w * 0.5));
     out.win_top = static_cast<int> (std::lround (cy - dlg_h * 0.5));
+    const double max_dx = std::max (0.0, (1.0 - out.scale) * dlg_w * 0.44);
+    const double max_dy = std::max (0.0, (1.0 - out.scale) * dlg_h * 0.44);
+    out.in_window_dx_px = std::clamp (cx - dlg_cx, -max_dx, max_dx);
+    out.in_window_dy_px = std::clamp (cy - dlg_cy, -max_dy, max_dy);
   } else {
     const double inv = 1.0 - eased;
     out.scale = min_scale + (1.0 - min_scale) * inv;
@@ -1781,6 +1785,10 @@ compute_app_folder_zoom_frame (double progress_01,
         has_source_bounds ? (dlg_cy + (source_cy_px - dlg_cy) * eased) : dlg_cy;
     out.win_left = static_cast<int> (std::lround (cx - dlg_w * 0.5));
     out.win_top = static_cast<int> (std::lround (cy - dlg_h * 0.5));
+    const double max_dx = std::max (0.0, (1.0 - out.scale) * dlg_w * 0.44);
+    const double max_dy = std::max (0.0, (1.0 - out.scale) * dlg_h * 0.44);
+    out.in_window_dx_px = std::clamp (cx - dlg_cx, -max_dx, max_dx);
+    out.in_window_dy_px = std::clamp (cy - dlg_cy, -max_dy, max_dy);
   }
   return out;
 }

@@ -81,7 +81,9 @@ class SwipeEventHistory {
 
   void append(double time_ms, double delta) {
     trim(time_ms);
-    if (std::fabs(delta) > 1e-6) {
+    // Ignore sub-pixel digitizer floor jitter when tracking reversal pivots so
+    // capacitive sensor noise never cancels genuine flick momentum.
+    if (std::fabs(delta) >= 0.35) {
       const int dir = (delta > 0.0) ? 1 : -1;
       if (last_dir_ != 0 && dir != last_dir_) {
         rev_accum_ += std::fabs(delta);

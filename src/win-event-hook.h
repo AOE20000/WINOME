@@ -226,44 +226,78 @@ inline bool is_hardware_osd_flyout_rect(const RECT& win_rc, const RECT& mon_rc) 
 }
 
 // Pure geometry helper: returns true when @win_rc matches Windows 11's
-// top-center Snap Layouts drag bar (collapsed trigger pill at the top edge or
-// expanded layout picker drop-down). Strictly disjoint from bottom-center
-// hardware OSD (win_cy >= 0.55) and bottom-right Quick Settings / Notification
-// flyouts.
+// top-center Snap Layouts drag bar (collapsed trigger pill, expanded layout
+// picker drop-down, full-width transparent XAML host strip, or top-edge
+// slide-in animation frame). Strictly disjoint from bottom-center hardware OSD
+// (win_cy >= 0.55) and bottom-right Quick Settings / Notification flyouts.
 inline bool is_top_snap_layout_bar_rect(const RECT& win_rc,
                                         const RECT& mon_rc) {
   const int mw = mon_rc.right - mon_rc.left;
   const int mh = mon_rc.bottom - mon_rc.top;
   const int ww = win_rc.right - win_rc.left;
   const int wh = win_rc.bottom - win_rc.top;
-  if (mw <= 0 || mh <= 0 || ww < 60 || wh < 12)
+  if (mw <= 0 || mh <= 0 || ww < 40 || wh < 8)
     return false;
-  if (ww > static_cast<int>(mw * 0.90) || wh > static_cast<int>(mh * 0.42))
+  // Win11 22H2+ Snap Bar XAML hosts and portrait/high-DPI monitors can span
+  // up to 100% of the monitor width (plus DWM shadow overhang).
+  if (ww > mw + 32 || wh > static_cast<int>(mh * 0.50))
     return false;
   const double win_cx = 0.5 * (win_rc.left + win_rc.right);
   const double win_cy = 0.5 * (win_rc.top + win_rc.bottom);
   const double mon_cx = 0.5 * (mon_rc.left + mon_rc.right);
   const bool top_anchored =
-      (win_rc.top >= mon_rc.top - 24) && (win_rc.top <= mon_rc.top + 80);
-  const bool in_upper_band = win_cy <= mon_rc.top + mh * 0.35;
-  const bool horiz_centered = std::fabs(win_cx - mon_cx) <= mw * 0.15;
+      (win_rc.top >= mon_rc.top - wh - 32) &&
+      (win_rc.top <= mon_rc.top + 120) &&
+      (win_rc.bottom >= mon_rc.top);
+  const bool in_upper_band = win_cy <= mon_rc.top + mh * 0.45;
+  const bool horiz_centered = std::fabs(win_cx - mon_cx) <= mw * 0.20;
   return top_anchored && in_upper_band && horiz_centered;
 }
 
-// Pure geometry helper: returns true for XAML islands that belong to native
-// window switching or window snapping (fullscreen Alt-Tab / Task View, half-
-// screen Snap Assist triggered by Win+Left/Right, and optionally Windows 11's
-// top-center Snap Layouts drag bar) so they are NOT hidden like small
-// volume/brightness OSD or notification/quick-settings flyouts.
-inline bool should_preserve_xaml_island_rect(const RECT& win_rc,
-                                             const RECT& mon_rc,
-                                             bool allow_top_snap_bar = true) {
+// Pure geometry helper: returns true for compact/medium native bottom-edge
+// taskbar flyouts (Quick Settings, Notification Center, Calendar, Overflow)
+// that WINOME replaces unless explicitly allowed via Win+A/K/P.
+inline bool is_bottom_taskbar_flyout_rect(const RECT& win_rc,
+                                          const RECT& mon_rc) {
   const int mw = mon_rc.right - mon_rc.left;
   const int mh = mon_rc.bottom - mon_rc.top;
   const int ww = win_rc.right - win_rc.left;
   const int wh = win_rc.bottom - win_rc.top;
   if (mw <= 0 || mh <= 0 || ww <= 0 || wh <= 0)
     return false;
+  if (ww > static_cast<int>(mw * 0.52) || wh > static_cast<int>(mh * 0.90))
+    return false;
+  const double win_cy = 0.5 * (win_rc.top + win_rc.bottom);
+  const bool bottom_anchored = win_rc.bottom >= mon_rc.bottom - 140;
+  const bool in_lower_region = win_cy >= mon_rc.top + mh * 0.42;
+  return bottom_anchored && in_lower_region;
+}
+
+enum class XamlIslandAction {
+  WaitForGeometry = 0,
+  Preserve,
+  SuppressHardwareOsd,
+  SuppressTopSnapBar,
+  SuppressShellFlyout,
+};
+
+// Targeted classification for Windows 11 Explorer XamlExplorerHostIslandWindow:
+// ONLY suppress surfaces WINOME actually replaces (bottom-center hardware OSD,
+// bottom-edge native Quick Settings / Notification flyouts, and Top Snap Bar
+// when disabled by user config). Never deny-by-default or speculatively cloak
+// 0x0 creation frames, full-width Snap Bar hosts, or maximize-hover Snap
+// Layouts popups.
+inline XamlIslandAction classify_xaml_island_action(
+    const RECT& win_rc,
+    const RECT& mon_rc,
+    bool allow_top_snap_bar = true,
+    bool allow_native_flyout = false) {
+  const int mw = mon_rc.right - mon_rc.left;
+  const int mh = mon_rc.bottom - mon_rc.top;
+  const int ww = win_rc.right - win_rc.left;
+  const int wh = win_rc.bottom - win_rc.top;
+  if (mw <= 0 || mh <= 0 || ww <= 0 || wh <= 0)
+    return XamlIslandAction::WaitForGeometry;
 
   constexpr int kTolerance = 8;
   const bool covers_monitor =
@@ -272,26 +306,47 @@ inline bool should_preserve_xaml_island_rect(const RECT& win_rc,
       win_rc.right >= mon_rc.right - kTolerance &&
       win_rc.bottom >= mon_rc.bottom - kTolerance;
   if (covers_monitor)
-    return true;
+    return XamlIslandAction::Preserve;
 
-  // Never preserve compact bottom-center hardware OSD pills (volume/brightness).
+  // Always suppress compact bottom-center hardware OSD pills (volume/brightness).
   if (is_hardware_osd_flyout_rect(win_rc, mon_rc))
-    return false;
+    return XamlIslandAction::SuppressHardwareOsd;
 
-  if (allow_top_snap_bar && is_top_snap_layout_bar_rect(win_rc, mon_rc))
-    return true;
+  if (is_top_snap_layout_bar_rect(win_rc, mon_rc)) {
+    return allow_top_snap_bar ? XamlIslandAction::Preserve
+                              : XamlIslandAction::SuppressTopSnapBar;
+  }
 
   // Snap Assist overlays:
   //   - Half-screen or 3-column vertical split (>= 28% width & >= 42% height)
   //   - Quarter-screen or horizontal split (>= 42% width & >= 38% height)
-  // Narrow bottom-right Quick Settings / Notification flyouts (~360-380px on
-  // 1920px = ~20% width) remain below 28% and stay suppressed unless explicitly
-  // allowed via win_event_hook_allow_native_flyout().
   const bool side_or_three_col_snap =
       ww >= static_cast<int>(mw * 0.28) && wh >= static_cast<int>(mh * 0.42);
   const bool quarter_or_horiz_snap =
       ww >= static_cast<int>(mw * 0.42) && wh >= static_cast<int>(mh * 0.38);
-  return side_or_three_col_snap || quarter_or_horiz_snap;
+  if (side_or_three_col_snap || quarter_or_horiz_snap)
+    return XamlIslandAction::Preserve;
+
+  // Bottom-edge / bottom-right native taskbar flyouts (Quick Settings,
+  // Notification Center, Calendar).
+  if (is_bottom_taskbar_flyout_rect(win_rc, mon_rc)) {
+    return allow_native_flyout ? XamlIslandAction::Preserve
+                               : XamlIslandAction::SuppressShellFlyout;
+  }
+
+  // Preserve all other shell XAML overlays (e.g. maximize-button hover Snap
+  // Layouts flyout, transient layout frames) instead of leaving them cloaked.
+  return XamlIslandAction::Preserve;
+}
+
+// Backwards-compatible predicate: true when @win_rc classifies as a preserved
+// non-empty XAML island surface (Alt+Tab, Task View, Snap Assist, Maximize
+// hover Snap Layouts, or Top Snap Bar when @allow_top_snap_bar is true).
+inline bool should_preserve_xaml_island_rect(const RECT& win_rc,
+                                             const RECT& mon_rc,
+                                             bool allow_top_snap_bar = true) {
+  return classify_xaml_island_action(win_rc, mon_rc, allow_top_snap_bar,
+                                     false) == XamlIslandAction::Preserve;
 }
 
 }  // namespace winome

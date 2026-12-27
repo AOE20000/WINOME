@@ -465,7 +465,22 @@ void enqueue_batch_moves_async(std::vector<BatchMoveIntent> intents) {
       g_ws.move_worker_stop = false;
       g_ws.move_worker_thread = std::thread(move_worker_loop);
     }
-    g_ws.move_queue.push_back(std::move(intents));
+    // Coalesce all pending batches with @intents (latest destination per HWND
+    // wins) so rapid touchscreen workspace switching never builds a growing
+    // Explorer VD COM backlog.
+    if (g_ws.move_queue.empty()) {
+      g_ws.move_queue.push_back(std::move(intents));
+    } else {
+      std::vector<BatchMoveIntent> merged = std::move(g_ws.move_queue.front());
+      g_ws.move_queue.pop_front();
+      while (!g_ws.move_queue.empty()) {
+        merged = coalesce_batch_move_intents(merged, g_ws.move_queue.front());
+        g_ws.move_queue.pop_front();
+      }
+      merged = coalesce_batch_move_intents(merged, intents);
+      if (!merged.empty())
+        g_ws.move_queue.push_back(std::move(merged));
+    }
   }
   g_ws.move_queue_cv.notify_one();
 }

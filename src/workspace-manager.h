@@ -79,6 +79,42 @@ struct BatchMoveIntent {
   int native_desktop = 0;  // 0 = Live Stage, 1 = Parking Desktop
 };
 
+// Collapse an existing queued batch and a newly enqueued batch into one
+// latest-destination-wins list per HWND so rapid back-and-forth touchscreen
+// workspace switches never accumulate unbounded Explorer COM move queues.
+inline std::vector<BatchMoveIntent> coalesce_batch_move_intents(
+    const std::vector<BatchMoveIntent>& existing,
+    const std::vector<BatchMoveIntent>& incoming) {
+  std::unordered_set<uintptr_t> incoming_hwnds;
+  incoming_hwnds.reserve(incoming.size());
+  for (const auto& op : incoming) {
+    if (op.hwnd != 0)
+      incoming_hwnds.insert(op.hwnd);
+  }
+  std::vector<BatchMoveIntent> out;
+  out.reserve(existing.size() + incoming.size());
+  for (const auto& op : existing) {
+    if (op.hwnd != 0 && incoming_hwnds.find(op.hwnd) == incoming_hwnds.end())
+      out.push_back(op);
+  }
+  // Deduplicate within incoming itself (keeping last entry per HWND to
+  // preserve incoming's back-to-front Z-order for promoted windows).
+  std::unordered_set<uintptr_t> seen_rev;
+  seen_rev.reserve(incoming.size());
+  std::vector<BatchMoveIntent> dedup_in;
+  dedup_in.reserve(incoming.size());
+  for (size_t i = incoming.size(); i > 0; --i) {
+    const auto& op = incoming[i - 1];
+    if (op.hwnd == 0)
+      continue;
+    if (seen_rev.insert(op.hwnd).second)
+      dedup_in.push_back(op);
+  }
+  for (size_t i = dedup_in.size(); i > 0; --i)
+    out.push_back(dedup_in[i - 1]);
+  return out;
+}
+
 struct MonitorWorkspaceState {
   int count = 2;
   int active = 0;

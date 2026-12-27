@@ -10008,12 +10008,15 @@ int main() {
       CHECK(cdy <= -150.0);
       CHECK(winome::resolve_overview_two_finger_swipe(cdx, cdy, 2, false) ==
             winome::OverviewTouchSwipeAction::MonitorPeekNext);
-      // Finger 1 lifts slightly early -> centroid still preserves both fingers.
-      CHECK(tr.apply_frame({{2, {624, 1340}}}, 1080000) == 1);
+      // Finger 1 lifts slightly early -> held across brief 55ms partial dropout
+      // (returns 2), then expires cleanly to 1 once missing >= 55ms while
+      // centroid still preserves both fingers.
+      CHECK(tr.apply_frame({{2, {624, 1340}}}, 1080000) == 2);
+      CHECK(tr.apply_frame({{2, {624, 1340}}}, 1140000) == 1);
       CHECK(tr.max_fingers == 2);
       CHECK(tr.compute_centroid(&cdx, &cdy) == 2);
       // All fingers lift -> active_fingers == 0; next 1-finger touch resets cleanly.
-      CHECK(tr.apply_frame({}, 1100000) == 0);
+      CHECK(tr.apply_frame({}, 1160000) == 0);
       tr.reset();
       CHECK(tr.apply_frame({{5, {800, 1800}}}, 2000000) == 1);
       CHECK(tr.max_fingers == 1);
@@ -10519,13 +10522,21 @@ int main() {
       CHECK(std::abs(fmid.src_opacity - 0.0) < 1e-4);
       CHECK(fmid.win_left > f0.win_left && fmid.win_left < dlg_rc.left);
 
-      // End of open (t=1.0): exact dialog rect, full scale & dimmed backdrop.
+      // End of open (t=1.0): exact dialog rect, full scale & dimmed backdrop,
+      // and zero in-window GPU offset.
       const auto f1 = winome::compute_app_folder_zoom_frame(
           1.0, true, true, 220.0, 200.0, 100.0, dlg_rc);
       CHECK(std::abs(f1.scale - 1.0) < 1e-4);
       CHECK(std::abs(f1.opacity - 1.0) < 1e-4);
       CHECK(std::abs(f1.bg_opacity - 0.25) < 1e-4);
       CHECK(f1.win_left == dlg_rc.left && f1.win_top == dlg_rc.top);
+      CHECK(std::abs(f1.in_window_dx_px) < 1e-4);
+      CHECK(std::abs(f1.in_window_dy_px) < 1e-4);
+      // At t=0, in-window GPU offset points toward source icon and stays safely
+      // inside (1 - scale) * dlg_size * 0.44 so it never clips stationary HWND.
+      CHECK(f0.in_window_dx_px < -100.0 && f0.in_window_dy_px < -100.0);
+      CHECK(std::abs(f0.in_window_dx_px) <= (1.0 - f0.scale) * 560.0 * 0.44 + 0.5);
+      CHECK(std::abs(f0.in_window_dy_px) <= (1.0 - f0.scale) * 560.0 * 0.44 + 0.5);
 
       // Close (t=1.0): shrinks back to source icon center, restores backdrop & src.
       const auto fc1 = winome::compute_app_folder_zoom_frame(
@@ -11415,23 +11426,53 @@ int main() {
         CHECK(winome::win_path_to_msys_posix(L"E:\\GTK of Windows GNOME") ==
               L"/e/GTK of Windows GNOME");
 
-        // Win11 Top Snap Layouts bar geometry (collapsed pill & expanded grid).
+        // Win11 Top Snap Layouts bar geometry (collapsed pill, expanded grid,
+        // full-width host strip, top slide-in animation, portrait monitor).
         const RECT mon{0, 0, 1920, 1080};
         const RECT snap_pill{860, 0, 1060, 36};
         const RECT snap_expanded{560, 8, 1360, 188};
+        const RECT snap_full_width{0, 0, 1920, 220};
+        const RECT snap_slide_in{260, -140, 1660, 30};
+        const RECT portrait_mon{-9, 1080, 1015, 2445};
+        const RECT portrait_snap{-9, 1080, 1015, 1320};
+        const RECT max_hover_snap{1400, 80, 1780, 290};
         const RECT hw_osd_bottom{860, 960, 1060, 1016};
         const RECT qs_flyout{1520, 560, 1900, 1020};
         CHECK(winome::is_top_snap_layout_bar_rect(snap_pill, mon));
         CHECK(winome::is_top_snap_layout_bar_rect(snap_expanded, mon));
+        CHECK(winome::is_top_snap_layout_bar_rect(snap_full_width, mon));
+        CHECK(winome::is_top_snap_layout_bar_rect(snap_slide_in, mon));
+        CHECK(winome::is_top_snap_layout_bar_rect(portrait_snap, portrait_mon));
         CHECK(!winome::is_top_snap_layout_bar_rect(hw_osd_bottom, mon));
         CHECK(!winome::is_top_snap_layout_bar_rect(qs_flyout, mon));
 
         CHECK(winome::should_preserve_xaml_island_rect(snap_pill, mon, true));
         CHECK(winome::should_preserve_xaml_island_rect(snap_expanded, mon, true));
+        CHECK(winome::should_preserve_xaml_island_rect(snap_full_width, mon, true));
+        CHECK(winome::should_preserve_xaml_island_rect(snap_slide_in, mon, true));
+        CHECK(winome::should_preserve_xaml_island_rect(portrait_snap, portrait_mon, true));
+        CHECK(winome::should_preserve_xaml_island_rect(max_hover_snap, mon, false));
         CHECK(!winome::should_preserve_xaml_island_rect(snap_pill, mon, false));
         CHECK(!winome::should_preserve_xaml_island_rect(snap_expanded, mon, false));
+        CHECK(!winome::should_preserve_xaml_island_rect(snap_full_width, mon, false));
         CHECK(!winome::should_preserve_xaml_island_rect(hw_osd_bottom, mon, true));
         CHECK(!winome::should_preserve_xaml_island_rect(qs_flyout, mon, true));
+
+        // Targeted 5-way XAML island classification:
+        CHECK(winome::classify_xaml_island_action(RECT{0, 0, 0, 0}, mon, true, false) ==
+              winome::XamlIslandAction::WaitForGeometry);
+        CHECK(winome::classify_xaml_island_action(snap_full_width, mon, true, false) ==
+              winome::XamlIslandAction::Preserve);
+        CHECK(winome::classify_xaml_island_action(snap_full_width, mon, false, false) ==
+              winome::XamlIslandAction::SuppressTopSnapBar);
+        CHECK(winome::classify_xaml_island_action(hw_osd_bottom, mon, true, true) ==
+              winome::XamlIslandAction::SuppressHardwareOsd);
+        CHECK(winome::classify_xaml_island_action(qs_flyout, mon, true, false) ==
+              winome::XamlIslandAction::SuppressShellFlyout);
+        CHECK(winome::classify_xaml_island_action(qs_flyout, mon, true, true) ==
+              winome::XamlIslandAction::Preserve);
+        CHECK(winome::classify_xaml_island_action(max_hover_snap, mon, false, false) ==
+              winome::XamlIslandAction::Preserve);
 
         // Config round-trip for allow_windows_snap_bar & unified animation policy.
         winome::WinomeConfig cfg;
@@ -11516,6 +11557,86 @@ int main() {
         CHECK(winome::classify_app_grid_tile_motion(true, false, false, 14.0,
                                                     1.0, 8.0) ==
               winome::AppGridTouchIntent::CancelPress);
+
+        // Unified long-press-menu -> drag transition helper:
+        CHECK(winome::kLongPressMenuDelayMs >= 300u &&
+              winome::kLongPressMenuDelayMs <= 450u);
+        CHECK(!winome::should_transition_long_press_menu_to_drag(false, 20.0,
+                                                                 0.0, 8.0));
+        CHECK(!winome::should_transition_long_press_menu_to_drag(true, 4.0,
+                                                                 3.0, 8.0));
+        CHECK(winome::should_transition_long_press_menu_to_drag(true, 9.0,
+                                                                2.0, 8.0));
+      }
+
+      // 31. Rapid touchscreen workspace switch coalescing, brief touch dropout
+      //     immunity, and digitizer sub-pixel jitter filtering.
+      {
+        // A. Workspace VD move queue coalescing: repeated rapid WS 1 <-> 2
+        //    switches must collapse to at most 1 latest-destination move per
+        //    HWND while preserving other-monitor moves and incoming Z-order.
+        std::vector<winome::ws::BatchMoveIntent> existing = {
+            {0x101u, 1}, {0x102u, 1}, {0x103u, 0},
+        };
+        std::vector<winome::ws::BatchMoveIntent> incoming = {
+            {0x102u, 0}, {0x101u, 0},
+        };
+        const auto merged =
+            winome::ws::coalesce_batch_move_intents(existing, incoming);
+        CHECK(merged.size() == 3);
+        // Untouched other-monitor window preserved first, then incoming order.
+        CHECK(merged[0].hwnd == 0x103u && merged[0].native_desktop == 0);
+        CHECK(merged[1].hwnd == 0x102u && merged[1].native_desktop == 0);
+        CHECK(merged[2].hwnd == 0x101u && merged[2].native_desktop == 0);
+
+        // B. RawTouchFrameTracker partial micro-dropout grace (55ms):
+        //    2 fingers -> 1 finger missing for 30ms -> 2 fingers back stays 2.
+        winome::RawTouchFrameTracker tr;
+        CHECK(tr.apply_frame({{1u, POINT{100, 100}}, {2u, POINT{200, 100}}},
+                             1000000) == 2);
+        CHECK(tr.apply_frame({{1u, POINT{110, 100}}}, 1030000) == 2);
+        CHECK(tr.apply_frame({{1u, POINT{120, 100}}, {2u, POINT{220, 100}}},
+                             1045000) == 2);
+        // Missing >= 60ms expires the dropped finger cleanly.
+        CHECK(tr.apply_frame({{1u, POINT{130, 100}}}, 1060000) == 2);
+        CHECK(tr.apply_frame({{1u, POINT{140, 100}}}, 1125000) == 1);
+        // Empty frame clears immediately at tracker level (Branch A handles
+        // full-dropout grace timer).
+        CHECK(tr.apply_frame({}, 1135000) == 0);
+
+        // C. Active continuous swipe dropout grace policy (55ms partial / 36ms full).
+        CHECK(winome::should_defer_swipe_lift_for_dropout(true, 0));
+        CHECK(winome::should_defer_swipe_lift_for_dropout(true, 54000));
+        CHECK(!winome::should_defer_swipe_lift_for_dropout(true, 55000));
+        CHECK(winome::should_defer_swipe_lift_for_dropout(false, 0));
+        CHECK(winome::should_defer_swipe_lift_for_dropout(false, 35000));
+        CHECK(!winome::should_defer_swipe_lift_for_dropout(false, 36000));
+        CHECK(winome::is_swipe_dropout_recovery_coherent(500.0, 500.0, 560.0,
+                                                         540.0));
+        CHECK(!winome::is_swipe_dropout_recovery_coherent(500.0, 500.0, 900.0,
+                                                          500.0));
+
+        // D. SwipeEventHistory digitizer sub-pixel jitter floor (< 0.35):
+        //    tiny opposite-sign sensor noise right before lift must NOT wipe
+        //    genuine flick momentum.
+        winome::SwipeEventHistory hist;
+        hist.append(100.0, 20.0);
+        hist.append(110.0, 22.0);
+        hist.append(120.0, 24.0);
+        hist.append(128.0, -0.2);  // sub-pixel reverse jitter ignored
+        const double v = hist.calculate_velocity();
+        CHECK(v > 1.5);
+
+        // E. Swipe-open uncloak safety policy (never expose unpainted black
+        //    surface when a quick bottom-edge swipe lifts before Frame 0 paint).
+        CHECK(winome::resolve_swipe_end_cloak_action(false, false) ==
+              winome::SwipeEndCloakAction::NormalUncloaked);
+        CHECK(winome::resolve_swipe_end_cloak_action(false, true) ==
+              winome::SwipeEndCloakAction::NormalUncloaked);
+        CHECK(winome::resolve_swipe_end_cloak_action(true, true) ==
+              winome::SwipeEndCloakAction::HideWhileCloaked);
+        CHECK(winome::resolve_swipe_end_cloak_action(true, false) ==
+              winome::SwipeEndCloakAction::DeferUntilAfterPaint);
       }
     }
   }
