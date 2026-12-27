@@ -477,6 +477,70 @@ resolve_effective_activate_hwnd (HWND target)
   return target;
 }
 
+// Last-resort foreground transfer used when a (possibly stale) AppContainer
+// CoreWindow (Start/Search/etc., class Windows.UI.Core.CoreWindow) keeps the
+// foreground and every softer tier was rejected. Diagnostics showed fg stuck on
+// such a window so that every Overview window switch failed to activate the
+// chosen window. Zeroes the foreground lock timeout, attaches to the foreground
+// thread (bounded; skipped for hung windows) and re-issues SetForegroundWindow.
+static void
+force_foreground_last_resort (HWND effective)
+{
+  if (effective == nullptr || !IsWindow (effective))
+    return;
+  HWND fg = GetForegroundWindow ();
+  if (fg == effective)
+    return;
+
+  DWORD old_timeout = 0;
+  const bool have_old = SystemParametersInfoW (
+                            SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &old_timeout, 0) != FALSE;
+  if (have_old && old_timeout != 0) {
+    SystemParametersInfoW (SPI_SETFOREGROUNDLOCKTIMEOUT, 0, (PVOID) 0,
+                           SPIF_SENDCHANGE);
+  }
+
+  DWORD cur_tid = GetCurrentThreadId ();
+  DWORD fg_tid = 0;
+  bool attached_fg = false;
+  if (fg != nullptr && IsWindow (fg) && !IsHungAppWindow (fg)) {
+    fg_tid = GetWindowThreadProcessId (fg, nullptr);
+    if (fg_tid != 0 && fg_tid != cur_tid)
+      attached_fg = AttachThreadInput (cur_tid, fg_tid, TRUE) != FALSE;
+  }
+  DWORD tgt_tid = GetWindowThreadProcessId (effective, nullptr);
+  bool attached_tgt = false;
+  if (tgt_tid != 0 && tgt_tid != cur_tid && tgt_tid != fg_tid &&
+      !IsHungAppWindow (effective))
+    attached_tgt = AttachThreadInput (cur_tid, tgt_tid, TRUE) != FALSE;
+
+  AllowSetForegroundWindow (ASFW_ANY);
+  if (IsIconic (effective))
+    ShowWindow (effective, SW_RESTORE);
+  BringWindowToTop (effective);
+  SetForegroundWindow (effective);
+  if (GetForegroundWindow () != effective) {
+    // Topmost flip forces the z-order/activation path to re-evaluate.
+    const bool was_topmost =
+        (GetWindowLongPtrW (effective, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+    UINT f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
+    SetWindowPos (effective, HWND_TOPMOST, 0, 0, 0, 0, f);
+    if (!was_topmost)
+      SetWindowPos (effective, HWND_NOTOPMOST, 0, 0, 0, 0, f);
+    SetForegroundWindow (effective);
+    SetActiveWindow (effective);
+  }
+
+  if (attached_tgt)
+    AttachThreadInput (cur_tid, tgt_tid, FALSE);
+  if (attached_fg)
+    AttachThreadInput (cur_tid, fg_tid, FALSE);
+  if (have_old && old_timeout != 0) {
+    SystemParametersInfoW (SPI_SETFOREGROUNDLOCKTIMEOUT, 0,
+                           (PVOID) (UINT_PTR) old_timeout, SPIF_SENDCHANGE);
+  }
+}
+
 // Robustly restore, raise, and transfer Win32 foreground focus to an external
 // target window (handling modal popups, non-foreground process lock, UWP /
 // AppContainer windows, and multi-monitor focus transitions without ever
@@ -596,6 +660,10 @@ activate_target_window_robust (HWND target, bool suppress_dwm_transition,
     AllowSetForegroundWindow (ASFW_ANY);
     BringWindowToTop (effective);
     SetForegroundWindow (effective);
+  }
+  if (!is_activated ()) {
+    // Tier 6: foreground lock override (stale CoreWindow holding foreground).
+    force_foreground_last_resort (effective);
   }
 
   return is_activated ();
@@ -13907,6 +13975,9 @@ acquire_overview_foreground (HWND hwnd)
       }
     }
   }
+  if (GetForegroundWindow () != hwnd &&
+      is_uwp_or_shell_focus_window (GetForegroundWindow ()))
+    force_foreground_last_resort (hwnd);
   if (GetForegroundWindow () == hwnd && GetFocus () != hwnd)
     SetFocus (hwnd);
   if (GetForegroundWindow () != hwnd) {
