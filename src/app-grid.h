@@ -96,6 +96,7 @@ void app_grid_clear_transient_tile_states (GtkWidget *grid);
 bool app_grid_trigger_long_press_menu_at (GtkWidget *grid,
                                           GtkWidget *coord_widget,
                                           double coord_x, double coord_y);
+bool app_grid_is_drag_pressed_or_active (GtkWidget *grid);
 
 // 1:1 continuous horizontal page scrubbing via SwipeTracker (#59).
 bool app_grid_swipe_begin (GtkWidget *grid, bool is_touchpad,

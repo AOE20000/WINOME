@@ -3509,7 +3509,7 @@ create_wifi_secondary_lightbox_window (const winome::MonitorDescriptor &mon)
   GtkWidget *win = gtk_window_new ();
   gtk_widget_set_name (win, "winomeEndSessionLightbox");
   gtk_window_set_decorated (GTK_WINDOW (win), FALSE);
-  gtk_window_set_resizable (GTK_WINDOW (win), FALSE);
+  gtk_window_set_resizable (GTK_WINDOW (win), TRUE);
   gtk_window_set_title (GTK_WINDOW (win), "WINOME Wi-Fi Auth Backdrop");
 
   GtkWidget *shade = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
@@ -3518,12 +3518,10 @@ create_wifi_secondary_lightbox_window (const winome::MonitorDescriptor &mon)
   gtk_widget_set_vexpand (shade, TRUE);
   gtk_window_set_child (GTK_WINDOW (win), shade);
 
-  const int scale =
-      std::max<int> (static_cast<int> (std::lround (mon.dpi_x / 96.0)), 1);
-  const int log_w =
-      std::max<int> ((mon.monitor_rect.right - mon.monitor_rect.left) / scale, 1);
-  const int log_h =
-      std::max<int> ((mon.monitor_rect.bottom - mon.monitor_rect.top) / scale, 1);
+  int log_w = 1;
+  int log_h = 1;
+  winome::compute_fullscreen_gtk_logical_size (mon.monitor_rect, mon.dpi_x, 0,
+                                               &log_w, &log_h);
   gtk_window_set_default_size (GTK_WINDOW (win), log_w, log_h);
   gtk_widget_set_opacity (win, 0.0);
 
@@ -3611,7 +3609,7 @@ show_wifi_password_dialog (const char *ssid, GtkWidget *panel)
   g_wifi_modal.window = dlg;
   gtk_widget_set_name (dlg, "winomeEndSessionLightbox");
   gtk_window_set_decorated (GTK_WINDOW (dlg), FALSE);
-  gtk_window_set_resizable (GTK_WINDOW (dlg), FALSE);
+  gtk_window_set_resizable (GTK_WINDOW (dlg), TRUE);
   gtk_window_set_modal (GTK_WINDOW (dlg), TRUE);
   gtk_window_set_title (GTK_WINDOW (dlg),
                         tr ("Authentication Required", "需要身份验证"));
@@ -3739,14 +3737,10 @@ show_wifi_password_dialog (const char *ssid, GtkWidget *panel)
       nullptr);
   g_signal_connect (dlg, "destroy", G_CALLBACK (on_wifi_modal_destroy), nullptr);
 
-  const int scale = std::max<int> (
-      static_cast<int> (std::lround (primary_desc.dpi_x / 96.0)), 1);
-  const int log_w = std::max<int> (
-      (primary_desc.monitor_rect.right - primary_desc.monitor_rect.left) / scale,
-      1);
-  const int log_h = std::max<int> (
-      (primary_desc.monitor_rect.bottom - primary_desc.monitor_rect.top) / scale,
-      1);
+  int log_w = 1;
+  int log_h = 1;
+  winome::compute_fullscreen_gtk_logical_size (
+      primary_desc.monitor_rect, primary_desc.dpi_x, 0, &log_w, &log_h);
   gtk_window_set_default_size (GTK_WINDOW (dlg), log_w, log_h);
   gtk_widget_set_opacity (dlg, 0.0);
 
@@ -3761,12 +3755,20 @@ show_wifi_password_dialog (const char *ssid, GtkWidget *panel)
   primary_cfg.compute_rect = [primary_rc] (HWND hwnd, RECT *out_rc) {
     return prepare_wifi_lightbox_rect (hwnd, primary_rc, out_rc);
   };
-  primary_cfg.on_revealed = [] (HWND /*hwnd*/) {
-    if (g_wifi_modal.window != nullptr && GTK_IS_WIDGET (g_wifi_modal.window)) {
-      gtk_window_present (GTK_WINDOW (g_wifi_modal.window));
-      if (g_wifi_modal.entry != nullptr && GTK_IS_WIDGET (g_wifi_modal.entry))
-        gtk_widget_grab_focus (g_wifi_modal.entry);
+  primary_cfg.on_revealed = [primary_rc] (HWND hwnd) {
+    if (hwnd != nullptr && IsWindow (hwnd)) {
+      const int pw = std::max<int> (primary_rc.right - primary_rc.left, 1);
+      const int ph = std::max<int> (primary_rc.bottom - primary_rc.top, 1);
+      RECT cur{};
+      if (!GetWindowRect (hwnd, &cur) || cur.left != primary_rc.left ||
+          cur.top != primary_rc.top || (cur.right - cur.left) != pw ||
+          (cur.bottom - cur.top) != ph) {
+        SetWindowPos (hwnd, nullptr, primary_rc.left, primary_rc.top, pw, ph,
+                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+      }
     }
+    if (g_wifi_modal.entry != nullptr && GTK_IS_WIDGET (g_wifi_modal.entry))
+      gtk_widget_grab_focus (g_wifi_modal.entry);
   };
   g_wifi_modal.show_pipeline.begin_show (dlg, primary_cfg);
 }

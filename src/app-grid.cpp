@@ -7158,9 +7158,14 @@ app_grid_close_menu (GtkWidget *grid)
     GtkWidget *pop = self->active_menu;
     self->active_menu = nullptr;
     clear_menu_tile_highlight (self);
+    // Hold a temporary ref across popdown so a synchronous "closed" signal
+    // unparenting the popover cannot finalize `pop` while GTK finishes
+    // popdown or before we check its parent.
+    g_object_ref (pop);
     gtk_popover_popdown (GTK_POPOVER (pop));
     if (gtk_widget_get_parent (pop) != nullptr)
       gtk_widget_unparent (pop);
+    g_object_unref (pop);
   }
 }
 
@@ -7652,10 +7657,12 @@ app_grid_trigger_long_press_menu_at (GtkWidget *grid,
       self->folder_window != nullptr || self->root_overlay == nullptr) {
     return false;
   }
-  // If GTK's GtkGestureDrag already received the press (mouse or immediate
-  // touch promotion), let its own timer handle the long-press without duplicate.
-  if (self->main_drag->pressed || self->main_drag->active)
+  // If GTK's GtkGestureDrag is already actively dragging, already opened the
+  // menu, or still has its own live long-press timer running, avoid duplicating.
+  if (self->main_drag->active || self->main_drag->long_press_menu_opened ||
+      (self->main_drag->pressed && self->main_drag->long_press_timer != 0)) {
     return false;
+  }
 
   graphene_point_t src = GRAPHENE_POINT_INIT (static_cast<float> (coord_x),
                                               static_cast<float> (coord_y));
@@ -7694,6 +7701,16 @@ app_grid_trigger_long_press_menu_at (GtkWidget *grid,
     }
   }
   return false;
+}
+
+bool
+app_grid_is_drag_pressed_or_active (GtkWidget *grid)
+{
+  if (grid == nullptr || !GTK_IS_WIDGET (grid))
+    return false;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  return self->main_drag != nullptr &&
+         (self->main_drag->pressed || self->main_drag->active);
 }
 
 bool

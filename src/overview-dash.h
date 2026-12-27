@@ -207,6 +207,7 @@ bool overview_dash_has_open_menu (GtkWidget *dash);
 bool overview_dash_trigger_long_press_menu_at (GtkWidget *dash,
                                                GtkWidget *coord_widget,
                                                double coord_x, double coord_y);
+bool overview_dash_is_drag_pressed_or_active (GtkWidget *dash);
 
 // External drag-and-drop hooks (used by AppGrid when dragging an app tile down
 // onto the Dash pill to pin at a specific slot or unpin over Show Apps).

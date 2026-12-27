@@ -917,6 +917,9 @@ void disable_win32_touch_press_and_hold(HWND hwnd) {
   // Block Win32 single-finger Pan & Press-and-Tap WM_GESTURE recognition so
   // DefWindowProcW stops buffering stationary 1-finger WM_POINTERDOWN events
   // until release (while leaving multi-finger WM_POINTER/HID untouched).
+  // Note: Win32 SetGestureConfig requires GC_PAN (0x01) in dwWant whenever
+  // blocking GC_PAN_WITH_SINGLE_FINGER_* sub-flags; otherwise it fails with
+  // ERROR_INVALID_PARAMETER and ignores the whole call!
   struct LocalGestureConfig {
     DWORD dwID;
     DWORD dwWant;
@@ -924,24 +927,38 @@ void disable_win32_touch_press_and_hold(HWND hwnd) {
   };
   using SetGestureConfigFn = BOOL(WINAPI*)(HWND, DWORD, UINT,
                                            LocalGestureConfig*, UINT);
+  using SetWindowFeedbackSettingFn = BOOL(WINAPI*)(HWND, DWORD, DWORD, UINT32,
+                                                   const void*);
   static bool probed = false;
   static SetGestureConfigFn fn = nullptr;
+  static SetWindowFeedbackSettingFn feedback_fn = nullptr;
   if (!probed) {
     probed = true;
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (user32 != nullptr) {
       fn = reinterpret_cast<SetGestureConfigFn>(
           reinterpret_cast<void*>(GetProcAddress(user32, "SetGestureConfig")));
+      feedback_fn = reinterpret_cast<SetWindowFeedbackSettingFn>(
+          reinterpret_cast<void*>(
+              GetProcAddress(user32, "SetWindowFeedbackSetting")));
     }
   }
   if (fn != nullptr) {
     LocalGestureConfig cfgs[2] = {
-        // GID_PAN (4): block single-finger pan buffering; keep 2-finger pan.
-        {4u, 0u, 0x00000002u | 0x00000004u},
+        // GID_PAN (4): allow multi-finger pan (GC_PAN=0x01), block 1-finger pan.
+        {4u, 0x00000001u, 0x00000002u | 0x00000004u},
         // GID_PRESSANDTAP (7): block all press-and-tap gesture buffering.
         {7u, 0u, 0x00000001u},
     };
     fn(hwnd, 0, 2, cfgs, sizeof(LocalGestureConfig));
+  }
+  if (feedback_fn != nullptr) {
+    BOOL off = FALSE;
+    // FEEDBACK_TOUCH_PRESSANDHOLD (9), FEEDBACK_TOUCH_RIGHTTAP (10),
+    // FEEDBACK_GESTURE_PRESSANDTAP (11).
+    feedback_fn(hwnd, 9u, 0u, sizeof(off), &off);
+    feedback_fn(hwnd, 10u, 0u, sizeof(off), &off);
+    feedback_fn(hwnd, 11u, 0u, sizeof(off), &off);
   }
 }
 

@@ -623,7 +623,6 @@ entry.search-entry.search-dormant text {
 .page-navigation-arrow,
 .page-indicator,
 .modal-dialog-button,
-.modal-dialog-linked-button,
 .cancel-button,
 .window-close {
   background-image: none;
@@ -645,7 +644,6 @@ entry.search-entry.search-dormant text {
 .page-navigation-arrow:focus:not(:focus-visible),
 .page-indicator:focus:not(:focus-visible),
 .modal-dialog-button:focus:not(:focus-visible),
-.modal-dialog-linked-button:focus:not(:focus-visible),
 .cancel-button:focus:not(:focus-visible),
 .window-close:focus:not(:focus-visible) {
   outline-style: none;
@@ -694,7 +692,6 @@ notebook:focus:focus-visible > header > tabs > tab:checked {
 .page-navigation-arrow:focus-visible,
 .page-indicator:focus-visible,
 .modal-dialog-button:focus-visible,
-.modal-dialog-linked-button:focus-visible,
 .cancel-button:focus-visible,
 .window-close:focus-visible,
 .quick-slider .slider-bin:focus-visible {

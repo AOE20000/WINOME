@@ -11725,6 +11725,30 @@ int main() {
         CHECK((winome::kTabletDisableSystemGestures & 0x00000001u) != 0);
         CHECK((winome::kTabletDisableSystemGestures & 0x00010000u) != 0);
         CHECK(winome::kWmTabletQuerySystemGestureStatus == 0x02CCu);
+
+        // J. Multi-monitor fullscreen modal logical sizing at fractional DPI:
+        // Monitor at 150% DPI (144 DPI) has GTK4 int scale = floor(144/96) = 1
+        // so 1536x2048 must remain 1536x2048 (never halved to 768x1024!).
+        {
+          int lw = 0, lh = 0;
+          winome::compute_fullscreen_gtk_logical_size(
+              RECT{-9, 1080, 1527, 3128}, 144, 0, &lw, &lh);
+          CHECK(lw == 1536);
+          CHECK(lh == 2048);
+          winome::compute_fullscreen_gtk_logical_size(
+              RECT{0, 0, 1920, 1080}, 96, 0, &lw, &lh);
+          CHECK(lw == 1920);
+          CHECK(lh == 1080);
+          winome::compute_fullscreen_gtk_logical_size(
+              RECT{0, 0, 3840, 2160}, 192, 0, &lw, &lh);
+          CHECK(lw == 1920);
+          CHECK(lh == 1080);
+        }
+        // K. DComp live-wallpaper card shadow Z-order policy:
+        // Live DWM cards composite shadow_root ABOVE clip_visual (over corner
+        // spandrel masks) while static cards keep shadow_root BELOW clip_visual.
+        CHECK(winome::dcomp_card_shadow_above_clip(true));
+        CHECK(!winome::dcomp_card_shadow_above_clip(false));
       }
     }
   }

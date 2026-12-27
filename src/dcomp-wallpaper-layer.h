@@ -204,6 +204,24 @@ inline HWND resolve_overview_dcomp_insert_after(HWND requested_after,
   return requested_after;
 }
 
+struct DCompCornerMaskRect {
+  float left = 0.0f;
+  float top = 0.0f;
+  float right = 0.0f;
+  float bottom = 0.0f;
+  float radius_px = 0.0f;
+  uint32_t backdrop_rgb = 0x222226u;
+};
+
+// Pure helper (unit-tested): determines whether a workspace card's 9-slice
+// drop shadow must composite ABOVE clip_visual (required for native DWM live
+// wallpaper cards where opaque corner spandrel masks live inside clip_visual
+// so the shadow wraps smoothly across the spandrels without a right-angle
+// notch) vs BELOW clip_visual (static hardware-clipped rounded cards).
+inline bool dcomp_card_shadow_above_clip(bool using_live_dwm) {
+  return using_live_dwm;
+}
+
 class DCompWallpaperLayer {
  public:
   DCompWallpaperLayer();
@@ -277,6 +295,13 @@ class DCompWallpaperLayer {
                           float opacity,
                           bool commit = true);
   void clear_thumbs_overlay(bool commit = true);
+
+  // GPU antialiased rounded-corner masks in th_layer (strictly above m_hwnd's
+  // live DWM workspace-thumbnail pills and strictly below cards_layer) so
+  // native DWM live-wallpaper workspace thumbnails keep crisp rounded corners.
+  bool update_thumb_corner_masks(const std::vector<DCompCornerMaskRect>& rects,
+                                 bool commit = true);
+  void clear_thumb_corner_masks(bool commit = true);
 
   HWND hwnd() const;
   // Companion live-wallpaper DWM thumbnail host HWND (sits directly below

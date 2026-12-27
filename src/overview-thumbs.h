@@ -152,6 +152,7 @@ void overview_thumbs_set_per_desktop_wallpapers (
 // Natural size in LOGICAL px; height 0 when there is nothing to show.
 int overview_thumbs_get_width (GtkWidget *thumbs);
 int overview_thumbs_get_height (GtkWidget *thumbs);
+double overview_thumbs_get_radius (GtkWidget *thumbs);
 
 // Pill @index bounds in widget coordinates (LOGICAL px), for hit tests and
 // the DWM mini-thumbnail layout.

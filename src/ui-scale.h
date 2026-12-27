@@ -98,6 +98,24 @@ inline int compute_fractional_panel_height_px(int logical_height,
   return std::max(16, static_cast<int>(std::lround(base * s.effective_scale)));
 }
 
+// Pure helper: compute GTK4 Win32 logical window size for a fullscreen monitor
+// rect. GTK4 Win32 derives its integer surface scale via floor(dpi / 96)
+// (1 at 125%/150%/175%, 2 at 200%) — never round(dpi / 96), which would halve
+// the window into a top-left quadrant on 150% DPI monitors.
+inline void compute_fullscreen_gtk_logical_size(const RECT& mon_rect,
+                                                UINT dpi,
+                                                int gdk_scale_hint,
+                                                int* out_log_w,
+                                                int* out_log_h) {
+  const MonitorUiScale s = compute_monitor_ui_scale(dpi, gdk_scale_hint, false);
+  const int phys_w = std::max<int>(mon_rect.right - mon_rect.left, 1);
+  const int phys_h = std::max<int>(mon_rect.bottom - mon_rect.top, 1);
+  if (out_log_w != nullptr)
+    *out_log_w = std::max<int>((phys_w + s.gdk_int_scale - 1) / s.gdk_int_scale, 1);
+  if (out_log_h != nullptr)
+    *out_log_h = std::max<int>((phys_h + s.gdk_int_scale - 1) / s.gdk_int_scale, 1);
+}
+
 // Pure helper: classify monitor orientation for portrait/landscape adaptation.
 inline MonitorOrientation classify_monitor_orientation(const RECT& mon_rect) {
   const LONG w = mon_rect.right - mon_rect.left;

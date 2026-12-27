@@ -362,11 +362,12 @@ struct DCompSharedDevice {
           const int sy = std::clamp(y + k, 0, kSize - 1);
           acc += tmp[sy * kSize + x] * kernel[k + kKR];
         }
-        // Clear strictly inside the unshifted card rounded rect (inset 1px to
-        // avoid any anti-alias light-leak hairline) so live DWM cards stay crisp.
+        // Clear strictly inside the unshifted card rounded rect at exact
+        // boundary (kHalf, kIn) with a 1px AA ramp so live DWM cards (which
+        // composite shadow_root ABOVE corner spandrel masks) get zero wallpaper
+        // darkening and a seamless shadow across all 4 rounded corners.
         const float inner_d = rounded_rect_sdf(
-            x + 0.5f, y + 0.5f, 64.0f, 64.0f, kHalf - 1.0f, kHalf - 1.0f,
-            kIn - 1.0f);
+            x + 0.5f, y + 0.5f, 64.0f, 64.0f, kHalf, kHalf, kIn);
         const float outside_mask = std::clamp(inner_d + 0.5f, 0.0f, 1.0f);
         // Taper alpha cleanly to 0 at the 2px outer border to avoid hard edges.
         const float edge_dist = static_cast<float>(
@@ -574,6 +575,7 @@ struct CardVisualSlot {
   IDCompositionVisual* border_visuals[4] = {};
   bool attached = false;
   bool shadow_attached = false;
+  bool shadow_above_clip = false;
   bool shadow_effect_attached = false;
   bool shadow_pieces_bound = false;
   bool shadow_piece_attached[8] = {};
@@ -701,6 +703,7 @@ struct CardVisualSlot {
     safe_release(clip_visual);
     attached = false;
     shadow_attached = false;
+    shadow_above_clip = false;
     shadow_effect_attached = false;
     shadow_pieces_bound = false;
     for (int i = 0; i < 8; ++i)
@@ -820,10 +823,48 @@ struct DCompWallpaperLayer::Impl {
   bool th_effect_attached = false;
   float th_last_alpha = -1.0f;
 
+  struct ThumbCornerMaskSlot {
+    IDCompositionVisual* corners[4] = {};
+    bool attached = false;
+    uint32_t last_rgb = 0xFFFFFFFFu;
+    float l = -1.0f;
+    float t = -1.0f;
+    float r = -1.0f;
+    float b = -1.0f;
+    float rad = -1.0f;
+
+    bool init(IDCompositionDevice* dev) {
+      if (dev == nullptr)
+        return false;
+      for (int c = 0; c < 4; ++c) {
+        if (FAILED(dev->CreateVisual(&corners[c]))) {
+          destroy();
+          return false;
+        }
+        corners[c]->SetBitmapInterpolationMode(
+            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+        corners[c]->SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD);
+      }
+      return true;
+    }
+
+    void destroy() {
+      for (int c = 0; c < 4; ++c)
+        safe_release(corners[c]);
+      attached = false;
+      last_rgb = 0xFFFFFFFFu;
+      l = t = r = b = rad = -1.0f;
+    }
+  };
+  std::vector<ThumbCornerMaskSlot> thumb_corner_slots;
+
   void release_dcomp_objects() {
     for (auto& s : slots)
       s.destroy();
     slots.clear();
+    for (auto& ts : thumb_corner_slots)
+      ts.destroy();
+    thumb_corner_slots.clear();
     safe_release(ag_surface);
     safe_release(ag_effect);
     safe_release(ag_img_visual);
@@ -1312,118 +1353,12 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
       slot.attached = true;
     }
 
-    // 9-slice premultiplied-alpha GPU outer shadow directly beneath clip_visual
-    // (Items 23 & 47). Uses DCOMPOSITION_OPACITY_MODE_MULTIPLY (zero offscreen
-    // RT), detaches shadow_effect once settled at opacity 1.0, and viewport-culls
-    // full-screen or off-screen shadow pieces with zero visual loss.
-    const float shadow_r = clamp_dcomp_corner_radius(card.radius_px, cw, ch);
-    const float clamped_sa = std::clamp(card.shadow_alpha, 0.0f, 1.0f);
-    const bool card_covers_viewport =
-        (card.left <= 0.5f && card.top <= 0.5f &&
-         card.right >= static_cast<float>(mon_w) - 0.5f &&
-         card.bottom >= static_cast<float>(mon_h) - 0.5f);
-    if (!card_covers_viewport && clamped_sa > 0.01f && shadow_r > 0.5f &&
-        sd.ensure_shadow_pieces()) {
-      if (!slot.shadow_pieces_bound) {
-        for (int p = 0; p < 8; ++p)
-          slot.shadow_visuals[p]->SetContent(sd.shadow_pieces[p]);
-        slot.shadow_pieces_bound = true;
-      }
-      if (clamped_sa >= 0.996f) {
-        if (slot.shadow_effect_attached) {
-          slot.shadow_root->SetEffect(nullptr);
-          slot.shadow_effect_attached = false;
-        }
-        slot.last_shadow_alpha = 1.0f;
-      } else {
-        if (std::abs(slot.last_shadow_alpha - clamped_sa) > 0.004f) {
-          slot.shadow_effect->SetOpacity(clamped_sa);
-          slot.last_shadow_alpha = clamped_sa;
-        }
-        if (!slot.shadow_effect_attached) {
-          slot.shadow_root->SetEffect(slot.shadow_effect);
-          slot.shadow_effect_attached = true;
-        }
-      }
-      const bool geom_changed =
-          std::abs(slot.last_shadow_l - card.left) > 0.05f ||
-          std::abs(slot.last_shadow_t - card.top) > 0.05f ||
-          std::abs(slot.last_shadow_r - card.right) > 0.05f ||
-          std::abs(slot.last_shadow_b - card.bottom) > 0.05f ||
-          std::abs(slot.last_shadow_rad - shadow_r) > 0.05f;
-      if (geom_changed) {
-        const float s = shadow_r / 20.0f;
-        const float out = 28.0f * s;
-        const float corner_sz = 48.0f * s;
-        const float mid_w = std::max(0.0f, cw - 2.0f * shadow_r);
-        const float mid_h = std::max(0.0f, ch - 2.0f * shadow_r);
-        const float sx_edge = mid_w / 32.0f;
-        const float sy_edge = mid_h / 32.0f;
-        const float vw = static_cast<float>(mon_w);
-        const float vh = static_cast<float>(mon_h);
-        struct PieceBox {
-          D2D_MATRIX_3X2_F mat;
-          float l, t, r, b;
-        };
-        const PieceBox pieces[8] = {
-            {{s, 0.0f, 0.0f, s, card.left - out, card.top - out},
-             card.left - out, card.top - out,
-             card.left - out + corner_sz, card.top - out + corner_sz},
-            {{s, 0.0f, 0.0f, s, card.right - shadow_r, card.top - out},
-             card.right - shadow_r, card.top - out,
-             card.right - shadow_r + corner_sz, card.top - out + corner_sz},
-            {{s, 0.0f, 0.0f, s, card.left - out, card.bottom - shadow_r},
-             card.left - out, card.bottom - shadow_r,
-             card.left - out + corner_sz, card.bottom - shadow_r + corner_sz},
-            {{s, 0.0f, 0.0f, s, card.right - shadow_r, card.bottom - shadow_r},
-             card.right - shadow_r, card.bottom - shadow_r,
-             card.right - shadow_r + corner_sz, card.bottom - shadow_r + corner_sz},
-            {{sx_edge, 0.0f, 0.0f, s, card.left + shadow_r, card.top - out},
-             card.left + shadow_r, card.top - out,
-             card.left + shadow_r + mid_w, card.top},
-            {{sx_edge, 0.0f, 0.0f, s, card.left + shadow_r, card.bottom},
-             card.left + shadow_r, card.bottom,
-             card.left + shadow_r + mid_w, card.bottom + out},
-            {{s, 0.0f, 0.0f, sy_edge, card.left - out, card.top + shadow_r},
-             card.left - out, card.top + shadow_r,
-             card.left, card.top + shadow_r + mid_h},
-            {{s, 0.0f, 0.0f, sy_edge, card.right, card.top + shadow_r},
-             card.right, card.top + shadow_r,
-             card.right + out, card.top + shadow_r + mid_h},
-        };
-        for (int p = 0; p < 8; ++p) {
-          const auto& pb = pieces[p];
-          const bool vis =
-              (pb.r > 0.0f && pb.l < vw && pb.b > 0.0f && pb.t < vh &&
-               pb.r > pb.l + 0.1f && pb.b > pb.t + 0.1f);
-          if (vis) {
-            slot.shadow_visuals[p]->SetTransform(pb.mat);
-            if (!slot.shadow_piece_attached[p]) {
-              slot.shadow_root->AddVisual(slot.shadow_visuals[p], FALSE, nullptr);
-              slot.shadow_piece_attached[p] = true;
-            }
-          } else if (slot.shadow_piece_attached[p]) {
-            slot.shadow_root->RemoveVisual(slot.shadow_visuals[p]);
-            slot.shadow_piece_attached[p] = false;
-          }
-        }
-        slot.last_shadow_l = card.left;
-        slot.last_shadow_t = card.top;
-        slot.last_shadow_r = card.right;
-        slot.last_shadow_b = card.bottom;
-        slot.last_shadow_rad = shadow_r;
-      }
-      if (!slot.shadow_attached) {
-        impl_->cards_layer->AddVisual(slot.shadow_root, FALSE, slot.clip_visual);
-        slot.shadow_attached = true;
-      }
-    } else if (slot.shadow_attached) {
-      impl_->cards_layer->RemoveVisual(slot.shadow_root);
-      slot.shadow_attached = false;
-    }
-
     // Check native DWM live-wallpaper path (e.g. WorkerW hosting Wallpaper Engine).
     bool using_live_dwm = false;
+    float live_dl = card.left;
+    float live_dt = card.top;
+    float live_dr = card.right;
+    float live_db = card.bottom;
     if (card.live_dwm_hwnd != nullptr && IsWindow(card.live_dwm_hwnd) &&
         impl_->ensure_live_hwnd()) {
       auto register_live_thumb = [&]() {
@@ -1534,6 +1469,10 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
         const float dt = static_cast<float>(dst_rc.top);
         const float dr = static_cast<float>(dst_rc.right);
         const float db = static_cast<float>(dst_rc.bottom);
+        live_dl = dl;
+        live_dt = dt;
+        live_dr = dr;
+        live_db = db;
         const float dcw = std::max(dr - dl, 0.0f);
         const float dch = std::max(db - dt, 0.0f);
         if (std::abs(slot.last_clip_l - dl) > 0.05f ||
@@ -1741,6 +1680,133 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
       } else if (slot.img_attached) {
         slot.clip_visual->RemoveVisual(slot.img_visual);
         slot.img_attached = false;
+      }
+    }
+
+    // 9-slice premultiplied-alpha GPU outer shadow (Items 23 & 47).
+    // For native DWM live wallpaper cards, composite shadow_root ABOVE
+    // clip_visual so the shadow wraps smoothly across the opaque #222226
+    // corner spandrel masks (preventing a flat right-angle notch at all 4
+    // corners). For static hardware-clipped cards, keep shadow_root BELOW
+    // clip_visual.
+    {
+      const float sl = using_live_dwm ? live_dl : card.left;
+      const float st = using_live_dwm ? live_dt : card.top;
+      const float sr = using_live_dwm ? live_dr : card.right;
+      const float sb = using_live_dwm ? live_db : card.bottom;
+      const float scw = std::max(sr - sl, 0.0f);
+      const float sch = std::max(sb - st, 0.0f);
+      const float shadow_r = clamp_dcomp_corner_radius(card.radius_px, scw, sch);
+      const float clamped_sa = std::clamp(card.shadow_alpha, 0.0f, 1.0f);
+      const bool card_covers_viewport =
+          (sl <= 0.5f && st <= 0.5f &&
+           sr >= static_cast<float>(mon_w) - 0.5f &&
+           sb >= static_cast<float>(mon_h) - 0.5f);
+      if (!card_covers_viewport && clamped_sa > 0.01f && shadow_r > 0.5f &&
+          sd.ensure_shadow_pieces()) {
+        if (!slot.shadow_pieces_bound) {
+          for (int p = 0; p < 8; ++p)
+            slot.shadow_visuals[p]->SetContent(sd.shadow_pieces[p]);
+          slot.shadow_pieces_bound = true;
+        }
+        if (clamped_sa >= 0.996f) {
+          if (slot.shadow_effect_attached) {
+            slot.shadow_root->SetEffect(nullptr);
+            slot.shadow_effect_attached = false;
+          }
+          slot.last_shadow_alpha = 1.0f;
+        } else {
+          if (std::abs(slot.last_shadow_alpha - clamped_sa) > 0.004f) {
+            slot.shadow_effect->SetOpacity(clamped_sa);
+            slot.last_shadow_alpha = clamped_sa;
+          }
+          if (!slot.shadow_effect_attached) {
+            slot.shadow_root->SetEffect(slot.shadow_effect);
+            slot.shadow_effect_attached = true;
+          }
+        }
+        const bool geom_changed =
+            std::abs(slot.last_shadow_l - sl) > 0.05f ||
+            std::abs(slot.last_shadow_t - st) > 0.05f ||
+            std::abs(slot.last_shadow_r - sr) > 0.05f ||
+            std::abs(slot.last_shadow_b - sb) > 0.05f ||
+            std::abs(slot.last_shadow_rad - shadow_r) > 0.05f;
+        if (geom_changed) {
+          const float s = shadow_r / 20.0f;
+          const float out = 28.0f * s;
+          const float corner_sz = 48.0f * s;
+          const float mid_w = std::max(0.0f, scw - 2.0f * shadow_r);
+          const float mid_h = std::max(0.0f, sch - 2.0f * shadow_r);
+          const float sx_edge = mid_w / 32.0f;
+          const float sy_edge = mid_h / 32.0f;
+          const float vw = static_cast<float>(mon_w);
+          const float vh = static_cast<float>(mon_h);
+          struct PieceBox {
+            D2D_MATRIX_3X2_F mat;
+            float l, t, r, b;
+          };
+          const PieceBox pieces[8] = {
+              {{s, 0.0f, 0.0f, s, sl - out, st - out},
+               sl - out, st - out,
+               sl - out + corner_sz, st - out + corner_sz},
+              {{s, 0.0f, 0.0f, s, sr - shadow_r, st - out},
+               sr - shadow_r, st - out,
+               sr - shadow_r + corner_sz, st - out + corner_sz},
+              {{s, 0.0f, 0.0f, s, sl - out, sb - shadow_r},
+               sl - out, sb - shadow_r,
+               sl - out + corner_sz, sb - shadow_r + corner_sz},
+              {{s, 0.0f, 0.0f, s, sr - shadow_r, sb - shadow_r},
+               sr - shadow_r, sb - shadow_r,
+               sr - shadow_r + corner_sz, sb - shadow_r + corner_sz},
+              {{sx_edge, 0.0f, 0.0f, s, sl + shadow_r, st - out},
+               sl + shadow_r, st - out,
+               sl + shadow_r + mid_w, st},
+              {{sx_edge, 0.0f, 0.0f, s, sl + shadow_r, sb},
+               sl + shadow_r, sb,
+               sl + shadow_r + mid_w, sb + out},
+              {{s, 0.0f, 0.0f, sy_edge, sl - out, st + shadow_r},
+               sl - out, st + shadow_r,
+               sl, st + shadow_r + mid_h},
+              {{s, 0.0f, 0.0f, sy_edge, sr, st + shadow_r},
+               sr, st + shadow_r,
+               sr + out, st + shadow_r + mid_h},
+          };
+          for (int p = 0; p < 8; ++p) {
+            const auto& pb = pieces[p];
+            const bool vis =
+                (pb.r > 0.0f && pb.l < vw && pb.b > 0.0f && pb.t < vh &&
+                 pb.r > pb.l + 0.1f && pb.b > pb.t + 0.1f);
+            if (vis) {
+              slot.shadow_visuals[p]->SetTransform(pb.mat);
+              if (!slot.shadow_piece_attached[p]) {
+                slot.shadow_root->AddVisual(slot.shadow_visuals[p], FALSE, nullptr);
+                slot.shadow_piece_attached[p] = true;
+              }
+            } else if (slot.shadow_piece_attached[p]) {
+              slot.shadow_root->RemoveVisual(slot.shadow_visuals[p]);
+              slot.shadow_piece_attached[p] = false;
+            }
+          }
+          slot.last_shadow_l = sl;
+          slot.last_shadow_t = st;
+          slot.last_shadow_r = sr;
+          slot.last_shadow_b = sb;
+          slot.last_shadow_rad = shadow_r;
+        }
+        const bool want_above = dcomp_card_shadow_above_clip(using_live_dwm);
+        if (slot.shadow_attached && slot.shadow_above_clip != want_above) {
+          impl_->cards_layer->RemoveVisual(slot.shadow_root);
+          slot.shadow_attached = false;
+        }
+        if (!slot.shadow_attached) {
+          impl_->cards_layer->AddVisual(
+              slot.shadow_root, want_above ? TRUE : FALSE, slot.clip_visual);
+          slot.shadow_attached = true;
+          slot.shadow_above_clip = want_above;
+        }
+      } else if (slot.shadow_attached) {
+        impl_->cards_layer->RemoveVisual(slot.shadow_root);
+        slot.shadow_attached = false;
       }
     }
 
@@ -2109,6 +2175,120 @@ void DCompWallpaperLayer::clear_thumbs_overlay(bool commit) {
   impl_->th_layer->RemoveVisual(impl_->th_visual);
   impl_->th_attached = false;
   if (commit) {
+    auto& sd = shared_device();
+    if (sd.dcomp_dev != nullptr)
+      sd.dcomp_dev->Commit();
+  }
+}
+
+bool DCompWallpaperLayer::update_thumb_corner_masks(
+    const std::vector<DCompCornerMaskRect>& rects,
+    bool commit) {
+  if (impl_ == nullptr || impl_->hwnd == nullptr ||
+      impl_->th_layer == nullptr) {
+    return false;
+  }
+  if (rects.empty()) {
+    clear_thumb_corner_masks(commit);
+    return true;
+  }
+  auto& sd = shared_device();
+  if (!sd.ensure_ready() || sd.dcomp_dev == nullptr)
+    return false;
+
+  while (impl_->thumb_corner_slots.size() < rects.size()) {
+    Impl::ThumbCornerMaskSlot slot;
+    if (!slot.init(sd.dcomp_dev))
+      return false;
+    impl_->thumb_corner_slots.push_back(slot);
+  }
+
+  for (size_t i = rects.size(); i < impl_->thumb_corner_slots.size(); ++i) {
+    auto& slot = impl_->thumb_corner_slots[i];
+    if (slot.attached) {
+      for (int c = 0; c < 4; ++c)
+        impl_->th_layer->RemoveVisual(slot.corners[c]);
+      slot.attached = false;
+    }
+  }
+
+  bool dirty = false;
+  for (size_t i = 0; i < rects.size(); ++i) {
+    const auto& rc = rects[i];
+    auto& slot = impl_->thumb_corner_slots[i];
+    const float w = rc.right - rc.left;
+    const float h = rc.bottom - rc.top;
+    const float r = clamp_dcomp_corner_radius(rc.radius_px, w, h);
+    if (w <= 1.0f || h <= 1.0f || r <= 0.5f) {
+      if (slot.attached) {
+        for (int c = 0; c < 4; ++c)
+          impl_->th_layer->RemoveVisual(slot.corners[c]);
+        slot.attached = false;
+        dirty = true;
+      }
+      continue;
+    }
+    const bool need_update =
+        !slot.attached || slot.last_rgb != rc.backdrop_rgb ||
+        std::abs(slot.l - rc.left) > 0.05f ||
+        std::abs(slot.t - rc.top) > 0.05f ||
+        std::abs(slot.r - rc.right) > 0.05f ||
+        std::abs(slot.b - rc.bottom) > 0.05f ||
+        std::abs(slot.rad - r) > 0.05f;
+    if (!need_update)
+      continue;
+
+    const float sc = r / 64.0f;
+    const D2D_MATRIX_3X2_F cmats[4] = {
+        {sc, 0.0f, 0.0f, sc, rc.left, rc.top},          // TL
+        {sc, 0.0f, 0.0f, sc, rc.right - r, rc.top},     // TR
+        {sc, 0.0f, 0.0f, sc, rc.left, rc.bottom - r},   // BL
+        {sc, 0.0f, 0.0f, sc, rc.right - r, rc.bottom - r},  // BR
+    };
+    bool all_ok = true;
+    for (int c = 0; c < 4; ++c) {
+      if (slot.last_rgb != rc.backdrop_rgb) {
+        IDCompositionSurface* ms =
+            sd.get_or_create_corner_mask(c, rc.backdrop_rgb);
+        if (ms != nullptr)
+          slot.corners[c]->SetContent(ms);
+        else
+          all_ok = false;
+      }
+      slot.corners[c]->SetTransform(cmats[c]);
+      if (!slot.attached && all_ok)
+        impl_->th_layer->AddVisual(slot.corners[c], FALSE, nullptr);
+    }
+    if (all_ok) {
+      slot.last_rgb = rc.backdrop_rgb;
+      slot.l = rc.left;
+      slot.t = rc.top;
+      slot.r = rc.right;
+      slot.b = rc.bottom;
+      slot.rad = r;
+      slot.attached = true;
+      dirty = true;
+    }
+  }
+
+  if (commit && dirty)
+    return SUCCEEDED(sd.dcomp_dev->Commit());
+  return true;
+}
+
+void DCompWallpaperLayer::clear_thumb_corner_masks(bool commit) {
+  if (impl_ == nullptr || impl_->th_layer == nullptr)
+    return;
+  bool any = false;
+  for (auto& slot : impl_->thumb_corner_slots) {
+    if (slot.attached) {
+      for (int c = 0; c < 4; ++c)
+        impl_->th_layer->RemoveVisual(slot.corners[c]);
+      slot.attached = false;
+      any = true;
+    }
+  }
+  if (commit && any) {
     auto& sd = shared_device();
     if (sd.dcomp_dev != nullptr)
       sd.dcomp_dev->Commit();

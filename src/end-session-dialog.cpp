@@ -301,7 +301,7 @@ GtkWidget* create_secondary_lightbox_window(const MonitorDescriptor& mon) {
   GtkWidget* win = gtk_window_new();
   gtk_widget_set_name(win, "winomeEndSessionLightbox");
   gtk_window_set_decorated(GTK_WINDOW(win), FALSE);
-  gtk_window_set_resizable(GTK_WINDOW(win), FALSE);
+  gtk_window_set_resizable(GTK_WINDOW(win), TRUE);
   gtk_window_set_title(GTK_WINDOW(win), "WINOME End Session Backdrop");
 
   GtkWidget* shade = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
@@ -310,9 +310,10 @@ GtkWidget* create_secondary_lightbox_window(const MonitorDescriptor& mon) {
   gtk_widget_set_vexpand(shade, TRUE);
   gtk_window_set_child(GTK_WINDOW(win), shade);
 
-  const int scale = std::max<int>(static_cast<int>(std::lround(mon.dpi_x / 96.0)), 1);
-  const int log_w = std::max<int>((mon.monitor_rect.right - mon.monitor_rect.left) / scale, 1);
-  const int log_h = std::max<int>((mon.monitor_rect.bottom - mon.monitor_rect.top) / scale, 1);
+  int log_w = 1;
+  int log_h = 1;
+  compute_fullscreen_gtk_logical_size(mon.monitor_rect, mon.dpi_x, 0,
+                                      &log_w, &log_h);
   gtk_window_set_default_size(GTK_WINDOW(win), log_w, log_h);
   gtk_widget_set_opacity(win, 0.0);
 
@@ -537,7 +538,7 @@ void show_end_session_dialog(EndSessionAction action,
   g_dlg.window = dlg;
   gtk_widget_set_name(dlg, "winomeEndSessionLightbox");
   gtk_window_set_decorated(GTK_WINDOW(dlg), FALSE);
-  gtk_window_set_resizable(GTK_WINDOW(dlg), FALSE);
+  gtk_window_set_resizable(GTK_WINDOW(dlg), TRUE);
   gtk_window_set_modal(GTK_WINDOW(dlg), TRUE);
   const std::string title =
       end_session_format_title_for_user(action, g_dlg.user_name, zh);
@@ -646,14 +647,10 @@ void show_end_session_dialog(EndSessionAction action,
       nullptr);
   g_signal_connect(dlg, "destroy", G_CALLBACK(on_dialog_destroy), nullptr);
 
-  const int scale = std::max<int>(
-      static_cast<int>(std::lround(primary_desc.dpi_x / 96.0)), 1);
-  const int log_w = std::max<int>(
-      (primary_desc.monitor_rect.right - primary_desc.monitor_rect.left) / scale,
-      1);
-  const int log_h = std::max<int>(
-      (primary_desc.monitor_rect.bottom - primary_desc.monitor_rect.top) / scale,
-      1);
+  int log_w = 1;
+  int log_h = 1;
+  compute_fullscreen_gtk_logical_size(primary_desc.monitor_rect,
+                                      primary_desc.dpi_x, 0, &log_w, &log_h);
   gtk_window_set_default_size(GTK_WINDOW(dlg), log_w, log_h);
   gtk_widget_set_opacity(dlg, 0.0);
 
@@ -668,11 +665,22 @@ void show_end_session_dialog(EndSessionAction action,
   primary_cfg.compute_rect = [primary_rc](HWND hwnd, RECT* out_rc) {
     return prepare_fullscreen_lightbox_rect(hwnd, primary_rc, out_rc);
   };
-  primary_cfg.on_revealed = [](HWND /*hwnd*/) {
+  primary_cfg.on_revealed = [primary_rc](HWND hwnd) {
+    if (hwnd != nullptr && IsWindow(hwnd)) {
+      const int pw = std::max<int>(primary_rc.right - primary_rc.left, 1);
+      const int ph = std::max<int>(primary_rc.bottom - primary_rc.top, 1);
+      RECT cur{};
+      if (!GetWindowRect(hwnd, &cur) || cur.left != primary_rc.left ||
+          cur.top != primary_rc.top || (cur.right - cur.left) != pw ||
+          (cur.bottom - cur.top) != ph) {
+        SetWindowPos(hwnd, nullptr, primary_rc.left, primary_rc.top, pw, ph,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+      }
+    }
     if (g_dlg.window != nullptr && GTK_IS_WIDGET(g_dlg.window)) {
-      gtk_window_present(GTK_WINDOW(g_dlg.window));
-      // Do not light up a :focus-visible ring on Cancel immediately on mouse
-      // open or screenshot; Escape cancels and Tab/Arrow focuses from Cancel.
+      // Do not call gtk_window_present() here (Win32 backend may re-apply
+      // pre-monitor default size); ShellOverlayShowPipeline already foregrounded
+      // hwnd. Clear initial focus so no focus-visible ring flashes on Cancel.
       gtk_window_set_focus(GTK_WINDOW(g_dlg.window), nullptr);
       gtk_window_set_focus_visible(GTK_WINDOW(g_dlg.window), FALSE);
     }

@@ -2533,8 +2533,11 @@ overview_dash_trigger_long_press_menu_at (GtkWidget *dash,
   if (dash == nullptr || !GTK_IS_WIDGET (dash) || coord_widget == nullptr)
     return false;
   WinomeDash *self = WINOME_DASH (dash);
-  if (self->drag_pressed || self->drag_active || self->drag_on_pill_bg)
+  if (self->drag_active || self->drag_long_press_menu_opened ||
+      ((self->drag_pressed || self->drag_on_pill_bg) &&
+       self->drag_long_press_timer != 0)) {
     return false;
+  }
   graphene_point_t src = GRAPHENE_POINT_INIT (static_cast<float> (coord_x),
                                               static_cast<float> (coord_y));
   graphene_point_t dst = GRAPHENE_POINT_INIT (0.f, 0.f);
@@ -2559,6 +2562,15 @@ overview_dash_trigger_long_press_menu_at (GtkWidget *dash,
     return true;
   }
   return false;
+}
+
+bool
+overview_dash_is_drag_pressed_or_active (GtkWidget *dash)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash))
+    return false;
+  WinomeDash *self = WINOME_DASH (dash);
+  return self->drag_pressed || self->drag_active;
 }
 
 bool

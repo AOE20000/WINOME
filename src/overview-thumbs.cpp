@@ -1118,6 +1118,16 @@ overview_thumbs_get_height (GtkWidget *thumbs)
   return (int)(self->pills[0].h + 2 * self->padding + 0.5);
 }
 
+double
+overview_thumbs_get_radius (GtkWidget *thumbs)
+{
+  if (thumbs == nullptr)
+    return kThumbRadiusFallback;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  resolve_theme (self);
+  return self->thumb_radius;
+}
+
 gboolean
 overview_thumbs_get_rect (GtkWidget *thumbs, int index, GdkRectangle *out)
 {
