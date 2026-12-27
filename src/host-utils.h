@@ -242,6 +242,21 @@ inline bool should_block_overlay_syscommand(WPARAM wParam, bool block_close) {
 // (when @block_close is true) against Alt+F4 / SC_CLOSE termination.
 void harden_shell_overlay_hwnd(HWND hwnd, bool block_close = true);
 
+// Win32 Tablet/Pen system gesture flags disabling Windows' delayed touch
+// Press-and-Hold right-click-on-release, tap feedback, barrel feedback, and
+// flicks so WINOME's own unified long-press-while-holding timer fires
+// immediately without waiting for finger release.
+inline constexpr UINT kWmTabletQuerySystemGestureStatus = 0x02CCu;
+inline constexpr ULONG_PTR kTabletDisableSystemGestures =
+    0x00000001u /* TABLET_DISABLE_PRESSANDHOLD */ |
+    0x00000008u /* TABLET_DISABLE_PENTAPFEEDBACK */ |
+    0x00000010u /* TABLET_DISABLE_PENBARRELFEEDBACK */ |
+    0x00010000u /* TABLET_DISABLE_FLICKS */;
+
+// Disable Windows' native touch Press-and-Hold and single-finger WM_GESTURE
+// buffering on @hwnd so stationary touch-downs reach GTK/WINOME immediately.
+void disable_win32_touch_press_and_hold(HWND hwnd);
+
 // Acquire Win32 foreground & keyboard focus for an interactive WINOME shell
 // window (panel popover, Run dialog, End Session dialog, Overview, App Folder
 // rename, context menu parent) without blocking the GTK main loop on hung or

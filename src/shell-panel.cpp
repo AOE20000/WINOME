@@ -1465,7 +1465,10 @@ typedef struct {
   guint uncloak_fallback_id;     // safety timer so popover can never remain cloaked
   gint raise_attempts;     // post-map re-assert counter (GDK re-lates late)
   guint raise_source_id;   // pending g_idle/g_timeout id for popover_raise_idle
-  guint stale_hover_id;    // pending 200ms timer for clear_stale_hover
+  guint stale_hover_id;    // pending timer for clear_stale_hover
+  guint stale_hover_idle_id; // post-close idle cleanup for GTK4 button release
+  int stale_hover_ticks;   // safety cap so hover polling never runs forever
+  gboolean closed_force_unhover; // true when closed via touch/outside/Esc/overview
   guint vd_guard_id;       // optional per-popover VD guard timer id
   uint64_t anim_gen;       // invalidates stale open/close fade callbacks
 } PanelPopover;
@@ -1788,48 +1791,86 @@ panel_popover_ensure_after_paint_hook (PanelPopover *pp)
       clock, "after-paint", G_CALLBACK (on_popover_after_paint), pp);
 }
 
-// GTK4's popover grab window on Windows leaves the anchor button's :hover
-// (PRELIGHT) state stale: after the popover closes, the button keeps its
-// highlight even when the mouse leaves, because the backend's leave tracking
-// is not re-armed. Track the real pointer ourselves for a short while after
-// the popover closes and clear the stale hover when it leaves the button.
-static gboolean
-clear_stale_hover (gpointer data)
+static void
+clear_transient_widget_states_recursive (GtkWidget *w)
 {
-  GtkWidget *b = GTK_WIDGET (data);
-  GtkNative *native = gtk_widget_get_native (b);
-  if (native == nullptr)
-    return G_SOURCE_REMOVE;
-  GdkSurface *surface = gtk_native_get_surface (native);
-  if (surface == nullptr)
-    return G_SOURCE_REMOVE;
+  if (w == nullptr || !GTK_IS_WIDGET (w))
+    return;
+  constexpr GtkStateFlags kTransient = static_cast<GtkStateFlags> (
+      GTK_STATE_FLAG_PRELIGHT | GTK_STATE_FLAG_ACTIVE |
+      GTK_STATE_FLAG_FOCUSED | GTK_STATE_FLAG_FOCUS_VISIBLE);
+  gtk_widget_unset_state_flags (w, kTransient);
+  for (GtkWidget *c = gtk_widget_get_first_child (w); c != nullptr;
+       c = gtk_widget_get_next_sibling (c)) {
+    clear_transient_widget_states_recursive (c);
+  }
+}
 
-  GdkDisplay *display = gdk_display_get_default ();
-  GdkSeat *seat = gdk_display_get_default_seat (display);
-  GdkDevice *device = gdk_seat_get_pointer (seat);
-  if (device == nullptr)
+static void
+clear_panel_button_highlight_now (GtkWidget *button)
+{
+  if (button == nullptr || !GTK_IS_WIDGET (button))
+    return;
+  clear_transient_widget_states_recursive (button);
+  GtkWidget *p = gtk_widget_get_parent (button);
+  while (p != nullptr) {
+    gtk_widget_unset_state_flags (
+        p, static_cast<GtkStateFlags> (GTK_STATE_FLAG_PRELIGHT |
+                                       GTK_STATE_FLAG_ACTIVE));
+    p = gtk_widget_get_parent (p);
+  }
+  gtk_widget_queue_draw (button);
+  if (GtkRoot *root = gtk_widget_get_root (button)) {
+    if (GTK_IS_WIDGET (root))
+      gtk_widget_queue_draw (GTK_WIDGET (root));
+  }
+}
+
+static void
+panel_popover_cancel_stale_hover (PanelPopover *pp)
+{
+  if (pp == nullptr)
+    return;
+  if (pp->stale_hover_id != 0) {
+    g_source_remove (pp->stale_hover_id);
+    pp->stale_hover_id = 0;
+  }
+  if (pp->stale_hover_idle_id != 0) {
+    g_source_remove (pp->stale_hover_idle_id);
+    pp->stale_hover_idle_id = 0;
+  }
+  pp->stale_hover_ticks = 0;
+}
+
+static void panel_popover_anchor_rect (PanelPopover *pp);
+
+// GTK4's popover/button tracking on Windows frequently leaves the anchor
+// button's :hover/:active state stale after a popover closes (especially on
+// touchscreen taps, outside clicks, Esc, or fast mouse exits where GDK's
+// cached surface-at-position is stale). Check ground-truth Win32 GetCursorPos()
+// against the button's screen rect and clear all transient highlight flags.
+static gboolean
+clear_stale_hover_for_popover (PanelPopover *pp)
+{
+  if (pp == nullptr || pp->button == nullptr || !GTK_IS_WIDGET (pp->button) ||
+      pp->open) {
     return G_SOURCE_REMOVE;
-
-  double px = 0, py = 0;
-  GdkSurface *under = gdk_device_get_surface_at_position (device, &px, &py);
-
-  GtkWidget *root = GTK_WIDGET (gtk_widget_get_root (b));
-  if (root == nullptr)
-    return G_SOURCE_REMOVE;
-
-  gboolean inside = FALSE;
-  if (under == surface) {
-    graphene_rect_t bounds;
-    if (gtk_widget_compute_bounds (b, root, &bounds)) {
-      inside = px >= bounds.origin.x &&
-               px <= bounds.origin.x + bounds.size.width &&
-               py >= bounds.origin.y &&
-               py <= bounds.origin.y + bounds.size.height;
-    }
   }
 
-  if (!inside) {
-    gtk_widget_unset_state_flags (b, GTK_STATE_FLAG_PRELIGHT);
+  panel_popover_anchor_rect (pp);
+  POINT pt{};
+  const bool have_pt = (GetCursorPos (&pt) != FALSE);
+  const bool inside =
+      have_pt && (pp->anchor_rect.right > pp->anchor_rect.left) &&
+      (PtInRect (&pp->anchor_rect, pt) != FALSE);
+
+  if (winome::should_clear_panel_button_hover (
+          inside, false, pp->closed_force_unhover != FALSE)) {
+    clear_panel_button_highlight_now (pp->button);
+    return G_SOURCE_REMOVE;
+  }
+  if (++pp->stale_hover_ticks >= 35) {
+    // Safety cap (~4.2s): never poll indefinitely if user parks cursor on button.
     return G_SOURCE_REMOVE;
   }
   return G_SOURCE_CONTINUE;
@@ -2066,6 +2107,8 @@ panel_popover_hide_now (PanelPopover *pp)
     winome::cancel_tween (pp->wrap, winome::TweenTarget::Kind::opacity);
     gtk_widget_set_opacity (pp->wrap, 0.0);
   }
+  if (pp->child != nullptr)
+    clear_transient_widget_states_recursive (pp->child);
   gtk_widget_set_visible (pp->window, FALSE);
   panel_popover_uncloak_if_needed (pp);
   HWND hwnd = panel_popover_hwnd (pp);
@@ -2239,14 +2282,13 @@ panel_popover_close_ex (PanelPopover *pp, const char *reason, gboolean immediate
   pp->open = FALSE;
   const uint64_t gen = ++pp->anim_gen;
   panel_popover_cancel_raise (pp);
-  if (pp->stale_hover_id != 0) {
-    g_source_remove (pp->stale_hover_id);
-    pp->stale_hover_id = 0;
-  }
+  panel_popover_cancel_stale_hover (pp);
   gtk_widget_remove_css_class (pp->button, "open");
 
-  if (pp->child != NULL)
+  if (pp->child != NULL) {
     winome_quick_settings_close_menu (pp->child, FALSE);
+    clear_transient_widget_states_recursive (pp->child);
+  }
 
   g_open_popovers = g_list_remove (g_open_popovers, pp);
   if (g_open_popovers == nullptr) {
@@ -2260,29 +2302,47 @@ panel_popover_close_ex (PanelPopover *pp, const char *reason, gboolean immediate
     }
   }
 
-  // Clear the stale :hover GTK leaves on the anchor button on Windows.
-  gtk_widget_unset_state_flags (pp->button, GTK_STATE_FLAG_PRELIGHT);
-  GtkWidget *p = gtk_widget_get_parent (pp->button);
-  while (p) {
-    gtk_widget_unset_state_flags (p, GTK_STATE_FLAG_PRELIGHT);
-    p = gtk_widget_get_parent (p);
-  }
-  if (pp->stale_hover_id != 0) {
-    g_source_remove (pp->stale_hover_id);
-    pp->stale_hover_id = 0;
-  }
-  pp->stale_hover_id = g_timeout_add_full (
-      G_PRIORITY_DEFAULT, 200,
+  // Clear stale :hover/:active/:focus highlights GTK4 leaves on Windows panel
+  // launcher buttons (especially after touch taps, outside clicks, Esc, or
+  // toggle-clicks where GTK re-applies PRELIGHT after the "clicked" signal).
+  const bool closed_by_touch =
+      ((static_cast<ULONG_PTR> (GetMessageExtraInfo ()) & 0xFFFFFF00UL) ==
+       0xFF515700UL);
+  const bool closed_non_toggle =
+      (reason == nullptr || std::strcmp (reason, "toggle") != 0);
+  pp->closed_force_unhover = (closed_by_touch || closed_non_toggle) ? TRUE : FALSE;
+  clear_panel_button_highlight_now (pp->button);
+  pp->stale_hover_idle_id = g_idle_add_full (
+      G_PRIORITY_DEFAULT_IDLE,
       +[] (gpointer data) -> gboolean {
         PanelPopover *p = static_cast<PanelPopover *> (data);
         if (std::find (g_live_popovers.begin (), g_live_popovers.end (), p) ==
-            g_live_popovers.end () || p->button == nullptr) {
+            g_live_popovers.end ()) {
           return G_SOURCE_REMOVE;
         }
-        gboolean cont = clear_stale_hover (p->button);
-        if (!cont)
-          p->stale_hover_id = 0;
-        return cont;
+        p->stale_hover_idle_id = 0;
+        if (!p->open && p->button != nullptr) {
+          if (clear_stale_hover_for_popover (p) == G_SOURCE_CONTINUE &&
+              p->stale_hover_id == 0) {
+            p->stale_hover_id = g_timeout_add_full (
+                G_PRIORITY_DEFAULT, 120,
+                +[] (gpointer ud) -> gboolean {
+                  PanelPopover *q = static_cast<PanelPopover *> (ud);
+                  if (std::find (g_live_popovers.begin (),
+                                 g_live_popovers.end (), q) ==
+                          g_live_popovers.end () ||
+                      q->button == nullptr) {
+                    return G_SOURCE_REMOVE;
+                  }
+                  const gboolean cont = clear_stale_hover_for_popover (q);
+                  if (!cont)
+                    q->stale_hover_id = 0;
+                  return cont;
+                },
+                p, nullptr);
+          }
+        }
+        return G_SOURCE_REMOVE;
       },
       pp, nullptr);
 
@@ -2556,10 +2616,7 @@ on_popover_map (GtkWidget *widget, gpointer data)
     return;
   panel_popover_ensure_after_paint_hook (pp);
   panel_popover_cancel_raise (pp);
-  if (pp->stale_hover_id != 0) {
-    g_source_remove (pp->stale_hover_id);
-    pp->stale_hover_id = 0;
-  }
+  panel_popover_cancel_stale_hover (pp);
   pp->raise_source_id =
       g_idle_add_full (G_PRIORITY_HIGH_IDLE, popover_raise_idle, pp, nullptr);
 }
@@ -2601,6 +2658,7 @@ panel_popover_open (PanelPopover *pp)
   winome::plugin_host_emit_popover_changed (popover_kind_name (pp));
 
   if (pp->child != nullptr) {
+    clear_transient_widget_states_recursive (pp->child);
     if (!was_visible && !pp->centered)
       winome_quick_settings_close_menu (pp->child, FALSE);
     if (pp->centered) {
@@ -2750,10 +2808,7 @@ panel_popover_open (PanelPopover *pp)
   // popover_raise_idle): the first map demotes the window out of the
   // topmost band, hiding it below the overview.
   panel_popover_cancel_raise (pp);
-  if (pp->stale_hover_id != 0) {
-    g_source_remove (pp->stale_hover_id);
-    pp->stale_hover_id = 0;
-  }
+  panel_popover_cancel_stale_hover (pp);
   pp->raise_source_id =
       g_idle_add_full (G_PRIORITY_HIGH_IDLE, popover_raise_idle, pp, nullptr);
 
@@ -3605,10 +3660,7 @@ on_popover_button_destroy (GtkWidget *button, gpointer data)
   panel_popover_cancel_uncloak_fallback (pp);
   panel_popover_disconnect_after_paint (pp);
   panel_popover_uncloak_if_needed (pp);
-  if (pp->stale_hover_id != 0) {
-    g_source_remove (pp->stale_hover_id);
-    pp->stale_hover_id = 0;
-  }
+  panel_popover_cancel_stale_hover (pp);
   if (pp->vd_guard_id != 0) {
     g_source_remove (pp->vd_guard_id);
     pp->vd_guard_id = 0;
@@ -4065,6 +4117,183 @@ reschedule_clock_timer (PanelStatus *st)
   }
 }
 
+// Lightweight single-child container that places the top-bar clock GtkLabel
+// using its live Pango ink bounding box (for fixed reference digits "08:00")
+// so clock text is optically centered in the panel regardless of font metrics
+// (Microsoft YaHei UI / Segoe UI / Adwaita Sans / Cantarell), panel height,
+// or DPI scale, without any per-second vertical jitter.
+#define WINOME_TYPE_CLOCK_CENTER_BIN (winome_clock_center_bin_get_type ())
+G_DECLARE_FINAL_TYPE (WinomeClockCenterBin, winome_clock_center_bin, WINOME,
+                      CLOCK_CENTER_BIN, GtkWidget)
+
+struct _WinomeClockCenterBin {
+  GtkWidget parent_instance;
+  GtkWidget *child;
+  guint cached_ctx_serial;
+  float cached_ink_y;
+  float cached_ink_h;
+  float cached_logical_h;
+  float cached_dpi_scale;
+  int child_alloc_h;
+};
+
+G_DEFINE_TYPE (WinomeClockCenterBin, winome_clock_center_bin, GTK_TYPE_WIDGET)
+
+static void
+winome_clock_center_bin_refresh_metrics (WinomeClockCenterBin *self)
+{
+  if (self == nullptr || self->child == nullptr || !GTK_IS_LABEL (self->child))
+    return;
+  PangoLayout *live = gtk_label_get_layout (GTK_LABEL (self->child));
+  if (live == nullptr)
+    return;
+  PangoContext *ctx = pango_layout_get_context (live);
+  if (ctx == nullptr)
+    return;
+  const guint serial = pango_context_get_serial (ctx);
+  if (serial != 0 && serial == self->cached_ctx_serial &&
+      self->cached_logical_h > 0.5f) {
+    return;
+  }
+
+  PangoLayout *probe = pango_layout_new (ctx);
+  const PangoFontDescription *desc = pango_layout_get_font_description (live);
+  if (desc != nullptr)
+    pango_layout_set_font_description (probe, desc);
+  pango_layout_set_text (probe, "08:00", -1);
+  PangoRectangle ink {};
+  PangoRectangle logical {};
+  pango_layout_get_extents (probe, &ink, &logical);
+  g_object_unref (probe);
+
+  const float inv_scale = 1.0f / static_cast<float> (PANGO_SCALE);
+  self->cached_ink_y = static_cast<float> (ink.y) * inv_scale;
+  self->cached_ink_h = static_cast<float> (ink.height) * inv_scale;
+  self->cached_logical_h = static_cast<float> (logical.height) * inv_scale;
+  self->cached_ctx_serial = serial;
+
+  float dpi_scale = 1.0f;
+  HMONITOR mon = widget_monitor_handle (GTK_WIDGET (self));
+  if (mon != nullptr) {
+    const UINT dpi = winome::monitor_manager_dpi_for_monitor (mon);
+    if (dpi >= 48u)
+      dpi_scale = static_cast<float> (dpi) / 96.0f;
+  }
+  self->cached_dpi_scale = dpi_scale;
+}
+
+static void
+winome_clock_center_bin_measure (GtkWidget *widget,
+                                 GtkOrientation orientation,
+                                 int for_size,
+                                 int *minimum,
+                                 int *natural,
+                                 int *minimum_baseline,
+                                 int *natural_baseline)
+{
+  WinomeClockCenterBin *self = WINOME_CLOCK_CENTER_BIN (widget);
+  if (self->child != nullptr) {
+    gtk_widget_measure (self->child, orientation, for_size, minimum, natural,
+                        minimum_baseline, natural_baseline);
+    return;
+  }
+  if (minimum) *minimum = 0;
+  if (natural) *natural = 0;
+  if (minimum_baseline) *minimum_baseline = -1;
+  if (natural_baseline) *natural_baseline = -1;
+}
+
+static void
+winome_clock_center_bin_size_allocate (GtkWidget *widget,
+                                       int width,
+                                       int height,
+                                       int baseline G_GNUC_UNUSED)
+{
+  WinomeClockCenterBin *self = WINOME_CLOCK_CENTER_BIN (widget);
+  if (self->child == nullptr || !gtk_widget_should_layout (self->child))
+    return;
+  int child_min_h = 0;
+  int child_nat_h = 0;
+  gtk_widget_measure (self->child, GTK_ORIENTATION_VERTICAL, width,
+                      &child_min_h, &child_nat_h, nullptr, nullptr);
+  const int alloc_h =
+      (child_nat_h > 0) ? std::min (child_nat_h, std::max (height, child_min_h))
+                        : height;
+  self->child_alloc_h = alloc_h;
+  self->cached_ctx_serial = 0;
+  GtkAllocation alloc {0, 0, width, alloc_h};
+  gtk_widget_size_allocate (self->child, &alloc, -1);
+}
+
+static void
+winome_clock_center_bin_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
+{
+  WinomeClockCenterBin *self = WINOME_CLOCK_CENTER_BIN (widget);
+  if (self->child == nullptr || !gtk_widget_get_visible (self->child))
+    return;
+  const int h = gtk_widget_get_height (widget);
+  if (h <= 0)
+    return;
+  winome_clock_center_bin_refresh_metrics (self);
+  const float logical_h =
+      (self->cached_logical_h > 0.5f)
+          ? self->cached_logical_h
+          : static_cast<float> (self->child_alloc_h);
+  const float y_off = winome::compute_clock_optical_y_offset (
+      static_cast<float> (h), logical_h, self->cached_ink_y,
+      self->cached_ink_h, self->cached_dpi_scale);
+
+  gtk_snapshot_save (snapshot);
+  graphene_point_t pt = GRAPHENE_POINT_INIT (0.0f, y_off);
+  gtk_snapshot_translate (snapshot, &pt);
+  gtk_widget_snapshot_child (widget, self->child, snapshot);
+  gtk_snapshot_restore (snapshot);
+}
+
+static void
+winome_clock_center_bin_dispose (GObject *object)
+{
+  WinomeClockCenterBin *self = WINOME_CLOCK_CENTER_BIN (object);
+  g_clear_pointer (&self->child, gtk_widget_unparent);
+  G_OBJECT_CLASS (winome_clock_center_bin_parent_class)->dispose (object);
+}
+
+static void
+winome_clock_center_bin_class_init (WinomeClockCenterBinClass *klass)
+{
+  G_OBJECT_CLASS (klass)->dispose = winome_clock_center_bin_dispose;
+  GtkWidgetClass *wc = GTK_WIDGET_CLASS (klass);
+  wc->measure = winome_clock_center_bin_measure;
+  wc->size_allocate = winome_clock_center_bin_size_allocate;
+  wc->snapshot = winome_clock_center_bin_snapshot;
+}
+
+static void
+winome_clock_center_bin_init (WinomeClockCenterBin *self)
+{
+  self->child = nullptr;
+  self->cached_ctx_serial = 0;
+  self->cached_ink_y = 0.0f;
+  self->cached_ink_h = 0.0f;
+  self->cached_logical_h = 0.0f;
+  self->cached_dpi_scale = 1.0f;
+  self->child_alloc_h = 0;
+}
+
+static GtkWidget *
+winome_clock_center_bin_new (GtkWidget *label)
+{
+  WinomeClockCenterBin *self = WINOME_CLOCK_CENTER_BIN (
+      g_object_new (WINOME_TYPE_CLOCK_CENTER_BIN, nullptr));
+  if (label != nullptr) {
+    self->child = label;
+    gtk_widget_set_parent (label, GTK_WIDGET (self));
+  }
+  gtk_widget_set_vexpand (GTK_WIDGET (self), TRUE);
+  gtk_widget_set_valign (GTK_WIDGET (self), GTK_ALIGN_FILL);
+  return GTK_WIDGET (self);
+}
+
 static GtkWidget *
 create_clock_button (PanelStatus *st, bool with_popover)
 {
@@ -4072,6 +4301,7 @@ create_clock_button (PanelStatus *st, bool with_popover)
   GtkWidget *display_box;
   GtkWidget *indicator_pad;
   GtkWidget *clock_box;
+  GtkWidget *clock_center_bin;
   GtkWidget *clock_label;
   GtkWidget *indicator;
 
@@ -4083,10 +4313,12 @@ create_clock_button (PanelStatus *st, bool with_popover)
 
   display_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 2);
   gtk_widget_add_css_class (display_box, "clock-display-box");
-  // Keep the clock at its natural size, centered in the full-height button,
-  // so the hover highlight is a capsule around the text (like native, where
-  // the .clock label is y-aligned CENTER).
-  gtk_widget_set_valign (display_box, GTK_ALIGN_CENTER);
+  // Match native GNOME Shell DateMenuButton: .clock-display-box and .clock
+  // fill the full top-bar height so the .clock hover/open pill (border: 3px)
+  // has the exact same symmetric height & top/bottom margin as #panelActivities
+  // and Quick Settings, while the clock glyphs are optically centered inside.
+  gtk_widget_set_vexpand (display_box, TRUE);
+  gtk_widget_set_valign (display_box, GTK_ALIGN_FILL);
 
   // Empty mirror widget sized to match .messages-indicator so showing the dot
   // keeps the clock text centered in the monitor work area.
@@ -4097,10 +4329,13 @@ create_clock_button (PanelStatus *st, bool with_popover)
 
   clock_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_add_css_class (clock_box, "clock");
-  gtk_widget_set_valign (clock_box, GTK_ALIGN_CENTER);
+  gtk_widget_set_vexpand (clock_box, TRUE);
+  gtk_widget_set_valign (clock_box, GTK_ALIGN_FILL);
 
   clock_label = gtk_label_new ("00:00");
-  gtk_box_append (GTK_BOX (clock_box), clock_label);
+  gtk_label_set_yalign (GTK_LABEL (clock_label), 0.0f);
+  clock_center_bin = winome_clock_center_bin_new (clock_label);
+  gtk_box_append (GTK_BOX (clock_box), clock_center_bin);
   gtk_box_append (GTK_BOX (display_box), clock_box);
 
   indicator = gtk_image_new_from_icon_name ("message-indicator-symbolic");
@@ -7067,8 +7302,24 @@ sync_single_panel_scale (GtkWidget *panel)
 void
 winome_shell_panel_sync_scale_all (void)
 {
-  for (GtkWidget *panel : g_registered_panels)
+  for (GtkWidget *panel : g_registered_panels) {
     sync_single_panel_scale (panel);
+    // Clear any stale :hover/:active highlight left behind by display rotation
+    // or monitor reposition (where GTK4 never receives WM_MOUSELEAVE).
+    clear_transient_widget_states_recursive (panel);
+  }
+  for (PanelPopover *pp : g_live_popovers) {
+    if (pp == nullptr)
+      continue;
+    if (pp->child != nullptr)
+      clear_transient_widget_states_recursive (pp->child);
+    if (pp->open && pp->window != nullptr && gtk_widget_get_visible (pp->window)) {
+      panel_popover_anchor_rect (pp);
+      panel_popover_sync_size_ex (pp, TRUE);
+    } else if (pp->button != nullptr) {
+      clear_panel_button_highlight_now (pp->button);
+    }
+  }
 }
 
 static void

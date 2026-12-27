@@ -1279,16 +1279,79 @@ window#winomeEndSessionLightbox {
 .modal-dialog.run-dialog .run-dialog-description.run-dialog-error-text {
   color: #ff7b72;
 }
+.modal-dialog.prompt-dialog {
+  min-width: 28em;
+  padding: 24px;
+}
+.modal-dialog.prompt-dialog .modal-dialog-content-box {
+  padding-top: 12px;
+}
+.modal-dialog.prompt-dialog .modal-dialog-button-box {
+  padding-top: 6px;
+}
+.modal-dialog.prompt-dialog .modal-dialog-button {
+  min-height: 0;
+  outline-style: none;
+  outline-width: 0;
+}
+.modal-dialog.prompt-dialog .modal-dialog-button:disabled {
+  color: rgba(255, 255, 255, 0.45);
+  background-color: rgba(255, 255, 255, 0.07);
+}
+.prompt-dialog passwordentry.prompt-dialog-password-entry,
 .prompt-dialog .prompt-dialog-password-entry {
   background-image: none;
   border-image: none;
-}
-.prompt-dialog .prompt-dialog-password-entry:focus-within {
+  border: none;
   outline-style: none;
+  outline-width: 0;
+  border-radius: 8px;
+  padding: 10px 12px;
+  min-height: 0;
+  background-color: #48484c;
+  color: #ffffff;
+  caret-color: #ffffff;
+  box-shadow: none;
+}
+.prompt-dialog passwordentry.prompt-dialog-password-entry:hover,
+.prompt-dialog .prompt-dialog-password-entry:hover {
+  background-color: #525256;
+  color: #ffffff;
+}
+.prompt-dialog passwordentry.prompt-dialog-password-entry:focus-within,
+.prompt-dialog .prompt-dialog-password-entry:focus-within {
+  background-color: #4b4d54;
+  color: #ffffff;
+  border: none;
+  outline-style: none;
+  outline-width: 0;
+  box-shadow: inset 0 0 0 2px @winome_focus_ring;
+}
+.prompt-dialog passwordentry.prompt-dialog-password-entry text {
+  background-color: transparent;
+  background-image: none;
+  border: none;
+  box-shadow: none;
+  outline-style: none;
+  color: #ffffff;
+  caret-color: #ffffff;
+}
+.prompt-dialog passwordentry.prompt-dialog-password-entry text placeholder {
+  color: rgba(255, 255, 255, 0.58);
 }
 .prompt-dialog .prompt-dialog-password-entry image {
   -gtk-icon-size: 16px;
   padding: 0 4px;
+  color: rgba(255, 255, 255, 0.78);
+}
+.prompt-dialog .prompt-dialog-password-entry image:hover {
+  color: #ffffff;
+}
+.prompt-dialog .caps-lock-warning-label {
+  color: #cd9309;
+  font-size: 0.818em;
+  font-weight: 400;
+  padding-bottom: 4px;
 }
 
 /* Inline QuickToggleMenu sits cleanly in its own grid row (which already carries

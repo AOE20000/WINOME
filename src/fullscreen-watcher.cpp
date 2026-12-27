@@ -206,8 +206,33 @@ guint g_hide_debounce_id = 0;
 guint g_drag_trailing_eval_id = 0;
 int64_t g_drag_trailing_deadline_us = 0;
 guint g_location_eval_id = 0;
+guint g_fg_refit_trailing_id = 0;
+int64_t g_fg_refit_trailing_deadline_us = 0;
 guint g_show_desktop_recheck_fast_id = 0;
 guint g_show_desktop_recheck_slow_id = 0;
+
+bool is_window_arranged_win32(HWND hwnd) {
+  if (hwnd == nullptr)
+    return false;
+  using IsWindowArrangedFn = BOOL(WINAPI*)(HWND);
+  static bool probed = false;
+  static IsWindowArrangedFn fn = nullptr;
+  if (!probed) {
+    probed = true;
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 != nullptr) {
+      fn = reinterpret_cast<IsWindowArrangedFn>(
+          reinterpret_cast<void*>(GetProcAddress(user32, "IsWindowArranged")));
+    }
+  }
+  return fn != nullptr && fn(hwnd) != FALSE;
+}
+
+bool is_in_move_size();
+
+bool is_pointer_drag_in_progress() {
+  return is_in_move_size() || (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+}
 
 int64_t monotonic_ms() {
   return g_get_monotonic_time() / 1000;
@@ -450,6 +475,11 @@ void cancel_location_eval() {
   safe_remove_source(&g_location_eval_id);
 }
 
+void cancel_fg_refit_trailing() {
+  safe_remove_source(&g_fg_refit_trailing_id);
+  g_fg_refit_trailing_deadline_us = 0;
+}
+
 void cancel_show_desktop_rechecks() {
   safe_remove_source(&g_show_desktop_recheck_fast_id);
   safe_remove_source(&g_show_desktop_recheck_slow_id);
@@ -538,6 +568,44 @@ gboolean location_eval_cb(gpointer G_GNUC_UNUSED data) {
 void schedule_location_eval() {
   if (g_location_eval_id == 0)
     g_location_eval_id = g_timeout_add(40, location_eval_cb, nullptr);
+}
+
+void refit_maximized_windows_for_monitor(HMONITOR target_mon,
+                                         bool bypass_rate_limit,
+                                         const RECT* prev_work);
+bool is_overview_blocking_workarea();
+
+gboolean fg_refit_trailing_cb(gpointer G_GNUC_UNUSED data) {
+  const int64_t now_us = g_get_monotonic_time();
+  if (now_us < g_fg_refit_trailing_deadline_us) {
+    const guint remain_ms = static_cast<guint>(
+        std::max<int64_t>(20, (g_fg_refit_trailing_deadline_us - now_us) / 1000));
+    g_fg_refit_trailing_id =
+        g_timeout_add(remain_ms, fg_refit_trailing_cb, nullptr);
+    return G_SOURCE_REMOVE;
+  }
+  g_fg_refit_trailing_id = 0;
+  if (g_session_locked || is_overview_blocking_workarea() ||
+      is_pointer_drag_in_progress() || fullscreen_watcher_is_game_quiet_active()) {
+    return G_SOURCE_REMOVE;
+  }
+  HWND fg = GetForegroundWindow();
+  if (fg != nullptr && IsWindow(fg) && IsWindowVisible(fg) && !IsIconic(fg)) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(fg, &pid);
+    if (pid != 0 && pid != GetCurrentProcessId()) {
+      HMONITOR mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONULL);
+      if (mon != nullptr && !panel_hidden_or_hiding_for_monitor(mon))
+        refit_maximized_windows_for_monitor(mon, false, nullptr);
+    }
+  }
+  return G_SOURCE_REMOVE;
+}
+
+void schedule_fg_refit_trailing() {
+  g_fg_refit_trailing_deadline_us = g_get_monotonic_time() + 140LL * 1000;
+  if (g_fg_refit_trailing_id == 0)
+    g_fg_refit_trailing_id = g_timeout_add(140, fg_refit_trailing_cb, nullptr);
 }
 
 gboolean show_desktop_recheck_fast_cb(gpointer G_GNUC_UNUSED data) {
@@ -1219,6 +1287,8 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
       query_system_metric_for_dpi(SM_CYFRAME, mon_dpi) + pad_border;
   int refitted = 0;
   int restored_clamped = 0;
+  int nonmax_clamped = 0;
+  const bool dragging = is_pointer_drag_in_progress();
   int guard = 0;
   for (HWND cur = GetTopWindow(nullptr); cur != nullptr && guard < 2048;
        cur = GetWindow(cur, GW_HWNDNEXT), ++guard) {
@@ -1258,11 +1328,14 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
       continue;
 
     if (!IsZoomed(cur)) {
-      // Restored framed window that inherited maximized full-monitor +
-      // invisible border size (WinRust fit_restored, #268): shrink cleanly
-      // back into mi.rcWork.
+      // Never fight an active mouse/touch drag or modal resize loop.
+      if (dragging)
+        continue;
       const bool framed = (style & (WS_CAPTION | WS_THICKFRAME)) ==
                           (WS_CAPTION | WS_THICKFRAME);
+      // 1) Restored framed window that inherited maximized full-monitor +
+      // invisible border size (WinRust fit_restored, #268): shrink cleanly
+      // back into mi.rcWork.
       RECT target_restored{};
       if (compute_oversized_restored_clamp(raw_rc, mi.rcMonitor, mi.rcWork,
                                            framed, &target_restored) &&
@@ -1273,6 +1346,30 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
                          SWP_ASYNCWINDOWPOS);
         ++restored_clamped;
+        continue;
+      }
+      // 2) Windows-Snapped (IsWindowArranged) or normal framed window whose
+      // visible top edge is trapped inside this monitor's reserved top-bar
+      // strip (e.g. Chrome snapped top-half or left/right-half before/across
+      // workarea reservation or display rotation): trim snapped top edge (or
+      // nudge floating titlebar) cleanly below mi.rcWork.top.
+      if (framed) {
+        RECT frame_rc{};
+        if (!get_window_frame_bounds(cur, &frame_rc))
+          frame_rc = raw_rc;
+        RECT target_nonmax{};
+        const bool arranged = is_window_arranged_win32(cur);
+        if (compute_non_maximized_workarea_clamp(
+                raw_rc, frame_rc, mi.rcMonitor, mi.rcWork, arranged, framed,
+                &target_nonmax) &&
+            g_refit_guard.allow_refit(cur, now_ms, bypass_rate_limit)) {
+          SetWindowPos(cur, nullptr, target_nonmax.left, target_nonmax.top,
+                       target_nonmax.right - target_nonmax.left,
+                       target_nonmax.bottom - target_nonmax.top,
+                       SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                           SWP_ASYNCWINDOWPOS);
+          ++nonmax_clamped;
+        }
       }
       continue;
     }
@@ -1281,7 +1378,8 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
       continue;
 
     RECT frame_rc{};
-    if (!get_window_frame_bounds(cur, &frame_rc))
+    const bool has_frame_bounds = get_window_frame_bounds(cur, &frame_rc);
+    if (!has_frame_bounds)
       frame_rc = raw_rc;
 
     // Never resize captionless fullscreen windows (e.g. Chrome/Edge/Electron
@@ -1292,12 +1390,29 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
     RECT target_raw = raw_rc;
     bool need_resize = false;
     if (prev_work != nullptr) {
-      LONG fx = 0;
-      LONG fy = 0;
-      compute_maximized_frame_overhang(raw_rc, *prev_work, sys_fx, sys_fy,
-                                       (style & WS_THICKFRAME) != 0, &fx, &fy);
-      target_raw = compute_incremental_maximized_refit_rect(
-          raw_rc, *prev_work, mi.rcWork, fx, fy, refit_all);
+      LONG pad_l = 0;
+      LONG pad_t = 0;
+      LONG pad_r = 0;
+      LONG pad_b = 0;
+      if (has_frame_bounds) {
+        auto clamp_pad = [](LONG diff) -> LONG {
+          return diff < 0 ? 0 : (diff > 20 ? 20 : diff);
+        };
+        pad_l = clamp_pad(frame_rc.left - raw_rc.left);
+        pad_t = clamp_pad(frame_rc.top - raw_rc.top);
+        pad_r = clamp_pad(raw_rc.right - frame_rc.right);
+        pad_b = clamp_pad(raw_rc.bottom - frame_rc.bottom);
+      } else {
+        LONG fx = 0;
+        LONG fy = 0;
+        compute_maximized_frame_overhang(raw_rc, *prev_work, sys_fx, sys_fy,
+                                         (style & WS_THICKFRAME) != 0, &fx,
+                                         &fy);
+        pad_l = pad_r = fx;
+        pad_t = pad_b = fy;
+      }
+      target_raw = compute_incremental_maximized_refit_rect_padded(
+          raw_rc, *prev_work, mi.rcWork, pad_l, pad_t, pad_r, pad_b, refit_all);
       need_resize = !WorkareaAssertGuard::rects_equal(raw_rc, target_raw) &&
                     target_raw.right > target_raw.left &&
                     target_raw.bottom > target_raw.top;
@@ -1326,10 +1441,10 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
     if (prev_work != nullptr)
       fit_normal_placement_for_window(cur, mi);
   }
-  if (refitted > 0 || restored_clamped > 0) {
-    g_print("[workarea] refitted %d maximized, %d oversized-restored window(s) to (%ld,%ld,%ld,%ld)\n",
-            refitted, restored_clamped, mi.rcWork.left, mi.rcWork.top,
-            mi.rcWork.right, mi.rcWork.bottom);
+  if (refitted > 0 || restored_clamped > 0 || nonmax_clamped > 0) {
+    g_print("[workarea] refitted %d maximized, %d oversized-restored, %d snapped/trapped window(s) to (%ld,%ld,%ld,%ld)\n",
+            refitted, restored_clamped, nonmax_clamped, mi.rcWork.left,
+            mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom);
   }
 }
 
@@ -1552,7 +1667,11 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
     }
     // Coalesce high-frequency non-GUI_INMOVESIZE location storms (e.g.
     // Chromium/Electron/VS Code custom titlebar drags and window animations).
+    // Also arm a trailing 140ms workarea refit check so Win+Arrow / Snap
+    // Layouts / custom-titlebar drag releases that skip MOVESIZEEND are
+    // immediately kept below the top panel once motion settles.
     schedule_location_eval();
+    schedule_fg_refit_trailing();
     return;
   }
   // Evaluate fullscreen state FIRST so returning focus from Overview to a
@@ -1663,6 +1782,7 @@ void evaluate_fullscreen_state_impl(bool immediate_hide) {
     cancel_workarea_settle_eval();
     cancel_drag_trailing_eval();
     cancel_location_eval();
+    cancel_fg_refit_trailing();
     cancel_show_desktop_rechecks();
     g_pid_name_cache.clear();
     return;
@@ -2061,8 +2181,11 @@ void refit_windows_for_monitor(HMONITOR target_mon,
                                const RECT* prev_work) {
   if (target_mon == nullptr)
     return;
-  if (prev_work != nullptr)
+  if (prev_work != nullptr) {
     notify_app_windows_workarea_changed(target_mon);
+    g_refit_guard.note_workarea_changed();
+    bypass_rate_limit = true;
+  }
   refit_maximized_windows_for_monitor(target_mon, bypass_rate_limit, prev_work);
 }
 
@@ -2200,6 +2323,7 @@ void stop_fullscreen_watcher(void) {
   cancel_workarea_settle_eval();
   cancel_drag_trailing_eval();
   cancel_location_eval();
+  cancel_fg_refit_trailing();
   cancel_show_desktop_rechecks();
   cancel_panel_redraw_followup();
   g_pid_name_cache.clear();

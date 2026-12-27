@@ -85,6 +85,16 @@ void configure_fast_gtk_renderer_env() {
   }
   if (g_getenv("GTK_A11Y") == nullptr)
     g_setenv("GTK_A11Y", "none", FALSE);
+  // Prevent GLib/GIO and libadwaita from probing/autolaunching gdbus.exe on
+  // Windows: a wedged or High-IL gdbus.exe session daemon deadlocks
+  // g_application_run() inside libgio's WaitForMultipleObjectsEx and adds
+  // 10-30s cold-start stalls even with G_APPLICATION_NON_UNIQUE.
+  if (g_getenv("DBUS_SESSION_BUS_ADDRESS") == nullptr)
+    g_setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:", FALSE);
+  if (g_getenv("ADW_DISABLE_PORTAL") == nullptr)
+    g_setenv("ADW_DISABLE_PORTAL", "1", FALSE);
+  if (g_getenv("GTK_USE_PORTAL") == nullptr)
+    g_setenv("GTK_USE_PORTAL", "0", FALSE);
 }
 
 struct BootstrapState {

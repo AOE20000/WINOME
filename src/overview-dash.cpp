@@ -114,6 +114,7 @@ struct WinomeDash {
   bool drag_active = false;
   bool drag_on_pill_bg = false;
   bool drag_long_press_menu_opened = false;
+  bool wmptr_long_press_menu_opened = false;
   guint drag_long_press_timer = 0;
   int drag_src_index = -1;
   bool drag_src_pinned = false;
@@ -1406,7 +1407,7 @@ show_dash_context_menu (WinomeDash *self, int index)
   if (GtkRoot *root = gtk_widget_get_root (GTK_WIDGET (self))) {
     if (GdkSurface *ps = gtk_native_get_surface (GTK_NATIVE (root))) {
       HWND ph = static_cast<HWND> (gdk_win32_surface_get_handle (ps));
-      if (ph != nullptr && IsWindow (ph))
+      if (ph != nullptr && IsWindow (ph) && GetForegroundWindow () != ph)
         winome::acquire_shell_foreground (ph);
     }
   }
@@ -1571,7 +1572,7 @@ show_dash_scope_menu (WinomeDash *self, double x, double y)
   if (GtkRoot *root = gtk_widget_get_root (GTK_WIDGET (self))) {
     if (GdkSurface *ps = gtk_native_get_surface (GTK_NATIVE (root))) {
       HWND ph = static_cast<HWND> (gdk_win32_surface_get_handle (ps));
-      if (ph != nullptr && IsWindow (ph))
+      if (ph != nullptr && IsWindow (ph) && GetForegroundWindow () != ph)
         winome::acquire_shell_foreground (ph);
     }
   }
@@ -1718,6 +1719,9 @@ on_dash_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
                     double start_y, gpointer user_data)
 {
   WinomeDash *self = WINOME_DASH (user_data);
+  const bool already_menu_open =
+      (self->wmptr_long_press_menu_opened && self->active_menu != nullptr);
+  self->wmptr_long_press_menu_opened = false;
   cancel_dash_internal_drag (self, false);
   int idx = tile_at (self, start_x, start_y);
   if (idx < 0 || idx >= (int)self->apps.size ()) {
@@ -1727,13 +1731,17 @@ on_dash_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
       self->drag_on_pill_bg = true;
       self->drag_start_x = start_x;
       self->drag_start_y = start_y;
-      self->drag_long_press_timer = g_timeout_add (
-          kLongPressMenuDelayMs, on_dash_long_press_timeout, self);
+      self->drag_long_press_menu_opened = already_menu_open;
+      if (!already_menu_open) {
+        self->drag_long_press_timer = g_timeout_add (
+            kLongPressMenuDelayMs, on_dash_long_press_timeout, self);
+      }
     }
     return;
   }
 
   self->drag_pressed = true;
+  self->drag_long_press_menu_opened = already_menu_open;
   self->drag_src_index = idx;
   self->drag_src_pinned = self->apps[idx].pinned;
   self->drag_app_id = self->apps[idx].id;
@@ -1743,8 +1751,10 @@ on_dash_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
   const DashTileRect &r = self->tile_rects[idx];
   self->drag_grab_off_x = start_x - (r.x + kTilePad);
   self->drag_grab_off_y = start_y - (r.y + kTilePad);
-  self->drag_long_press_timer =
-      g_timeout_add (kLongPressMenuDelayMs, on_dash_long_press_timeout, self);
+  if (!already_menu_open) {
+    self->drag_long_press_timer =
+        g_timeout_add (kLongPressMenuDelayMs, on_dash_long_press_timeout, self);
+  }
 }
 
 void
@@ -2513,6 +2523,42 @@ overview_dash_external_drag_motion (GtkWidget *dash, const std::string &app_id,
     gtk_widget_queue_draw (dash);
   }
   return true;
+}
+
+bool
+overview_dash_trigger_long_press_menu_at (GtkWidget *dash,
+                                          GtkWidget *coord_widget,
+                                          double coord_x, double coord_y)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash) || coord_widget == nullptr)
+    return false;
+  WinomeDash *self = WINOME_DASH (dash);
+  if (self->drag_pressed || self->drag_active || self->drag_on_pill_bg)
+    return false;
+  graphene_point_t src = GRAPHENE_POINT_INIT (static_cast<float> (coord_x),
+                                              static_cast<float> (coord_y));
+  graphene_point_t dst = GRAPHENE_POINT_INIT (0.f, 0.f);
+  if (!gtk_widget_compute_point (coord_widget, dash, &src, &dst))
+    return false;
+  const int idx = tile_at (self, dst.x, dst.y);
+  if (idx >= 0 && idx < (int)self->apps.size ()) {
+    self->long_press_us = g_get_monotonic_time ();
+    self->wmptr_long_press_menu_opened = true;
+    if (self->pressed_index != -1) {
+      self->pressed_index = -1;
+      gtk_widget_queue_draw (dash);
+    }
+    show_dash_context_menu (self, idx);
+    return true;
+  }
+  if (idx < 0 && dst.x >= self->pill_x && dst.x < self->pill_x + self->pill_w &&
+      dst.y >= self->pill_y && dst.y < self->pill_y + self->pill_h) {
+    self->long_press_us = g_get_monotonic_time ();
+    self->wmptr_long_press_menu_opened = true;
+    show_dash_scope_menu (self, dst.x, dst.y);
+    return true;
+  }
+  return false;
 }
 
 bool

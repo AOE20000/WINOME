@@ -935,19 +935,25 @@ inline void compute_maximized_frame_overhang(const RECT& win_rect,
 }
 
 // Compute target rectangle for an already-maximized window when work area moves
-// from @old_work to @want_work: trims edges that now overhang @want_work and
-// expands edges that @want_work released (or all 4 edges when @refit_all is
-// true right after WM_DISPLAYCHANGE).
-inline RECT compute_incremental_maximized_refit_rect(const RECT& win_rect,
-                                                     const RECT& old_work,
-                                                     const RECT& want_work,
-                                                     LONG fx,
-                                                     LONG fy,
-                                                     bool refit_all) {
-  const LONG wl = want_work.left - fx;
-  const LONG wt = want_work.top - fy;
-  const LONG wr = want_work.right + fx;
-  const LONG wb = want_work.bottom + fy;
+// from @old_work to @want_work using per-edge invisible border padding
+// (@pad_l, @pad_t, @pad_r, @pad_b): trims edges that now overhang @want_work
+// and expands edges that @want_work released (or all 4 edges when @refit_all
+// is true right after WM_DISPLAYCHANGE). Using per-edge pads prevents UWP /
+// WinUI / custom-chrome maximized windows (whose pad_t == 0 while pad_l/r/b >
+// 0) from sliding under the top bar.
+inline RECT compute_incremental_maximized_refit_rect_padded(
+    const RECT& win_rect,
+    const RECT& old_work,
+    const RECT& want_work,
+    LONG pad_l,
+    LONG pad_t,
+    LONG pad_r,
+    LONG pad_b,
+    bool refit_all) {
+  const LONG wl = want_work.left - std::max<LONG>(0, pad_l);
+  const LONG wt = want_work.top - std::max<LONG>(0, pad_t);
+  const LONG wr = want_work.right + std::max<LONG>(0, pad_r);
+  const LONG wb = want_work.bottom + std::max<LONG>(0, pad_b);
   RECT out{};
   out.left = (win_rect.left < wl ||
               (win_rect.left > wl && (want_work.left < old_work.left || refit_all)))
@@ -966,6 +972,16 @@ inline RECT compute_incremental_maximized_refit_rect(const RECT& win_rect,
                    ? wb
                    : win_rect.bottom;
   return out;
+}
+
+inline RECT compute_incremental_maximized_refit_rect(const RECT& win_rect,
+                                                     const RECT& old_work,
+                                                     const RECT& want_work,
+                                                     LONG fx,
+                                                     LONG fy,
+                                                     bool refit_all) {
+  return compute_incremental_maximized_refit_rect_padded(
+      win_rect, old_work, want_work, fx, fy, fx, fy, refit_all);
 }
 
 // Convert @work_rect on @monitor_rect into Win32 WINDOWPLACEMENT workspace
@@ -1031,6 +1047,101 @@ inline bool compute_oversized_restored_clamp(const RECT& win_rect,
   if (ww < mw + 8 || wh < mh + 8 || ww > mw + 32 || wh > mh + 32)
     return false;
   *out_target = work_rect;
+  return true;
+}
+
+// Clamp a non-maximized framed window whose visible top frame intrudes into
+// this monitor's reserved top-bar strip [monitor_rect.top - 8, work_rect.top):
+// - Snapped/arranged windows (IsWindowArranged == TRUE, e.g. top-half, left/
+//   right-half, or quadrant tiles) have their top edge trimmed to work_rect.top
+//   while preserving their bottom seam with adjacent tiled windows.
+// - Normal floating windows trapped under the top bar are shifted downward so
+//   their titlebar sits cleanly below work_rect.top (clamped to work_rect.bottom).
+// - Windows spanning upward onto a stacked monitor above (frame_rect.top <
+//   monitor_rect.top - 8), frameless windows, and full-monitor windows are left
+//   untouched.
+inline bool compute_non_maximized_workarea_clamp(
+    const RECT& raw_rect,
+    const RECT& frame_rect,
+    const RECT& monitor_rect,
+    const RECT& work_rect,
+    bool is_arranged,
+    bool has_caption_and_thickframe,
+    RECT* out_target_raw,
+    int tolerance_px = 2) {
+  if (!has_caption_and_thickframe || out_target_raw == nullptr ||
+      monitor_rect.right <= monitor_rect.left ||
+      monitor_rect.bottom <= monitor_rect.top ||
+      work_rect.right <= work_rect.left ||
+      work_rect.bottom <= work_rect.top ||
+      frame_rect.right <= frame_rect.left ||
+      frame_rect.bottom <= frame_rect.top) {
+    return false;
+  }
+  if (work_rect.top <= monitor_rect.top)
+    return false;
+  // Require the visible top edge to lie inside this monitor's top-bar strip
+  // (never yank windows that intentionally straddle a monitor stacked above).
+  if (frame_rect.top < monitor_rect.top - 8 ||
+      frame_rect.top >= work_rect.top - tolerance_px) {
+    return false;
+  }
+  // Never disturb a non-arranged window covering the entire monitor (e.g.
+  // decorated fullscreen window).
+  if (!is_arranged &&
+      frame_rect.left <= monitor_rect.left + tolerance_px &&
+      frame_rect.top <= monitor_rect.top + tolerance_px &&
+      frame_rect.right >= monitor_rect.right - tolerance_px &&
+      frame_rect.bottom >= monitor_rect.bottom - tolerance_px) {
+    return false;
+  }
+
+  auto clamp_pad = [](LONG diff) -> LONG {
+    if (diff < 0)
+      return 0;
+    if (diff > 20)
+      return 20;
+    return diff;
+  };
+  const LONG pad_l = clamp_pad(frame_rect.left - raw_rect.left);
+  const LONG pad_t = clamp_pad(frame_rect.top - raw_rect.top);
+  const LONG pad_r = clamp_pad(raw_rect.right - frame_rect.right);
+  const LONG pad_b = clamp_pad(raw_rect.bottom - frame_rect.bottom);
+
+  const LONG work_h = work_rect.bottom - work_rect.top;
+  const LONG min_h = std::min<LONG>(160, work_h);
+  RECT new_frame = frame_rect;
+  if (is_arranged) {
+    new_frame.top = work_rect.top;
+    new_frame.bottom = std::min(frame_rect.bottom, work_rect.bottom);
+    if (new_frame.bottom - new_frame.top < min_h)
+      new_frame.bottom = std::min(work_rect.bottom, new_frame.top + min_h);
+    const LONG clamped_l = std::max(frame_rect.left, work_rect.left);
+    const LONG clamped_r = std::min(frame_rect.right, work_rect.right);
+    if (clamped_r - clamped_l >= 64) {
+      new_frame.left = clamped_l;
+      new_frame.right = clamped_r;
+    }
+  } else {
+    const LONG dy = work_rect.top - frame_rect.top;
+    new_frame.top = work_rect.top;
+    new_frame.bottom = std::min(work_rect.bottom, frame_rect.bottom + dy);
+    if (new_frame.bottom - new_frame.top < min_h)
+      new_frame.bottom = std::min(work_rect.bottom, new_frame.top + min_h);
+  }
+
+  const RECT target_raw{
+      new_frame.left - pad_l,
+      new_frame.top - pad_t,
+      new_frame.right + pad_r,
+      new_frame.bottom + pad_b,
+  };
+  if (target_raw.right <= target_raw.left ||
+      target_raw.bottom <= target_raw.top ||
+      WorkareaAssertGuard::rects_equal(raw_rect, target_raw)) {
+    return false;
+  }
+  *out_target_raw = target_raw;
   return true;
 }
 

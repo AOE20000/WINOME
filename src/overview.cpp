@@ -4338,6 +4338,11 @@ struct OverviewView {
   bool m_drag_long_press_menu_opened = false;
   gint64 m_drag_long_press_menu_us = 0;
   guint m_drag_long_press_timer = 0;
+  guint m_wmptr_lp_timer = 0;
+  uint32_t m_wmptr_lp_pid = 0;
+  POINT m_wmptr_lp_start_scr{};
+  bool m_wmptr_lp_menu_opened = false;
+  gint64 m_wmptr_lp_up_us = 0;
   double m_drag_press_lx = 0.0;
   double m_drag_press_ly = 0.0;
   bool m_pending_post_drag_rebuild = false;
@@ -4495,6 +4500,13 @@ struct OverviewView {
     m_ptr_swipe_cont = false;
     m_ptr_swipe_ori = SwipeOrientation::None;
     m_click_has_press = false;
+    if (m_wmptr_lp_timer != 0) {
+      g_source_remove (m_wmptr_lp_timer);
+      m_wmptr_lp_timer = 0;
+    }
+    m_wmptr_lp_pid = 0;
+    m_wmptr_lp_menu_opened = false;
+    m_wmptr_lp_up_us = 0;
     if (clear_multi_lock) {
       m_touch_multi_lock_until_us = 0;
       m_hid_touch_active_until_us = 0;
@@ -5785,8 +5797,12 @@ struct OverviewView {
     if (m_ws_bg != nullptr)
       gtk_widget_queue_draw (m_ws_bg);
     cancel_uncloak_fallback ();
+    // Keep the safety fallback generous (350ms) so slow cold opens (~130ms
+    // setup + paint0) never prematurely uncloak m_hwnd before Frame 0 swaps
+    // and flash an unpainted translucent white surface. Normal opens still
+    // uncloak immediately on Frame 0 after-paint (~15-25ms).
     m_uncloak_fallback_timer =
-        g_timeout_add (120, uncloak_fallback_static_cb, this);
+        g_timeout_add (350, uncloak_fallback_static_cb, this);
   }
 
   GUID desktop_guid_for_index (int d) const
@@ -5995,6 +6011,8 @@ struct OverviewView {
   static gboolean uncloak_fallback_static_cb (gpointer ud) {
     auto *self = static_cast<OverviewView *> (ud);
     self->m_uncloak_fallback_timer = 0;
+    if (!self->m_placed)
+      return G_SOURCE_REMOVE;
     self->try_complete_open_uncloak (true);
     return G_SOURCE_REMOVE;
   }
@@ -13012,11 +13030,24 @@ on_drag_begin (GtkGestureDrag *drag, double x, double y,
     return;
   }
 
+  // If the finger already lifted right after WM_POINTERDOWN long-press opened
+  // the context menu, Windows synthesizes a trailing WM_LBUTTONDOWN+UP tap:
+  // ignore it here so it neither closes the menu nor arms a duplicate timer.
+  if (m_wmptr_lp_up_us > 0 &&
+      (g_get_monotonic_time () - m_wmptr_lp_up_us) < 300000) {
+    gtk_gesture_set_state (GTK_GESTURE (drag), GTK_EVENT_SEQUENCE_DENIED);
+    return;
+  }
+
   if (m_switch_source != 0)
     switch_finish (false);
   set_hover (-1, true, false);
   reset_drag_state (false);
-  close_window_slot_context_menu ();
+  const bool preserve_wmptr_menu =
+      (m_wmptr_lp_menu_opened && m_window_menu_popover != nullptr);
+  m_wmptr_lp_menu_opened = false;
+  if (!preserve_wmptr_menu)
+    close_window_slot_context_menu ();
   if (g_live_wallpaper_owner == this &&
       winome::should_pause_live_wallpaper_for_animation (
           is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
@@ -13063,10 +13094,12 @@ on_drag_begin (GtkGestureDrag *drag, double x, double y,
       m_drag_press_ly = y;
       m_drag_cur_px = px;
       m_drag_cur_py = py;
-      m_drag_long_press_menu_opened = false;
-      m_drag_long_press_menu_us = 0;
-      m_drag_long_press_timer = g_timeout_add (
-          kLongPressMenuDelayMs, slot_drag_long_press_timeout_cb, this);
+      m_drag_long_press_menu_opened = preserve_wmptr_menu;
+      if (!preserve_wmptr_menu) {
+        m_drag_long_press_menu_us = 0;
+        m_drag_long_press_timer = g_timeout_add (
+            kLongPressMenuDelayMs, slot_drag_long_press_timeout_cb, this);
+      }
       m_drag_offset_x = m_drag_orig_rect.left - px;
       m_drag_offset_y = m_drag_orig_rect.top - py;
       const int orig_w = m_drag_orig_rect.right - m_drag_orig_rect.left;
@@ -13111,6 +13144,12 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
       g_source_remove (m_drag_long_press_timer);
       m_drag_long_press_timer = 0;
     }
+    if (m_wmptr_lp_timer != 0) {
+      g_source_remove (m_wmptr_lp_timer);
+      m_wmptr_lp_timer = 0;
+    }
+    m_wmptr_lp_pid = 0;
+    m_wmptr_lp_menu_opened = false;
     if (m_drag_long_press_menu_opened) {
       close_window_slot_context_menu ();
       m_drag_long_press_menu_opened = false;
@@ -13901,6 +13940,8 @@ ensure_search_entry_focus (void)
 bool
 has_visible_overview_popover (void)
 {
+  if (m_window_menu_popover != nullptr)
+    return true;
   if (m_app_grid != nullptr && app_grid_has_open_menu (m_app_grid))
     return true;
   if (m_dash != nullptr && overview_dash_has_open_menu (m_dash))
@@ -14475,6 +14516,18 @@ on_realize (GtkWidget *widget, gpointer user_data)
     HWND hwnd = static_cast<HWND> (gdk_win32_surface_get_handle (surface));
     m_hwnd = hwnd;
     apply_ex_styles (hwnd);
+    winome::disable_win32_touch_press_and_hold (hwnd);
+    {
+      BOOL dark = TRUE;
+      DwmSetWindowAttribute (hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */,
+                             &dark, sizeof (dark));
+      DWORD ncr = DWMNCRP_DISABLED;
+      DwmSetWindowAttribute (hwnd, DWMWA_NCRENDERING_POLICY, &ncr,
+                             sizeof (ncr));
+      DWORD corner = 1 /* DWMWCP_DONOTROUND */;
+      DwmSetWindowAttribute (hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */,
+                             &corner, sizeof (corner));
+    }
     winome::vd::pin_window_async (hwnd);
     if (!m_overview_surface_hooked) {
       m_overview_surface_hooked = true;
@@ -16364,6 +16417,21 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
               gtk_native_get_surface (GTK_NATIVE (self->m_window));
           if (ev_surf != nullptr && win_surf != nullptr && ev_surf != win_surf)
             return;
+          const bool from_wmptr_lp =
+              self->m_wmptr_lp_menu_opened ||
+              (self->m_wmptr_lp_up_us > 0 &&
+               (g_get_monotonic_time () - self->m_wmptr_lp_up_us) < 300000);
+          if (from_wmptr_lp) {
+            const bool is_touch_ev =
+                (ev != nullptr &&
+                 (gdk_event_get_pointer_emulated (ev) ||
+                  gdk_event_get_event_type (ev) == GDK_TOUCH_BEGIN)) ||
+                ((static_cast<ULONG_PTR> (GetMessageExtraInfo ()) &
+                  0xFFFFFF00UL) == 0xFF515700UL);
+            if (is_touch_ev)
+              return;
+          }
+          self->m_wmptr_lp_up_us = 0;
           bool closed_any = false;
           if (self->m_window_menu_popover != nullptr) {
             self->close_window_slot_context_menu ();
@@ -16580,8 +16648,10 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       MONITORINFO mi{};
       mi.cbSize = sizeof (mi);
       if (m_monitor != nullptr && GetMonitorInfoW (m_monitor, &mi)) {
-        if (!gtk_widget_get_realized (m_window))
+        if (!gtk_widget_get_realized (m_window)) {
           gtk_widget_realize (m_window);
+          winome::sanitize_gdk_gl_backing_windows ();
+        }
         GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (m_window));
         HWND h = surf != nullptr
                      ? static_cast<HWND> (gdk_win32_surface_get_handle (surf))
@@ -16594,6 +16664,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
             set_hwnd_cloaked (lh, true);
           set_hwnd_cloaked (h, true);
           m_cloaked_for_open = true;
+          m_gl_backing_sanitized = false;
           const int panel_h = resolve_panel_inset ();
           m_panel_height = panel_h;
           const RECT ov_rc = compute_overview_hwnd_rect (mi.rcMonitor, panel_h);
@@ -16613,6 +16684,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       g_print ("[ov] show mon=%p focus=%d\n", static_cast<void *> (m_monitor),
                take_focus ? 1 : 0);
       gtk_widget_set_visible (m_window, TRUE);
+      winome::sanitize_gdk_gl_backing_windows ();
       m_opening_in_progress = true;
       if (!defer_reveal)
         winome::evaluate_fullscreen_state ();
@@ -17235,7 +17307,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
         this);
 
     m_window_menu_popover = popover;
-    if (m_hwnd != nullptr && IsWindow (m_hwnd))
+    if (m_hwnd != nullptr && IsWindow (m_hwnd) && GetForegroundWindow () != m_hwnd)
       winome::acquire_shell_foreground (m_hwnd);
     gtk_popover_popup (GTK_POPOVER (popover));
     clear_hud_initial_focus (popover);
@@ -17506,6 +17578,12 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       g_source_remove (m_drag_long_press_timer);
       m_drag_long_press_timer = 0;
     }
+    if (m_wmptr_lp_timer != 0) {
+      g_source_remove (m_wmptr_lp_timer);
+      m_wmptr_lp_timer = 0;
+    }
+    m_wmptr_lp_pid = 0;
+    m_wmptr_lp_menu_opened = false;
     if (m_drag_tick_source != 0 && w != nullptr) {
       gtk_widget_remove_tick_callback (w, m_drag_tick_source);
       m_drag_tick_source = 0;
@@ -19515,9 +19593,21 @@ handle_overview_win32_touch_pointer (OverviewView *v,
     return true;
   }
 
+  auto cancel_wmptr_lp = [&] () {
+    if (v->m_wmptr_lp_timer != 0) {
+      g_source_remove (v->m_wmptr_lp_timer);
+      v->m_wmptr_lp_timer = 0;
+    }
+    v->m_wmptr_lp_pid = 0;
+  };
+
   // Win32 WM_POINTER* handles ONLY multi-finger (>= 2) gestures so 1-finger
   // window drags (GtkGestureDrag) and 1-finger workspace/App Grid swipes
   // (touch_capture_cb) never lose WM_POINTERUP/GDK_TOUCH_END or fight thresholds.
+  // For a stationary 1-finger hold, we ALSO arm a real-time kLongPressMenuDelayMs
+  // timer directly from WM_POINTERDOWN so the context menu ALWAYS opens while
+  // the finger is still held down (even if Windows' DefWindowProcW defers
+  // synthesizing WM_LBUTTONDOWN until touch movement or release).
   if (msg == kWmPointerDown) {
     prune_stale_contacts ();
     const int prev_active = count_active ();
@@ -19547,13 +19637,85 @@ handle_overview_win32_touch_pointer (OverviewView *v,
       v->m_touch_started_on_interactive = false;
     }
     if (v->m_touch_max_fingers >= 2) {
+      cancel_wmptr_lp ();
       v->enter_multi_touch_lock (now_us);
       return true;
+    }
+    if (prev_active == 0 && cur_active == 1 && !v->m_search_mode &&
+        !v->m_folder_dialog_open) {
+      cancel_wmptr_lp ();
+      v->m_wmptr_lp_up_us = 0;
+      v->m_wmptr_lp_pid = pid;
+      v->m_wmptr_lp_start_scr = scr_pt;
+      v->m_wmptr_lp_menu_opened = false;
+      v->m_wmptr_lp_timer = g_timeout_add (
+          kLongPressMenuDelayMs,
+          +[] (gpointer ud) -> gboolean {
+            auto *ov = static_cast<OverviewView *> (ud);
+            if (ov == nullptr)
+              return G_SOURCE_REMOVE;
+            ov->m_wmptr_lp_timer = 0;
+            if (!ov->is_open () || ov->m_hwnd == nullptr ||
+                !IsWindow (ov->m_hwnd) || ov->m_root == nullptr ||
+                ov->m_window == nullptr || ov->m_search_mode ||
+                ov->m_folder_dialog_open || ov->m_touch_max_fingers >= 2 ||
+                ov->m_wmptr_lp_pid == 0) {
+              return G_SOURCE_REMOVE;
+            }
+            POINT cli = ov->m_wmptr_lp_start_scr;
+            if (!ScreenToClient (ov->m_hwnd, &cli))
+              return G_SOURCE_REMOVE;
+            const int sc =
+                std::max (gtk_widget_get_scale_factor (ov->m_window), 1);
+            const double lx = static_cast<double> (cli.x) / sc;
+            const double ly = static_cast<double> (cli.y) / sc;
+            if (cli.y >= ov->m_dash_top && ov->m_dash != nullptr) {
+              if (overview_dash_trigger_long_press_menu_at (ov->m_dash,
+                                                            ov->m_root, lx, ly))
+                ov->m_wmptr_lp_menu_opened = true;
+              return G_SOURCE_REMOVE;
+            }
+            if (ov->m_app_grid_mode && ov->m_app_grid != nullptr) {
+              if (app_grid_trigger_long_press_menu_at (ov->m_app_grid,
+                                                       ov->m_root, lx, ly))
+                ov->m_wmptr_lp_menu_opened = true;
+              return G_SOURCE_REMOVE;
+            }
+            if (!ov->m_app_grid_mode && ov->m_drag_slot < 0 &&
+                !ov->m_drag_active) {
+              const int active_ws = std::max (ov->m_desktop_active, 0);
+              for (int i = 0; i < static_cast<int> (ov->m_slots.size ()); ++i) {
+                if (ov->m_slots[i].desktop_index != active_ws)
+                  continue;
+                const RECT r = ov->slot_display_rect (i);
+                if (cli.x >= r.left && cli.x < r.right && cli.y >= r.top &&
+                    cli.y < r.bottom) {
+                  ov->m_wmptr_lp_menu_opened = true;
+                  ov->m_drag_long_press_menu_us = g_get_monotonic_time ();
+                  ov->show_window_slot_context_menu (ov->m_slots[i].target, lx,
+                                                     ly);
+                  break;
+                }
+              }
+            }
+            return G_SOURCE_REMOVE;
+          },
+          v);
+    } else if (prev_active == 0) {
+      v->m_wmptr_lp_up_us = 0;
+      v->m_wmptr_lp_menu_opened = false;
     }
     return false;
   }
 
   if (msg == kWmPointerUpdate) {
+    if (v->m_wmptr_lp_timer != 0 && pid == v->m_wmptr_lp_pid) {
+      const double move_px = std::hypot (
+          static_cast<double> (scr_pt.x - v->m_wmptr_lp_start_scr.x),
+          static_cast<double> (scr_pt.y - v->m_wmptr_lp_start_scr.y));
+      if (move_px >= 10.0 * static_cast<double> (scale))
+        cancel_wmptr_lp ();
+    }
     OverviewView::TouchContact *slot = find_contact (pid);
     if (slot == nullptr && in_contact) {
       prune_stale_contacts ();
@@ -19617,6 +19779,14 @@ handle_overview_win32_touch_pointer (OverviewView *v,
   }
 
   if (msg == kWmPointerUp || msg == kWmPointerCaptureChanged) {
+    if (pid == v->m_wmptr_lp_pid) {
+      cancel_wmptr_lp ();
+      if (v->m_wmptr_lp_menu_opened) {
+        v->m_wmptr_lp_up_us = now_us;
+        v->m_drag_long_press_menu_us = now_us;
+      }
+      v->m_wmptr_lp_menu_opened = false;
+    }
     OverviewView::TouchContact *slot = find_contact (pid);
     if (slot != nullptr && msg == kWmPointerUp) {
       slot->cur_pt = scr_pt;
@@ -21472,6 +21642,8 @@ overview_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
   if (msg == WM_ERASEBKGND)
     return 1;
+  if (msg == winome::kWmTabletQuerySystemGestureStatus)
+    return static_cast<LRESULT> (winome::kTabletDisableSystemGestures);
   if (winome::should_filter_synthetic_unlock_key (msg, wParam))
     return 0;
   if (msg == WM_STYLECHANGING && wParam == static_cast<WPARAM> (GWL_EXSTYLE) &&

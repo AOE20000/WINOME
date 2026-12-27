@@ -684,6 +684,46 @@ format_ime_short_label (uint16_t lang_id, bool ime_open)
   if (primary == 0x16u) return "PT";
   return "KB";
 }
+
+// Pure policy for clearing stuck GTK4 :hover/:active highlights on top-bar
+// popover launcher buttons (Quick Settings, Clock, Tray, IME) after closing:
+// always clear when the real Win32 cursor is outside the button, when closed
+// by touch (synthetic cursor stays parked on the button), or when dismissed
+// via outside-click / Escape / Overview / menu switch.
+inline bool
+should_clear_panel_button_hover (bool cursor_inside_anchor,
+                                 bool closed_by_touch,
+                                 bool closed_by_outside_or_key)
+{
+  return !cursor_inside_anchor || closed_by_touch || closed_by_outside_or_key;
+}
+
+// Compute the vertical translation (in logical px) inside the top-bar clock's
+// content box (@container_h) so the clock digits' painted ink box
+// [@ink_y, @ink_y + @ink_h] is optically centered in the bar. Eliminates both
+// GTK4's integer-floor bias on odd line heights (e.g. floor((26-19)/2)=3) and
+// font ascent/descent asymmetry across Microsoft YaHei UI, Segoe UI, Adwaita
+// Sans, and Cantarell, snapped to the physical pixel grid (@dpi_scale) so
+// hinted glyphs stay razor-sharp at 100%/125%/150%/200% DPI.
+inline float
+compute_clock_optical_y_offset (float container_h,
+                                float logical_h,
+                                float ink_y,
+                                float ink_h,
+                                float dpi_scale)
+{
+  if (container_h <= 0.0f)
+    return 0.0f;
+  const float scale =
+      (dpi_scale >= 0.5f && dpi_scale <= 4.0f) ? dpi_scale : 1.0f;
+  const float fallback_y = (container_h - std::max (0.0f, logical_h)) * 0.5f;
+  if (ink_h <= 0.5f || logical_h <= 0.5f)
+    return std::floor (fallback_y * scale + 0.5f) / scale;
+  const float ideal_y = (container_h - ink_h) * 0.5f - ink_y;
+  const float clamped_y =
+      std::clamp (ideal_y, fallback_y - 3.0f, fallback_y + 3.0f);
+  return std::floor (clamped_y * scale + 0.5f) / scale;
+}
 }  // namespace winome
 
 // Toggle the opt-in GNOME-styled Win+X power user menu (when custom_win_x_menu=true).

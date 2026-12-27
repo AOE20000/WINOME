@@ -201,6 +201,13 @@ void overview_dash_set_workspace_drop_cb (GtkWidget *dash,
 void overview_dash_close_menu (GtkWidget *dash);
 bool overview_dash_has_open_menu (GtkWidget *dash);
 
+// Trigger long-press context menu at (@coord_x, @coord_y) in @coord_widget's
+// coordinate space when a stationary Win32 WM_POINTERDOWN hold fires before
+// DefWindowProcW synthesizes WM_LBUTTONDOWN. Returns true if handled/already armed.
+bool overview_dash_trigger_long_press_menu_at (GtkWidget *dash,
+                                               GtkWidget *coord_widget,
+                                               double coord_x, double coord_y);
+
 // External drag-and-drop hooks (used by AppGrid when dragging an app tile down
 // onto the Dash pill to pin at a specific slot or unpin over Show Apps).
 bool overview_dash_external_drag_motion (GtkWidget *dash,

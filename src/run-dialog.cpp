@@ -2239,6 +2239,15 @@ int run_standalone_run_dialog_main(DWORD shell_pid,
     return 0;
   }
 
+  if (g_getenv("DBUS_SESSION_BUS_ADDRESS") == nullptr)
+    g_setenv("DBUS_SESSION_BUS_ADDRESS", "disabled:", FALSE);
+  if (g_getenv("GTK_USE_PORTAL") == nullptr)
+    g_setenv("GTK_USE_PORTAL", "0", FALSE);
+  if (g_getenv("GTK_A11Y") == nullptr)
+    g_setenv("GTK_A11Y", "none", FALSE);
+#if GTK_CHECK_VERSION(4, 18, 0)
+  gtk_disable_portals();
+#endif
   (void)get_config();
   gtk_init();
   apply_font_profile_from_config();

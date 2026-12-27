@@ -32,6 +32,7 @@
 #include "plugin-host.h"
 #include "plugin-ui-gtk.h"
 #include "systray.h"
+#include "ui-scale.h"
 #include "winome-version.h"
 
 #include <gdk/win32/gdkwin32.h>
@@ -170,7 +171,10 @@ typedef struct {
   gpointer               user_data;
 } QuickMenuItemData;
 
-// Build one `.popup-menu-item` row. Items with a callback become clickable.
+// Build one `.popup-menu-item` row. Items with a callback become clickable on
+// primary release (inside item bounds) rather than on press, so GTK4's
+// GtkScrolledWindow kinetic touch-scroll drag gesture can claim vertical swipes
+// without prematurely firing or closing the drawer.
 static void
 on_quick_menu_item_activated (GtkGestureClick *gesture, int n_press,
                               double x, double y, gpointer user_data)
@@ -179,15 +183,19 @@ on_quick_menu_item_activated (GtkGestureClick *gesture, int n_press,
       static_cast<const QuickMenuItemData *> (user_data);
 
   (void)n_press;
-  (void)x;
-  (void)y;
+
+  GtkWidget *item =
+      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
+  if (item == nullptr ||
+      !winome::is_quick_menu_release_inside (
+          x, y, gtk_widget_get_width (item), gtk_widget_get_height (item))) {
+    return;
+  }
 
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
 
   WinomeMenuItemCallback cb = data != NULL ? data->callback : NULL;
   gpointer ud = data != NULL ? data->user_data : NULL;
-  GtkWidget *item =
-      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
   GtkWidget *qs = find_quick_settings_root (item);
 
   // Invoke callback before closing so row metadata stays live during cb().
@@ -196,6 +204,54 @@ on_quick_menu_item_activated (GtkGestureClick *gesture, int n_press,
 
   if (qs != NULL)
     winome_quick_settings_close_menu (qs, TRUE);
+}
+
+// Unified touch-friendly scrolled container for all Control Center collapsible
+// menu lists (Wi-Fi, Bluetooth, Sound Output, Background Apps, Power, Modes,
+// Plugins). Enables kinetic touch-drag scrolling and overlay scrollbars.
+static GtkWidget *
+make_quick_menu_scrolled_window (GtkWidget *items_box, int max_h = 280)
+{
+  GtkWidget *scroll = gtk_scrolled_window_new ();
+  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
+                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_propagate_natural_width (
+      GTK_SCROLLED_WINDOW (scroll), TRUE);
+  gtk_scrolled_window_set_propagate_natural_height (
+      GTK_SCROLLED_WINDOW (scroll), TRUE);
+  gtk_scrolled_window_set_max_content_height (
+      GTK_SCROLLED_WINDOW (scroll), max_h);
+  gtk_scrolled_window_set_kinetic_scrolling (
+      GTK_SCROLLED_WINDOW (scroll), TRUE);
+  gtk_scrolled_window_set_overlay_scrolling (
+      GTK_SCROLLED_WINDOW (scroll), TRUE);
+  if (items_box != nullptr)
+    gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), items_box);
+  return scroll;
+}
+
+static double
+quick_menu_scroll_get_vpos (GtkWidget *scroll)
+{
+  if (scroll == nullptr || !GTK_IS_SCROLLED_WINDOW (scroll))
+    return 0.0;
+  GtkAdjustment *vadj =
+      gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (scroll));
+  return vadj != nullptr ? gtk_adjustment_get_value (vadj) : 0.0;
+}
+
+static void
+quick_menu_scroll_restore_vpos (GtkWidget *scroll, double vpos)
+{
+  if (scroll == nullptr || !GTK_IS_SCROLLED_WINDOW (scroll) || vpos <= 0.0)
+    return;
+  GtkAdjustment *vadj =
+      gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (scroll));
+  if (vadj == nullptr)
+    return;
+  const double max_v = std::max (
+      0.0, gtk_adjustment_get_upper (vadj) - gtk_adjustment_get_page_size (vadj));
+  gtk_adjustment_set_value (vadj, std::clamp (vpos, 0.0, max_v));
 }
 
 static GtkWidget *
@@ -267,8 +323,9 @@ make_quick_menu_item (const WinomeMenuEntry *entry)
 
     GtkGesture *click = gtk_gesture_click_new ();
 
-    gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click), 0);
-    g_signal_connect (click, "pressed",
+    gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click),
+                                   GDK_BUTTON_PRIMARY);
+    g_signal_connect (click, "released",
                       G_CALLBACK (on_quick_menu_item_activated), data);
     gtk_widget_add_controller (item, GTK_EVENT_CONTROLLER (click));
   }
@@ -351,23 +408,12 @@ build_quick_menu_full (const WinomeMenuEntry *entries, guint n_entries,
     gtk_box_append (GTK_BOX (menu), header);
 
   if (n_entries > 0) {
-    GtkWidget *scroll = gtk_scrolled_window_new ();
-    gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
-                                    GTK_POLICY_NEVER,
-                                    GTK_POLICY_AUTOMATIC);
-    gtk_scrolled_window_set_propagate_natural_width (
-        GTK_SCROLLED_WINDOW (scroll), TRUE);
-    gtk_scrolled_window_set_propagate_natural_height (
-        GTK_SCROLLED_WINDOW (scroll), TRUE);
-    gtk_scrolled_window_set_max_content_height (
-        GTK_SCROLLED_WINDOW (scroll), 280);
-
     GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
     for (i = 0; i < n_entries; i++) {
       GtkWidget *item = make_quick_menu_item (&entries[i]);
       gtk_box_append (GTK_BOX (items_box), item);
     }
-    gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), items_box);
+    GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
     gtk_box_append (GTK_BOX (menu), scroll);
   }
 
@@ -448,8 +494,55 @@ sync_menu_toggle_checked (GtkToggleButton *button, gpointer user_data)
 }
 
 static void
-on_menu_button_clicked (GtkButton *button G_GNUC_UNUSED, gpointer user_data)
+clear_qs_transient_highlight (GtkWidget *w)
 {
+  if (w == nullptr || !GTK_IS_WIDGET (w))
+    return;
+  constexpr GtkStateFlags kTransient = static_cast<GtkStateFlags> (
+      GTK_STATE_FLAG_PRELIGHT | GTK_STATE_FLAG_ACTIVE |
+      GTK_STATE_FLAG_FOCUSED | GTK_STATE_FLAG_FOCUS_VISIBLE);
+  gtk_widget_unset_state_flags (w, kTransient);
+  for (GtkWidget *c = gtk_widget_get_first_child (w); c != nullptr;
+       c = gtk_widget_get_next_sibling (c)) {
+    clear_qs_transient_highlight (c);
+  }
+}
+
+static void
+schedule_qs_post_action_unhover (GtkWidget *w, guint delay_ms = 0)
+{
+  if (w == nullptr || !GTK_IS_WIDGET (w))
+    return;
+  clear_qs_transient_highlight (w);
+  struct UnhoverCtx {
+    GtkWidget *widget = nullptr;
+  };
+  auto *ctx = new UnhoverCtx{w};
+  g_object_add_weak_pointer (G_OBJECT (w),
+                             reinterpret_cast<gpointer *> (&ctx->widget));
+  auto cb = +[] (gpointer ud) -> gboolean {
+    auto *c = static_cast<UnhoverCtx *> (ud);
+    if (c != nullptr) {
+      if (c->widget != nullptr && GTK_IS_WIDGET (c->widget)) {
+        clear_qs_transient_highlight (c->widget);
+        gtk_widget_queue_draw (c->widget);
+        g_object_remove_weak_pointer (
+            G_OBJECT (c->widget), reinterpret_cast<gpointer *> (&c->widget));
+      }
+      delete c;
+    }
+    return G_SOURCE_REMOVE;
+  };
+  if (delay_ms > 0)
+    g_timeout_add (delay_ms, cb, ctx);
+  else
+    g_idle_add (cb, ctx);
+}
+
+static void
+on_menu_button_clicked (GtkButton *button, gpointer user_data)
+{
+  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
   MenuToggleParts *parts = static_cast<MenuToggleParts *> (user_data);
   if (parts == NULL || parts->menu_builder == NULL)
     return;
@@ -1055,9 +1148,10 @@ on_brightness_changed (GtkWidget *slider, gpointer G_GNUC_UNUSED user_data)
 }
 
 static void
-on_screenshot_clicked (GtkButton *button G_GNUC_UNUSED,
+on_screenshot_clicked (GtkButton *button,
                        gpointer G_GNUC_UNUSED user_data)
 {
+  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
   std::thread ([] {
     CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
     ShellExecuteW (nullptr, L"open", L"ms-screenclip:", nullptr, nullptr,
@@ -1190,9 +1284,10 @@ escape_posix_single_quoted (const std::wstring &s)
 }
 
 static void
-on_dev_rebuild_restart_clicked (GtkButton *button G_GNUC_UNUSED,
+on_dev_rebuild_restart_clicked (GtkButton *button,
                                 gpointer G_GNUC_UNUSED user_data)
 {
+  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
   static std::atomic<int64_t> s_last_launch_us{0};
   const int64_t now_us = g_get_monotonic_time ();
   const int64_t prev_us = s_last_launch_us.load (std::memory_order_acquire);
@@ -1284,6 +1379,7 @@ on_cast_toggled (GtkToggleButton *button, gpointer G_GNUC_UNUSED user_data)
   if (!gtk_toggle_button_get_active (button))
     return;
   gtk_toggle_button_set_active (button, FALSE);
+  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
   winome_shell_panel_close_popovers ();
   winome::win_event_hook_allow_native_flyout (10000);
   winome::NativeTaskbar::suspend_keeper_ms (3000);
@@ -1308,6 +1404,7 @@ on_settings_clicked (GtkButton *button,
       return;
     }
   }
+  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
   winome_shell_panel_close_popovers ();
   winome::open_settings_window ();
 }
@@ -1722,8 +1819,9 @@ on_airplane_toggled (GtkToggleButton *button, gpointer user_data)
 }
 
 static void
-on_lock_clicked (GtkButton *button G_GNUC_UNUSED, gpointer G_GNUC_UNUSED user_data)
+on_lock_clicked (GtkButton *button, gpointer G_GNUC_UNUSED user_data)
 {
+  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
   winome::lock_screen ();
 }
 
@@ -2757,41 +2855,51 @@ on_power_action (gpointer user_data)
     winome::hibernate_system ();
     break;
   case POWER_ACTION_LOGOUT:
-    if (confirm)
+    if (confirm) {
+      winome_shell_panel_close_popovers_immediate ();
       winome::show_end_session_dialog (winome::EndSessionAction::LogOut,
                                        on_end_session_confirmed, nullptr);
-    else
+    } else {
       winome::log_out ();
+    }
     break;
   case POWER_ACTION_RESTART:
-    if (confirm)
+    if (confirm) {
+      winome_shell_panel_close_popovers_immediate ();
       winome::show_end_session_dialog (winome::EndSessionAction::Restart,
                                        on_end_session_confirmed, nullptr);
-    else
+    } else {
       winome::restart_system_ex (false, false);
+    }
     break;
   case POWER_ACTION_UPDATE_RESTART:
-    if (confirm)
+    if (confirm) {
+      winome_shell_panel_close_popovers_immediate ();
       winome::show_end_session_dialog (
           winome::EndSessionAction::UpdateAndRestart,
           on_end_session_confirmed, nullptr);
-    else
+    } else {
       winome::restart_system_ex (true, false);
+    }
     break;
   case POWER_ACTION_SHUTDOWN:
-    if (confirm)
+    if (confirm) {
+      winome_shell_panel_close_popovers_immediate ();
       winome::show_end_session_dialog (winome::EndSessionAction::PowerOff,
                                        on_end_session_confirmed, nullptr);
-    else
+    } else {
       winome::shutdown_system_ex (false, false);
+    }
     break;
   case POWER_ACTION_UPDATE_SHUTDOWN:
-    if (confirm)
+    if (confirm) {
+      winome_shell_panel_close_popovers_immediate ();
       winome::show_end_session_dialog (
           winome::EndSessionAction::UpdateAndPowerOff,
           on_end_session_confirmed, nullptr);
-    else
+    } else {
       winome::shutdown_system_ex (true, false);
+    }
     break;
   case POWER_ACTION_QUIT_SHELL:
     g_idle_add (idle_quit_winome_shell, NULL);
@@ -3093,11 +3201,13 @@ struct WifiRowTarget {
 struct WifiMenu {
   GtkWidget *panel = nullptr;            // quick settings root, for refresh
   GtkWidget *menu_root = nullptr;        // quick-toggle-menu widget
+  GtkWidget *scroll = nullptr;           // scrolled list container
   GtkWidget *header_icon = nullptr;
   GtkWidget *header_subtitle = nullptr;
   GtkWidget *items_box = nullptr;
   GPtrArray *networks = nullptr;         // WinomeWifiNetwork*, owned
   GPtrArray *labels = nullptr;           // char* row labels, owned
+  GPtrArray *label_widgets = nullptr;    // GtkWidget* labels inside rows, borrowed
   GPtrArray *rows = nullptr;             // WifiRowTarget*, owned
   std::shared_ptr<std::atomic<bool>> alive;
   std::shared_ptr<std::atomic<bool>> in_flight;
@@ -3134,6 +3244,8 @@ wifi_menu_free (gpointer data)
   }
   if (m->rows != nullptr)
     g_ptr_array_free (m->rows, TRUE);
+  if (m->label_widgets != nullptr)
+    g_ptr_array_free (m->label_widgets, TRUE);
   if (m->labels != nullptr)
     g_ptr_array_free (m->labels, TRUE);
   if (m->networks != nullptr)
@@ -3190,140 +3302,344 @@ run_wifi_task_async (GtkWidget *panel,
   }).detach ();
 }
 
-typedef struct {
-  GtkWidget *dialog;
-  GtkWidget *entry;
-  GtkWidget *panel;
-  char *ssid;
-} WifiPasswordPrompt;
+// --- GNOME ModalDialog Wi-Fi Authentication Prompt (networkAgent.js) --------
+// Faithful port of upstream NetworkSecretDialog + ModalDialog + Lightbox:
+// fullscreen multi-monitor radial-vignette dimmers, centered 28em rounded card
+// wrapped in WinomeUiScaleBin, centered 20em password entry with "Password"
+// placeholder + eye-peek toggle, live Caps Lock warning, WPA-PSK validation,
+// equal neutral Cancel / Connect buttons, Escape cancel, 100ms fade in/out.
+
+struct WifiModalState {
+  GtkWidget *window = nullptr;
+  GtkWidget *entry = nullptr;
+  GtkWidget *caps_lbl = nullptr;
+  GtkWidget *connect_btn = nullptr;
+  GtkWidget *button_box = nullptr;
+  GtkWidget *panel = nullptr;
+  std::string ssid;
+  winome::ShellOverlayShowPipeline show_pipeline;
+  std::vector<GtkWidget *> extra_lightboxes;
+  std::vector<std::unique_ptr<winome::ShellOverlayShowPipeline>> extra_pipelines;
+  bool closing = false;
+  uint64_t generation = 0;
+};
+
+static WifiModalState g_wifi_modal;
+constexpr int kWifiModalFadeMs = 100;
+
+static void close_wifi_password_dialog ();
+
+static bool
+prepare_wifi_lightbox_rect (HWND hwnd, const RECT &mon_rc, RECT *out_rect)
+{
+  if (hwnd == nullptr || !IsWindow (hwnd))
+    return false;
+  LONG_PTR ex = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
+  SetWindowLongPtrW (hwnd, GWL_EXSTYLE,
+                     (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & ~WS_EX_APPWINDOW);
+  winome::harden_shell_overlay_hwnd (hwnd, false);
+  const int w = std::max<int> (mon_rc.right - mon_rc.left, 1);
+  const int h = std::max<int> (mon_rc.bottom - mon_rc.top, 1);
+  if (out_rect != nullptr)
+    *out_rect = RECT{mon_rc.left, mon_rc.top, mon_rc.left + w, mon_rc.top + h};
+  return true;
+}
 
 static void
-wifi_password_prompt_free (gpointer data)
+destroy_wifi_extra_lightboxes ()
 {
-  WifiPasswordPrompt *p = static_cast<WifiPasswordPrompt *> (data);
-  if (p == nullptr)
+  for (auto &pipe : g_wifi_modal.extra_pipelines) {
+    if (pipe)
+      pipe->cancel (true);
+  }
+  g_wifi_modal.extra_pipelines.clear ();
+  std::vector<GtkWidget *> extras = std::move (g_wifi_modal.extra_lightboxes);
+  g_wifi_modal.extra_lightboxes.clear ();
+  for (GtkWidget *w : extras) {
+    if (w != nullptr && GTK_IS_WIDGET (w))
+      gtk_window_destroy (GTK_WINDOW (w));
+  }
+}
+
+static void
+sync_wifi_caps_lock_warning ()
+{
+  if (g_wifi_modal.caps_lbl == nullptr || !GTK_IS_WIDGET (g_wifi_modal.caps_lbl))
     return;
-  if (p->panel != nullptr)
-    g_object_unref (p->panel);
-  g_free (p->ssid);
-  g_free (p);
+  const bool caps_on = (GetKeyState (VK_CAPITAL) & 0x0001) != 0;
+  gtk_widget_set_visible (g_wifi_modal.caps_lbl, caps_on ? TRUE : FALSE);
 }
 
 static void
-on_wifi_pwd_cancel (GtkButton *b G_GNUC_UNUSED, gpointer user_data)
+close_wifi_password_dialog ()
 {
-  GtkWidget *dlg = GTK_WIDGET (user_data);
-  if (dlg != nullptr)
-    gtk_window_destroy (GTK_WINDOW (dlg));
+  ++g_wifi_modal.generation;
+  g_wifi_modal.show_pipeline.cancel (true);
+  destroy_wifi_extra_lightboxes ();
+  if (g_wifi_modal.window != nullptr) {
+    GtkWidget *w = g_wifi_modal.window;
+    g_wifi_modal.window = nullptr;
+    gtk_window_destroy (GTK_WINDOW (w));
+  }
+  if (g_wifi_modal.panel != nullptr) {
+    g_object_unref (g_wifi_modal.panel);
+    g_wifi_modal.panel = nullptr;
+  }
+  g_wifi_modal.entry = nullptr;
+  g_wifi_modal.caps_lbl = nullptr;
+  g_wifi_modal.connect_btn = nullptr;
+  g_wifi_modal.button_box = nullptr;
+  g_wifi_modal.ssid.clear ();
+  g_wifi_modal.closing = false;
 }
 
-// Close the modal Wi-Fi prompt when the user presses Escape.
+static void
+fade_close_wifi_password_dialog ()
+{
+  if (g_wifi_modal.closing)
+    return;
+  g_wifi_modal.closing = true;
+  if (g_wifi_modal.button_box != nullptr)
+    gtk_widget_set_sensitive (g_wifi_modal.button_box, FALSE);
+  if (g_wifi_modal.window == nullptr) {
+    close_wifi_password_dialog ();
+    return;
+  }
+  const uint64_t gen = g_wifi_modal.generation;
+  for (GtkWidget *extra : g_wifi_modal.extra_lightboxes) {
+    if (extra != nullptr && GTK_IS_WIDGET (extra)) {
+      winome::tween_opacity (extra, gtk_widget_get_opacity (extra), 0.0,
+                             kWifiModalFadeMs, winome::Ease::ease_out_quad);
+    }
+  }
+  winome::tween_opacity (
+      g_wifi_modal.window, gtk_widget_get_opacity (g_wifi_modal.window), 0.0,
+      kWifiModalFadeMs, winome::Ease::ease_out_quad, [gen] () {
+        if (g_wifi_modal.generation == gen)
+          close_wifi_password_dialog ();
+      });
+}
+
+static void
+on_wifi_pwd_cancel (GtkButton *b G_GNUC_UNUSED, gpointer user_data G_GNUC_UNUSED)
+{
+  fade_close_wifi_password_dialog ();
+}
+
 static gboolean
 on_wifi_pwd_key_pressed (GtkEventControllerKey *ctrl G_GNUC_UNUSED,
                          guint keyval,
                          guint keycode G_GNUC_UNUSED,
                          GdkModifierType state G_GNUC_UNUSED,
-                         gpointer user_data)
+                         gpointer user_data G_GNUC_UNUSED)
 {
-  if (keyval != GDK_KEY_Escape)
-    return FALSE;
-  GtkWidget *dlg = GTK_WIDGET (user_data);
-  if (dlg != nullptr)
-    gtk_window_destroy (GTK_WINDOW (dlg));
-  return TRUE;
+  sync_wifi_caps_lock_warning ();
+  if (keyval == GDK_KEY_Escape) {
+    fade_close_wifi_password_dialog ();
+    return GDK_EVENT_STOP;
+  }
+  return GDK_EVENT_PROPAGATE;
 }
 
-// Mirror upstream NetworkSecretDialog._updateOkButton: Connect requires a
-// non-empty password so the :disabled state stays visually distinct.
+static void
+on_wifi_pwd_key_released (GtkEventControllerKey *ctrl G_GNUC_UNUSED,
+                          guint keyval G_GNUC_UNUSED,
+                          guint keycode G_GNUC_UNUSED,
+                          GdkModifierType state G_GNUC_UNUSED,
+                          gpointer user_data G_GNUC_UNUSED)
+{
+  sync_wifi_caps_lock_warning ();
+}
+
+// Mirror upstream NetworkSecretDialog._updateOkButton + _validateWpaPsk:
+// Connect is sensitive only for valid WPA2/WPA3-PSK (8..63 chars or 64 hex).
 static void
 on_wifi_pwd_changed (GtkEditable *editable, gpointer user_data)
 {
   const char *pwd = gtk_editable_get_text (editable);
   gtk_widget_set_sensitive (GTK_WIDGET (user_data),
-                            pwd != nullptr && pwd[0] != '\0');
-}
-
-// Configure Win32 extended styles and center the realized modal window on the
-// primary work area before presenting.
-static void
-center_modal_window (GtkWidget *dlg, int dlg_w, int dlg_h)
-{
-  GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (dlg));
-  if (surf == nullptr)
-    return;
-  HWND hwnd = gdk_win32_surface_get_handle (surf);
-  if (hwnd == nullptr)
-    return;
-
-  LONG_PTR ex = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
-  SetWindowLongPtrW (hwnd, GWL_EXSTYLE,
-                     (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & ~WS_EX_APPWINDOW);
-  const RECT wa = winome::monitor_manager_active_workarea ();
-  RECT wr = {};
-  GetWindowRect (hwnd, &wr);
-  const int scale = std::max (1, gtk_widget_get_scale_factor (dlg));
-  const int w = (wr.right - wr.left) > 32 ? (wr.right - wr.left) : dlg_w * scale;
-  const int h = (wr.bottom - wr.top) > 32 ? (wr.bottom - wr.top) : dlg_h * scale;
-  const POINT pos = winome::center_rect_in_bounds (wa, w, h, 0.5);
-  const RECT modal_rc{pos.x, pos.y, pos.x + w, pos.y + h};
-  winome::ShellLayerManager::instance ().place_and_commit (
-      hwnd, winome::ShellLayerBand::L1_EmergencyModal, nullptr, &modal_rc,
-      /*show_window=*/true, /*activate=*/true,
-      winome::shell_layer_sub::kL1ModalDialog, /*bump_activation=*/true);
+                            winome::is_valid_wifi_psk (pwd) ? TRUE : FALSE);
+  sync_wifi_caps_lock_warning ();
 }
 
 static void
-on_wifi_pwd_submit (GtkWidget *w G_GNUC_UNUSED, gpointer user_data)
+on_wifi_pwd_submit (GtkWidget *w G_GNUC_UNUSED, gpointer user_data G_GNUC_UNUSED)
 {
-  WifiPasswordPrompt *p = static_cast<WifiPasswordPrompt *> (user_data);
-  if (p == nullptr)
+  if (g_wifi_modal.closing || g_wifi_modal.entry == nullptr)
     return;
-  const char *pwd = gtk_editable_get_text (GTK_EDITABLE (p->entry));
-  if (pwd == nullptr || pwd[0] == '\0')
+  const char *pwd = gtk_editable_get_text (GTK_EDITABLE (g_wifi_modal.entry));
+  if (!winome::is_valid_wifi_psk (pwd))
     return;
-  std::string ssid = p->ssid ? p->ssid : "";
+  std::string ssid = g_wifi_modal.ssid;
   std::string pass = pwd;
-  GtkWidget *panel = p->panel;
-  GtkWidget *dlg = p->dialog;
-  if (dlg != nullptr)
-    gtk_window_destroy (GTK_WINDOW (dlg));
+  GtkWidget *panel = g_wifi_modal.panel;
+  if (panel != nullptr)
+    g_object_ref (panel);
+  fade_close_wifi_password_dialog ();
   run_wifi_task_async (panel, std::move (ssid),
                        winome_wifi_connect_with_password,
                        std::move (pass), FALSE, false, false);
+  if (panel != nullptr)
+    g_object_unref (panel);
+}
+
+static void
+on_wifi_modal_destroy (GtkWidget *widget, gpointer ud G_GNUC_UNUSED)
+{
+  if (widget != g_wifi_modal.window)
+    return;
+  g_wifi_modal.show_pipeline.cancel (true);
+  destroy_wifi_extra_lightboxes ();
+  if (g_wifi_modal.panel != nullptr) {
+    g_object_unref (g_wifi_modal.panel);
+    g_wifi_modal.panel = nullptr;
+  }
+  g_wifi_modal.window = nullptr;
+  g_wifi_modal.entry = nullptr;
+  g_wifi_modal.caps_lbl = nullptr;
+  g_wifi_modal.connect_btn = nullptr;
+  g_wifi_modal.button_box = nullptr;
+  g_wifi_modal.ssid.clear ();
+  g_wifi_modal.closing = false;
+}
+
+static GtkWidget *
+create_wifi_secondary_lightbox_window (const winome::MonitorDescriptor &mon)
+{
+  GtkWidget *win = gtk_window_new ();
+  gtk_widget_set_name (win, "winomeEndSessionLightbox");
+  gtk_window_set_decorated (GTK_WINDOW (win), FALSE);
+  gtk_window_set_resizable (GTK_WINDOW (win), FALSE);
+  gtk_window_set_title (GTK_WINDOW (win), "WINOME Wi-Fi Auth Backdrop");
+
+  GtkWidget *shade = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_add_css_class (shade, "end-session-lightbox");
+  gtk_widget_set_hexpand (shade, TRUE);
+  gtk_widget_set_vexpand (shade, TRUE);
+  gtk_window_set_child (GTK_WINDOW (win), shade);
+
+  const int scale =
+      std::max<int> (static_cast<int> (std::lround (mon.dpi_x / 96.0)), 1);
+  const int log_w =
+      std::max<int> ((mon.monitor_rect.right - mon.monitor_rect.left) / scale, 1);
+  const int log_h =
+      std::max<int> ((mon.monitor_rect.bottom - mon.monitor_rect.top) / scale, 1);
+  gtk_window_set_default_size (GTK_WINDOW (win), log_w, log_h);
+  gtk_widget_set_opacity (win, 0.0);
+
+  GtkEventController *key_ctrl = gtk_event_controller_key_new ();
+  gtk_event_controller_set_propagation_phase (key_ctrl, GTK_PHASE_CAPTURE);
+  g_signal_connect (key_ctrl, "key-pressed",
+                    G_CALLBACK (on_wifi_pwd_key_pressed), nullptr);
+  gtk_widget_add_controller (win, key_ctrl);
+  g_signal_connect (
+      win, "close-request",
+      G_CALLBACK (+[] (GtkWindow *, gpointer) -> gboolean {
+        fade_close_wifi_password_dialog ();
+        return TRUE;
+      }),
+      nullptr);
+
+  auto pipe = std::make_unique<winome::ShellOverlayShowPipeline> ();
+  winome::ShellOverlayShowConfig cfg{};
+  cfg.band = winome::ShellLayerBand::L1_EmergencyModal;
+  cfg.sub_order = winome::shell_layer_sub::kL1EndSessionBackdrop;
+  cfg.monitor = mon.hmonitor;
+  cfg.activate_foreground = false;
+  cfg.fade_widget = win;
+  cfg.fade_duration_ms = kWifiModalFadeMs;
+  const RECT mon_rc = mon.monitor_rect;
+  cfg.compute_rect = [mon_rc] (HWND hwnd, RECT *out_rc) {
+    return prepare_wifi_lightbox_rect (hwnd, mon_rc, out_rc);
+  };
+  pipe->begin_show (win, cfg);
+  g_wifi_modal.extra_pipelines.push_back (std::move (pipe));
+  return win;
 }
 
 static void
 show_wifi_password_dialog (const char *ssid, GtkWidget *panel)
 {
+  close_wifi_password_dialog ();
+
+  // Resolve target monitor BEFORE closing the Quick Settings popover so the
+  // dialog opens on the exact monitor where the user clicked the Wi-Fi row.
+  HMONITOR target_mon =
+      panel != nullptr ? winome::monitor_manager_monitor_for_widget (panel)
+                       : nullptr;
+  if (target_mon == nullptr)
+    target_mon = winome::monitor_manager_active_monitor ();
+
+  // Match native GNOME Shell: dismiss Quick Settings before raising the modal
+  // authentication lightbox so it doesn't linger open behind the dimmer.
+  winome_shell_panel_close_popovers_immediate ();
+
+  const std::vector<winome::MonitorDescriptor> monitors =
+      winome::enumerate_monitors ();
+  winome::MonitorDescriptor primary_desc{};
+  bool found_target = false;
+  for (const auto &m : monitors) {
+    if (m.hmonitor == target_mon) {
+      primary_desc = m;
+      found_target = true;
+      break;
+    }
+  }
+  if (!found_target && !monitors.empty ()) {
+    primary_desc = monitors[0];
+    found_target = true;
+  }
+  if (!found_target) {
+    primary_desc.monitor_rect = winome::monitor_manager_active_workarea ();
+    primary_desc.dpi_x = 96;
+    primary_desc.dpi_y = 96;
+  }
+
+  ++g_wifi_modal.generation;
+  g_wifi_modal.ssid = ssid != nullptr ? ssid : "";
+  g_wifi_modal.panel = panel != nullptr ? GTK_WIDGET (g_object_ref (panel)) : nullptr;
+  g_wifi_modal.closing = false;
+
+  for (const auto &m : monitors) {
+    if (m.hmonitor != primary_desc.hmonitor) {
+      GtkWidget *extra = create_wifi_secondary_lightbox_window (m);
+      g_wifi_modal.extra_lightboxes.push_back (extra);
+    }
+  }
+
   GtkWidget *dlg = gtk_window_new ();
-  gtk_widget_set_name (dlg, "winomeModalDialogWindow");
+  g_wifi_modal.window = dlg;
+  gtk_widget_set_name (dlg, "winomeEndSessionLightbox");
   gtk_window_set_decorated (GTK_WINDOW (dlg), FALSE);
   gtk_window_set_resizable (GTK_WINDOW (dlg), FALSE);
+  gtk_window_set_modal (GTK_WINDOW (dlg), TRUE);
   gtk_window_set_title (GTK_WINDOW (dlg),
-                        tr ("Connect to Wi-Fi", "连接到无线网络"));
+                        tr ("Authentication Required", "需要身份验证"));
   winome::install_bundled_fonts (dlg);
 
-  // Outer transparent padding gives .modal-dialog's 18px corners and drop
-  // shadow room to render unclipped on the undecorated Win32 toplevel.
-  GtkWidget *wrap = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_set_margin_start (wrap, 16);
-  gtk_widget_set_margin_end (wrap, 16);
-  gtk_widget_set_margin_top (wrap, 16);
-  gtk_widget_set_margin_bottom (wrap, 16);
+  // Fullscreen radial-vignette lightbox container (upstream lightbox.js).
+  GtkWidget *lightbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_widget_add_css_class (lightbox, "end-session-lightbox");
+  gtk_widget_set_hexpand (lightbox, TRUE);
+  gtk_widget_set_vexpand (lightbox, TRUE);
 
-  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  // Centered GNOME ModalDialog card (.modal-dialog.prompt-dialog):
+  // upstream _dialogs.scss: width 28em (~406px), padding 24px, spacing 18px.
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 18);
   gtk_widget_add_css_class (box, "modal-dialog");
   gtk_widget_add_css_class (box, "prompt-dialog");
-  gtk_widget_set_size_request (box, 360, -1);
+  gtk_widget_set_halign (box, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign (box, GTK_ALIGN_CENTER);
+  gtk_widget_set_size_request (box, 406, -1);
 
-  GtkWidget *content = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
+  GtkWidget *content = gtk_box_new (GTK_ORIENTATION_VERTICAL, 18);
   gtk_widget_add_css_class (content, "modal-dialog-content-box");
 
-  GtkWidget *msg_content = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
+  GtkWidget *msg_content = gtk_box_new (GTK_ORIENTATION_VERTICAL, 18);
   gtk_widget_add_css_class (msg_content, "message-dialog-content");
 
   GtkWidget *title_lbl = gtk_label_new (
-      tr ("Connect to Wi-Fi", "连接到无线网络"));
+      tr ("Authentication Required", "需要身份验证"));
   gtk_widget_add_css_class (title_lbl, "message-dialog-title");
   gtk_label_set_justify (GTK_LABEL (title_lbl), GTK_JUSTIFY_CENTER);
   gtk_label_set_xalign (GTK_LABEL (title_lbl), 0.5f);
@@ -3332,7 +3648,9 @@ show_wifi_password_dialog (const char *ssid, GtkWidget *panel)
   gtk_box_append (GTK_BOX (msg_content), title_lbl);
 
   gchar *desc = g_strdup_printf (
-      tr ("Enter password for “%s”", "输入 “%s” 的密码"),
+      tr ("Passwords or encryption keys are required to access the wireless "
+          "network “%s”.",
+          "访问无线网络“%s”需要密码或加密密钥。"),
       ssid ? ssid : "");
   GtkWidget *desc_lbl = gtk_label_new (desc);
   g_free (desc);
@@ -3343,69 +3661,114 @@ show_wifi_password_dialog (const char *ssid, GtkWidget *panel)
   gtk_label_set_wrap_mode (GTK_LABEL (desc_lbl), PANGO_WRAP_WORD_CHAR);
   gtk_box_append (GTK_BOX (msg_content), desc_lbl);
 
+  // Upstream networkAgent.js:55 & _dialogs.scss:1481: 20em (~290px) centered
+  // password entry with "Password" placeholder and visibility toggle.
   GtkWidget *entry = gtk_password_entry_new ();
+  g_wifi_modal.entry = entry;
   gtk_widget_add_css_class (entry, "prompt-dialog-password-entry");
-  gtk_widget_set_hexpand (entry, TRUE);
+  gtk_widget_set_halign (entry, GTK_ALIGN_CENTER);
+  gtk_widget_set_size_request (entry, 290, -1);
   gtk_password_entry_set_show_peek_icon (GTK_PASSWORD_ENTRY (entry), TRUE);
+  g_object_set (G_OBJECT (entry), "placeholder-text",
+                tr ("Password", "密码"), nullptr);
   gtk_box_append (GTK_BOX (msg_content), entry);
+
+  // Upstream ShellEntry.CapsLockWarning (networkAgent.js:90).
+  GtkWidget *caps_lbl =
+      gtk_label_new (tr ("Caps lock is on.", "大写锁定已开启。"));
+  g_wifi_modal.caps_lbl = caps_lbl;
+  gtk_widget_add_css_class (caps_lbl, "caps-lock-warning-label");
+  gtk_label_set_justify (GTK_LABEL (caps_lbl), GTK_JUSTIFY_CENTER);
+  gtk_label_set_xalign (GTK_LABEL (caps_lbl), 0.5f);
+  gtk_box_append (GTK_BOX (msg_content), caps_lbl);
+  sync_wifi_caps_lock_warning ();
+
   gtk_box_append (GTK_BOX (content), msg_content);
   gtk_box_append (GTK_BOX (box), content);
 
+  // Upstream dialog.js buttonLayout: homogeneous horizontal box, 12px spacing,
+  // both Cancel and Connect use neutral .modal-dialog-button pills.
   GtkWidget *btns = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
+  g_wifi_modal.button_box = btns;
   gtk_box_set_homogeneous (GTK_BOX (btns), TRUE);
   gtk_widget_add_css_class (btns, "modal-dialog-button-box");
 
   GtkWidget *cancel = gtk_button_new_with_label (tr ("Cancel", "取消"));
   gtk_widget_set_hexpand (cancel, TRUE);
-  gtk_widget_add_css_class (cancel, "cancel-button");
   gtk_widget_add_css_class (cancel, "modal-dialog-button");
-  g_signal_connect (cancel, "clicked", G_CALLBACK (on_wifi_pwd_cancel), dlg);
+  g_signal_connect (cancel, "clicked", G_CALLBACK (on_wifi_pwd_cancel), nullptr);
   gtk_box_append (GTK_BOX (btns), cancel);
 
   GtkWidget *connect_btn = gtk_button_new_with_label (tr ("Connect", "连接"));
+  g_wifi_modal.connect_btn = connect_btn;
   gtk_widget_set_hexpand (connect_btn, TRUE);
-  gtk_widget_add_css_class (connect_btn, "default");
   gtk_widget_add_css_class (connect_btn, "modal-dialog-button");
   gtk_widget_set_sensitive (connect_btn, FALSE);
   gtk_box_append (GTK_BOX (btns), connect_btn);
   gtk_box_append (GTK_BOX (box), btns);
-  gtk_box_append (GTK_BOX (wrap), box);
 
-  WifiPasswordPrompt *p = g_new0 (WifiPasswordPrompt, 1);
-  p->dialog = dlg;
-  p->entry = entry;
-  p->panel = panel ? GTK_WIDGET (g_object_ref (panel)) : nullptr;
-  p->ssid = g_strdup (ssid);
-  g_object_set_data_full (G_OBJECT (dlg), "wifi-prompt", p,
-                          wifi_password_prompt_free);
+  GtkWidget *card_scale_bin = winome::winome_ui_scale_bin_new (box);
+  gtk_widget_set_halign (card_scale_bin, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign (card_scale_bin, GTK_ALIGN_CENTER);
+  gtk_widget_set_hexpand (card_scale_bin, TRUE);
+  gtk_widget_set_vexpand (card_scale_bin, TRUE);
+  winome::winome_ui_scale_bin_sync_for_monitor (card_scale_bin,
+                                                primary_desc.hmonitor);
+  gtk_box_append (GTK_BOX (lightbox), card_scale_bin);
+  gtk_window_set_child (GTK_WINDOW (dlg), lightbox);
 
   g_signal_connect (entry, "changed", G_CALLBACK (on_wifi_pwd_changed),
                     connect_btn);
-  g_signal_connect (connect_btn, "clicked", G_CALLBACK (on_wifi_pwd_submit), p);
-  g_signal_connect (entry, "activate", G_CALLBACK (on_wifi_pwd_submit), p);
+  g_signal_connect (connect_btn, "clicked", G_CALLBACK (on_wifi_pwd_submit),
+                    nullptr);
+  g_signal_connect (entry, "activate", G_CALLBACK (on_wifi_pwd_submit), nullptr);
 
   GtkEventController *key_ctrl = gtk_event_controller_key_new ();
+  gtk_event_controller_set_propagation_phase (key_ctrl, GTK_PHASE_CAPTURE);
   g_signal_connect (key_ctrl, "key-pressed",
-                    G_CALLBACK (on_wifi_pwd_key_pressed), dlg);
+                    G_CALLBACK (on_wifi_pwd_key_pressed), nullptr);
+  g_signal_connect (key_ctrl, "key-released",
+                    G_CALLBACK (on_wifi_pwd_key_released), nullptr);
   gtk_widget_add_controller (dlg, key_ctrl);
+  g_signal_connect (
+      dlg, "close-request",
+      G_CALLBACK (+[] (GtkWindow *, gpointer) -> gboolean {
+        fade_close_wifi_password_dialog ();
+        return TRUE;
+      }),
+      nullptr);
+  g_signal_connect (dlg, "destroy", G_CALLBACK (on_wifi_modal_destroy), nullptr);
 
-  gtk_window_set_child (GTK_WINDOW (dlg), wrap);
+  const int scale = std::max<int> (
+      static_cast<int> (std::lround (primary_desc.dpi_x / 96.0)), 1);
+  const int log_w = std::max<int> (
+      (primary_desc.monitor_rect.right - primary_desc.monitor_rect.left) / scale,
+      1);
+  const int log_h = std::max<int> (
+      (primary_desc.monitor_rect.bottom - primary_desc.monitor_rect.top) / scale,
+      1);
+  gtk_window_set_default_size (GTK_WINDOW (dlg), log_w, log_h);
+  gtk_widget_set_opacity (dlg, 0.0);
 
-  int min_w = 0, nat_w = 392;
-  int min_h = 0, nat_h = 220;
-  gtk_widget_measure (wrap, GTK_ORIENTATION_HORIZONTAL, -1,
-                      &min_w, &nat_w, nullptr, nullptr);
-  const int dlg_w = std::max (nat_w, min_w);
-  gtk_widget_measure (wrap, GTK_ORIENTATION_VERTICAL, dlg_w,
-                      &min_h, &nat_h, nullptr, nullptr);
-  const int dlg_h = std::max (nat_h, min_h);
-  gtk_window_set_default_size (GTK_WINDOW (dlg), dlg_w, dlg_h);
-
-  gtk_widget_realize (dlg);
-  center_modal_window (dlg, dlg_w, dlg_h);
-  gtk_widget_set_visible (dlg, TRUE);
-  gtk_window_present (GTK_WINDOW (dlg));
-  gtk_widget_grab_focus (entry);
+  winome::ShellOverlayShowConfig primary_cfg{};
+  primary_cfg.band = winome::ShellLayerBand::L1_EmergencyModal;
+  primary_cfg.sub_order = winome::shell_layer_sub::kL1ModalDialog;
+  primary_cfg.monitor = primary_desc.hmonitor;
+  primary_cfg.activate_foreground = true;
+  primary_cfg.fade_widget = dlg;
+  primary_cfg.fade_duration_ms = kWifiModalFadeMs;
+  const RECT primary_rc = primary_desc.monitor_rect;
+  primary_cfg.compute_rect = [primary_rc] (HWND hwnd, RECT *out_rc) {
+    return prepare_wifi_lightbox_rect (hwnd, primary_rc, out_rc);
+  };
+  primary_cfg.on_revealed = [] (HWND /*hwnd*/) {
+    if (g_wifi_modal.window != nullptr && GTK_IS_WIDGET (g_wifi_modal.window)) {
+      gtk_window_present (GTK_WINDOW (g_wifi_modal.window));
+      if (g_wifi_modal.entry != nullptr && GTK_IS_WIDGET (g_wifi_modal.entry))
+        gtk_widget_grab_focus (g_wifi_modal.entry);
+    }
+  };
+  g_wifi_modal.show_pipeline.begin_show (dlg, primary_cfg);
 }
 
 static void
@@ -3502,11 +3865,68 @@ wifi_menu_populate_rows (WifiMenu *m, const WinomeWifiStatus &st,
   if (rows_unchanged)
     return;
 
+  auto format_wifi_row_label = [] (const WinomeWifiNetwork &n) -> char * {
+    const char *band = winome_wifi_band_label (n.frequency_khz);
+    std::string meta;
+    if (band != nullptr && band[0] != '\0')
+      meta = band;
+    if (n.wifi_gen >= 5) {
+      if (!meta.empty ())
+        meta += " · ";
+      meta += "Wi-Fi " + std::to_string (n.wifi_gen);
+    }
+    return meta.empty ()
+               ? g_strdup_printf ("%s   %d%%", n.ssid, n.signal_quality)
+               : g_strdup_printf ("%s   [%s]   %d%%", n.ssid, meta.c_str (),
+                                  n.signal_quality);
+  };
+
+  // In-place fast path: when the ordered network roster (SSID, secured,
+  // connected) is unchanged and only signal_quality/band changed during the 4s
+  // periodic scan, update row labels in place without destroying child widgets
+  // (preserving active touch-scroll drags and exact scroll position).
+  if (m->populated && m->last_enabled == enabled_now &&
+      m->last_scanning == scanning && enabled_now && list != nullptr &&
+      m->networks != nullptr && m->networks->len == count &&
+      m->label_widgets != nullptr && m->label_widgets->len == count) {
+    bool same_roster = true;
+    for (guint i = 0; i < count; ++i) {
+      const WinomeWifiNetwork *cur = static_cast<const WinomeWifiNetwork *> (
+          g_ptr_array_index (m->networks, i));
+      if (cur == nullptr || strcmp (cur->ssid, list[i].ssid) != 0 ||
+          (cur->secured != FALSE) != (list[i].secured != FALSE) ||
+          (cur->connected != FALSE) != (list[i].connected != FALSE)) {
+        same_roster = false;
+        break;
+      }
+    }
+    if (same_roster) {
+      for (guint i = 0; i < count; ++i) {
+        WinomeWifiNetwork *cur = static_cast<WinomeWifiNetwork *> (
+            g_ptr_array_index (m->networks, i));
+        *cur = list[i];
+        GtkWidget *lbl_w =
+            static_cast<GtkWidget *> (g_ptr_array_index (m->label_widgets, i));
+        if (lbl_w != nullptr && GTK_IS_LABEL (lbl_w)) {
+          char *txt = format_wifi_row_label (list[i]);
+          if (g_strcmp0 (gtk_label_get_text (GTK_LABEL (lbl_w)), txt) != 0)
+            gtk_label_set_text (GTK_LABEL (lbl_w), txt);
+          g_free (txt);
+        }
+      }
+      return;
+    }
+  }
+
+  const double prev_vpos = quick_menu_scroll_get_vpos (m->scroll);
+
   while (GtkWidget *ch = gtk_widget_get_first_child (m->items_box))
     gtk_box_remove (GTK_BOX (m->items_box), ch);
 
   if (m->rows != nullptr)
     g_ptr_array_set_size (m->rows, 0);
+  if (m->label_widgets != nullptr)
+    g_ptr_array_set_size (m->label_widgets, 0);
   if (m->labels != nullptr)
     g_ptr_array_set_size (m->labels, 0);
   if (m->networks != nullptr)
@@ -3529,21 +3949,7 @@ wifi_menu_populate_rows (WifiMenu *m, const WinomeWifiStatus &st,
       *net = list[i];
       g_ptr_array_add (m->networks, net);
 
-      const char *band = winome_wifi_band_label (list[i].frequency_khz);
-      std::string meta;
-      if (band != nullptr && band[0] != '\0')
-        meta = band;
-      if (list[i].wifi_gen >= 5) {
-        if (!meta.empty ())
-          meta += " · ";
-        meta += "Wi-Fi " + std::to_string (list[i].wifi_gen);
-      }
-      char *lbl =
-          meta.empty ()
-              ? g_strdup_printf ("%s   %d%%", list[i].ssid,
-                                 list[i].signal_quality)
-              : g_strdup_printf ("%s   [%s]   %d%%", list[i].ssid,
-                                 meta.c_str (), list[i].signal_quality);
+      char *lbl = format_wifi_row_label (list[i]);
       g_ptr_array_add (m->labels, lbl);
 
       WifiRowTarget *row = g_new0 (WifiRowTarget, 1);
@@ -3558,7 +3964,20 @@ wifi_menu_populate_rows (WifiMenu *m, const WinomeWifiStatus &st,
       entry.checked = net->connected;
       entry.callback = on_wifi_network_activate;
       entry.user_data = row;
-      gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&entry));
+      GtkWidget *item = make_quick_menu_item (&entry);
+      GtkWidget *lbl_w = nullptr;
+      if (GtkWidget *inner = gtk_widget_get_first_child (item)) {
+        for (GtkWidget *c = gtk_widget_get_first_child (inner); c != nullptr;
+             c = gtk_widget_get_next_sibling (c)) {
+          if (GTK_IS_LABEL (c)) {
+            lbl_w = c;
+            break;
+          }
+        }
+      }
+      if (m->label_widgets != nullptr)
+        g_ptr_array_add (m->label_widgets, lbl_w);
+      gtk_box_append (GTK_BOX (m->items_box), item);
     }
   }
 
@@ -3576,6 +3995,7 @@ wifi_menu_populate_rows (WifiMenu *m, const WinomeWifiStatus &st,
   m->last_enabled = enabled_now;
   m->last_scanning = scanning;
   gtk_widget_queue_resize (m->items_box);
+  quick_menu_scroll_restore_vpos (m->scroll, prev_vpos);
   if (m->panel != nullptr)
     quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
 }
@@ -3697,23 +4117,14 @@ build_wifi_menu (gpointer user_data)
   if (header != nullptr)
     gtk_box_append (GTK_BOX (menu), header);
 
-  GtkWidget *scroll = gtk_scrolled_window_new ();
-  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
-                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_propagate_natural_width (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_propagate_natural_height (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_max_content_height (
-      GTK_SCROLLED_WINDOW (scroll), 280);
-
   GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), items_box);
+  GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
   gtk_box_append (GTK_BOX (menu), scroll);
 
   auto *m = new WifiMenu ();
   m->panel = panel;
   m->menu_root = menu;
+  m->scroll = scroll;
   m->header_icon = header != nullptr
                        ? GTK_WIDGET (g_object_get_data (G_OBJECT (header),
                                                         "header-icon"))
@@ -3725,6 +4136,7 @@ build_wifi_menu (gpointer user_data)
   m->items_box = items_box;
   m->networks = g_ptr_array_new_with_free_func (g_free);
   m->labels = g_ptr_array_new_with_free_func (g_free);
+  m->label_widgets = g_ptr_array_new ();
   m->rows = g_ptr_array_new_with_free_func (g_free);
   m->alive = std::make_shared<std::atomic<bool>> (true);
   m->in_flight = std::make_shared<std::atomic<bool>> (false);
@@ -3782,20 +4194,13 @@ sync_rotation_toggle_ui (GtkWidget *panel)
   const winome::DisplayRotation rot =
       winome::monitor_manager_get_display_rotation (mon);
   const bool zh = winome::is_zh ();
-  GtkWidget *btn = quick_menu_toggle_button (rot_toggle);
-  if (btn != nullptr) {
-    g_signal_handlers_block_by_func (
-        btn, reinterpret_cast<gpointer> (g_object_get_data (
-                 G_OBJECT (rot_toggle), "rotation-toggle-cb")),
-        panel);
-    gtk_toggle_button_set_active (
-        GTK_TOGGLE_BUTTON (btn),
-        rot != winome::DisplayRotation::Deg0 ? TRUE : FALSE);
-    g_signal_handlers_unblock_by_func (
-        btn, reinterpret_cast<gpointer> (g_object_get_data (
-                 G_OBJECT (rot_toggle), "rotation-toggle-cb")),
-        panel);
-  }
+  GCallback cb = reinterpret_cast<GCallback> (
+      g_object_get_data (G_OBJECT (rot_toggle), "rotation-toggle-cb"));
+  // Always use set_toggle_active_blocked() so container + chevron button
+  // stay in sync with GTK_STATE_FLAG_CHECKED (never stuck highlighted at 0°).
+  set_toggle_active_blocked (
+      rot_toggle, rot != winome::DisplayRotation::Deg0 ? TRUE : FALSE, cb,
+      panel);
   MenuToggleParts *parts = static_cast<MenuToggleParts *> (
       g_object_get_data (G_OBJECT (rot_toggle), "menu-toggle-parts"));
   if (parts != nullptr) {
@@ -3812,6 +4217,11 @@ on_rotation_toggled (GtkToggleButton *button G_GNUC_UNUSED, gpointer user_data)
   const HMONITOR mon = qs_panel_monitor (panel);
   winome::monitor_manager_rotate_display_clockwise (mon);
   sync_rotation_toggle_ui (panel);
+  // Display rotation repositions/resizes the popover so GTK4 never receives a
+  // synthetic WM_MOUSELEAVE; clear transient :hover/:active immediately and
+  // again after display geometry settles.
+  schedule_qs_post_action_unhover (panel, 0);
+  schedule_qs_post_action_unhover (panel, 180);
 }
 
 static void
@@ -3824,6 +4234,8 @@ on_rotation_menu_activate (gpointer user_data)
   winome::monitor_manager_set_display_rotation (mon, t->rotation);
   sync_rotation_toggle_ui (t->panel);
   winome_quick_settings_close_menu (t->panel, TRUE);
+  schedule_qs_post_action_unhover (t->panel, 0);
+  schedule_qs_post_action_unhover (t->panel, 180);
 }
 
 static void
@@ -4120,18 +4532,8 @@ build_audio_output_menu (GtkWidget *panel)
   if (header != nullptr)
     gtk_box_append (GTK_BOX (menu), header);
 
-  GtkWidget *scroll = gtk_scrolled_window_new ();
-  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
-                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_propagate_natural_width (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_propagate_natural_height (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_max_content_height (
-      GTK_SCROLLED_WINDOW (scroll), 280);
-
   GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), items_box);
+  GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
   gtk_box_append (GTK_BOX (menu), scroll);
 
   auto *m = new AudioOutputMenu ();
@@ -4208,6 +4610,7 @@ struct BluetoothRowTarget {
 struct BluetoothMenu {
   GtkWidget *panel = nullptr;
   GtkWidget *menu_root = nullptr;
+  GtkWidget *scroll = nullptr;
   GtkWidget *header_icon = nullptr;
   GtkWidget *header_subtitle = nullptr;
   GtkWidget *items_box = nullptr;
@@ -4216,6 +4619,7 @@ struct BluetoothMenu {
   std::shared_ptr<std::atomic<bool>> alive;
   std::shared_ptr<std::atomic<bool>> in_flight;
   guint refresh_timer_id = 0;
+  std::string last_digest;
 };
 
 static void
@@ -4321,13 +4725,6 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
   if (m == nullptr || m->items_box == nullptr)
     return;
 
-  while (GtkWidget *ch = gtk_widget_get_first_child (m->items_box))
-    gtk_box_remove (GTK_BOX (m->items_box), ch);
-  if (m->labels != nullptr)
-    g_ptr_array_set_size (m->labels, 0);
-  if (m->targets != nullptr)
-    g_ptr_array_set_size (m->targets, 0);
-
   if (m->header_icon != nullptr) {
     if (bt_enabled)
       gtk_widget_add_css_class (m->header_icon, "active");
@@ -4342,6 +4739,33 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
     gtk_label_set_text (GTK_LABEL (m->header_subtitle), sub);
     gtk_widget_set_visible (m->header_subtitle, TRUE);
   }
+
+  // Skip rebuilding rows when the periodic 3s refresh returns identical state,
+  // preventing mid-touch-scroll widget teardown and scroll resets.
+  std::string digest = bt_enabled ? "1|" : "0|";
+  digest += loading ? "L|" : "R|";
+  if (bt_enabled && count > 0 && devs != nullptr) {
+    for (int i = 0; i < count; ++i) {
+      if (!devs[i].paired)
+        continue;
+      digest += std::to_string (devs[i].address);
+      digest += ':';
+      digest += devs[i].name;
+      digest += devs[i].connected ? ":1;" : ":0;";
+    }
+  }
+  if (!m->last_digest.empty () && m->last_digest == digest)
+    return;
+  m->last_digest = std::move (digest);
+
+  const double prev_vpos = quick_menu_scroll_get_vpos (m->scroll);
+
+  while (GtkWidget *ch = gtk_widget_get_first_child (m->items_box))
+    gtk_box_remove (GTK_BOX (m->items_box), ch);
+  if (m->labels != nullptr)
+    g_ptr_array_set_size (m->labels, 0);
+  if (m->targets != nullptr)
+    g_ptr_array_set_size (m->targets, 0);
 
   int paired_count = 0;
   if (bt_enabled && count > 0 && devs != nullptr) {
@@ -4418,6 +4842,7 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
   gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&settings));
 
   gtk_widget_queue_resize (m->items_box);
+  quick_menu_scroll_restore_vpos (m->scroll, prev_vpos);
   if (m->panel != nullptr)
     quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
 }
@@ -4516,23 +4941,14 @@ build_bluetooth_menu (gpointer user_data)
   if (header != nullptr)
     gtk_box_append (GTK_BOX (menu), header);
 
-  GtkWidget *scroll = gtk_scrolled_window_new ();
-  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
-                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_propagate_natural_width (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_propagate_natural_height (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_max_content_height (
-      GTK_SCROLLED_WINDOW (scroll), 280);
-
   GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), items_box);
+  GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
   gtk_box_append (GTK_BOX (menu), scroll);
 
   auto *m = new BluetoothMenu ();
   m->panel = panel;
   m->menu_root = menu;
+  m->scroll = scroll;
   m->header_icon = header != nullptr
                        ? GTK_WIDGET (g_object_get_data (G_OBJECT (header),
                                                         "header-icon"))
@@ -4567,6 +4983,7 @@ build_bluetooth_menu (gpointer user_data)
 struct BackgroundAppsMenu {
   GtkWidget *panel = nullptr;
   GtkWidget *menu_root = nullptr;
+  GtkWidget *scroll = nullptr;
   GtkWidget *header_subtitle = nullptr;
   GtkWidget *desc_label = nullptr;
   GtkWidget *items_box = nullptr;
@@ -4597,10 +5014,17 @@ bg_app_row_entry (GtkWidget *row)
 static void
 on_bg_app_row_primary_pressed (GtkGestureClick *gesture,
                                int n_press G_GNUC_UNUSED,
-                               double x G_GNUC_UNUSED,
-                               double y G_GNUC_UNUSED,
+                               double x,
+                               double y,
                                gpointer user_data)
 {
+  GtkWidget *target =
+      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
+  if (target != nullptr &&
+      !winome::is_quick_menu_release_inside (
+          x, y, gtk_widget_get_width (target), gtk_widget_get_height (target))) {
+    return;
+  }
   GtkWidget *row = GTK_WIDGET (user_data);
   if (row != nullptr) {
     const gint64 last_lp = static_cast<gint64> (reinterpret_cast<intptr_t> (
@@ -4914,6 +5338,8 @@ background_apps_menu_populate (BackgroundAppsMenu *m,
   if (m->desc_label != nullptr)
     gtk_widget_set_visible (m->desc_label, entries.empty () ? FALSE : TRUE);
 
+  const double prev_vpos = quick_menu_scroll_get_vpos (m->scroll);
+
   while (GtkWidget *ch = gtk_widget_get_first_child (m->items_box))
     gtk_box_remove (GTK_BOX (m->items_box), ch);
 
@@ -4999,6 +5425,7 @@ background_apps_menu_populate (BackgroundAppsMenu *m,
   gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&settings_e));
 
   gtk_widget_queue_resize (m->items_box);
+  quick_menu_scroll_restore_vpos (m->scroll, prev_vpos);
   if (m->panel != nullptr)
     quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
 }
@@ -5054,23 +5481,14 @@ build_background_apps_menu (gpointer user_data)
   gtk_widget_set_visible (desc_label, entries.empty () ? FALSE : TRUE);
   gtk_box_append (GTK_BOX (menu), desc_label);
 
-  GtkWidget *scroll = gtk_scrolled_window_new ();
-  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
-                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_propagate_natural_width (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_propagate_natural_height (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_max_content_height (
-      GTK_SCROLLED_WINDOW (scroll), 280);
-
   GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
-  gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), items_box);
+  GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
   gtk_box_append (GTK_BOX (menu), scroll);
 
   auto *m = new BackgroundAppsMenu ();
   m->panel = panel;
   m->menu_root = menu;
+  m->scroll = scroll;
   m->header_subtitle = header != nullptr
                            ? GTK_WIDGET (g_object_get_data (G_OBJECT (header),
                                                             "header-subtitle"))
@@ -5627,7 +6045,8 @@ build_plugin_toggle_inline_menu (gpointer user_data)
   };
   winome::rebuild_plugin_slot_box_gtk (
       items_box, slot_name, mine, winome::PluginUiSurface::PopoverCard, emit_cb);
-  gtk_box_append (GTK_BOX (menu), items_box);
+  GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
+  gtk_box_append (GTK_BOX (menu), scroll);
   return menu;
 }
 

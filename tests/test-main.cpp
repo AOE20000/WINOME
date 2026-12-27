@@ -7639,6 +7639,58 @@ int main() {
       CHECK(clamped_raw.left == -20 && clamped_raw.top == 32 &&
             clamped_raw.right == 1940 && clamped_raw.bottom == 1080);
 
+      // Per-edge padded incremental refit: UWP/WinUI/custom-chrome maximized
+      // windows with pad_t == 0 (while pad_l/r/b == 11 on 150% DPI) must align
+      // raw.top directly to work.top rather than sliding 11px under the top bar.
+      const RECT sec_mon{-9, 1080, 1527, 3128};
+      const RECT sec_work{-9, 1128, 1527, 3128};
+      const RECT uwp_raw{-20, 1080, 1538, 3139};
+      const RECT uwp_refit = winome::compute_incremental_maximized_refit_rect_padded(
+          uwp_raw, sec_mon, sec_work, 11, 0, 11, 11, false);
+      CHECK(uwp_refit.left == -20 && uwp_refit.top == 1128 &&
+            uwp_refit.right == 1538 && uwp_refit.bottom == 3139);
+
+      // Non-maximized snapped/arranged & trapped-titlebar window clamping:
+      // 1) Chrome snapped to top half of portrait secondary monitor (-9,1080..2104)
+      //    with DWM borders (9,0,9,9) trims top to work.top (1128) while keeping
+      //    exact bottom seam (2104) with the tiled bottom-half window.
+      RECT nonmax_out{};
+      CHECK(winome::compute_non_maximized_workarea_clamp(
+          RECT{-18, 1080, 1536, 2113}, RECT{-9, 1080, 1527, 2104},
+          sec_mon, sec_work, /*is_arranged=*/true, /*framed=*/true, &nonmax_out));
+      CHECK(nonmax_out.left == -18 && nonmax_out.top == 1128 &&
+            nonmax_out.right == 1536 && nonmax_out.bottom == 2113);
+
+      // 2) Left-half snapped window on primary monitor trims top from 0 -> 32.
+      CHECK(winome::compute_non_maximized_workarea_clamp(
+          RECT{-8, 0, 968, 1088}, RECT{0, 0, 960, 1080},
+          mon_rect, new_work, /*is_arranged=*/true, /*framed=*/true, &nonmax_out));
+      CHECK(nonmax_out.left == -8 && nonmax_out.top == 32 &&
+            nonmax_out.right == 968 && nonmax_out.bottom == 1088);
+
+      // 3) Floating framed window whose titlebar landed under the top bar shifts down.
+      CHECK(winome::compute_non_maximized_workarea_clamp(
+          RECT{92, 10, 908, 618}, RECT{100, 10, 900, 610},
+          mon_rect, new_work, /*is_arranged=*/false, /*framed=*/true, &nonmax_out));
+      CHECK(nonmax_out.left == 92 && nonmax_out.top == 32 &&
+            nonmax_out.right == 908 && nonmax_out.bottom == 640);
+
+      // 4) Cross-monitor window spanning upward onto stacked monitor above is untouched.
+      CHECK(!winome::compute_non_maximized_workarea_clamp(
+          RECT{100, 600, 1000, 1600}, RECT{108, 600, 992, 1592},
+          sec_mon, sec_work, /*is_arranged=*/false, /*framed=*/true, &nonmax_out));
+
+      // 5) Frameless, full-monitor non-arranged, and already-below windows are untouched.
+      CHECK(!winome::compute_non_maximized_workarea_clamp(
+          RECT{-18, 1080, 1536, 2113}, RECT{-9, 1080, 1527, 2104},
+          sec_mon, sec_work, /*is_arranged=*/true, /*framed=*/false, &nonmax_out));
+      CHECK(!winome::compute_non_maximized_workarea_clamp(
+          sec_mon, sec_mon, sec_mon, sec_work, /*is_arranged=*/false,
+          /*framed=*/true, &nonmax_out));
+      CHECK(!winome::compute_non_maximized_workarea_clamp(
+          RECT{-18, 1128, 1536, 2113}, RECT{-9, 1128, 1527, 2104},
+          sec_mon, sec_work, /*is_arranged=*/true, /*framed=*/true, &nonmax_out));
+
       // Overview close animation must keep workarea/restack gate closed until
       // the window is actually unmapped, even after logical active/open flips
       // to false at the start of the 250ms close transition.
@@ -11637,6 +11689,42 @@ int main() {
               winome::SwipeEndCloakAction::HideWhileCloaked);
         CHECK(winome::resolve_swipe_end_cloak_action(true, false) ==
               winome::SwipeEndCloakAction::DeferUntilAfterPaint);
+
+        // F. Top-bar launcher button stale-hover cleanup policy:
+        CHECK(winome::should_clear_panel_button_hover(false, false, false));
+        CHECK(winome::should_clear_panel_button_hover(true, true, false));
+        CHECK(winome::should_clear_panel_button_hover(true, false, true));
+        CHECK(!winome::should_clear_panel_button_hover(true, false, false));
+
+        // G. Top-bar clock optical vertical centering:
+        CHECK(std::fabs(winome::compute_clock_optical_y_offset(
+                            26.0f, 19.0f, 3.0f, 12.0f, 1.0f) - 4.0f) < 0.01f);
+        const float off_150 = winome::compute_clock_optical_y_offset(
+            26.0f, 19.0f, 3.0f, 11.5f, 1.5f);
+        CHECK(std::fabs(off_150 * 1.5f - std::round(off_150 * 1.5f)) < 0.01f);
+        CHECK(std::fabs(winome::compute_clock_optical_y_offset(
+                            26.0f, 19.0f, 12.0f, 10.0f, 1.0f) - 1.0f) < 0.01f);
+        CHECK(std::fabs(winome::compute_clock_optical_y_offset(
+                            26.0f, 18.0f, 0.0f, 0.0f, 1.0f) - 4.0f) < 0.01f);
+
+        // H. Quick Settings touch-scroll release bounds & GNOME WPA-PSK validation:
+        CHECK(winome::is_quick_menu_release_inside(10.0, 12.0, 260, 36));
+        CHECK(!winome::is_quick_menu_release_inside(-1.0, 12.0, 260, 36));
+        CHECK(!winome::is_quick_menu_release_inside(10.0, 40.0, 260, 36));
+        CHECK(!winome::is_quick_menu_release_inside(10.0, 12.0, 0, 36));
+        CHECK(!winome::is_valid_wifi_psk(nullptr));
+        CHECK(!winome::is_valid_wifi_psk(""));
+        CHECK(!winome::is_valid_wifi_psk("1234567"));
+        CHECK(winome::is_valid_wifi_psk("12345678"));
+        CHECK(winome::is_valid_wifi_psk(std::string(63, 'a').c_str()));
+        CHECK(winome::is_valid_wifi_psk(std::string(64, 'A').c_str()));
+        CHECK(!winome::is_valid_wifi_psk(std::string(64, 'g').c_str()));
+        CHECK(!winome::is_valid_wifi_psk(std::string(65, 'a').c_str()));
+
+        // I. Win32 Tablet Press-and-Hold suppression flags:
+        CHECK((winome::kTabletDisableSystemGestures & 0x00000001u) != 0);
+        CHECK((winome::kTabletDisableSystemGestures & 0x00010000u) != 0);
+        CHECK(winome::kWmTabletQuerySystemGestureStatus == 0x02CCu);
       }
     }
   }

@@ -90,6 +90,13 @@ void app_grid_set_overview_animating_probe (bool (*probe) ());
 // snapshot so an incidental hover/focus is never baked into enter/exit frames.
 void app_grid_clear_transient_tile_states (GtkWidget *grid);
 
+// Trigger long-press context menu at (@coord_x, @coord_y) in @coord_widget's
+// coordinate space when a stationary Win32 WM_POINTERDOWN hold fires before
+// DefWindowProcW synthesizes WM_LBUTTONDOWN. Returns true if handled/already armed.
+bool app_grid_trigger_long_press_menu_at (GtkWidget *grid,
+                                          GtkWidget *coord_widget,
+                                          double coord_x, double coord_y);
+
 // 1:1 continuous horizontal page scrubbing via SwipeTracker (#59).
 bool app_grid_swipe_begin (GtkWidget *grid, bool is_touchpad,
                            double distance_units, double time_ms);

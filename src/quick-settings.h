@@ -88,6 +88,34 @@ inline std::wstring win_path_to_msys_posix(const std::wstring& win_path) {
   return out;
 }
 
+// Mirror upstream GNOME Shell NetworkSecretDialog._validateWpaPsk
+// (js/ui/components/networkAgent.js:158-171): valid WPA/WPA2/WPA3-PSK is
+// either an 8..63-character passphrase or a 64-character hexadecimal PSK.
+inline bool is_valid_wifi_psk(const char* pwd) {
+  if (pwd == nullptr)
+    return false;
+  const size_t len = std::strlen(pwd);
+  if (len == 64) {
+    for (size_t i = 0; i < 64; ++i) {
+      const unsigned char c = static_cast<unsigned char>(pwd[i]);
+      const bool is_hex = (c >= '0' && c <= '9') ||
+                          (c >= 'a' && c <= 'f') ||
+                          (c >= 'A' && c <= 'F');
+      if (!is_hex)
+        return false;
+    }
+    return true;
+  }
+  return len >= 8 && len <= 63;
+}
+
+// Verify a pointer/touch release landed inside a menu row's bounds before
+// activating it (so touch-scroll drags or dragged-off clicks never trigger).
+inline bool is_quick_menu_release_inside(double x, double y, int w, int h) {
+  return w > 0 && h > 0 && x >= 0.0 && y >= 0.0 && x <= static_cast<double>(w) &&
+         y <= static_cast<double>(h);
+}
+
 }  // namespace winome
 #endif
 

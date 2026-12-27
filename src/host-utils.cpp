@@ -887,9 +887,13 @@ LRESULT CALLBACK overlay_nomin_subclass_proc(HWND hwnd,
   if (msg == WM_SIZE && wParam == SIZE_MINIMIZED && IsWindowVisible(hwnd)) {
     ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
   }
+  if (msg == kWmTabletQuerySystemGestureStatus) {
+    return static_cast<LRESULT>(kTabletDisableSystemGestures);
+  }
   if (msg == WM_NCDESTROY) {
     RemovePropW(hwnd, kOverlayNoMinOrigProp);
     RemovePropW(hwnd, kOverlayBlockCloseProp);
+    RemovePropW(hwnd, L"MicrosoftTabletPenServiceProperty");
     if (orig != nullptr) {
       if (GetWindowLongPtrW(hwnd, GWLP_WNDPROC) ==
           reinterpret_cast<LONG_PTR>(overlay_nomin_subclass_proc)) {
@@ -904,9 +908,47 @@ LRESULT CALLBACK overlay_nomin_subclass_proc(HWND hwnd,
 
 }  // namespace
 
+void disable_win32_touch_press_and_hold(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+  SetPropW(hwnd, L"MicrosoftTabletPenServiceProperty",
+           reinterpret_cast<HANDLE>(kTabletDisableSystemGestures));
+
+  // Block Win32 single-finger Pan & Press-and-Tap WM_GESTURE recognition so
+  // DefWindowProcW stops buffering stationary 1-finger WM_POINTERDOWN events
+  // until release (while leaving multi-finger WM_POINTER/HID untouched).
+  struct LocalGestureConfig {
+    DWORD dwID;
+    DWORD dwWant;
+    DWORD dwBlock;
+  };
+  using SetGestureConfigFn = BOOL(WINAPI*)(HWND, DWORD, UINT,
+                                           LocalGestureConfig*, UINT);
+  static bool probed = false;
+  static SetGestureConfigFn fn = nullptr;
+  if (!probed) {
+    probed = true;
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32 != nullptr) {
+      fn = reinterpret_cast<SetGestureConfigFn>(
+          reinterpret_cast<void*>(GetProcAddress(user32, "SetGestureConfig")));
+    }
+  }
+  if (fn != nullptr) {
+    LocalGestureConfig cfgs[2] = {
+        // GID_PAN (4): block single-finger pan buffering; keep 2-finger pan.
+        {4u, 0u, 0x00000002u | 0x00000004u},
+        // GID_PRESSANDTAP (7): block all press-and-tap gesture buffering.
+        {7u, 0u, 0x00000001u},
+    };
+    fn(hwnd, 0, 2, cfgs, sizeof(LocalGestureConfig));
+  }
+}
+
 void harden_shell_overlay_hwnd(HWND hwnd, bool block_close) {
   if (hwnd == nullptr || !IsWindow(hwnd))
     return;
+  disable_win32_touch_press_and_hold(hwnd);
   const LONG_PTR cur_style = GetWindowLongPtrW(hwnd, GWL_STYLE);
   const LONG_PTR want_style = strip_overlay_minimize_styles(cur_style);
   if (want_style != cur_style) {

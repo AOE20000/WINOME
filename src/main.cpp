@@ -2867,6 +2867,15 @@ main (int argc, char **argv)
 
   if (g_getenv ("GTK_A11Y") == nullptr)
     g_setenv ("GTK_A11Y", "none", FALSE);
+  // Prevent GLib/GIO from autolaunching a High-IL gdbus.exe session daemon on
+  // Windows (which can deadlock Medium-IL GTK4/Adwaita apps such as
+  // winome-settings.exe inside libgio's WaitForMultipleObjectsEx).
+  if (g_getenv ("DBUS_SESSION_BUS_ADDRESS") == nullptr)
+    g_setenv ("DBUS_SESSION_BUS_ADDRESS", "disabled:", FALSE);
+  if (g_getenv ("ADW_DISABLE_PORTAL") == nullptr)
+    g_setenv ("ADW_DISABLE_PORTAL", "1", FALSE);
+  if (g_getenv ("GTK_USE_PORTAL") == nullptr)
+    g_setenv ("GTK_USE_PORTAL", "0", FALSE);
 
   // Install our isolated FreeType/Fontconfig PangoFontMap as the default
   // BEFORE g_application_run() -> gtk_init(), so GTK4 does not initialize the

@@ -284,12 +284,17 @@ void apply_secondary_monitor_workarea(SecondaryPanelSlot* slot,
       mrc, mi.rcWork, phys_h, preserve_external_edges);
   const int64_t now_ms = g_get_monotonic_time() / 1000;
   // O(1) fast path: when workarea already matches, never enumerate desktop
-  // windows for DWM background-fullscreen checks.
+  // windows for DWM background-fullscreen checks. Still run the rate-limited
+  // window refit pass (matching primary monitor's SkipUnchanged behavior) so
+  // snapped, restored, or newly uncloaked windows on secondary monitors never
+  // stay trapped under the top bar.
   if (WorkareaAssertGuard::rects_equal(mi.rcWork, want)) {
     if (slot != nullptr) {
       slot->workarea_guard.evaluate(now_ms, want, mi.rcWork, true, false, false,
                                     false);
     }
+    if (g_mm.cbs.refit_windows_for_monitor != nullptr)
+      g_mm.cbs.refit_windows_for_monitor(hmon, nullptr);
     return;
   }
   if (NativeTaskbar::is_rehide_contending()) {

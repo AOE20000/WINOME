@@ -1853,7 +1853,7 @@ finalize_context_popover (WinomeAppGrid *self, GtkWidget *tile,
   if (GtkRoot *root = gtk_widget_get_root (tile)) {
     if (GdkSurface *ps = gtk_native_get_surface (GTK_NATIVE (root))) {
       HWND ph = static_cast<HWND> (gdk_win32_surface_get_handle (ps));
-      if (ph != nullptr && IsWindow (ph))
+      if (ph != nullptr && IsWindow (ph) && GetForegroundWindow () != ph)
         winome::acquire_shell_foreground (ph);
     }
   }
@@ -4012,11 +4012,13 @@ on_folder_drag_begin (GtkGestureDrag *gesture, double start_x,
       if (tctx == nullptr)
         return;
       FolderDragState *d = self->folder_drag;
+      const bool already_menu_open =
+          (self->active_menu != nullptr && self->menu_tile == tile);
       d->pressed = true;
       d->active = false;
       d->is_touch = touch_input;
-      d->long_press_armed = !touch_input;
-      d->long_press_menu_opened = false;
+      d->long_press_armed = !touch_input || already_menu_open;
+      d->long_press_menu_opened = already_menu_open;
       d->layout_mutated = false;
       d->folder_id = self->open_folder_id;
       d->entry = tctx->entry;
@@ -4031,8 +4033,10 @@ on_folder_drag_begin (GtkGestureDrag *gesture, double start_x,
       d->src_tile = tile;
       g_object_add_weak_pointer (
           G_OBJECT (tile), reinterpret_cast<gpointer *> (&d->src_tile));
-      d->long_press_timer = g_timeout_add (
-          kLongPressMenuDelayMs, on_folder_drag_long_press_timeout, self);
+      if (!already_menu_open) {
+        d->long_press_timer = g_timeout_add (
+            kLongPressMenuDelayMs, on_folder_drag_long_press_timeout, self);
+      }
       return;
     }
   }
@@ -5626,11 +5630,13 @@ on_main_drag_begin (GtkGestureDrag *gesture, double start_x,
       } else {
         return;
       }
+      const bool already_menu_open =
+          (self->active_menu != nullptr && self->menu_tile == tile);
       d->pressed = true;
       d->active = false;
       d->is_touch = touch_input;
-      d->long_press_armed = !touch_input;
-      d->long_press_menu_opened = false;
+      d->long_press_armed = !touch_input || already_menu_open;
+      d->long_press_menu_opened = already_menu_open;
       d->layout_mutated = false;
       d->start_x = start_x;
       d->start_y = start_y;
@@ -5644,8 +5650,10 @@ on_main_drag_begin (GtkGestureDrag *gesture, double start_x,
       // Unified long-press menu -> drag flow for BOTH mouse and touch:
       // holding still opens the context menu while keeping this drag gesture
       // alive; continuing to drag dismisses the menu and enters tile drag.
-      d->long_press_timer = g_timeout_add (
-          kLongPressMenuDelayMs, on_main_drag_long_press_timeout, self);
+      if (!already_menu_open) {
+        d->long_press_timer = g_timeout_add (
+            kLongPressMenuDelayMs, on_main_drag_long_press_timeout, self);
+      }
       return;
     }
   }
@@ -7630,6 +7638,62 @@ app_grid_clear_transient_tile_states (GtkWidget *grid)
     }
   }
   clear_widget_tree_transient_states (grid);
+}
+
+bool
+app_grid_trigger_long_press_menu_at (GtkWidget *grid,
+                                     GtkWidget *coord_widget,
+                                     double coord_x, double coord_y)
+{
+  if (grid == nullptr || !GTK_IS_WIDGET (grid) || coord_widget == nullptr)
+    return false;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  if (self->main_drag == nullptr || !self->query_lower.empty () ||
+      self->folder_window != nullptr || self->root_overlay == nullptr) {
+    return false;
+  }
+  // If GTK's GtkGestureDrag already received the press (mouse or immediate
+  // touch promotion), let its own timer handle the long-press without duplicate.
+  if (self->main_drag->pressed || self->main_drag->active)
+    return false;
+
+  graphene_point_t src = GRAPHENE_POINT_INIT (static_cast<float> (coord_x),
+                                              static_cast<float> (coord_y));
+  graphene_point_t dst = GRAPHENE_POINT_INIT (0.f, 0.f);
+  if (!gtk_widget_compute_point (coord_widget, self->root_overlay, &src, &dst))
+    return false;
+
+  GtkWidget *page_grid = get_active_main_page_grid (self);
+  if (page_grid == nullptr)
+    return false;
+  for (GtkWidget *cell = gtk_widget_get_first_child (page_grid);
+       cell != nullptr; cell = gtk_widget_get_next_sibling (cell)) {
+    double tx = 0, ty = 0, tw = 0, th = 0;
+    if (!widget_bounds_in_ancestor (cell, self->root_overlay, &tx, &ty, &tw,
+                                    &th)) {
+      continue;
+    }
+    if (dst.x >= tx && dst.x <= tx + tw && dst.y >= ty && dst.y <= ty + th) {
+      GtkWidget *tile = unwrap_tile_btn (cell);
+      if (tile == nullptr || !GTK_IS_WIDGET (tile))
+        return false;
+      g_object_set_data (G_OBJECT (tile), "winome-tile-lp-us",
+                         reinterpret_cast<gpointer> (
+                             static_cast<intptr_t> (g_get_monotonic_time ())));
+      if (auto *tctx = static_cast<TileActionCtx *> (
+              g_object_get_data (G_OBJECT (tile), "winome-tile-action"))) {
+        show_tile_context_menu (tile, self, tctx->entry, std::string{});
+        return true;
+      }
+      if (auto *fctx = static_cast<FolderTileCtx *> (
+              g_object_get_data (G_OBJECT (tile), "winome-folder-action"))) {
+        show_folder_context_menu (tile, self, fctx->item);
+        return true;
+      }
+      return false;
+    }
+  }
+  return false;
 }
 
 bool
