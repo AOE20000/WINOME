@@ -164,6 +164,8 @@ struct DCompCardDesc {
   // Static native-resolution pre-decoded Cairo RGB24 wallpaper surface.
   uint64_t surface_key = 0;
   cairo_surface_t* cairo_surface = nullptr;
+  int source_w = 0;  // Original unscaled pixel dimensions for Tile/Center
+  int source_h = 0;
 
   // Native DWM live-wallpaper source (e.g. WorkerW hosting Wallpaper Engine /
   // Lively / Sucrose). Rendered directly at 60/120Hz via DwmRegisterThumbnail
@@ -238,16 +240,6 @@ class DCompWallpaperLayer {
   bool update_cards(const std::vector<DCompCardDesc>& cards,
                     bool commit = true);
 
-  // Restrict cards_layer (workspace cards + shadows) to a viewport sub-rect
-  // during vertical remote-monitor peek slides so sliding workspace cards
-  // never cover the search bar, workspace thumbnails strip, or dash on m_hwnd.
-  void set_cards_clip_rect(float left,
-                           float top,
-                           float right,
-                           float bottom,
-                           bool commit = false);
-  void clear_cards_clip_rect(bool commit = false);
-
   // Pre-upload cached App Grid / Thumbs surfaces to DirectComposition at idle
   // (without attaching their visuals) so double Win-key -> App Grid never pays
   // a multi-megabyte GPU upload mid-animation.
@@ -292,8 +284,75 @@ class DCompWallpaperLayer {
   HWND live_hwnd() const;
   bool is_active() const;
   bool has_live_dwm_wallpaper() const;
+  // True when all 4 permanent root_visual anchor containers (app_grid_layer <
+  // thumbs_layer < cards_layer < chrome_layer) are initialized (#62 Stage 3).
+  bool has_all_anchor_layers() const;
   // Release any registered live-wallpaper DWM thumbnails and hide live_hwnd().
   void clear_live_dwm_wallpaper();
+
+ private:
+  struct Impl;
+  Impl* impl_ = nullptr;
+};
+
+// Canonical bottom-to-top permanent anchor layer hierarchy inside
+// DCompWallpaperLayer::root_visual (#62 Stage 3).
+enum class DCompRootLayerAnchor : uint8_t {
+  AppGrid = 0,
+  Thumbs = 1,
+  Cards = 2,
+  Chrome = 3,
+};
+
+inline std::vector<DCompRootLayerAnchor> dcomp_root_layer_anchor_order() {
+  return {
+      DCompRootLayerAnchor::AppGrid,
+      DCompRootLayerAnchor::Thumbs,
+      DCompRootLayerAnchor::Cards,
+      DCompRootLayerAnchor::Chrome,
+  };
+}
+
+// Single lightweight click-through DirectComposition L5 overlay host replacing
+// 4 separate top-level GTK4 GtkWindows (icon, caption, dash label, remote
+// workspace badges) with 1 zero-swapchain HWND and 4 independent GPU child
+// visuals (#62 Stage 3).
+class DCompOverviewChromeHost {
+ public:
+  enum class Slot : uint8_t {
+    ThumbBadges = 0,
+    DashLabel = 1,
+    Caption = 2,
+    Icon = 3,
+    Count = 4,
+  };
+
+  DCompOverviewChromeHost();
+  ~DCompOverviewChromeHost();
+  DCompOverviewChromeHost(const DCompOverviewChromeHost&) = delete;
+  DCompOverviewChromeHost& operator=(const DCompOverviewChromeHost&) = delete;
+
+  // Upload a premultiplied Cairo ARGB32 surface into @slot. Only call when
+  // visual content changes; subsequent moves/fades are pure GPU operations.
+  bool set_slot_surface(Slot slot, cairo_surface_t* cairo_surface);
+
+  // Position and set GPU opacity for @slot at global screen coordinates.
+  // Automatically shows/bounds the single L5 HWND and registers it in
+  // ShellLayerManager (L5_OverviewChrome).
+  bool show_slot(Slot slot,
+                 int screen_x,
+                 int screen_y,
+                 int phys_w,
+                 int phys_h,
+                 float opacity);
+
+  void hide_slot(Slot slot);
+  void hide_all();
+  bool is_slot_visible(Slot slot) const;
+  bool any_visible() const;
+  RECT slot_screen_rect(Slot slot) const;
+  HWND hwnd() const;
+  void destroy();
 
  private:
   struct Impl;

@@ -12,6 +12,7 @@
 #include "overview-trigger.h"
 #include "overview.h"
 #include "plugin-host.h"
+#include "shell-layer-manager.h"
 #include "shell-panel.h"
 
 #include <windows.h>
@@ -192,10 +193,10 @@ bool belongs_to_process_pid(DWORD pid, const wchar_t* name) {
 volatile LONG g_expected_panel_height = 32;
 WorkareaAssertGuard g_workarea_guard;
 MaximizedRefitGuard g_refit_guard;
+uint64_t g_last_seen_autohide_epoch = 0;
 bool g_bg_fs_defer_logged = false;
 bool g_appbar_needs_sync = true;
-RECT g_last_appbar_mon{};
-int g_last_appbar_h = 0;
+std::vector<AppBarBandTarget> g_last_appbar_targets;
 int64_t g_last_display_change_ms = 0;
 guint g_workarea_retry_id = 0;
 guint g_workarea_settle_eval_id = 0;
@@ -839,21 +840,6 @@ bool apply_primary_panel_geometry_and_workarea(HWND primary_hwnd,
   if (canonical_h <= 0)
     return false;
 
-  // Register / update official ABE_TOP AppBar on dedicated background thread
-  // ONLY on startup, topology/DPI change, or panel height change — never on
-  // routine Explorer workarea drift (which would make Explorer re-carve its
-  // hidden taskbar edge).
-  const bool appbar_topology_changed =
-      g_appbar_needs_sync ||
-      !WorkareaAssertGuard::rects_equal(g_last_appbar_mon, mi.rcMonitor) ||
-      g_last_appbar_h != canonical_h;
-  if (appbar_topology_changed && !bg_fs_present) {
-    g_appbar_needs_sync = false;
-    g_last_appbar_mon = mi.rcMonitor;
-    g_last_appbar_h = canonical_h;
-    appbar_worker_sync_top_bar_async(mi.rcMonitor, canonical_h);
-  }
-
   bool touched_panel_or_workarea = false;
   const RECT expected_panel =
       compute_primary_panel_rect(mi.rcMonitor, canonical_h);
@@ -1347,9 +1333,51 @@ void refit_maximized_windows_for_monitor(HMONITOR target_mon,
   }
 }
 
+std::vector<AppBarBandTarget> collect_desired_appbar_targets() {
+  std::vector<AppBarBandTarget> raw;
+  HMONITOR primary_mon =
+      MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (primary_mon != nullptr && GetMonitorInfoW(primary_mon, &mi) != FALSE &&
+      (mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
+    const int canonical_h =
+        resolve_physical_panel_height_for_monitor(primary_mon, mi.rcMonitor);
+    if (canonical_h > 0)
+      raw.push_back(AppBarBandTarget{mi.rcMonitor, canonical_h});
+  }
+  const auto sec_targets = monitor_manager_secondary_appbar_targets();
+  raw.insert(raw.end(), sec_targets.begin(), sec_targets.end());
+  return normalize_appbar_band_targets(raw);
+}
+
+void sync_all_monitor_appbars_if_needed(bool bg_fs_present) {
+  if (bg_fs_present)
+    return;
+  const std::vector<AppBarBandTarget> desired = collect_desired_appbar_targets();
+  if (desired.empty())
+    return;
+  if (g_appbar_needs_sync ||
+      !same_appbar_band_targets(g_last_appbar_targets, desired)) {
+    g_appbar_needs_sync = false;
+    g_last_appbar_targets = desired;
+    appbar_worker_sync_top_bars_async(desired);
+  }
+}
+
+void sync_autohide_epoch_workarea_reset() {
+  const uint64_t epoch = NativeTaskbar::autohide_applied_epoch();
+  if (epoch != g_last_seen_autohide_epoch) {
+    g_last_seen_autohide_epoch = epoch;
+    g_workarea_guard.note_topology_or_shell_reset();
+    monitor_manager_reset_secondary_workarea_guards();
+  }
+}
+
 void reassert_primary_workarea_and_styles() {
   if (fullscreen_watcher_is_game_quiet_active())
     return;
+  sync_autohide_epoch_workarea_reset();
   const bool ov_blocking = is_overview_blocking_workarea();
   HMONITOR primary_mon =
       MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
@@ -1384,11 +1412,21 @@ void reassert_primary_workarea_and_styles() {
       strip_panel_resize_styles(entry.hwnd);
     }
   }
+  // Register / update official per-monitor ABE_TOP AppBars (primary + active
+  // secondary monitors) ONLY on startup, topology/DPI change, secondary panel
+  // changes, or panel height change — never on routine workarea drift.
+  if (!ov_blocking)
+    sync_all_monitor_appbars_if_needed(bg_fs_present);
+
   // Always maintain secondary monitor workareas independently of primary
   // monitor fullscreen/backoff state (each secondary checks its own fullscreen
   // and background-fullscreen guards).
-  if (!ov_blocking)
-    monitor_manager_apply_secondary_workareas();
+  if (!ov_blocking) {
+    int sec_retry_ms = 0;
+    monitor_manager_apply_secondary_workareas(&sec_retry_ms);
+    if (sec_retry_ms > 0 && g_workarea_retry_id == 0)
+      schedule_workarea_retry(sec_retry_ms);
+  }
   if (primary_visible && !ov_blocking) {
     // Avoid poking DWM's DComp topmost stack on idle maintenance ticks or
     // Explorer workarea jitter regardless of whether a fullscreen game is in
@@ -1449,10 +1487,17 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
     evaluate_fullscreen_state();
     if (any_panel_currently_hidden()) {
       schedule_show_desktop_recheck();
-    } else if (g_workarea_guard.pending_after_defer &&
-               !primary_panel_hidden_or_hiding() &&
-               !is_overview_blocking_workarea()) {
-      reassert_primary_workarea_and_styles();
+    } else if (!is_overview_blocking_workarea()) {
+      if (g_workarea_guard.pending_after_defer &&
+          !primary_panel_hidden_or_hiding()) {
+        reassert_primary_workarea_and_styles();
+      } else if (primary_panel_hidden_or_hiding() &&
+                 !fullscreen_watcher_is_game_quiet_active()) {
+        int sec_retry_ms = 0;
+        monitor_manager_apply_secondary_workareas(&sec_retry_ms);
+        if (sec_retry_ms > 0 && g_workarea_retry_id == 0)
+          schedule_workarea_retry(sec_retry_ms);
+      }
     }
     return;
   }
@@ -1465,8 +1510,15 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
     // Evaluate fullscreen state FIRST so a window moved/resized into fullscreen
     // immediately arms hide before any SPI_SETWORKAREA / restack can fire.
     evaluate_fullscreen_state();
-    if (!primary_panel_hidden_or_hiding() && !is_overview_blocking_workarea()) {
-      reassert_primary_workarea_and_styles();
+    if (!is_overview_blocking_workarea()) {
+      if (!primary_panel_hidden_or_hiding()) {
+        reassert_primary_workarea_and_styles();
+      } else if (!fullscreen_watcher_is_game_quiet_active()) {
+        int sec_retry_ms = 0;
+        monitor_manager_apply_secondary_workareas(&sec_retry_ms);
+        if (sec_retry_ms > 0 && g_workarea_retry_id == 0)
+          schedule_workarea_retry(sec_retry_ms);
+      }
     }
     return;
   }
@@ -1507,8 +1559,15 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
   // fullscreen app immediately arms the hide debounce / hides the panel and
   // never fires SPI_SETWORKAREA onto the active fullscreen window.
   evaluate_fullscreen_state();
-  if (!primary_panel_hidden_or_hiding() && !is_overview_blocking_workarea()) {
-    reassert_primary_workarea_and_styles();
+  if (!is_overview_blocking_workarea()) {
+    if (!primary_panel_hidden_or_hiding()) {
+      reassert_primary_workarea_and_styles();
+    } else if (!fullscreen_watcher_is_game_quiet_active()) {
+      int sec_retry_ms = 0;
+      monitor_manager_apply_secondary_workareas(&sec_retry_ms);
+      if (sec_retry_ms > 0 && g_workarea_retry_id == 0)
+        schedule_workarea_retry(sec_retry_ms);
+    }
   }
   if (event == EVENT_SYSTEM_FOREGROUND) {
     // Opportunistically clamp rcNormalPosition when a previously background
@@ -1533,6 +1592,8 @@ gboolean workarea_drift_tick(gpointer G_GNUC_UNUSED user_data) {
     return G_SOURCE_CONTINUE;
   }
 
+  sync_autohide_epoch_workarea_reset();
+
   bool drifted = false;
   if (!primary_panel_hidden_or_hiding()) {
     HMONITOR primary_mon =
@@ -1545,8 +1606,8 @@ gboolean workarea_drift_tick(gpointer G_GNUC_UNUSED user_data) {
           resolve_physical_panel_height_for_monitor(primary_mon, mi.rcMonitor);
       if (canonical_h > 0) {
         const bool preserve_external_edges =
-            NativeTaskbar::is_cloak_fallback_active() ||
-            g_workarea_guard.consecutive_backoff_count > 0;
+            g_workarea_guard.should_preserve_external_edges(
+                NativeTaskbar::is_cloak_fallback_active());
         const RECT want = compute_desired_workarea_rect(
             mi.rcMonitor, mi.rcWork, canonical_h, preserve_external_edges);
         if (!WorkareaAssertGuard::rects_equal(mi.rcWork, want))
@@ -1577,8 +1638,15 @@ gboolean maintenance_tick(gpointer G_GNUC_UNUSED user_data) {
   // Always evaluate fullscreen state BEFORE reasserting workarea/Z-order so a
   // newly-fullscreen window hides the panel first without a redundant DWM poke.
   evaluate_fullscreen_state();
-  if (!primary_panel_hidden_or_hiding() && !is_overview_blocking_workarea()) {
-    reassert_primary_workarea_and_styles();
+  if (!is_overview_blocking_workarea()) {
+    if (!primary_panel_hidden_or_hiding()) {
+      reassert_primary_workarea_and_styles();
+    } else if (!fullscreen_watcher_is_game_quiet_active()) {
+      int sec_retry_ms = 0;
+      monitor_manager_apply_secondary_workareas(&sec_retry_ms);
+      if (sec_retry_ms > 0 && g_workarea_retry_id == 0)
+        schedule_workarea_retry(sec_retry_ms);
+    }
   }
   // Low-cost (<0.05ms) stat-only backstop for silent Windows Slideshow /
   // Spotlight wallpaper changes that bypass WM_SETTINGCHANGE & registry keys.
@@ -1727,9 +1795,9 @@ void evaluate_fullscreen_state_impl(bool immediate_hide) {
           if (canonical_h > 0) {
             const RECT want =
                 compute_primary_panel_rect(pmi.rcMonitor, canonical_h);
-            SetWindowPos(entry.hwnd, HWND_TOPMOST, want.left, want.top,
-                         want.right - want.left, want.bottom - want.top,
-                         SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+            ShellLayerManager::instance().place_and_commit(
+                entry.hwnd, ShellLayerBand::L4b_PanelHost, pmon, &want,
+                /*show_window=*/true, /*activate=*/false);
           }
         }
         ShowWindow(entry.hwnd, SW_SHOWNOACTIVATE);
@@ -1977,22 +2045,12 @@ void notify_workarea_explorer_restarted(void) {
   cancel_workarea_retry();
   g_last_display_change_ms = monotonic_ms();
   g_appbar_needs_sync = false;
-  HMONITOR primary_mon =
-      MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
-  MONITORINFO mi{};
-  mi.cbSize = sizeof(mi);
-  if (primary_mon != nullptr && GetMonitorInfoW(primary_mon, &mi) != FALSE &&
-      (mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
-    const int canonical_h =
-        resolve_physical_panel_height_for_monitor(primary_mon, mi.rcMonitor);
-    if (canonical_h > 0) {
-      g_last_appbar_mon = mi.rcMonitor;
-      g_last_appbar_h = canonical_h;
-      appbar_worker_on_explorer_restarted_async(mi.rcMonitor, canonical_h);
-    } else {
-      g_appbar_needs_sync = true;
-    }
+  const std::vector<AppBarBandTarget> desired = collect_desired_appbar_targets();
+  if (!desired.empty()) {
+    g_last_appbar_targets = desired;
+    appbar_worker_on_explorer_restarted_async(desired);
   } else {
+    g_last_appbar_targets.clear();
     g_appbar_needs_sync = true;
   }
   reassert_primary_workarea_and_styles();
@@ -2110,8 +2168,7 @@ void start_fullscreen_watcher(HWND primary_panel_hwnd) {
   AppBarWorkerCallbacks ab_cbs{};
   ab_cbs.on_pos_changed = on_appbar_pos_changed;
   g_appbar_needs_sync = true;
-  g_last_appbar_mon = RECT{};
-  g_last_appbar_h = 0;
+  g_last_appbar_targets.clear();
   appbar_worker_start(ab_cbs);
 
   // Evaluate Z-order fullscreen state FIRST (with immediate hide) so a
@@ -2151,8 +2208,7 @@ void stop_fullscreen_watcher(void) {
   safe_remove_source(&g_workarea_drift_tick_source);
   appbar_worker_stop();
   g_appbar_needs_sync = true;
-  g_last_appbar_mon = RECT{};
-  g_last_appbar_h = 0;
+  g_last_appbar_targets.clear();
   if (g_fg_hook != nullptr) {
     UnhookWinEvent(g_fg_hook);
     g_fg_hook = nullptr;

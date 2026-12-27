@@ -5,6 +5,7 @@
 #include "native-taskbar.h"
 
 #include <dwmapi.h>
+#include <glib.h>
 #include <shellapi.h>
 
 #include <chrono>
@@ -21,14 +22,22 @@ constexpr wchar_t kPrimaryTaskbarClass[] = L"Shell_TrayWnd";
 constexpr wchar_t kSecondaryTaskbarClass[] = L"Shell_SecondaryTrayWnd";
 constexpr DWORD kRehideIntervalMs = 1000;
 constexpr uint64_t kAutohideAssertMinGapMs = 4000;
+constexpr int kMaxAutohideFailRetriesPerPid = 3;
 constexpr int kClassBuffer = 256;
 #ifndef ABM_GETAUTOHIDEBAREX
 constexpr DWORD kAbmGetAutoHideBarEx = 0x0000000B;
 #else
 constexpr DWORD kAbmGetAutoHideBarEx = ABM_GETAUTOHIDEBAREX;
 #endif
+#ifndef ABM_SETAUTOHIDEBAREX
+constexpr DWORD kAbmSetAutoHideBarEx = 0x0000000C;
+#else
+constexpr DWORD kAbmSetAutoHideBarEx = ABM_SETAUTOHIDEBAREX;
+#endif
 
 std::atomic<uint64_t> g_last_autohide_check_ms{0};
+std::atomic<DWORD> g_autohide_fail_pid{0};
+std::atomic<int> g_autohide_fail_count{0};
 std::unordered_map<HWND, uint64_t> g_per_hwnd_hide_ms;
 std::mutex g_clip_mu;
 std::unordered_set<HWND> g_clipped_taskbars;
@@ -137,13 +146,87 @@ bool is_primary_taskbar_hwnd(HWND hwnd) {
          wcscmp(cls, kPrimaryTaskbarClass) == 0;
 }
 
+bool is_explorer_secondary_taskbar_hwnd(HWND hwnd, DWORD explorer_pid) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return false;
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  if (pid == 0 || pid == GetCurrentProcessId())
+    return false;
+  if (explorer_pid != 0 && pid != explorer_pid)
+    return false;
+  wchar_t cls[kClassBuffer] = {0};
+  if (GetClassNameW(hwnd, cls, kClassBuffer) <= 0 ||
+      wcscmp(cls, kSecondaryTaskbarClass) != 0) {
+    return false;
+  }
+  return GetWindowTextLengthW(hwnd) == 0;
+}
+
+struct SecondaryAutoHideSlot {
+  HWND hwnd = nullptr;
+  RECT monitor_rect{};
+  bool has_monitor_rect = false;
+};
+
 struct EdgeAutoHideProbe {
   bool self_registered = false;
   bool other_occupied = false;
+  HWND other_hwnd = nullptr;
+  std::vector<SecondaryAutoHideSlot> explorer_secondary_bars;
 };
+
+void record_edge_autohide_owner(EdgeAutoHideProbe* out,
+                                HWND owner,
+                                HWND primary_hwnd,
+                                DWORD explorer_pid,
+                                const RECT* monitor_rect) {
+  if (out == nullptr)
+    return;
+  const bool live = (owner != nullptr && IsWindow(owner) != FALSE);
+  const bool is_primary = live && (owner == primary_hwnd);
+  const bool is_exp_sec =
+      live && !is_primary && is_explorer_secondary_taskbar_hwnd(owner, explorer_pid);
+  switch (classify_autohide_edge_owner(live, is_primary, is_exp_sec)) {
+    case AutoHideEdgeOwnerKind::None:
+      break;
+    case AutoHideEdgeOwnerKind::PrimaryTaskbar:
+      out->self_registered = true;
+      break;
+    case AutoHideEdgeOwnerKind::ExplorerSecondaryTaskbar: {
+      bool exists = false;
+      for (auto& slot : out->explorer_secondary_bars) {
+        if (slot.hwnd == owner) {
+          if (monitor_rect != nullptr && !slot.has_monitor_rect) {
+            slot.monitor_rect = *monitor_rect;
+            slot.has_monitor_rect = true;
+          }
+          exists = true;
+          break;
+        }
+      }
+      if (!exists) {
+        SecondaryAutoHideSlot slot{};
+        slot.hwnd = owner;
+        if (monitor_rect != nullptr) {
+          slot.monitor_rect = *monitor_rect;
+          slot.has_monitor_rect = true;
+        }
+        out->explorer_secondary_bars.push_back(slot);
+      }
+      break;
+    }
+    case AutoHideEdgeOwnerKind::ThirdPartyAppBar:
+      out->other_occupied = true;
+      if (out->other_hwnd == nullptr)
+        out->other_hwnd = owner;
+      break;
+  }
+}
 
 struct MonitorEdgeProbeCtx {
   HWND primary_hwnd = nullptr;
+  DWORD explorer_pid = 0;
   UINT edge = ABE_BOTTOM;
   EdgeAutoHideProbe result{};
 };
@@ -158,32 +241,56 @@ BOOL CALLBACK probe_monitor_autohide_edge(HMONITOR, HDC, LPRECT rc, LPARAM lp) {
   abd.rc = *rc;
   HWND owner = reinterpret_cast<HWND>(
       SHAppBarMessage(kAbmGetAutoHideBarEx, &abd));
-  if (owner != nullptr && IsWindow(owner) != FALSE) {
-    if (owner == ctx->primary_hwnd)
-      ctx->result.self_registered = true;
-    else
-      ctx->result.other_occupied = true;
-  }
+  record_edge_autohide_owner(&ctx->result, owner, ctx->primary_hwnd,
+                             ctx->explorer_pid, rc);
   return TRUE;
 }
 
-EdgeAutoHideProbe probe_taskbar_edge_autohide(HWND primary_hwnd, UINT edge) {
+EdgeAutoHideProbe probe_taskbar_edge_autohide(HWND primary_hwnd,
+                                              DWORD explorer_pid,
+                                              UINT edge) {
   EdgeAutoHideProbe res{};
   APPBARDATA edge_abd{};
   edge_abd.cbSize = sizeof(APPBARDATA);
   edge_abd.uEdge = edge;
   HWND other = reinterpret_cast<HWND>(
       SHAppBarMessage(ABM_GETAUTOHIDEBAR, &edge_abd));
-  if (other != nullptr && IsWindow(other) != FALSE) {
-    if (other == primary_hwnd)
-      res.self_registered = true;
-    else
-      res.other_occupied = true;
-  }
-  MonitorEdgeProbeCtx mctx{primary_hwnd, edge, res};
+  record_edge_autohide_owner(&res, other, primary_hwnd, explorer_pid, nullptr);
+  MonitorEdgeProbeCtx mctx{primary_hwnd, explorer_pid, edge, std::move(res)};
   EnumDisplayMonitors(nullptr, nullptr, probe_monitor_autohide_edge,
                       reinterpret_cast<LPARAM>(&mctx));
-  return mctx.result;
+  return std::move(mctx.result);
+}
+
+size_t clear_stale_explorer_secondary_autohide_bars(
+    const std::vector<SecondaryAutoHideSlot>& slots,
+    UINT edge) {
+  size_t cleared = 0;
+  for (const auto& slot : slots) {
+    if (slot.hwnd == nullptr || !IsWindow(slot.hwnd))
+      continue;
+    APPBARDATA abd{};
+    abd.cbSize = sizeof(APPBARDATA);
+    abd.hWnd = slot.hwnd;
+    abd.uEdge = edge;
+    abd.lParam = FALSE;
+    if (slot.has_monitor_rect) {
+      abd.rc = slot.monitor_rect;
+      SHAppBarMessage(kAbmSetAutoHideBarEx, &abd);
+    } else {
+      SHAppBarMessage(ABM_SETAUTOHIDEBAR, &abd);
+    }
+    ++cleared;
+    g_print("[taskbar] cleared stale Shell_SecondaryTrayWnd autohide slot "
+            "hwnd=%p edge=%u has_rc=%d\n",
+            static_cast<void*>(slot.hwnd), edge, slot.has_monitor_rect ? 1 : 0);
+  }
+  return cleared;
+}
+
+void reset_autohide_fail_tracking() {
+  g_autohide_fail_pid.store(0, std::memory_order_release);
+  g_autohide_fail_count.store(0, std::memory_order_release);
 }
 
 bool is_taskbar_cloaked(HWND hwnd) {
@@ -219,6 +326,7 @@ bool is_overflow_flyout_window_open() {
 
 bool ensure_primary_autohide_state(HWND hwnd,
                                    std::atomic<DWORD>* applied_pid,
+                                   std::atomic<uint64_t>* applied_epoch,
                                    bool bypass_cooldown = false) {
   if (!is_primary_taskbar_hwnd(hwnd))
     return false;
@@ -256,26 +364,84 @@ bool ensure_primary_autohide_state(HWND hwnd,
   abd.hWnd = hwnd;
   const UINT_PTR cur_state = SHAppBarMessage(ABM_GETSTATE, &abd);
   bool already_autohide = (cur_state & ABS_AUTOHIDE) != 0;
-  bool occupied = false;
+  EdgeAutoHideProbe probe{};
   if (!already_autohide) {
-    const EdgeAutoHideProbe probe =
-        probe_taskbar_edge_autohide(hwnd, pos_abd.uEdge);
+    probe = probe_taskbar_edge_autohide(hwnd, exp_pid, pos_abd.uEdge);
     if (probe.self_registered)
       already_autohide = true;
-    occupied = probe.other_occupied;
   }
   if (already_autohide) {
     if (applied_pid != nullptr && exp_pid != 0)
       applied_pid->store(exp_pid, std::memory_order_release);
+    reset_autohide_fail_tracking();
     return false;
   }
-  if (should_send_taskbar_autohide_state(true, already_autohide, occupied,
-                                         explorer_responsive, false)) {
-    abd.lParam = ABS_AUTOHIDE;
-    SHAppBarMessage(ABM_SETSTATE, &abd);
+  if (probe.other_occupied) {
+    if (g_autohide_fail_pid.load(std::memory_order_acquire) != exp_pid) {
+      g_autohide_fail_pid.store(exp_pid, std::memory_order_release);
+      g_autohide_fail_count.store(1, std::memory_order_release);
+      DWORD other_pid = 0;
+      if (probe.other_hwnd != nullptr)
+        GetWindowThreadProcessId(probe.other_hwnd, &other_pid);
+      g_print("[taskbar] skipped ABM_SETSTATE(ABS_AUTOHIDE): third-party "
+              "autohide bar hwnd=%p pid=%lu edge=%u\n",
+              static_cast<void*>(probe.other_hwnd),
+              static_cast<unsigned long>(other_pid), pos_abd.uEdge);
+    }
     if (applied_pid != nullptr && exp_pid != 0)
       applied_pid->store(exp_pid, std::memory_order_release);
-    return true;
+    return false;
+  }
+  if (should_send_taskbar_autohide_state(true, already_autohide,
+                                         probe.other_occupied,
+                                         explorer_responsive, false)) {
+    size_t stale_cleared = 0;
+    if (!probe.explorer_secondary_bars.empty() &&
+        should_clear_stale_secondary_autohide_bar(
+            already_autohide, AutoHideEdgeOwnerKind::ExplorerSecondaryTaskbar)) {
+      stale_cleared = clear_stale_explorer_secondary_autohide_bars(
+          probe.explorer_secondary_bars, pos_abd.uEdge);
+    }
+    abd.lParam = ABS_AUTOHIDE;
+    SHAppBarMessage(ABM_SETSTATE, &abd);
+    // Re-hide immediately so Explorer's auto-hide transition does not flash
+    // primary or secondary taskbars on screen.
+    hide_all_visible_taskbars_async();
+
+    APPBARDATA verify_abd{};
+    verify_abd.cbSize = sizeof(APPBARDATA);
+    verify_abd.hWnd = hwnd;
+    const UINT_PTR after_state = SHAppBarMessage(ABM_GETSTATE, &verify_abd);
+    const bool stuck_on = (after_state & ABS_AUTOHIDE) != 0;
+    if (stuck_on) {
+      if (applied_pid != nullptr && exp_pid != 0)
+        applied_pid->store(exp_pid, std::memory_order_release);
+      if (applied_epoch != nullptr)
+        applied_epoch->fetch_add(1, std::memory_order_acq_rel);
+      reset_autohide_fail_tracking();
+      g_print("[taskbar] ABM_SETSTATE(ABS_AUTOHIDE) applied pid=%lu edge=%u "
+              "stale_sec_cleared=%zu\n",
+              static_cast<unsigned long>(exp_pid), pos_abd.uEdge,
+              stale_cleared);
+      return true;
+    }
+    int fails = 1;
+    if (g_autohide_fail_pid.load(std::memory_order_acquire) == exp_pid) {
+      fails = g_autohide_fail_count.fetch_add(1, std::memory_order_acq_rel) + 1;
+    } else {
+      g_autohide_fail_pid.store(exp_pid, std::memory_order_release);
+      g_autohide_fail_count.store(1, std::memory_order_release);
+    }
+    g_print("[taskbar] ABM_SETSTATE(ABS_AUTOHIDE) did not stick pid=%lu "
+            "attempt=%d/%d after_state=0x%zx stale_sec_cleared=%zu\n",
+            static_cast<unsigned long>(exp_pid), fails,
+            kMaxAutohideFailRetriesPerPid,
+            static_cast<size_t>(after_state), stale_cleared);
+    if (fails >= kMaxAutohideFailRetriesPerPid &&
+        applied_pid != nullptr && exp_pid != 0) {
+      applied_pid->store(exp_pid, std::memory_order_release);
+    }
+    return false;
   }
   return false;
 }
@@ -349,7 +515,8 @@ bool NativeTaskbar::set_visibility(HWND hwnd, bool visible, int restore_state) {
     // Only send ABM_SETSTATE once per Explorer PID when not already
     // ABS_AUTOHIDE and no third-party auto-hide AppBar occupies that edge on
     // any monitor, avoiding Explorer's duplicate auto-hide toolbar popup.
-    if (ensure_primary_autohide_state(hwnd, &autohide_applied_pid_, false))
+    if (ensure_primary_autohide_state(hwnd, &autohide_applied_pid_,
+                                      &autohide_applied_epoch_, false))
       changed = true;
   }
   return changed;
@@ -422,7 +589,8 @@ void NativeTaskbar::suppress_visible_taskbar(HWND hwnd, bool count_rapid,
     }
     if (allow_autohide) {
       if (allow_sync_appbar) {
-        if (ensure_primary_autohide_state(hwnd, &autohide_applied_pid_, false)) {
+        if (ensure_primary_autohide_state(hwnd, &autohide_applied_pid_,
+                                          &autohide_applied_epoch_, false)) {
           std::lock_guard<std::mutex> lk(rehide_mu_);
           rehide_tracker_.note_autohide_asserted(now_ms);
         }
@@ -562,6 +730,10 @@ bool NativeTaskbar::is_rehide_contending() {
   return rehide_tracker_.in_workarea_settle_cooldown(GetTickCount64());
 }
 
+uint64_t NativeTaskbar::autohide_applied_epoch() {
+  return autohide_applied_epoch_.load(std::memory_order_acquire);
+}
+
 void NativeTaskbar::suspend_keeper_ms(DWORD ms) {
   if (ms == 0) {
     suspend_until_tick_.store(0, std::memory_order_release);
@@ -672,11 +844,13 @@ void NativeTaskbar::keeper_loop() {
         // no monitor's taskbar ever flashes during an Explorer wallpaper/theme
         // stall. Only check ABM_SETSTATE if not yet applied to this Explorer PID.
         const bool hid_any = hide_all_visible_taskbars_async();
-        if (first_pass || (hid_any && !cloak_fallback)) {
+        const bool autohide_pending =
+            (autohide_applied_pid_.load(std::memory_order_acquire) == 0);
+        if (first_pass || autohide_pending || (hid_any && !cloak_fallback)) {
           HWND primary = find_explorer_primary_taskbar();
           if (primary != nullptr)
             ensure_primary_autohide_state(primary, &autohide_applied_pid_,
-                                          first_pass);
+                                          &autohide_applied_epoch_, first_pass);
         }
       } else {
         // Fast direct FindWindowExW lookup for primary and every secondary
@@ -687,6 +861,13 @@ void NativeTaskbar::keeper_loop() {
           if (IsWindowVisible(primary) &&
               (!cloak_fallback || !is_taskbar_cloaked(primary))) {
             suppress_visible_taskbar(primary, true, true);
+          } else if (autohide_applied_pid_.load(std::memory_order_acquire) == 0) {
+            // If a startup timeout prevented ABM_SETSTATE(ABS_AUTOHIDE) on
+            // first_pass while Shell_TrayWnd was already hidden, retry once
+            // Explorer settles (rate-limited by kAutohideAssertMinGapMs and
+            // kMaxAutohideFailRetriesPerPid).
+            ensure_primary_autohide_state(primary, &autohide_applied_pid_,
+                                          &autohide_applied_epoch_, false);
           }
         }
         if (GetSystemMetrics(SM_CMONITORS) > 1) {
@@ -750,6 +931,7 @@ void NativeTaskbar::on_explorer_restarted() {
       cur_pid != autohide_applied_pid_.load(std::memory_order_acquire)) {
     autohide_applied_pid_.store(0, std::memory_order_release);
     g_last_autohide_check_ms.store(0, std::memory_order_release);
+    reset_autohide_fail_tracking();
     clear_clipped_taskbars_tracking();
   }
   // Non-blocking immediate clip + SW_HIDE + background keeper burst (8 x 60ms)
@@ -771,6 +953,8 @@ void NativeTaskbar::hide() {
   }
   clear_clipped_taskbars_tracking();
   autohide_applied_pid_.store(0, std::memory_order_release);
+  g_last_autohide_check_ms.store(0, std::memory_order_release);
+  reset_autohide_fail_tracking();
   cloak_fallback_active_.store(false, std::memory_order_release);
 
   HWND primary = nullptr;
@@ -827,6 +1011,7 @@ void NativeTaskbar::restore() {
   cloak_fallback_active_.store(false, std::memory_order_release);
   burst_passes_pending_.store(0, std::memory_order_release);
   autohide_applied_pid_.store(0, std::memory_order_release);
+  reset_autohide_fail_tracking();
 
   if (stop_event_ != nullptr) {
     SetEvent(stop_event_);
@@ -893,6 +1078,7 @@ bool NativeTaskbar::force_restore_all(int desired_state) {
   cloak_fallback_active_.store(false, std::memory_order_release);
   burst_passes_pending_.store(0, std::memory_order_release);
   autohide_applied_pid_.store(0, std::memory_order_release);
+  reset_autohide_fail_tracking();
   clear_clipped_taskbars_tracking();
 
   if (stop_event_ != nullptr) {
@@ -1091,10 +1277,13 @@ bool NativeTaskbar::force_restore_all(int desired_state) {
     // transition ONLY when no other HWND occupies that edge on any monitor
     // (avoiding Explorer's multi-monitor duplicate auto-hide modal dialog).
     if (primary != nullptr) {
+      DWORD exp_pid = 0;
+      GetWindowThreadProcessId(primary, &exp_pid);
       APPBARDATA pos_abd{};
       pos_abd.cbSize = sizeof(APPBARDATA);
       pos_abd.hWnd = primary;
       const bool pos_ok = (SHAppBarMessage(ABM_GETTASKBARPOS, &pos_abd) != 0);
+      const UINT edge = pos_ok ? pos_abd.uEdge : ABE_BOTTOM;
 
       APPBARDATA abd{};
       abd.cbSize = sizeof(APPBARDATA);
@@ -1103,9 +1292,13 @@ bool NativeTaskbar::force_restore_all(int desired_state) {
         const UINT_PTR cur_st = SHAppBarMessage(ABM_GETSTATE, &abd);
         const bool cur_autohide = (cur_st & ABS_AUTOHIDE) != 0;
         const EdgeAutoHideProbe edge_probe =
-            probe_taskbar_edge_autohide(primary, pos_ok ? pos_abd.uEdge : ABE_BOTTOM);
+            probe_taskbar_edge_autohide(primary, exp_pid, edge);
         if (should_nudge_taskbar_autohide_on_restore(
                 want_non_autohide, cur_autohide, edge_probe.other_occupied)) {
+          if (!edge_probe.explorer_secondary_bars.empty()) {
+            clear_stale_explorer_secondary_autohide_bars(
+                edge_probe.explorer_secondary_bars, edge);
+          }
           abd.lParam = ABS_AUTOHIDE;
           SHAppBarMessage(ABM_SETSTATE, &abd);
           Sleep(80);
@@ -1113,6 +1306,17 @@ bool NativeTaskbar::force_restore_all(int desired_state) {
       }
       abd.lParam = target_state;
       SHAppBarMessage(ABM_SETSTATE, &abd);
+      if (want_non_autohide) {
+        // Win11 Explorer can leave Shell_SecondaryTrayWnd registered in
+        // ABM_GETAUTOHIDEBAREX after exiting ABS_AUTOHIDE; clean it up so
+        // future sessions never encounter stale secondary-edge occupancy.
+        const EdgeAutoHideProbe post_probe =
+            probe_taskbar_edge_autohide(primary, exp_pid, edge);
+        if (!post_probe.explorer_secondary_bars.empty()) {
+          clear_stale_explorer_secondary_autohide_bars(
+              post_probe.explorer_secondary_bars, edge);
+        }
+      }
     }
 
     // 3. Force Win11 Taskbar.dll / DesktopWindowXamlSource to re-layout and

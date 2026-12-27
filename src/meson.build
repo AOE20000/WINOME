@@ -3,6 +3,8 @@ winome_sources = files(
   'config.cpp',
   'i18n.cpp',
   'shell-panel.cpp',
+  'shell-layer-manager.cpp',
+  'ui-scale.cpp',
   'fonts.cpp',
   'native-taskbar.cpp',
   'host-utils.cpp',

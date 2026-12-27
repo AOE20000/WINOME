@@ -9,8 +9,12 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
+#include "native-taskbar.h"
 #include "plugin-host.h"
 #include "plugin-ui-gtk.h"
+#include "shell-ipc.h"
+#include "shell-layer-manager.h"
+#include "ui-scale.h"
 #include "virtual-desktop.h"
 
 #include <dwmapi.h>
@@ -44,16 +48,34 @@ constexpr DWORD kDwmBorderColor = 34;           // DWMWA_BORDER_COLOR
 constexpr DWORD kDwmColorNone = 0xFFFFFFFEu;    // suppress DWM 1px rectangular border
 constexpr size_t kMaxHistoryItems = 32;
 
+// Isolated out-of-process Alt+F2 host window class & control messages.
+constexpr const wchar_t* kRunDialogHostClass = L"WINOME_RunDialog_Host";
+constexpr const wchar_t* kRunDialogHelperMutex = L"Local\\WINOME_RunDialog_Helper";
+constexpr const wchar_t* kMainControlWindowClass = L"WINOME_ControlWindow";
+constexpr UINT kMainCmdQuit = WM_APP + 103;
+constexpr UINT kMsgRunHelperToggle = WM_APP + 201;
+constexpr UINT kMsgRunHelperOpen = WM_APP + 202;
+constexpr UINT kMsgRunHelperClose = WM_APP + 203;
+constexpr UINT kMsgRunHelperExit = WM_APP + 204;
+
 struct RunDialogState {
   RunDialogCallbacks cbs{};
+  bool standalone_mode = false;
+  GMainLoop* standalone_loop = nullptr;
+  HWND standalone_host_hwnd = nullptr;
+  DWORD parent_shell_pid = 0;
+  bool parent_safe_mode = false;
+  void (*emergency_restore_cb)() = nullptr;
+  std::atomic<bool> standalone_terminating{false};
+  std::atomic<int64_t> last_helper_spawn_us{0};
   GtkWidget* window = nullptr;
   GtkWidget* entry = nullptr;
   GtkWidget* desc_label = nullptr;
   GtkWidget* plugin_providers_box = nullptr;
   HWND hwnd = nullptr;
   HMONITOR target_monitor = nullptr;
+  ShellOverlayShowPipeline show_pipeline;
   guint vd_guard_id = 0;
-  guint post_map_idle_id = 0;
   guint focus_loss_timer_id = 0;
   gint64 opened_us = 0;
   int last_dlg_w = 0;
@@ -260,24 +282,28 @@ void keep_run_dialog_visible_on_active_vd(int reported_active_index,
   if (want != ex)
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
 
-  vd::pin_window_async(hwnd);
+  if (!g_run.standalone_mode) {
+    vd::pin_window_async(hwnd);
 
-  DWORD cloaked = 0;
-  DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
-  if ((cloaked & 0x2u /* DWM_CLOAKED_SHELL */) != 0) {
-    int target_vd = reported_active_index;
-    if (target_vd < 0) {
-      const auto snap = vd::cached_snapshot();
-      target_vd = snap.valid ? snap.active_index : vd::current_index();
-    }
-    if (target_vd >= 0) {
-      vd::move_window_to_desktop(hwnd, target_vd);
-      vd::pin_window_async(hwnd);
+    DWORD cloaked = 0;
+    DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+    if ((cloaked & 0x2u /* DWM_CLOAKED_SHELL */) != 0) {
+      int target_vd = reported_active_index;
+      if (target_vd < 0) {
+        const auto snap = vd::cached_snapshot();
+        target_vd = snap.valid ? snap.active_index : vd::current_index();
+      }
+      if (target_vd >= 0) {
+        vd::move_window_to_desktop(hwnd, target_vd);
+        vd::pin_window_async(hwnd);
+      }
     }
   }
 
-  SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-               SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+  ShellLayerManager::instance().place_and_commit(
+      hwnd, ShellLayerBand::L1_EmergencyModal, g_run.target_monitor, nullptr,
+      /*show_window=*/true, /*activate=*/false,
+      shell_layer_sub::kL1ModalDialog, /*bump_activation=*/true);
   if (restore_focus) {
     winome::acquire_shell_foreground(hwnd);
     gtk_window_present(GTK_WINDOW(g_run.window));
@@ -550,14 +576,14 @@ void refresh_path_exec_cache_async() {
 
 std::vector<std::string> collect_completion_candidates(const std::string& prefix) {
   std::vector<std::string> cands;
-  static const char* const kCoreInternals[] = {"quit", "restart", "reload",
-                                               "settings"};
+  static const char* const kCoreInternals[] = {
+      "r", "restart", "rt", "reload", "quit", "debugexit", "settings"};
   for (const char* cmd : kCoreInternals) {
     if (std::string(cmd).compare(0, prefix.size(), prefix) == 0)
       cands.emplace_back(cmd);
   }
   if (get_config().developer_mode) {
-    static const char* const kDevInternals[] = {"lg", "rt", "r", "debugexit"};
+    static const char* const kDevInternals[] = {"lg"};
     for (const char* cmd : kDevInternals) {
       if (std::string(cmd).compare(0, prefix.size(), prefix) == 0)
         cands.emplace_back(cmd);
@@ -591,16 +617,30 @@ std::vector<std::string> collect_completion_candidates(const std::string& prefix
   return cands;
 }
 
-void position_run_dialog(GtkWidget* dlg, int dlg_w, int dlg_h) {
-  GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(dlg));
-  if (surf == nullptr)
-    return;
-  HWND hwnd = static_cast<HWND>(gdk_win32_surface_get_handle(surf));
-  if (hwnd == nullptr)
-    return;
+HMONITOR active_monitor_for_run_dialog() {
+  if (!g_run.standalone_mode) {
+    HMONITOR m = monitor_manager_active_monitor();
+    if (m != nullptr)
+      return m;
+  }
+  POINT pt{};
+  if (GetCursorPos(&pt)) {
+    if (HMONITOR m = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST))
+      return m;
+  }
+  return MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
+}
+
+bool prepare_run_dialog_rect(GtkWidget* dlg,
+                             HWND hwnd,
+                             int dlg_w,
+                             int dlg_h,
+                             RECT* out_rect) {
+  if (dlg == nullptr || hwnd == nullptr || !IsWindow(hwnd))
+    return false;
 
   if (g_run.target_monitor == nullptr)
-    g_run.target_monitor = monitor_manager_active_monitor();
+    g_run.target_monitor = active_monitor_for_run_dialog();
   g_run.last_dlg_w = dlg_w;
   g_run.last_dlg_h = dlg_h;
   g_run.hwnd = hwnd;
@@ -632,28 +672,9 @@ void position_run_dialog(GtkWidget* dlg, int dlg_w, int dlg_h) {
   const int w = (wr.right - wr.left) > 32 ? (wr.right - wr.left) : dlg_w * scale;
   const int h = (wr.bottom - wr.top) > 32 ? (wr.bottom - wr.top) : dlg_h * scale;
   const RECT want = compute_run_dialog_centered_rect(mon_rect, w, h);
-  SetWindowPos(hwnd, HWND_TOPMOST, want.left, want.top, 0, 0,
-               SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
-  winome::acquire_shell_foreground(hwnd);
-  vd::pin_window_async(hwnd);
-}
-
-gboolean on_run_post_map_idle(gpointer ud G_GNUC_UNUSED) {
-  g_run.post_map_idle_id = 0;
-  if (g_run.window != nullptr && gtk_widget_get_visible(g_run.window)) {
-    position_run_dialog(g_run.window, g_run.last_dlg_w, g_run.last_dlg_h);
-    gtk_window_present(GTK_WINDOW(g_run.window));
-    if (g_run.entry != nullptr)
-      gtk_widget_grab_focus(g_run.entry);
-  }
-  return G_SOURCE_REMOVE;
-}
-
-void on_run_map(GtkWidget* w G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
-  if (g_run.post_map_idle_id != 0)
-    return;
-  g_run.post_map_idle_id =
-      g_idle_add_full(G_PRIORITY_HIGH_IDLE, on_run_post_map_idle, nullptr, nullptr);
+  if (out_rect != nullptr)
+    *out_rect = RECT{want.left, want.top, want.left + w, want.top + h};
+  return true;
 }
 
 void on_entry_changed(GtkEditable* ed G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
@@ -816,8 +837,14 @@ void submit_run_command(const std::string& raw,
 
   // Resolve target monitor & arm launch watcher on the GTK main thread before
   // spawning the worker thread (GTK/GDK and monitor-manager are main-thread only).
-  HMONITOR target_mon = monitor_manager_monitor_for_widget(g_run.window);
-  watch_launched_window_for_monitor(target_mon);
+  HMONITOR target_mon = g_run.target_monitor;
+  if (!g_run.standalone_mode) {
+    if (HMONITOR wm = monitor_manager_monitor_for_widget(g_run.window))
+      target_mon = wm;
+    watch_launched_window_for_monitor(target_mon);
+  }
+  if (target_mon == nullptr)
+    target_mon = active_monitor_for_run_dialog();
   AllowSetForegroundWindow(ASFW_ANY);
 
   std::unordered_set<HWND> fg_baseline;
@@ -988,10 +1015,7 @@ void on_run_destroy(GtkWidget* w G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSED) {
     g_source_remove(g_run.vd_guard_id);
     g_run.vd_guard_id = 0;
   }
-  if (g_run.post_map_idle_id != 0) {
-    g_source_remove(g_run.post_map_idle_id);
-    g_run.post_map_idle_id = 0;
-  }
+  g_run.show_pipeline.cancel(true);
   cancel_run_focus_loss_timer();
   g_run.opened_us = 0;
   if (g_run.hwnd != nullptr) {
@@ -1049,14 +1073,14 @@ bool split_run_command(const std::string& raw, RunCommandParts* out) {
 
 RunInternalAction classify_run_internal_command(const std::string& trimmed,
                                                  bool developer_mode) {
-  // Core shell control commands are always available in Alt+F2 so users can
-  // safely quit, restart, reload theme, or open settings without enabling
-  // developer_mode.
-  if (trimmed == "quit")
+  // Core shell control & recovery commands are always available in Alt+F2
+  // (including GNOME-standard `r` / `rt` / `debugexit` aliases) without
+  // requiring Developer Mode so users can always restart/reload/quit cleanly.
+  if (trimmed == "quit" || trimmed == "debugexit")
     return RunInternalAction::DebugExit;
-  if (trimmed == "restart")
+  if (trimmed == "restart" || trimmed == "r")
     return RunInternalAction::RestartShell;
-  if (trimmed == "reload")
+  if (trimmed == "reload" || trimmed == "rt")
     return RunInternalAction::ReloadTheme;
   if (trimmed == "settings")
     return RunInternalAction::OpenSettings;
@@ -1065,12 +1089,6 @@ RunInternalAction classify_run_internal_command(const std::string& trimmed,
     return RunInternalAction::None;
   if (trimmed == "lg")
     return RunInternalAction::OpenLookingGlass;
-  if (trimmed == "rt")
-    return RunInternalAction::ReloadTheme;
-  if (trimmed == "r")
-    return RunInternalAction::RestartShell;
-  if (trimmed == "debugexit")
-    return RunInternalAction::DebugExit;
   return RunInternalAction::None;
 }
 
@@ -1767,14 +1785,16 @@ void refresh_run_plugin_providers_box() {
       });
 }
 
-void run_dialog_open() {
+void run_dialog_open_local() {
   if (g_run.cbs.close_popovers != nullptr)
     g_run.cbs.close_popovers();
 
   if (g_run.window != nullptr) {
     cancel_run_focus_loss_timer();
+    g_run.target_monitor = active_monitor_for_run_dialog();
     g_run.opened_us = g_get_monotonic_time();
-    refresh_run_plugin_providers_box();
+    if (!g_run.standalone_mode)
+      refresh_run_plugin_providers_box();
     gtk_window_present(GTK_WINDOW(g_run.window));
     keep_run_dialog_visible_on_active_vd(-1, true);
     if (g_run.entry != nullptr) {
@@ -1843,7 +1863,8 @@ void run_dialog_open() {
   g_run.plugin_providers_box = prov_box;
   gtk_widget_set_visible(prov_box, FALSE);
   gtk_box_append(GTK_BOX(msg_content), prov_box);
-  refresh_run_plugin_providers_box();
+  if (!g_run.standalone_mode)
+    refresh_run_plugin_providers_box();
 
   gtk_box_append(GTK_BOX(content), msg_content);
   gtk_box_append(GTK_BOX(box), content);
@@ -1854,49 +1875,469 @@ void run_dialog_open() {
   g_signal_connect(key_ctrl, "key-pressed",
                    G_CALLBACK(on_run_key_pressed), nullptr);
   gtk_widget_add_controller(dlg, key_ctrl);
-  g_signal_connect(dlg, "map", G_CALLBACK(on_run_map), nullptr);
   g_signal_connect(dlg, "destroy", G_CALLBACK(on_run_destroy), nullptr);
   g_signal_connect(dlg, "notify::is-active",
                    G_CALLBACK(on_run_notify_is_active), nullptr);
   g_run.opened_us = g_get_monotonic_time();
 
-  gtk_window_set_child(GTK_WINDOW(dlg), wrap);
+  g_run.target_monitor = active_monitor_for_run_dialog();
+  GtkWidget* scale_bin = winome_ui_scale_bin_new(wrap);
+  gtk_window_set_child(GTK_WINDOW(dlg), scale_bin);
+  winome_ui_scale_bin_sync_for_monitor(scale_bin, g_run.target_monitor);
 
   int min_w = 0, nat_w = 420;
   int min_h = 0, nat_h = 160;
-  gtk_widget_measure(wrap, GTK_ORIENTATION_HORIZONTAL, -1,
+  gtk_widget_measure(scale_bin, GTK_ORIENTATION_HORIZONTAL, -1,
                      &min_w, &nat_w, nullptr, nullptr);
   const int dlg_w = std::max(nat_w, min_w);
-  gtk_widget_measure(wrap, GTK_ORIENTATION_VERTICAL, dlg_w,
+  gtk_widget_measure(scale_bin, GTK_ORIENTATION_VERTICAL, dlg_w,
                      &min_h, &nat_h, nullptr, nullptr);
   const int dlg_h = std::max(nat_h, min_h);
   gtk_window_set_default_size(GTK_WINDOW(dlg), dlg_w, dlg_h);
 
-  gtk_widget_realize(dlg);
-  position_run_dialog(dlg, dlg_w, dlg_h);
-  if (!g_run.vd_listener_added) {
+  if (!g_run.standalone_mode && !g_run.vd_listener_added) {
     vd::add_change_listener(on_run_dialog_vd_changed, nullptr);
     g_run.vd_listener_added = true;
   }
-  gtk_widget_set_visible(dlg, TRUE);
-  gtk_window_present(GTK_WINDOW(dlg));
-  gtk_widget_grab_focus(entry);
+
+  ShellOverlayShowConfig show_cfg{};
+  show_cfg.band = ShellLayerBand::L1_EmergencyModal;
+  show_cfg.sub_order = shell_layer_sub::kL1ModalDialog;
+  show_cfg.monitor = g_run.target_monitor;
+  show_cfg.activate_foreground = true;
+  show_cfg.pin_virtual_desktop = !g_run.standalone_mode;
+  show_cfg.compute_rect = [dlg, dlg_w, dlg_h](HWND hwnd, RECT* out_rc) {
+    return prepare_run_dialog_rect(dlg, hwnd, dlg_w, dlg_h, out_rc);
+  };
+  show_cfg.on_revealed = [](HWND /*hwnd*/) {
+    if (g_run.window != nullptr && gtk_widget_get_visible(g_run.window)) {
+      gtk_window_present(GTK_WINDOW(g_run.window));
+      if (g_run.entry != nullptr)
+        gtk_widget_grab_focus(g_run.entry);
+    }
+  };
+  g_run.show_pipeline.begin_show(dlg, show_cfg);
 }
 
-void run_dialog_close() {
+void run_dialog_close_local() {
   if (g_run.window != nullptr)
     gtk_window_destroy(GTK_WINDOW(g_run.window));
 }
 
-void run_dialog_toggle() {
+void run_dialog_toggle_local() {
   if (g_run.window != nullptr)
-    run_dialog_close();
+    run_dialog_close_local();
   else
-    run_dialog_open();
+    run_dialog_open_local();
+}
+
+bool spawn_run_dialog_helper_process(bool open_immediately) {
+  const int64_t now_us = g_get_monotonic_time();
+  const int64_t prev_us =
+      g_run.last_helper_spawn_us.load(std::memory_order_acquire);
+  if (prev_us > 0 && (now_us - prev_us) < 250000LL)
+    return true;
+  g_run.last_helper_spawn_us.store(now_us, std::memory_order_release);
+
+  wchar_t exe_buf[MAX_PATH * 2] = {};
+  const DWORD n = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH * 2);
+  if (n == 0 || n >= MAX_PATH * 2)
+    return false;
+
+  std::wstring cmd = L"\"";
+  cmd.append(exe_buf, n);
+  cmd += L"\" ";
+  cmd += build_run_dialog_helper_args(GetCurrentProcessId(), open_immediately,
+                                      is_safe_mode());
+  std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
+  cmd_mut.push_back(L'\0');
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  const DWORD base_flags =
+      DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW;
+  BOOL ok = CreateProcessW(exe_buf, cmd_mut.data(), nullptr, nullptr, FALSE,
+                           base_flags | CREATE_BREAKAWAY_FROM_JOB, nullptr,
+                           nullptr, &si, &pi);
+  if (!ok) {
+    ok = CreateProcessW(exe_buf, cmd_mut.data(), nullptr, nullptr, FALSE,
+                        base_flags, nullptr, nullptr, &si, &pi);
+  }
+  if (!ok)
+    return false;
+  AllowSetForegroundWindow(pi.dwProcessId);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+  return true;
+}
+
+bool post_to_run_dialog_helper(UINT msg, bool spawn_if_missing) {
+  HWND host = FindWindowW(kRunDialogHostClass, nullptr);
+  if (host != nullptr && IsWindow(host)) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(host, &pid);
+    if (pid != 0)
+      AllowSetForegroundWindow(pid);
+    return PostMessageW(host, msg, 0, 0) != FALSE;
+  }
+  if (!spawn_if_missing)
+    return false;
+  return spawn_run_dialog_helper_process(true);
+}
+
+void run_dialog_open() {
+  if (g_run.standalone_mode) {
+    run_dialog_open_local();
+    return;
+  }
+  if (!post_to_run_dialog_helper(kMsgRunHelperOpen, true))
+    run_dialog_open_local();
+}
+
+void run_dialog_close() {
+  if (g_run.standalone_mode) {
+    run_dialog_close_local();
+    return;
+  }
+  post_to_run_dialog_helper(kMsgRunHelperClose, false);
+  run_dialog_close_local();
+}
+
+void run_dialog_toggle() {
+  if (g_run.standalone_mode) {
+    run_dialog_toggle_local();
+    return;
+  }
+  if (!post_to_run_dialog_helper(kMsgRunHelperToggle, true))
+    run_dialog_toggle_local();
 }
 
 void run_dialog_toggle_async() {
-  g_main_context_invoke(nullptr, idle_toggle_run_dialog, nullptr);
+  if (g_run.standalone_mode) {
+    g_main_context_invoke(nullptr, idle_toggle_run_dialog, nullptr);
+    return;
+  }
+  // Dispatch directly from the independent hotkey thread to the isolated
+  // `--run-dialog` helper process WITHOUT touching winome.exe's main GTK4
+  // thread, so Alt+F2 stays responsive even if the main shell UI is stalled.
+  if (!post_to_run_dialog_helper(kMsgRunHelperToggle, true))
+    g_main_context_invoke(nullptr, idle_toggle_run_dialog, nullptr);
+}
+
+void run_dialog_shutdown_helper() {
+  post_to_run_dialog_helper(kMsgRunHelperExit, false);
+}
+
+namespace {
+
+void standalone_load_shell_theme_css() {
+  GdkDisplay* disp = gdk_display_get_default();
+  if (disp == nullptr)
+    return;
+  static GtkCssProvider* s_theme_prov = nullptr;
+  if (s_theme_prov == nullptr) {
+    s_theme_prov = gtk_css_provider_new();
+    gtk_style_context_add_provider_for_display(
+        disp, GTK_STYLE_PROVIDER(s_theme_prov),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+  }
+  gtk_css_provider_load_from_resource(s_theme_prov,
+                                      "/org/winome/theme/gnome-shell-gtk4.css");
+}
+
+void standalone_spawn_fresh_shell(DWORD wait_pid, bool safe_mode) {
+  wchar_t exe_buf[MAX_PATH * 2] = {};
+  const DWORD n = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH * 2);
+  if (n == 0 || n >= MAX_PATH * 2)
+    return;
+  std::wstring cmd = L"\"";
+  cmd.append(exe_buf, n);
+  cmd += L"\"";
+  if (wait_pid != 0) {
+    cmd += L" --after-pid ";
+    cmd += std::to_wstring(wait_pid);
+  }
+  if (safe_mode)
+    cmd += L" --safe-mode";
+  std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
+  cmd_mut.push_back(L'\0');
+
+  STARTUPINFOW si{};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi{};
+  const DWORD base_flags = CREATE_NEW_PROCESS_GROUP;
+  BOOL ok = CreateProcessW(exe_buf, cmd_mut.data(), nullptr, nullptr, FALSE,
+                           base_flags | CREATE_BREAKAWAY_FROM_JOB, nullptr,
+                           nullptr, &si, &pi);
+  if (!ok) {
+    ok = CreateProcessW(exe_buf, cmd_mut.data(), nullptr, nullptr, FALSE,
+                        base_flags, nullptr, nullptr, &si, &pi);
+  }
+  if (ok) {
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+  }
+}
+
+void standalone_stop_shell_with_rescue(DWORD shell_pid, bool relaunch_after) {
+  g_run.standalone_terminating.store(true, std::memory_order_release);
+  const bool safe_mode = g_run.parent_safe_mode;
+  auto restore_cb = g_run.emergency_restore_cb;
+
+  std::thread([shell_pid, relaunch_after, safe_mode, restore_cb] {
+    // 1. Try graceful quit via control HWND and Named Pipe IPC (short timeout
+    //    so a deadlocked main shell never stalls recovery).
+    if (HWND ctrl = FindWindowW(kMainControlWindowClass, nullptr))
+      PostMessageW(ctrl, kMainCmdQuit, 0, 0);
+    std::string resp;
+    ipc_query_running_shell("{\"cmd\":\"quit\"}", &resp, 600);
+
+    // 2. Wait up to 2.0s for clean shutdown; if still alive, the main shell is
+    //    frozen — force-restore taskbar/workarea and terminate cleanly.
+    if (shell_pid != 0 && shell_pid != GetCurrentProcessId()) {
+      HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, shell_pid);
+      if (hp != nullptr) {
+        const DWORD wrc = WaitForSingleObject(hp, 2000);
+        if (wrc != WAIT_OBJECT_0) {
+          if (restore_cb != nullptr)
+            restore_cb();
+          else
+            NativeTaskbar::restore_emergency_no_join();
+          TerminateProcess(hp, 0);
+          WaitForSingleObject(hp, 600);
+        }
+        CloseHandle(hp);
+      }
+    }
+
+    if (relaunch_after) {
+      standalone_spawn_fresh_shell(shell_pid, safe_mode);
+    } else if (restore_cb != nullptr) {
+      // Ensure desktop workarea & taskbar are restored even if shell was gone.
+      if (FindWindowW(kMainControlWindowClass, nullptr) == nullptr)
+        restore_cb();
+    }
+
+    g_idle_add(
+        +[](gpointer) -> gboolean {
+          if (g_run.standalone_loop != nullptr &&
+              g_main_loop_is_running(g_run.standalone_loop)) {
+            g_main_loop_quit(g_run.standalone_loop);
+          }
+          return G_SOURCE_REMOVE;
+        },
+        nullptr);
+  }).detach();
+}
+
+void standalone_open_settings_direct() {
+  std::thread([] {
+    std::string resp;
+    if (ipc_query_running_shell("{\"cmd\":\"settings.open\"}", &resp, 500) &&
+        resp.find("\"ok\":true") != std::string::npos) {
+      return;
+    }
+    wchar_t exe_buf[MAX_PATH * 2] = {};
+    const DWORD n = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH * 2);
+    if (n == 0 || n >= MAX_PATH * 2)
+      return;
+    std::wstring dir(exe_buf, n);
+    const size_t sep = dir.find_last_of(L"\\/");
+    if (sep == std::wstring::npos)
+      return;
+    const std::wstring settings_exe = dir.substr(0, sep + 1) + L"winome-settings.exe";
+    if (GetFileAttributesW(settings_exe.c_str()) == INVALID_FILE_ATTRIBUTES)
+      return;
+    std::wstring cmd = L"\"" + settings_exe + L"\"";
+    std::vector<wchar_t> cmd_mut(cmd.begin(), cmd.end());
+    cmd_mut.push_back(L'\0');
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(settings_exe.c_str(), cmd_mut.data(), nullptr, nullptr,
+                       FALSE, CREATE_NEW_PROCESS_GROUP, nullptr, nullptr, &si,
+                       &pi)) {
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+    }
+  }).detach();
+}
+
+LRESULT CALLBACK standalone_host_wndproc(HWND hwnd, UINT msg,
+                                         WPARAM wParam, LPARAM lParam) {
+  switch (msg) {
+    case kMsgRunHelperToggle:
+      g_idle_add(
+          +[](gpointer) -> gboolean {
+            run_dialog_toggle_local();
+            return G_SOURCE_REMOVE;
+          },
+          nullptr);
+      return 0;
+    case kMsgRunHelperOpen:
+      g_idle_add(
+          +[](gpointer) -> gboolean {
+            run_dialog_open_local();
+            return G_SOURCE_REMOVE;
+          },
+          nullptr);
+      return 0;
+    case kMsgRunHelperClose:
+      g_idle_add(
+          +[](gpointer) -> gboolean {
+            run_dialog_close_local();
+            return G_SOURCE_REMOVE;
+          },
+          nullptr);
+      return 0;
+    case kMsgRunHelperExit:
+      g_run.standalone_terminating.store(true, std::memory_order_release);
+      g_idle_add(
+          +[](gpointer) -> gboolean {
+            run_dialog_close_local();
+            if (g_run.standalone_loop != nullptr &&
+                g_main_loop_is_running(g_run.standalone_loop)) {
+              g_main_loop_quit(g_run.standalone_loop);
+            }
+            return G_SOURCE_REMOVE;
+          },
+          nullptr);
+      return 0;
+    default:
+      return DefWindowProcW(hwnd, msg, wParam, lParam);
+  }
+}
+
+}  // namespace
+
+int run_standalone_run_dialog_main(DWORD shell_pid,
+                                   bool open_immediately,
+                                   bool safe_mode,
+                                   void (*emergency_restore_cb)()) {
+  set_process_dpi_aware();
+  set_safe_mode(safe_mode);
+
+  // Single-instance guard so rapid double Alt+F2 presses during cold start
+  // forward to the first helper instead of opening two Run Dialogs.
+  HANDLE single_mtx = CreateMutexW(nullptr, FALSE, kRunDialogHelperMutex);
+  if (single_mtx != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
+    if (open_immediately) {
+      for (int i = 0; i < 40; ++i) {
+        if (HWND host = FindWindowW(kRunDialogHostClass, nullptr)) {
+          DWORD pid = 0;
+          GetWindowThreadProcessId(host, &pid);
+          if (pid != 0)
+            AllowSetForegroundWindow(pid);
+          PostMessageW(host, kMsgRunHelperOpen, 0, 0);
+          break;
+        }
+        Sleep(20);
+      }
+    }
+    CloseHandle(single_mtx);
+    return 0;
+  }
+
+  (void)get_config();
+  gtk_init();
+  apply_font_profile_from_config();
+  standalone_load_shell_theme_css();
+  ensure_run_css();
+
+  g_run.standalone_mode = true;
+  g_run.parent_shell_pid = shell_pid;
+  g_run.parent_safe_mode = safe_mode;
+  g_run.emergency_restore_cb = emergency_restore_cb;
+  g_run.standalone_terminating.store(false, std::memory_order_release);
+
+  RunDialogCallbacks cbs{};
+  cbs.open_looking_glass = +[]() -> bool {
+    std::thread([] {
+      std::string resp;
+      ipc_query_running_shell("{\"cmd\":\"looking_glass.open\"}", &resp, 800);
+    }).detach();
+    return true;
+  };
+  cbs.reload_theme = +[]() -> bool {
+    standalone_load_shell_theme_css();
+    std::thread([] {
+      std::string resp;
+      ipc_query_running_shell("{\"cmd\":\"theme.reload\"}", &resp, 800);
+    }).detach();
+    return true;
+  };
+  cbs.restart_shell = +[]() {
+    standalone_stop_shell_with_rescue(g_run.parent_shell_pid, true);
+  };
+  cbs.quit_shell = +[]() {
+    standalone_stop_shell_with_rescue(g_run.parent_shell_pid, false);
+  };
+  cbs.open_settings = standalone_open_settings_direct;
+  g_run.cbs = cbs;
+
+  HINSTANCE inst = GetModuleHandleW(nullptr);
+  WNDCLASSEXW wc{};
+  wc.cbSize = sizeof(wc);
+  wc.lpfnWndProc = standalone_host_wndproc;
+  wc.hInstance = inst;
+  wc.lpszClassName = kRunDialogHostClass;
+  RegisterClassExW(&wc);
+  g_run.standalone_host_hwnd = CreateWindowExW(
+      0, kRunDialogHostClass, L"WINOME Run Dialog Host", WS_POPUP, 0, 0, 0, 0,
+      nullptr, nullptr, inst, nullptr);
+
+  g_run.standalone_loop = g_main_loop_new(nullptr, FALSE);
+
+  // Auto-exit helper if parent winome.exe exits normally (unless we are
+  // actively performing a restart rescue ourselves).
+  std::thread parent_watch;
+  if (shell_pid != 0 && shell_pid != GetCurrentProcessId()) {
+    HANDLE parent_h = OpenProcess(SYNCHRONIZE, FALSE, shell_pid);
+    if (parent_h != nullptr) {
+      parent_watch = std::thread([parent_h] {
+        WaitForSingleObject(parent_h, INFINITE);
+        CloseHandle(parent_h);
+        if (!g_run.standalone_terminating.load(std::memory_order_acquire)) {
+          g_idle_add(
+              +[](gpointer) -> gboolean {
+                run_dialog_close_local();
+                if (g_run.standalone_loop != nullptr &&
+                    g_main_loop_is_running(g_run.standalone_loop)) {
+                  g_main_loop_quit(g_run.standalone_loop);
+                }
+                return G_SOURCE_REMOVE;
+              },
+              nullptr);
+        }
+      });
+      parent_watch.detach();
+    }
+  }
+
+  if (open_immediately) {
+    g_idle_add(
+        +[](gpointer) -> gboolean {
+          run_dialog_open_local();
+          return G_SOURCE_REMOVE;
+        },
+        nullptr);
+  }
+
+  g_main_loop_run(g_run.standalone_loop);
+
+  run_dialog_close_local();
+  if (g_run.standalone_host_hwnd != nullptr) {
+    DestroyWindow(g_run.standalone_host_hwnd);
+    g_run.standalone_host_hwnd = nullptr;
+  }
+  UnregisterClassW(kRunDialogHostClass, inst);
+  g_main_loop_unref(g_run.standalone_loop);
+  g_run.standalone_loop = nullptr;
+  g_run.standalone_mode = false;
+  if (single_mtx != nullptr)
+    CloseHandle(single_mtx);
+  return 0;
 }
 
 }  // namespace winome

@@ -7,6 +7,7 @@ WINOME 采用 **GTK4 薄外壳（`winome.exe`）+ 零 GTK 多域进程外后端�
 | 进程 / 域 | 承载模块 | 隔离与传输机制 |
 |---|---|---|
 | **`winome.exe`（GTK 薄外壳）** | 顶栏、输入法切换器、主题化 `Win+X` 菜单、弹出窗纯视图、Activities 概览、全局钩子、`WorkerSupervisor`、插件宿主机（通用 UI 槽位 + 11 类事件总线）、磁盘 DEV 模块引擎与各域 Proxy | 编译期剥离 `sqlite3`/`powrprof`/`wininet`/`bcrypt` 及 `live-wallpaper`/`virtual-desktop`/`systray`/`winrt-bridge`/`wifi-networks`/`system-status`/`power-modes`，主线程零同步 COM/WLAN/WinRT 阻塞；启动外部应用经 `IShellDispatch2` 自动降权至 Medium IL |
+| **`winome.exe --run-dialog`** | 独立进程外 `Alt+F2` 运行命令弹窗（`src/run-dialog.{h,cpp}`） | 独立进程承载，主壳 UI 冻结时仍可立即唤出并支持优雅重启/强杀主壳自救（`r` / `rt` / `debugexit` 免开发者模式绑定），带命令历史、静默目标预检与 `Ctrl+Enter` 终端置顶 |
 | **`winome-settings.exe`（独立设置中心）** | 16 个原生 GNOME Settings 面板（含扩展与 DEV 模块管理器、系统诊断与一键导出排障包），基于 GTK4 + `libadwaita 1.10` | 普通权限（Medium IL）独立运行，复用 `libwinome-fonts`、`libwinome-i18n` 与 `libwinome-service-client`，经 `WINOME_Shell_IPC` 双向同步（离线读写 `config.json`），严格满足禁用 DLL 隔离与 `GPL-2.0-only` 许可证门禁 |
 | **`winome-worker.exe --domain system`** | `winrt-bridge`（蓝牙/SMTC/通知/`wpndatabase.db`）、`wifi-networks`、`system-status`、`power-modes` | Win32 Job Object（96MB 上限）+ 2s 心跳防卡死强杀 + 60s/3 次崩溃熔断；事件驱动推送增量快照与能力状态 |
 | **`winome-worker.exe --domain explorer`** | `virtual-desktop`（裸 vtable COM）、`systray`（`ToolbarWindow32` + Win11 `IUIAutomation2`） | 专用 Win32 消息泵线程监听 `EVENT_SYSTEM_DESKTOPSWITCH`；托盘 RGBA 图标经 1MB 双缓冲 SHM 零 Base64 交付 |
@@ -52,7 +53,7 @@ WINOME 作为独立程序运行，不修改系统文件、不向 `explorer.exe` 
 
 - **布局移植**：自定义 `WinomePanelLayout` 复刻 `panel.js` `vfunc_allocate()`，保证中间时钟相对显示器工作区严格居中，左右侧盒钳制在各自自然宽度（避免 `GtkCenterBox` 在剩余空间居中导致时钟偏移）。
 - **图层与置顶**：面板与弹出窗各自作为独立无边框顶层窗口（`shadow-wrap` 卡片），由 `WH_MOUSE_LL` 钩子处理外部点击关闭；`WS_EX_TOOLWINDOW` 由 `fullscreen-watcher` 周期性重断言防止被 GDK configure 重置。
-- **层级契约**：`popover > panel > 概览 chrome 窗口 > 概览窗口 > 应用 > 壁纸`。
+- **层级契约与单点仲裁（`src/shell-layer-manager.{h,cpp}`）**：全壳窗口由 `ShellLayerManager` 统一编排 L1–L6 层级（`popover/OSD > panel > L5 概览 chrome/文件夹弹窗 > 概览 DComp/GTK > 应用 > 壁纸`），概览 L5 悬停图标/标题/Dash 标签/角标合并至单零交换链 GPU 浮层 `DCompOverviewChromeHost`，并提供 `zorder.snapshot` 契约校验；全壳支持基于 `WinomeUiScaleBin`（`src/ui-scale.{h,cpp}`）的每屏独立分数 DPI 及平板模式整体 GPU 缩放，以及控制中心按屏一键旋转系统屏幕方向与时间戳开发版一键构建重启入口。
 - **与概览协作**：
   - 打开概览时关闭已开弹出窗，顶栏背景按概览过渡进度帧同步插值（`#000000 ↔ #222226`），左侧 `WinomeActivitiesBtn` 指示点随概览内连续工作区切换进度实时平滑形变（对齐上游 `WorkspaceDot`）；
   - 允许在概览上方直接打开快速设置或日历；
@@ -88,7 +89,7 @@ WINOME 作为独立程序运行，不修改系统文件、不向 `explorer.exe` 
 - **最小化窗口**：使用 `GetWindowPlacement().rcNormalPosition` 作为原矩形并按恢复矩形归属显示器，避免 `GetWindowRect` 返回离屏坐标；开合动画从工作区角落展开并淡入；点击激活时先 `SW_RESTORE` 再 `SetForegroundWindow`。
 - **排除自身窗口与默认黑名单**：枚举窗口时用 `is_our_process()` 过滤本进程所有窗口（面板、弹出窗、概览与 chrome 窗口），并在 `config.json` 开启 `overview_window_blacklist`（默认 `true`，可在 `Settings -> Behavior` 关闭）时通过 `src/host-utils.{h,cpp}` 提供的 `is_overview_default_blacklisted_hwnd()` / `is_overview_default_blacklisted_window_info()` 在 `overview.cpp`（主概览与迷你预览）、`overview-dash.cpp` 与 `app-index.cpp` 统一过滤“Windows 输入体验”（`TextInputHost.exe` / `Windows.UI.Core.CoreWindow`）及 `explorer.exe` 下空白无名幽灵窗（被 cloak 或非 `CabinetWClass`/`ExploreWClass`/`#32770`）。
 - **悬停 chrome 独立顶层窗**：因为 DWM 缩略图合成在窗口自绘内容之上，关闭按钮（32px）与应用图标（64px，`WM_GETICON` / `IShellItemImageFactory`）置于独立透明顶层窗（`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`）浮于缩略图之上，指针离开 `750ms` 后淡出；关闭按钮发送 `WM_CLOSE` 并触发重排。
-- **跨屏临时预览、四向甩动与统一触控**：概览内支持 `Shift+滚轮` 或触摸屏双指滑动按空间顺序夹紧预览其他显示器工作区（移入/移出窗口与壁纸同步垂直滑动、双边界最大宽高适配、点击将窗口拉至当前屏或拖至「在原屏幕激活」），拖拽窗口支持四向甩动跨屏与动态远端工作区缩略图落点，Dash 右键支持「将窗口移至当前屏幕」；触控采用 `WM_POINTER*`（多指）+ `GDK_TOUCH_*`（单/双指）+ `WM_GESTURE`（`GID_PAN` 回退）协同并实时触发，彻底隔离窗口拖动、工作区切换与跨屏预览。
+- **跨屏临时预览、四向甩动、统一动画驱动与全面屏触控（`src/anim-driver.h`、`src/swipe-tracker.h`）**：概览内支持 `Shift+滚轮` 或触摸屏双指 1:1 滑动按空间顺序夹紧预览其他显示器工作区（支持半空反向/续接抓取零重建卡顿、点击拉回或拖至「在原屏幕激活」），拖拽窗口支持四向甩动跨屏与动态远端工作区缩略图落点，Dash 右键支持「将窗口移至当前屏幕」；触控由 Raw HID 单一主管道驱动 `SwipeTrackerEngine` → `VBlankSwipeSmoother` → `RetargetableSpring`（速度继承临界阻尼弹簧），全面覆盖 3/4 指、双指、底边 1:1 开关概览/横扫切工作区、左上角向内斜滑打开概览与概览内左右边返回，并事件驱动抑制 Windows 原生边缘弹窗（同时在 `win-event-hook.cpp` 中通过 `allow_windows_snap_bar` 可选保留 Win11 顶部 Snap Layouts 拖动栏）；应用网格翻页采用 VBlank 驱动且触摸下支持图标上方直接单指横滑翻页、长按 280ms 拖拽排序（鼠标保持按下即拖）；全局 `AnimPolicy`（`animations_enabled` / `animation_speed_percent`）统一收口概览、顶栏、弹窗与网格时长及弹簧频率；退出概览切窗采用 5 级非阻塞前景激活与跨屏优先移交（`should_take_pending_activate_on_hide` + `SW_HIDE` 后校验）根治偶发切窗回退。
 - **工作区切换动画与事件同步**（`switch_workspace_animated`）：概览内切换桌面时，旧桌面缩略图移入离场组，与新桌面同步横向滑动（`250ms EASE_OUT_CUBIC`），背景盒随行平移，缩略图指示器连续插值滑动；活动空工作区在移空窗口时保留、切离后自然消失且保持目标工作区居中无闪回；概览、`shell-panel` 与 `osd-window` 统一订阅 `vd::add_change_listener()`，不再各自维持定时器轮询。
 
 ---

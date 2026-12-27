@@ -99,6 +99,8 @@ struct PadDevice {
   size_t seen = 0;
   std::vector<TouchpadContact> pending;
   TouchpadGestureTracker tracker;
+  bool cont_confirmed = false;
+  SwipeOrientation cont_orientation = SwipeOrientation::None;
 };
 
 HidApi g_hid;
@@ -148,6 +150,8 @@ void sync_registration() {
     g_registered = false;
     for (auto& kv : g_pads) {
       kv.second.tracker.reset();
+      kv.second.cont_confirmed = false;
+      kv.second.cont_orientation = SwipeOrientation::None;
       kv.second.pending.clear();
       kv.second.expected = 0;
       kv.second.seen = 0;
@@ -318,6 +322,49 @@ bool touchpad_gestures_handle_wm_input(LPARAM lParam) {
       (g_cbs.is_overview_open != nullptr) && g_cbs.is_overview_open();
 
   auto dispatch_frame = [&](const std::vector<TouchpadContact>& pts) {
+    const double now_ms = static_cast<double>(g_get_monotonic_time()) / 1000.0;
+    const bool has_cont_cbs = (g_cbs.on_swipe_begin != nullptr &&
+                               g_cbs.on_swipe_update != nullptr &&
+                               g_cbs.on_swipe_end != nullptr);
+    if (has_cont_cbs) {
+      const TouchpadSwipeEvent ev =
+          pad->tracker.feed_continuous_frame(pts, now_ms, allow, ov_open);
+      switch (ev.phase) {
+        case TouchpadSwipePhase::Begin:
+          pad->cont_confirmed =
+              g_cbs.on_swipe_begin(ev.orientation, ev.delta, ev.time_ms);
+          pad->cont_orientation = ev.orientation;
+          if (pad->cont_confirmed)
+            return;
+          break;
+        case TouchpadSwipePhase::Update:
+          if (pad->cont_confirmed) {
+            g_cbs.on_swipe_update(ev.orientation, ev.delta, ev.time_ms);
+            return;
+          }
+          break;
+        case TouchpadSwipePhase::End:
+        case TouchpadSwipePhase::Cancel: {
+          const bool was_confirmed = pad->cont_confirmed;
+          const SwipeOrientation ori = pad->cont_orientation;
+          pad->cont_confirmed = false;
+          pad->cont_orientation = SwipeOrientation::None;
+          if (was_confirmed) {
+            g_cbs.on_swipe_end(ori, ev.time_ms,
+                               ev.phase == TouchpadSwipePhase::Cancel);
+            // Reset discrete tracker so lift does not fire a duplicate action.
+            pad->tracker.reset();
+            return;
+          }
+          break;
+        }
+        case TouchpadSwipePhase::None:
+          break;
+      }
+      if (pad->cont_confirmed)
+        return;
+    }
+
     const TouchpadAction act = pad->tracker.feed_frame(pts, allow, ov_open);
     if (act != TouchpadAction::None && g_cbs.on_action != nullptr) {
       g_print("[touchpad] gesture act=%d ov_open=%d\n",

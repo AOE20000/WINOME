@@ -6,6 +6,91 @@
 
 #include <gtk/gtk.h>
 
+#ifdef __cplusplus
+#include <cctype>
+#include <cstring>
+#include <string>
+
+namespace winome {
+
+// Returns true iff @version is a local/CI timestamp build version
+// (YYYYMMDD-HHMMSS or YYYYMMDD.HHMMSS, matching tools/dev-hotswap.py).
+// Formal tagged releases (e.g. "0.6.3", "1.0.0-rc1") return false.
+inline bool is_timestamp_build_version(const char* version) {
+  if (version == nullptr)
+    return false;
+  const char* b = version;
+  while (*b != '\0' && std::isspace(static_cast<unsigned char>(*b)))
+    ++b;
+  const char* e = b + std::strlen(b);
+  while (e > b && std::isspace(static_cast<unsigned char>(e[-1])))
+    --e;
+  if (static_cast<size_t>(e - b) != 15)
+    return false;
+  for (int i = 0; i < 8; ++i) {
+    if (!std::isdigit(static_cast<unsigned char>(b[i])))
+      return false;
+  }
+  if (b[8] != '-' && b[8] != '.')
+    return false;
+  for (int i = 9; i < 15; ++i) {
+    if (!std::isdigit(static_cast<unsigned char>(b[i])))
+      return false;
+  }
+  return true;
+}
+
+// Infer build.sh scheme ("release", "debug", or "test") from the running
+// executable path.
+inline std::string infer_dev_build_scheme_from_path(
+    const std::wstring& exe_path) {
+  std::wstring lo;
+  lo.reserve(exe_path.size());
+  for (wchar_t ch : exe_path) {
+    if (ch == L'/')
+      lo.push_back(L'\\');
+    else if (ch >= L'A' && ch <= L'Z')
+      lo.push_back(static_cast<wchar_t>(ch - L'A' + L'a'));
+    else
+      lo.push_back(ch);
+  }
+  if (lo.find(L"\\build-release\\") != std::wstring::npos ||
+      lo.find(L"\\dist\\") != std::wstring::npos) {
+    return "release";
+  }
+  if (lo.find(L"\\build-debug\\") != std::wstring::npos)
+    return "debug";
+  return "test";
+}
+
+// Convert a Windows absolute path (e.g. "E:\\GTK of Windows GNOME") into an
+// MSYS2 POSIX path ("/e/GTK of Windows GNOME").
+inline std::wstring win_path_to_msys_posix(const std::wstring& win_path) {
+  if (win_path.empty())
+    return {};
+  std::wstring out;
+  out.reserve(win_path.size() + 2);
+  size_t i = 0;
+  if (win_path.size() >= 2 &&
+      ((win_path[0] >= L'A' && win_path[0] <= L'Z') ||
+       (win_path[0] >= L'a' && win_path[0] <= L'z')) &&
+      win_path[1] == L':') {
+    wchar_t drv = win_path[0];
+    if (drv >= L'A' && drv <= L'Z')
+      drv = static_cast<wchar_t>(drv - L'A' + L'a');
+    out.push_back(L'/');
+    out.push_back(drv);
+    i = 2;
+  }
+  for (; i < win_path.size(); ++i) {
+    out.push_back(win_path[i] == L'\\' ? L'/' : win_path[i]);
+  }
+  return out;
+}
+
+}  // namespace winome
+#endif
+
 // Callback for a secondary-menu item. @user_data is the pointer handed to
 // winome_menu_toggle_new_menu().
 typedef void (*WinomeMenuItemCallback) (gpointer user_data);

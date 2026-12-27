@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <unordered_map>
 #include <unordered_set>
@@ -1702,6 +1703,112 @@ classify_tile_drag_zone (double local_x, double tile_w, bool dragging_folder)
   if (frac > 0.75)
     return AppGridDragZone::InsertAfter;
   return AppGridDragZone::OnIcon;
+}
+
+AppGridDragZone
+classify_tile_drag_zone_with_leeway (double local_x,
+                                     double tile_w,
+                                     double leeway_px,
+                                     bool dragging_folder)
+{
+  if (tile_w <= 0.0)
+    return AppGridDragZone::None;
+  if (dragging_folder)
+    return (local_x < tile_w * 0.5) ? AppGridDragZone::InsertBefore
+                                    : AppGridDragZone::InsertAfter;
+  const double eff = std::clamp (leeway_px, 4.0, tile_w * 0.25);
+  if (local_x < eff)
+    return AppGridDragZone::InsertBefore;
+  if (local_x > tile_w - eff)
+    return AppGridDragZone::InsertAfter;
+  return AppGridDragZone::OnIcon;
+}
+
+AppFolderZoomFrame
+compute_app_folder_zoom_frame (double progress_01,
+                               bool opening,
+                               bool has_source_bounds,
+                               double source_cx_px,
+                               double source_cy_px,
+                               double source_size_px,
+                               const RECT &dialog_want_px)
+{
+  AppFolderZoomFrame out{};
+  const double t = std::clamp (progress_01, 0.0, 1.0);
+  // Normalized EASE_OUT_EXPO matching upstream GNOME Clutter EASE_OUT_EXPO
+  // (t=0 -> 0.0, t=1 -> 1.0).
+  constexpr double kNorm = 1.0 / (1.0 - 0.0009765625);  // 1 / (1 - 2^-10)
+  const double eased =
+      (t >= 1.0) ? 1.0 : ((t <= 0.0) ? 0.0 : (1.0 - std::pow (2.0, -10.0 * t)) * kNorm);
+
+  const double dlg_w =
+      std::max<double> (dialog_want_px.right - dialog_want_px.left, 1.0);
+  const double dlg_h =
+      std::max<double> (dialog_want_px.bottom - dialog_want_px.top, 1.0);
+  const double dlg_size = std::min (dlg_w, dlg_h);
+  const double dlg_cx = static_cast<double> (dialog_want_px.left) + dlg_w * 0.5;
+  const double dlg_cy = static_cast<double> (dialog_want_px.top) + dlg_h * 0.5;
+
+  const double min_scale =
+      (has_source_bounds && source_size_px > 0.0)
+          ? std::clamp (source_size_px / dlg_size, 0.18, 0.65)
+          : 0.72;
+
+  if (opening) {
+    out.scale = min_scale + (1.0 - min_scale) * eased;
+    out.opacity = std::clamp (1.0 - (1.0 - t) * (1.0 - t), 0.0, 1.0);
+    out.bg_opacity = 1.0 - 0.75 * eased;
+    // Upstream appDisplay.js: source folder fades out during the first half.
+    out.src_opacity = std::clamp (1.0 - t * 2.0, 0.0, 1.0);
+    const double cx =
+        has_source_bounds ? (source_cx_px + (dlg_cx - source_cx_px) * eased)
+                          : dlg_cx;
+    const double cy =
+        has_source_bounds ? (source_cy_px + (dlg_cy - source_cy_px) * eased)
+                          : dlg_cy;
+    out.win_left = static_cast<int> (std::lround (cx - dlg_w * 0.5));
+    out.win_top = static_cast<int> (std::lround (cy - dlg_h * 0.5));
+  } else {
+    const double inv = 1.0 - eased;
+    out.scale = min_scale + (1.0 - min_scale) * inv;
+    out.opacity = std::clamp (1.0 - t * t, 0.0, 1.0);
+    out.bg_opacity = 0.25 + 0.75 * eased;
+    // Upstream appDisplay.js: source folder fades back in during the second half.
+    out.src_opacity = std::clamp ((t - 0.5) * 2.0, 0.0, 1.0);
+    const double cx =
+        has_source_bounds ? (dlg_cx + (source_cx_px - dlg_cx) * eased) : dlg_cx;
+    const double cy =
+        has_source_bounds ? (dlg_cy + (source_cy_px - dlg_cy) * eased) : dlg_cy;
+    out.win_left = static_cast<int> (std::lround (cx - dlg_w * 0.5));
+    out.win_top = static_cast<int> (std::lround (cy - dlg_h * 0.5));
+  }
+  return out;
+}
+
+int
+compute_app_grid_drag_nudge_slot (int slot_idx,
+                                  int src_idx,
+                                  int insert_idx,
+                                  bool same_page)
+{
+  if (slot_idx < 0 || insert_idx < 0)
+    return slot_idx;
+  if (same_page) {
+    if (src_idx < 0 || slot_idx == src_idx)
+      return slot_idx;
+    const int eff_dst = (insert_idx > src_idx) ? (insert_idx - 1) : insert_idx;
+    if (eff_dst == src_idx)
+      return slot_idx;
+    if (eff_dst > src_idx) {
+      if (slot_idx > src_idx && slot_idx <= eff_dst)
+        return slot_idx - 1;
+      return slot_idx;
+    }
+    if (slot_idx >= eff_dst && slot_idx < src_idx)
+      return slot_idx + 1;
+    return slot_idx;
+  }
+  return (slot_idx >= insert_idx) ? (slot_idx + 1) : slot_idx;
 }
 
 }  // namespace winome

@@ -33,6 +33,88 @@ void win_event_hook_suppress_native_taskview(DWORD duration_ms = 900);
 bool win_event_hook_is_taskview_suppressed();
 void win_event_hook_uncloak_suppressed_taskview();
 
+// Briefly suppress Windows 10/11 native screen-edge touch popups (Start Menu,
+// Search, Widgets Board, Notification/Control Center, Taskbar, Overflow, Task
+// View) during WINOME full-screen edge/bezel touch gestures. Automatically
+// uncloaks any suppressed windows when the window expires or WINOME exits.
+void win_event_hook_suppress_edge_shell_popups(DWORD duration_ms = 1600);
+bool win_event_hook_is_edge_shell_suppressed();
+void win_event_hook_uncloak_suppressed_edge_popups();
+
+// Pure helper: returns true for Windows native shell popups that can be
+// accidentally woken by single-finger bezel/edge touch swipes (bottom ->
+// Start/Search/Taskbar/Overflow, left -> Widgets, right -> Action/Control
+// Center, 3-finger -> Task View), while never matching user Cast/Connect/
+// Project flyouts or normal application windows.
+inline bool is_native_edge_popup_process_or_class(const wchar_t* exe_name,
+                                                  const wchar_t* cls,
+                                                  const wchar_t* title) {
+  auto eq_ci = [](const wchar_t* a, const wchar_t* b) {
+    return a != nullptr && b != nullptr && _wcsicmp(a, b) == 0;
+  };
+  auto contains_ci = [](const wchar_t* hay, const wchar_t* needle) {
+    if (hay == nullptr || needle == nullptr)
+      return false;
+    const size_t nlen = wcslen(needle);
+    if (nlen == 0)
+      return true;
+    for (const wchar_t* p = hay; *p != L'\0'; ++p) {
+      if (_wcsnicmp(p, needle, nlen) == 0)
+        return true;
+    }
+    return false;
+  };
+
+  // Never suppress user Cast / Connect / Project / Wireless Display flyouts.
+  if (title != nullptr && title[0] != L'\0' &&
+      (contains_ci(title, L"Cast") || contains_ci(title, L"Connect") ||
+       contains_ci(title, L"Project") || contains_ci(title, L"投放") ||
+       contains_ci(title, L"连接") || contains_ci(title, L"投影") ||
+       contains_ci(title, L"无线显示器"))) {
+    return false;
+  }
+
+  if (eq_ci(cls, L"MultitaskingViewFrame") ||
+      eq_ci(cls, L"TopLevelWindowForOverflowXamlIsland") ||
+      eq_ci(cls, L"NotifyIconOverflowWindow")) {
+    return true;
+  }
+
+  if (eq_ci(exe_name, L"StartMenuExperienceHost.exe") ||
+      eq_ci(exe_name, L"SearchHost.exe") ||
+      eq_ci(exe_name, L"SearchApp.exe") ||
+      eq_ci(exe_name, L"Widgets.exe") ||
+      eq_ci(exe_name, L"WidgetService.exe") ||
+      eq_ci(exe_name, L"WebExperienceHost.exe")) {
+    return eq_ci(cls, L"Windows.UI.Core.CoreWindow") ||
+           eq_ci(cls, L"XamlExplorerHostIslandWindow") ||
+           eq_ci(cls, L"WinUIDesktopWin32WindowClass") ||
+           eq_ci(cls, L"ApplicationFrameWindow");
+  }
+
+  if (eq_ci(exe_name, L"ShellExperienceHost.exe")) {
+    return eq_ci(cls, L"Windows.UI.Core.CoreWindow") ||
+           eq_ci(cls, L"XamlExplorerHostIslandWindow");
+  }
+
+  if (eq_ci(cls, L"Windows.UI.Core.CoreWindow") && title != nullptr &&
+      (eq_ci(title, L"Start") || eq_ci(title, L"开始") ||
+       eq_ci(title, L"Search") || eq_ci(title, L"搜索") ||
+       eq_ci(title, L"Widgets") || eq_ci(title, L"小组件") ||
+       contains_ci(title, L"Quick settings") ||
+       contains_ci(title, L"快速设置") ||
+       contains_ci(title, L"Control Center") ||
+       contains_ci(title, L"控制中心") ||
+       contains_ci(title, L"Notification Center") ||
+       contains_ci(title, L"通知中心") ||
+       contains_ci(title, L"Action Center") ||
+       contains_ci(title, L"操作中心"))) {
+    return true;
+  }
+
+  return false;
+}
+
 // Pure helper: returns true for Win10/11 native Task View class/title pairs.
 inline bool is_native_task_view_class_or_title(const wchar_t* cls,
                                                const wchar_t* title) {
@@ -52,6 +134,11 @@ inline bool is_native_task_view_class_or_title(const wchar_t* cls,
   }
   return false;
 }
+
+// Toggle whether Windows 11's top-center Snap Layouts drop bar (shown when
+// dragging a window to the top edge of a monitor) is preserved.
+void win_event_hook_set_allow_snap_layouts_bar(bool allow);
+bool win_event_hook_get_allow_snap_layouts_bar();
 
 // Trigger a brief high-priority hardware OSD suppression burst on the WinEvent
 // hook thread (non-blocking). Called when WINOME displays its own volume or
@@ -89,6 +176,10 @@ inline bool is_suppressed_shell_experience_title(const wchar_t* title) {
          contains_ci(title, L"通知中心") ||
          contains_ci(title, L"Action Center") ||
          contains_ci(title, L"操作中心") ||
+         contains_ci(title, L"Quick settings") ||
+         contains_ci(title, L"快速设置") ||
+         contains_ci(title, L"Control Center") ||
+         contains_ci(title, L"控制中心") ||
          contains_ci(title, L"ToastNotification");
 }
 
@@ -134,12 +225,39 @@ inline bool is_hardware_osd_flyout_rect(const RECT& win_rc, const RECT& mon_rc) 
   return horiz_centered && in_lower_half;
 }
 
+// Pure geometry helper: returns true when @win_rc matches Windows 11's
+// top-center Snap Layouts drag bar (collapsed trigger pill at the top edge or
+// expanded layout picker drop-down). Strictly disjoint from bottom-center
+// hardware OSD (win_cy >= 0.55) and bottom-right Quick Settings / Notification
+// flyouts.
+inline bool is_top_snap_layout_bar_rect(const RECT& win_rc,
+                                        const RECT& mon_rc) {
+  const int mw = mon_rc.right - mon_rc.left;
+  const int mh = mon_rc.bottom - mon_rc.top;
+  const int ww = win_rc.right - win_rc.left;
+  const int wh = win_rc.bottom - win_rc.top;
+  if (mw <= 0 || mh <= 0 || ww < 60 || wh < 12)
+    return false;
+  if (ww > static_cast<int>(mw * 0.90) || wh > static_cast<int>(mh * 0.42))
+    return false;
+  const double win_cx = 0.5 * (win_rc.left + win_rc.right);
+  const double win_cy = 0.5 * (win_rc.top + win_rc.bottom);
+  const double mon_cx = 0.5 * (mon_rc.left + mon_rc.right);
+  const bool top_anchored =
+      (win_rc.top >= mon_rc.top - 24) && (win_rc.top <= mon_rc.top + 80);
+  const bool in_upper_band = win_cy <= mon_rc.top + mh * 0.35;
+  const bool horiz_centered = std::fabs(win_cx - mon_cx) <= mw * 0.15;
+  return top_anchored && in_upper_band && horiz_centered;
+}
+
 // Pure geometry helper: returns true for XAML islands that belong to native
-// window switching or window snapping (fullscreen Alt-Tab / Task View, or
-// half-screen Snap Assist triggered by Win+Left/Right) so they are NOT hidden
-// like small volume/brightness OSD or notification/quick-settings flyouts.
+// window switching or window snapping (fullscreen Alt-Tab / Task View, half-
+// screen Snap Assist triggered by Win+Left/Right, and optionally Windows 11's
+// top-center Snap Layouts drag bar) so they are NOT hidden like small
+// volume/brightness OSD or notification/quick-settings flyouts.
 inline bool should_preserve_xaml_island_rect(const RECT& win_rc,
-                                             const RECT& mon_rc) {
+                                             const RECT& mon_rc,
+                                             bool allow_top_snap_bar = true) {
   const int mw = mon_rc.right - mon_rc.left;
   const int mh = mon_rc.bottom - mon_rc.top;
   const int ww = win_rc.right - win_rc.left;
@@ -159,6 +277,9 @@ inline bool should_preserve_xaml_island_rect(const RECT& win_rc,
   // Never preserve compact bottom-center hardware OSD pills (volume/brightness).
   if (is_hardware_osd_flyout_rect(win_rc, mon_rc))
     return false;
+
+  if (allow_top_snap_bar && is_top_snap_layout_bar_rect(win_rc, mon_rc))
+    return true;
 
   // Snap Assist overlays:
   //   - Half-screen or 3-column vertical split (>= 28% width & >= 42% height)

@@ -8,6 +8,7 @@
 #include "fullscreen-watcher.h"
 
 #include "fullscreen-watcher.h"
+#include "monitor-manager.h"
 #include "native-taskbar.h"
 #include "perf-metrics.h"
 #include "systray.h"
@@ -934,7 +935,36 @@ void systray_activate_item(uint64_t id,
                            bool right_click,
                            int screen_x,
                            int screen_y) {
+  POINT click_pt{screen_x, screen_y};
+  if (click_pt.x == 0 && click_pt.y == 0)
+    GetCursorPos(&click_pt);
+  HMONITOR target_mon = MonitorFromPoint(click_pt, MONITOR_DEFAULTTONEAREST);
+
   uint64_t worker_id = id & kTrayIdMask;
+  DWORD target_pid = 0;
+  if (tray_host_is_active() && (id & kExplorerFallbackTrayIdBit) == 0) {
+    target_pid = tray_host_item_pid(id);
+  }
+  if (target_pid == 0) {
+    auto& c = ecache();
+    std::lock_guard<std::mutex> lk(c.mu);
+    for (const auto& item : c.tray_items) {
+      if (normalize_tray_raw_id(item.id) == worker_id || item.id == worker_id) {
+        if (item.target_hwnd != 0) {
+          HWND th = reinterpret_cast<HWND>(item.target_hwnd);
+          if (IsWindow(th))
+            GetWindowThreadProcessId(th, &target_pid);
+        }
+        break;
+      }
+    }
+  }
+  // Relocate newly surfaced, restored, or foreground-raised app windows onto
+  // the monitor where the tray icon was clicked (#63).
+  watch_window_activation_for_monitor(
+      target_mon, target_pid, /*allow_existing_foreground=*/!right_click,
+      right_click ? 6000 : 5000);
+
   if (tray_host_is_active() && (id & kExplorerFallbackTrayIdBit) == 0) {
     // Self-hosted Shell_TrayWnd fast path: 0ms native PostMessageW directly to
     // the app callback window without ever waking Explorer's hidden taskbar.

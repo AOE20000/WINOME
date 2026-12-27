@@ -90,4 +90,12 @@ void app_grid_set_overview_animating_probe (bool (*probe) ());
 // snapshot so an incidental hover/focus is never baked into enter/exit frames.
 void app_grid_clear_transient_tile_states (GtkWidget *grid);
 
+// 1:1 continuous horizontal page scrubbing via SwipeTracker (#59).
+bool app_grid_swipe_begin (GtkWidget *grid, bool is_touchpad,
+                           double distance_units, double time_ms);
+void app_grid_swipe_update (GtkWidget *grid, double delta_units,
+                            double time_ms);
+void app_grid_swipe_end (GtkWidget *grid, double time_ms, bool cancelled);
+bool app_grid_is_swiping (GtkWidget *grid);
+
 }  // namespace winome

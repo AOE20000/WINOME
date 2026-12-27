@@ -15,6 +15,7 @@
 #include <windows.h>
 
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,24 @@ struct SettingsContext {
   WorkerServiceClient system_worker;
   bool system_worker_connected = false;
   WorkerServiceInfo system_worker_info;
+
+  // Thread-safe Pub/Sub listener invoked on WorkerServiceClient's reader thread
+  // whenever `WINOME_Service_system` publishes `system.status` updates (#16).
+  std::mutex worker_event_mu;
+  std::function<void(const std::string& event_name,
+                     const std::string& data_json)>
+      on_system_worker_event;
+
+  void dispatch_system_worker_event(const std::string& event_name,
+                                    const std::string& data_json) {
+    std::function<void(const std::string&, const std::string&)> cb;
+    {
+      std::lock_guard<std::mutex> lk(worker_event_mu);
+      cb = on_system_worker_event;
+    }
+    if (cb)
+      cb(event_name, data_json);
+  }
 
   // Callbacks wired by SettingsWindow.
   std::function<void(const std::string& message)> show_toast;

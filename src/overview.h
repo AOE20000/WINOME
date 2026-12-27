@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "swipe-tracker.h"
+
 #include <windows.h>
 
 namespace winome {
@@ -80,6 +82,24 @@ void overview_touchscreen_attach(HWND ctrl_hwnd);
 void overview_touchscreen_set_enabled(bool enabled);
 void overview_touchscreen_detach();
 bool overview_touchscreen_handle_wm_input(LPARAM lParam);
+
+// 1:1 continuous SwipeTracker entry points for Raw HID touchscreen and
+// Precision Touchpad gestures (#59). Must be called on the GTK main thread.
+bool overview_swipe_begin(HMONITOR monitor,
+                          SwipeOrientation orientation,
+                          bool is_touchpad,
+                          double distance_units,
+                          double initial_delta,
+                          double time_ms,
+                          bool for_app_grid = false);
+void overview_swipe_update(HMONITOR monitor,
+                           SwipeOrientation orientation,
+                           double delta_units,
+                           double time_ms);
+void overview_swipe_end(HMONITOR monitor,
+                        SwipeOrientation orientation,
+                        double time_ms,
+                        bool cancelled);
 
 // Activate @target (switching workspace if needed, animating minimized windows
 // smoothly to their restored rect, and deferring SW_RESTORE until hide with DWM

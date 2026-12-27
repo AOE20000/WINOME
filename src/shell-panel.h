@@ -443,8 +443,20 @@ winome_shell_build_accent_override_css (uint32_t rgb)
   // WCAG relative luminance to guarantee legible label contrast on accent pills.
   const double luma = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255.0;
   const char *fg = (luma > 0.62) ? "#1c1c1f" : "#ffffff";
-  const char *sep = (luma > 0.62) ? "rgba(28, 28, 31, 0.25)"
-                                  : "rgba(255, 255, 255, 0.30)";
+  // Match upstream GNOME Shell `.quick-toggle-has-menu:checked .quick-toggle-separator`:
+  //   background-color: st-mix(-st-accent-fg-color, -st-accent-color, 30%);
+  // Must be an OPAQUE accent-mixed RGB (never translucent rgba(...)) because
+  // .quick-toggle-has-menu has background-color: transparent over the dark
+  // popover surface, so a translucent separator bleeds dark gray through as an
+  // unthemed seam between the toggle and the chevron menu button.
+  const int fg_r = (luma > 0.62) ? 28 : 255;
+  const int fg_g = (luma > 0.62) ? 28 : 255;
+  const int fg_b = (luma > 0.62) ? 31 : 255;
+  const int sep_r = std::clamp ((fg_r * 30 + r * 70 + 50) / 100, 0, 255);
+  const int sep_g = std::clamp ((fg_g * 30 + g * 70 + 50) / 100, 0, 255);
+  const int sep_b = std::clamp ((fg_b * 30 + b * 70 + 50) / 100, 0, 255);
+  char sep[32];
+  std::snprintf (sep, sizeof (sep), "rgb(%d, %d, %d)", sep_r, sep_g, sep_b);
 
   char css[5120];
   std::snprintf (
@@ -685,3 +697,7 @@ void winome_shell_panel_set_explorer_offline (bool offline);
 // @hmonitor (or primary panel when nullptr), used by desktop top-edge touch swipe.
 void winome_shell_panel_open_popover_for_monitor (void *hmonitor,
                                                   const char *kind);
+
+// Re-sync whole-UI fractional DPI & tablet mode scale bins on all live top
+// panels (called after WM_DISPLAYCHANGE / WM_DPICHANGED / ConvertibleSlateMode).
+void winome_shell_panel_sync_scale_all (void);

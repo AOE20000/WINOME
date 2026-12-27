@@ -16,9 +16,12 @@
 // true center), so a dedicated widget is used.
 
 #include "shell-panel.h"
+#include "shell-layer-manager.h"
+#include "ui-scale.h"
 #include "config.h"
 #include "dcomp-wallpaper-layer.h"
 #include "easing.h"
+#include "anim-driver.h"
 #include "host-utils.h"
 #include "i18n.h"
 #include "st-engine.h"
@@ -942,22 +945,26 @@ panel_mirror_sync_geometry (PanelMirrorHost *m, bool force_blit)
     return;
 
   if (plan.needs_set_window_pos) {
-    const int pw = pr.right - pr.left;
-    const int ph = pr.bottom - pr.top;
-    UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-    HWND insert_after = HWND_TOPMOST;
-    if (plan.should_show)
-      flags |= SWP_SHOWWINDOW;
+    HMONITOR pmon = MonitorFromWindow (m->panel_hwnd, MONITOR_DEFAULTTONEAREST);
+    auto &layers = winome::ShellLayerManager::instance ();
+    layers.register_window (m->panel_hwnd, winome::ShellLayerBand::L4b_PanelHost,
+                            pmon, 0, /*bump_activation=*/false);
     if (directly_above && mirror_topmost) {
-      flags |= SWP_NOZORDER;
+      const int pw = pr.right - pr.left;
+      const int ph = pr.bottom - pr.top;
+      UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER;
+      if (plan.should_show)
+        flags |= SWP_SHOWWINDOW;
+      layers.register_window (m->mirror_hwnd,
+                              winome::ShellLayerBand::L4a_PanelMirror, pmon, 0,
+                              /*bump_activation=*/false);
+      SetWindowPos (m->mirror_hwnd, nullptr, pr.left, pr.top, pw, ph, flags);
     } else {
-      HWND prev = GetWindow (m->panel_hwnd, GW_HWNDPREV);
-      if (prev != nullptr && prev != m->mirror_hwnd &&
-          (GetWindowLongPtrW (prev, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0) {
-        insert_after = prev;
-      }
+      layers.place_and_commit (m->mirror_hwnd,
+                               winome::ShellLayerBand::L4a_PanelMirror, pmon,
+                               &pr, plan.should_show, /*activate=*/false, 0,
+                               /*bump_activation=*/false);
     }
-    SetWindowPos (m->mirror_hwnd, insert_after, pr.left, pr.top, pw, ph, flags);
     if (plan.should_show)
       force_blit = true;
   }
@@ -982,6 +989,7 @@ panel_mirror_destroy (PanelMirrorHost *m)
       std::remove (g_panel_mirrors.begin (), g_panel_mirrors.end (), m),
       g_panel_mirrors.end ());
   if (m->mirror_hwnd != nullptr) {
+    winome::ShellLayerManager::instance ().unregister_window (m->mirror_hwnd);
     if (IsWindow (m->mirror_hwnd)) {
       SetWindowLongPtrW (m->mirror_hwnd, GWLP_USERDATA, 0);
       DestroyWindow (m->mirror_hwnd);
@@ -1432,6 +1440,7 @@ typedef struct {
   GtkWidget *window;
   GtkWidget *button;
   GtkWidget *wrap;         // shadow-wrap around the card
+  GtkWidget *scale_bin;    // WinomeUiScaleBin wrapping wrap for per-monitor fractional scale (#26)
   GtkWidget *arrow_area;   // BoxPointer upward triangle
   GtkWidget *card;
   GtkWidget *child;        // embedded content widget (quick settings / calendar / tray)
@@ -2060,9 +2069,11 @@ panel_popover_hide_now (PanelPopover *pp)
   gtk_widget_set_visible (pp->window, FALSE);
   panel_popover_uncloak_if_needed (pp);
   HWND hwnd = panel_popover_hwnd (pp);
-  if (hwnd != nullptr)
+  if (hwnd != nullptr) {
+    winome::ShellLayerManager::instance ().unregister_window (hwnd);
     SetWindowPos (hwnd, HWND_NOTOPMOST, 0, 0, 0, 0,
                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+  }
   winome::evaluate_fullscreen_state ();
   if (g_open_popovers == nullptr &&
       winome_shell_panel_top_popover_hwnd () == nullptr &&
@@ -2332,38 +2343,89 @@ panel_popover_close (PanelPopover *pp, const char *reason)
 // cached geometry — so the current rectangle must never be trusted, only
 // the anchor geometry. Re-runs for a short while because GDK may still
 // reconfigure right after the map.
+// Resolve the target HMONITOR for @pp from its anchor panel (not from the
+// popover HWND, which may still sit on another monitor before first placement).
+static HMONITOR
+panel_popover_target_monitor (PanelPopover *pp, RECT *out_mon_rect = nullptr,
+                              int *out_panel_h = nullptr)
+{
+  HMONITOR mon = nullptr;
+  int panel_h = panel_height ();
+  if (pp != nullptr && pp->button != nullptr) {
+    GtkWidget *root = GTK_WIDGET (gtk_widget_get_root (pp->button));
+    if (root != nullptr) {
+      GdkSurface *ps = gtk_native_get_surface (GTK_NATIVE (root));
+      HWND panel_hwnd = ps != nullptr
+          ? static_cast<HWND> (gdk_win32_surface_get_handle (ps))
+          : nullptr;
+      if (panel_hwnd != nullptr && IsWindow (panel_hwnd)) {
+        mon = MonitorFromWindow (panel_hwnd, MONITOR_DEFAULTTONEAREST);
+        RECT pr{};
+        if (GetWindowRect (panel_hwnd, &pr) && pr.bottom > pr.top)
+          panel_h = pr.bottom - pr.top;
+      }
+    }
+  }
+  if (mon == nullptr)
+    mon = winome::monitor_manager_active_monitor ();
+  if (out_mon_rect != nullptr) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof (mi);
+    if (mon != nullptr && GetMonitorInfoW (mon, &mi))
+      *out_mon_rect = mi.rcMonitor;
+    else
+      *out_mon_rect = winome::monitor_manager_active_workarea ();
+  }
+  if (out_panel_h != nullptr)
+    *out_panel_h = panel_h;
+  return mon;
+}
+
 static void
 panel_popover_sync_size_ex (PanelPopover *pp, gboolean raise_topmost)
 {
   if (pp == nullptr || pp->window == nullptr || pp->wrap == nullptr)
     return;
 
+  RECT mon_rc{};
+  int panel_h = panel_height ();
+  HMONITOR target_mon = panel_popover_target_monitor (pp, &mon_rc, &panel_h);
+  if (pp->scale_bin != nullptr)
+    winome::winome_ui_scale_bin_sync_for_monitor (pp->scale_bin, target_mon);
+  GtkWidget *measure_root = pp->scale_bin != nullptr ? pp->scale_bin : pp->wrap;
+
   int nat_w = 0;
   int nat_h = 0;
-  gtk_widget_measure (pp->wrap, GTK_ORIENTATION_HORIZONTAL, -1,
+  gtk_widget_measure (measure_root, GTK_ORIENTATION_HORIZONTAL, -1,
                       nullptr, &nat_w, nullptr, nullptr);
-  gtk_widget_measure (pp->wrap, GTK_ORIENTATION_VERTICAL, std::max (nat_w, 1),
+  gtk_widget_measure (measure_root, GTK_ORIENTATION_VERTICAL, std::max (nat_w, 1),
                       nullptr, &nat_h, nullptr, nullptr);
   if (nat_w <= 0 || nat_h <= 0)
     return;
 
+  GdkSurface *surface = gtk_native_get_surface (GTK_NATIVE (pp->window));
+  const int scale =
+      surface != nullptr ? std::max (1, gdk_surface_get_scale_factor (surface)) : 1;
+  int px_w = nat_w * scale;
+  int px_h = nat_h * scale;
+  winome::clamp_popover_size_to_monitor (
+      px_w, px_h, mon_rc, panel_h, POPOVER_SCREEN_GAP * scale, &px_w, &px_h);
+  const int def_w = std::max (1, (px_w + scale - 1) / scale);
+  const int def_h = std::max (1, (px_h + scale - 1) / scale);
+
   int cur_def_w = 0, cur_def_h = 0;
   gtk_window_get_default_size (GTK_WINDOW (pp->window), &cur_def_w, &cur_def_h);
-  if (cur_def_w != nat_w || cur_def_h != nat_h) {
-    gtk_window_set_default_size (GTK_WINDOW (pp->window), nat_w, nat_h);
+  if (cur_def_w != def_w || cur_def_h != def_h) {
+    gtk_window_set_default_size (GTK_WINDOW (pp->window), def_w, def_h);
     gtk_widget_queue_resize (pp->window);
   }
 
-  GdkSurface *surface = gtk_native_get_surface (GTK_NATIVE (pp->window));
   HWND hwnd = surface != nullptr
       ? static_cast<HWND> (gdk_win32_surface_get_handle (surface))
       : nullptr;
   if (hwnd == nullptr || !IsWindow (hwnd))
     return;
 
-  const int scale = std::max (1, gdk_surface_get_scale_factor (surface));
-  const int px_w = nat_w * scale;
-  const int px_h = nat_h * scale;
   pp->want_px_w = px_w;
   pp->want_px_h = px_h;
 
@@ -2393,8 +2455,12 @@ panel_popover_sync_size_ex (PanelPopover *pp, gboolean raise_topmost)
     // Omit SWP_FRAMECHANGED here: window styles were already hardened before
     // map, and forcing a non-client frame recompute right before uncloak causes
     // a visible 1-frame flash on borderless DComp surfaces.
-    SetWindowPos (hwnd, HWND_TOPMOST, x, y, px_w, px_h,
-                  SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+    const RECT pop_rc{x, y, x + px_w, y + px_h};
+    HMONITOR pop_mon = MonitorFromRect (&pop_rc, MONITOR_DEFAULTTONEAREST);
+    winome::ShellLayerManager::instance ().place_and_commit (
+        hwnd, winome::ShellLayerBand::L3_InteractivePopover, pop_mon, &pop_rc,
+        /*show_window=*/true, /*activate=*/false,
+        winome::shell_layer_sub::kL3Popover, /*bump_activation=*/true);
   } else if (geom_changed) {
     SetWindowPos (hwnd, nullptr, x, y, px_w, px_h,
                   SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER);
@@ -2451,8 +2517,11 @@ popover_raise_idle (gpointer data)
       // actually demoted the popover out of the topmost band, avoiding
       // redundant SetWindowPos churn against DWM MPO planes.
       if ((GetWindowLongPtrW (hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
-        SetWindowPos (hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        winome::ShellLayerManager::instance ().place_and_commit (
+            hwnd, winome::ShellLayerBand::L3_InteractivePopover, nullptr,
+            nullptr, /*show_window=*/false, /*activate=*/false,
+            winome::shell_layer_sub::kL3Popover, /*bump_activation=*/false,
+            /*force_reassert_top=*/true);
       }
     }
   }
@@ -2544,15 +2613,20 @@ panel_popover_open (PanelPopover *pp)
 
   panel_popover_anchor_rect (pp);
 
-  // Measure natural size (card + shadow margin) for initial Win32 placement.
-  // Measure vertical height at the constrained nat_w (not -1) so height-for-
-  // width grids like WinomeQuickSettingsGrid do not report inflated heights,
-  // and set default_size + want_px_w/h before SetWindowPos so WM_GETMINMAXINFO
-  // allows the window to shrink cleanly back from a previous taller drawer.
+  RECT target_mon_rc{};
+  int target_panel_h = panel_height ();
+  HMONITOR target_mon =
+      panel_popover_target_monitor (pp, &target_mon_rc, &target_panel_h);
+  if (pp->scale_bin != nullptr)
+    winome::winome_ui_scale_bin_sync_for_monitor (pp->scale_bin, target_mon);
+  GtkWidget *measure_root = pp->scale_bin != nullptr ? pp->scale_bin : pp->wrap;
+
+  // Measure natural size (card + shadow margin, scaled for target monitor)
+  // for initial Win32 placement.
   int nat_w, nat_h;
-  gtk_widget_measure (pp->wrap, GTK_ORIENTATION_HORIZONTAL, -1,
+  gtk_widget_measure (measure_root, GTK_ORIENTATION_HORIZONTAL, -1,
                       nullptr, &nat_w, nullptr, nullptr);
-  gtk_widget_measure (pp->wrap, GTK_ORIENTATION_VERTICAL, std::max (nat_w, 1),
+  gtk_widget_measure (measure_root, GTK_ORIENTATION_VERTICAL, std::max (nat_w, 1),
                       nullptr, &nat_h, nullptr, nullptr);
   gtk_window_set_default_size (GTK_WINDOW (pp->window),
                                std::max (nat_w, 1), std::max (nat_h, 1));
@@ -2571,6 +2645,13 @@ panel_popover_open (PanelPopover *pp)
     int scale = std::max (1, gdk_surface_get_scale_factor (surface));
     int px_w = nat_w * scale;
     int px_h = nat_h * scale;
+    winome::clamp_popover_size_to_monitor (
+        px_w, px_h, target_mon_rc, target_panel_h, POPOVER_SCREEN_GAP * scale,
+        &px_w, &px_h);
+    const int def_w = std::max (1, (px_w + scale - 1) / scale);
+    const int def_h = std::max (1, (px_h + scale - 1) / scale);
+    if (def_w != nat_w || def_h != nat_h)
+      gtk_window_set_default_size (GTK_WINDOW (pp->window), def_w, def_h);
     pp->want_px_w = px_w;
     pp->want_px_h = px_h;
     ensure_popover_subclass (hwnd, pp);
@@ -2603,16 +2684,25 @@ panel_popover_open (PanelPopover *pp)
         // Position while hidden & cloaked (no SWP_SHOWWINDOW yet); GTK's map
         // below will show the cloaked HWND and paint Frame 0 cleanly before
         // complete_popover_open_uncloak reveals it.
-        SetWindowPos (hwnd, HWND_TOPMOST, x, y, px_w, px_h,
-                      SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        const RECT pop_rc{x, y, x + px_w, y + px_h};
+        winome::ShellLayerManager::instance ().register_window (
+            hwnd, winome::ShellLayerBand::L3_InteractivePopover,
+            MonitorFromRect (&pop_rc, MONITOR_DEFAULTTONEAREST),
+            winome::shell_layer_sub::kL3Popover, /*bump_activation=*/true);
+        SetWindowPos (hwnd, nullptr, x, y, px_w, px_h,
+                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
       } else {
         RECT cur{};
         const bool geom_changed =
             !GetWindowRect (hwnd, &cur) || cur.left != x || cur.top != y ||
             (cur.right - cur.left) != px_w || (cur.bottom - cur.top) != px_h;
         if (geom_changed) {
-          SetWindowPos (hwnd, HWND_TOPMOST, x, y, px_w, px_h,
-                        SWP_NOACTIVATE | SWP_SHOWWINDOW);
+          const RECT pop_rc{x, y, x + px_w, y + px_h};
+          winome::ShellLayerManager::instance ().place_and_commit (
+              hwnd, winome::ShellLayerBand::L3_InteractivePopover,
+              MonitorFromRect (&pop_rc, MONITOR_DEFAULTTONEAREST), &pop_rc,
+              /*show_window=*/true, /*activate=*/false,
+              winome::shell_layer_sub::kL3Popover, /*bump_activation=*/true);
         }
       }
     }
@@ -2860,9 +2950,10 @@ keep_popovers_visible_for_vd (int active_index)
       winome::vd::pin_window_async (hwnd);
     }
     if (!pp->cloaked_for_open) {
-      SetWindowPos (hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
-                        SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
+      winome::ShellLayerManager::instance ().place_and_commit (
+          hwnd, winome::ShellLayerBand::L3_InteractivePopover, nullptr, nullptr,
+          /*show_window=*/true, /*activate=*/false,
+          winome::shell_layer_sub::kL3Popover, /*bump_activation=*/false);
     }
   }
 }
@@ -2955,8 +3046,13 @@ animate_panel_overview_widget (GtkWidget *panel, double target_progress,
   // If the panel is currently hidden/unmapped (e.g. fullscreen game hiding the
   // top bar), snap immediately to the target so when it maps it renders at the
   // exact Overview color without a stale-frame flash.
+  const winome::WinomeConfig &cfg = winome::get_config ();
+  const winome::AnimPolicy anim_policy = winome::AnimPolicy::make (
+      cfg.animations_enabled, cfg.animation_speed_percent);
   const unsigned int eff_dur =
-      gtk_widget_get_mapped (layout) ? duration_ms : 0u;
+      gtk_widget_get_mapped (layout)
+          ? anim_policy.scale_duration_ms (duration_ms)
+          : 0u;
   const bool changed = pl->overview_anim.set_target (
       clamped, eff_dur, g_get_monotonic_time ());
   if (!pl->overview_anim.animating) {
@@ -3597,7 +3693,8 @@ make_panel_popover (GtkWidget *button,
   pp->child = child;
   gtk_box_append (GTK_BOX (pp->card), child);
   gtk_box_append (GTK_BOX (wrap), pp->card);
-  gtk_window_set_child (GTK_WINDOW (pp->window), wrap);
+  pp->scale_bin = winome::winome_ui_scale_bin_new (wrap);
+  gtk_window_set_child (GTK_WINDOW (pp->window), pp->scale_bin);
 
   // The popover is a separate toplevel window: give it the same Cantarell font
   // map as the panel so the em-based stylesheet values resolve identically.
@@ -4280,7 +4377,7 @@ make_tray_image (const winome::TrayIconEntry &item, int px)
   return img;
 }
 
-static void
+static RECT
 update_tray_host_anchor_from_widget (GtkWidget *widget, const POINT &fallback_pt)
 {
   RECT anchor{fallback_pt.x - 12, fallback_pt.y - 12, fallback_pt.x + 12,
@@ -4307,6 +4404,18 @@ update_tray_host_anchor_from_widget (GtkWidget *widget, const POINT &fallback_pt
     }
   }
   winome::tray_host_set_anchor_rect (anchor);
+  return anchor;
+}
+
+static POINT
+resolve_tray_activation_point (const RECT &anchor, const POINT &cursor_pt)
+{
+  if (anchor.right > anchor.left && anchor.bottom > anchor.top &&
+      !PtInRect (&anchor, cursor_pt)) {
+    return POINT{(anchor.left + anchor.right) / 2,
+                 (anchor.top + anchor.bottom) / 2};
+  }
+  return cursor_pt;
 }
 
 static void
@@ -4325,14 +4434,15 @@ on_tray_item_clicked (GtkButton *button, gpointer G_GNUC_UNUSED data)
   g_print ("[tray] click id=%llu\n", static_cast<unsigned long long> (payload->id));
   POINT pt{};
   GetCursorPos (&pt);
-  update_tray_host_anchor_from_widget (GTK_WIDGET (button), pt);
+  const RECT anchor = update_tray_host_anchor_from_widget (GTK_WIDGET (button), pt);
+  const POINT act_pt = resolve_tray_activation_point (anchor, pt);
   // Authorize and hand foreground directly to the target tray owner BEFORE
   // hiding the popover, so hiding our foreground popover does not reactivate
   // an underlying window and dismiss or block the app's tray popup/menu.
   AllowSetForegroundWindow (ASFW_ANY);
   winome::tray_host_prepare_foreground (payload->id);
   winome_shell_panel_close_popovers_immediate ();
-  winome::systray_activate_item (payload->id, false, pt.x, pt.y);
+  winome::systray_activate_item (payload->id, false, act_pt.x, act_pt.y);
 }
 
 static void
@@ -4347,11 +4457,12 @@ trigger_tray_item_context_menu (GtkWidget *button)
   g_print ("[tray] rclick id=%llu\n", static_cast<unsigned long long> (payload->id));
   POINT pt{};
   GetCursorPos (&pt);
-  update_tray_host_anchor_from_widget (button, pt);
+  const RECT anchor = update_tray_host_anchor_from_widget (button, pt);
+  const POINT act_pt = resolve_tray_activation_point (anchor, pt);
   AllowSetForegroundWindow (ASFW_ANY);
   winome::tray_host_prepare_foreground (payload->id);
   winome_shell_panel_close_popovers_immediate ();
-  winome::systray_activate_item (payload->id, true, pt.x, pt.y);
+  winome::systray_activate_item (payload->id, true, act_pt.x, act_pt.y);
 }
 
 static void
@@ -6934,6 +7045,33 @@ on_panel_leave (GtkEventControllerMotion *ctrl G_GNUC_UNUSED,
 }
 
 static void
+sync_single_panel_scale (GtkWidget *panel)
+{
+  if (panel == nullptr)
+    return;
+  GtkWidget *sbin = static_cast<GtkWidget *> (
+      g_object_get_data (G_OBJECT (panel), "panel-scale-bin"));
+  if (sbin == nullptr)
+    return;
+  HMONITOR mon = widget_monitor_handle (panel);
+  if (mon == nullptr)
+    mon = winome::monitor_manager_primary_monitor ();
+  const double resid = winome::winome_ui_scale_bin_sync_for_monitor (sbin, mon);
+  const int want_log_h =
+      std::max (16, static_cast<int> (std::lround (panel_height () * resid)));
+  gtk_window_set_default_size (GTK_WINDOW (panel), -1, want_log_h);
+  gtk_widget_queue_resize (panel);
+  gtk_widget_queue_draw (panel);
+}
+
+void
+winome_shell_panel_sync_scale_all (void)
+{
+  for (GtkWidget *panel : g_registered_panels)
+    sync_single_panel_scale (panel);
+}
+
+static void
 on_panel_realize (GtkWidget *panel, gpointer G_GNUC_UNUSED user_data)
 {
   GdkSurface *surface = gtk_native_get_surface (GTK_NATIVE (panel));
@@ -6943,6 +7081,7 @@ on_panel_realize (GtkWidget *panel, gpointer G_GNUC_UNUSED user_data)
   if (hwnd == nullptr)
     return;
   winome::harden_shell_overlay_hwnd (hwnd, true);
+  sync_single_panel_scale (panel);
   if (PanelStatus *st = static_cast<PanelStatus *> (
           g_object_get_data (G_OBJECT (panel), "panel-status"))) {
     sync_activities_dots (st);
@@ -6980,7 +7119,9 @@ build_shell_panel (bool primary)
 
   layout = GTK_WIDGET (g_object_new (winome_panel_layout_get_type (), NULL));
   g_object_set_data (G_OBJECT (panel), "panel-layout", layout);
-  gtk_window_set_child (GTK_WINDOW (panel), layout);
+  GtkWidget *scale_bin = winome::winome_ui_scale_bin_new (layout);
+  g_object_set_data (G_OBJECT (panel), "panel-scale-bin", scale_bin);
+  gtk_window_set_child (GTK_WINDOW (panel), scale_bin);
 
   left_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_set_name (left_box, "panelLeft");

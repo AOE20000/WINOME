@@ -4,9 +4,11 @@
 #include "dev-channel.h"
 
 #include "config.h"
+#include "dcomp-wallpaper-layer.h"
 #include "debug-runtime.h"
 #include "monitor-manager.h"
 #include "perf-metrics.h"
+#include "shell-layer-manager.h"
 
 #include <gtk/gtk.h>
 #include <gdk/win32/gdkwin32.h>
@@ -1665,6 +1667,61 @@ bool exec_dev_op_inner(const DevOpRequest& req,
   }
 
   // 6. Telemetry, Logs, Debug Flags
+  if (op == "zorder.snapshot") {
+    const ShellLayerAuditReport audit = shell_layer_manager_capture_audit();
+    std::string out = "{\"contract_ok\":";
+    out += audit.contract_ok ? "true" : "false";
+    char cbuf[160];
+    std::snprintf(cbuf, sizeof(cbuf),
+                  ",\"registered_visible\":%zu,\"violation_count\":%zu,"
+                  "\"dcomp_anchor_order\":[\"app_grid_layer\",\"thumbs_layer\","
+                  "\"cards_layer\",\"chrome_layer\"],\"windows\":[",
+                  audit.windows.size(), audit.violations.size());
+    out += cbuf;
+    for (size_t i = 0; i < audit.windows.size(); ++i) {
+      if (i > 0)
+        out.push_back(',');
+      const auto& w = audit.windows[i];
+      char wbuf[256];
+      std::snprintf(
+          wbuf, sizeof(wbuf),
+          "{\"hwnd\":\"0x%llx\",\"band\":\"%s\",\"tier\":%u,\"sub_order\":%d,"
+          "\"monitor\":\"0x%llx\",\"topmost\":%s,\"desktop_z_index\":%d,\"class\":",
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(w.hwnd)),
+          shell_layer_band_name(w.band),
+          static_cast<unsigned>(shell_layer_major_tier(w.band)),
+          w.sub_order,
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(w.monitor)),
+          w.is_topmost ? "true" : "false", w.desktop_z_index);
+      out += wbuf;
+      append_json_str(w.class_name, &out);
+      out += ",\"title\":";
+      append_json_str(w.title, &out);
+      out.push_back('}');
+    }
+    out += "],\"violations\":[";
+    for (size_t i = 0; i < audit.violations.size(); ++i) {
+      if (i > 0)
+        out.push_back(',');
+      const auto& v = audit.violations[i];
+      out += "{\"code\":";
+      append_json_str(v.code, &out);
+      char vbuf[128];
+      std::snprintf(
+          vbuf, sizeof(vbuf),
+          ",\"hwnd\":\"0x%llx\",\"other_hwnd\":\"0x%llx\",\"detail\":",
+          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(v.hwnd)),
+          static_cast<unsigned long long>(
+              reinterpret_cast<uintptr_t>(v.other_hwnd)));
+      out += vbuf;
+      append_json_str(v.detail, &out);
+      out.push_back('}');
+    }
+    out += "]}";
+    *out_data_json = std::move(out);
+    return true;
+  }
+
   if (op == "perf.snapshot") {
     const ProcessTelemetry mem = perf_sample_process_telemetry();
     const StartupTimings st = perf_get_startup_timings();
@@ -1991,7 +2048,7 @@ std::string dev_channel_help_json() {
          R"("window":["win.list","win.fg","win.focus hwnd=0x..","win.move hwnd=0x.. [x=.. y=.. w=.. h=..]","win.state hwnd=0x.. action=minimize|maximize|restore|show|hide|close","win.msg hwnd=0x.. msg=<num> [wparam=0 lparam=0 post=true]"],)"
          R"JSON("gtk":["gtk.windows","gtk.tree [window=0|<name>|0x<hwnd>] [max_depth=8] [measure=false]","gtk.css [action=replace|append|list|clear] [css=<rules>] [clear=true]","gtk.click [window=0] [name=.. class=.. text=..] [fallback=mouse]","gtk.prop [window=0] [name=.. class=..] prop=visible|opacity|sensitive|text|classes [value=..] | prop=min_size|measure|bounds|css_name|margins (read-only)","gtk.node_at x=<px> y=<px> [window=0|<name>|0x<hwnd> (auto when screen=true)] [screen=false]","gtk.redraw [window=all|0|<name>|0x<hwnd>]"],)JSON"
          R"("shell":["shell.overview action=open|close|toggle|grid|refresh|restack|invalidate_wallpaper|reposition","shell.panel action=reload_theme|close_popovers|inspect","shell.ws action=list|next|prev|switch|create|remove [index=N]","shell.dialog target=settings|looking_glass|run action=open|close|toggle [page=..]","shell.cache action=icon_clear|icon_trim|app_refresh|brightness_invalidate|systray_refresh [keep=64]","shell.config action=get|set|reload [key=.. value=..]","shell.flag name=zorder_trace|hotkey_trace|ipc_trace|frame_overlay value=true|false","shell.fullscreen action=eval","shell.win_tap"],)"
-         R"("telemetry":["perf.snapshot","log.tail [count=40 tag=..]","log.clear","sleep ms=<N>"]}}})";
+         R"("telemetry":["perf.snapshot","zorder.snapshot","log.tail [count=40 tag=..]","log.clear","sleep ms=<N>"]}}})";
 }
 
 std::string dev_channel_exec_op(const DevOpRequest& req,

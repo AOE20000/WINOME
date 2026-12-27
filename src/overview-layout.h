@@ -112,8 +112,11 @@ WallpaperDrawRect compute_workarea_wallpaper_draw_rect(double card_x,
 
 // Extended version honoring Windows wallpaper position modes (Fill, Fit,
 // Stretch, Tile, Center, Span). For Center/Tile, @mon_w_px/@mon_h_px map native
-// image pixels onto the scaled card; for Span, @mon_rect & @virtual_rect map
-// the monitor's slice of a multi-monitor spanned desktop wallpaper.
+// image pixels onto the scaled card; optional @source_w/@source_h carry the
+// original unscaled image dimensions when the decoded texture was pre-downscaled
+// (preventing Center/Tile from shrinking large images and leaving blank edges).
+// For Span, @mon_rect & @virtual_rect map the monitor's slice of a
+// multi-monitor spanned desktop wallpaper.
 WallpaperDrawRect compute_workarea_wallpaper_draw_rect_for_fit(
     double card_x,
     double card_y,
@@ -126,7 +129,20 @@ WallpaperDrawRect compute_workarea_wallpaper_draw_rect_for_fit(
     double mon_w_px = 0.0,
     double mon_h_px = 0.0,
     const RECT* mon_rect = nullptr,
-    const RECT* virtual_rect = nullptr);
+    const RECT* virtual_rect = nullptr,
+    double source_w = 0.0,
+    double source_h = 0.0);
+
+// Validate a 32-bit BGRA DIB produced by PaintDesktop(HDC) pre-filled with
+// @unpainted_sentinel (e.g. 0xA5FF00FFu). Rejects captures where any boundary
+// edge (left/right/top/bottom) or interior sample was left unpainted (e.g.
+// Win32k PaintDesktop clipping negative virtual-screen coordinates like
+// mon_rect.left < 0 on secondary monitors) or where every sampled pixel is
+// 0x000000 (locked/secure desktop), so callers cleanly fall back to file decode.
+bool validate_paint_desktop_capture(const uint32_t* bgra_pixels,
+                                    int width,
+                                    int height,
+                                    uint32_t unpainted_sentinel);
 
 // Compute the Overview toplevel HWND screen rect strictly below the top
 // panel band so Overview and Panel are spatially disjoint (zero overlap)
@@ -149,18 +165,39 @@ inline RECT compute_overview_hwnd_rect(const RECT &monitor_rect,
 
 // Lightweight snapshot entry for an eligible overview window used to detect
 // real-time additions, removals, monitor moves, minimize/restore transitions,
-// and virtual-desktop cloak changes while Overview is open (ignoring pure
-// Z-order changes or routine title updates of already-tracked windows).
+// maximize/frame-style/geometry changes, workspace assignments, and
+// virtual-desktop cloak changes while Overview is open (especially critical in
+// non-linked multi-monitor mode when Monitor 1 peeks Monitor 2 while Monitor 2
+// is actively used).
 struct OverviewWindowStamp {
   HWND hwnd = nullptr;
   HMONITOR monitor = nullptr;
   bool minimized = false;
   DWORD cloaked = 0;
+  bool maximized = false;
+  DWORD frame_style = 0;
+  int workspace = -1;
+  RECT frame_rect{0, 0, 0, 0};
+
+  static bool rect_nearly_equal(const RECT &a, const RECT &b) {
+    return std::abs(a.left - b.left) <= 2 &&
+           std::abs(a.top - b.top) <= 2 &&
+           std::abs(a.right - b.right) <= 2 &&
+           std::abs(a.bottom - b.bottom) <= 2;
+  }
 
   bool operator==(const OverviewWindowStamp &o) const {
-    return hwnd == o.hwnd && monitor == o.monitor &&
-           minimized == o.minimized && cloaked == o.cloaked;
+    if (hwnd != o.hwnd || monitor != o.monitor ||
+        minimized != o.minimized || cloaked != o.cloaked ||
+        maximized != o.maximized || frame_style != o.frame_style ||
+        workspace != o.workspace) {
+      return false;
+    }
+    if (minimized)
+      return true;
+    return rect_nearly_equal(frame_rect, o.frame_rect);
   }
+  bool operator!=(const OverviewWindowStamp &o) const { return !(*this == o); }
   bool operator<(const OverviewWindowStamp &o) const {
     const auto a = reinterpret_cast<uintptr_t>(hwnd);
     const auto b = reinterpret_cast<uintptr_t>(o.hwnd);
@@ -169,7 +206,15 @@ struct OverviewWindowStamp {
     const auto mb = reinterpret_cast<uintptr_t>(o.monitor);
     if (ma != mb) return ma < mb;
     if (minimized != o.minimized) return minimized < o.minimized;
-    return cloaked < o.cloaked;
+    if (maximized != o.maximized) return maximized < o.maximized;
+    if (cloaked != o.cloaked) return cloaked < o.cloaked;
+    if (frame_style != o.frame_style) return frame_style < o.frame_style;
+    if (workspace != o.workspace) return workspace < o.workspace;
+    if (minimized) return false;
+    if (frame_rect.left != o.frame_rect.left) return frame_rect.left < o.frame_rect.left;
+    if (frame_rect.top != o.frame_rect.top) return frame_rect.top < o.frame_rect.top;
+    if (frame_rect.right != o.frame_rect.right) return frame_rect.right < o.frame_rect.right;
+    return frame_rect.bottom < o.frame_rect.bottom;
   }
 };
 
@@ -323,19 +368,18 @@ inline bool compute_dwm_thumbnail_source_rect(const RECT &win_rect,
   return true;
 }
 
-// Clip a thumbnail's destination rect to an arbitrary viewport clip rectangle
-// @clip_rect and proportionally crop @base_src so DWM never renders outside
-// the allowed band (e.g. during vertical remote-monitor peek slides over the
-// search bar, workspace thumbnails bar, or dash) while preserving 1:1 scale.
-inline bool clip_dwm_thumbnail_to_rect(const RECT &dest,
-                                       const RECT &base_src,
-                                       const RECT &clip_rect,
-                                       RECT *out_dest,
-                                       RECT *out_src) {
-  if (out_dest == nullptr || out_src == nullptr ||
-      clip_rect.right <= clip_rect.left || clip_rect.bottom <= clip_rect.top) {
+// Clip a thumbnail's destination rect to the Overview client viewport
+// [0, view_w] x [0, view_h] and proportionally crop @base_src so DWM never
+// receives negative coordinates (e.g. a fullscreen window extending behind the
+// 32px top panel or a workspace sliding off-screen) while preserving 1:1 scale.
+inline bool clip_dwm_thumbnail_to_viewport(const RECT &dest,
+                                           const RECT &base_src,
+                                           int view_w,
+                                           int view_h,
+                                           RECT *out_dest,
+                                           RECT *out_src) {
+  if (out_dest == nullptr || out_src == nullptr || view_w <= 0 || view_h <= 0)
     return false;
-  }
   const LONG dw = dest.right - dest.left;
   const LONG dh = dest.bottom - dest.top;
   const LONG sw = base_src.right - base_src.left;
@@ -344,10 +388,10 @@ inline bool clip_dwm_thumbnail_to_rect(const RECT &dest,
     return false;
 
   RECT vis{
-      std::max<LONG>(dest.left, clip_rect.left),
-      std::max<LONG>(dest.top, clip_rect.top),
-      std::min<LONG>(dest.right, clip_rect.right),
-      std::min<LONG>(dest.bottom, clip_rect.bottom),
+      std::max<LONG>(dest.left, 0),
+      std::max<LONG>(dest.top, 0),
+      std::min<LONG>(dest.right, static_cast<LONG>(view_w)),
+      std::min<LONG>(dest.bottom, static_cast<LONG>(view_h)),
   };
   if (vis.right <= vis.left || vis.bottom <= vis.top)
     return false;
@@ -375,20 +419,24 @@ inline bool clip_dwm_thumbnail_to_rect(const RECT &dest,
   return true;
 }
 
-// Clip a thumbnail's destination rect to the Overview client viewport
-// [0, view_w] x [0, view_h] and proportionally crop @base_src so DWM never
-// receives negative coordinates (e.g. a fullscreen window extending behind the
-// 32px top panel or a workspace sliding off-screen) while preserving 1:1 scale.
-inline bool clip_dwm_thumbnail_to_viewport(const RECT &dest,
-                                           const RECT &base_src,
-                                           int view_w,
-                                           int view_h,
-                                           RECT *out_dest,
-                                           RECT *out_src) {
-  if (view_w <= 0 || view_h <= 0)
-    return false;
-  const RECT clip{0, 0, static_cast<LONG>(view_w), static_cast<LONG>(view_h)};
-  return clip_dwm_thumbnail_to_rect(dest, base_src, clip, out_dest, out_src);
+// Return true when an Overview relayout/rebuild must be deferred until the
+// active window-thumbnail drag finishes so background resync timers or desktop
+// events can never silently reset an in-flight drag.
+inline bool should_defer_overview_rebuild_for_drag(bool drag_active,
+                                                   int drag_slot) {
+  return drag_active || drag_slot >= 0;
+}
+
+// Return true when a mouse-initiated Overview slot drag whose GTK gesture was
+// cancelled/ended early (e.g. Win32 capture/grab break across monitors or
+// overlays) should continue tracking via VBlank cursor + primary-button polling
+// instead of spontaneously dropping the dragged window.
+inline bool should_continue_drag_via_button_poll(bool drag_active,
+                                                 bool is_mouse_drag,
+                                                 bool primary_button_down,
+                                                 bool touch_multi_locked) {
+  return drag_active && is_mouse_drag && primary_button_down &&
+         !touch_multi_locked;
 }
 
 // Compute bounded aspect-preserving decode dimensions for a wallpaper image so
@@ -722,24 +770,44 @@ inline HMONITOR resolve_flick_target_monitor(
 }
 
 // Map a raw HID digitizer logical (X, Y) coordinate into physical screen pixels
-// on the touchscreen's monitor rect. Handles both standard [0, max] and signed
-// logical bounds cleanly.
+// on the touchscreen's monitor rect, compensating for Windows display rotation
+// (DMDO_DEFAULT / DMDO_90 / DMDO_180 / DMDO_270). Raw HID digitizers always
+// report unrotated native panel axes, whereas WM_POINTER / GDK apply rotation.
 inline POINT map_hid_touch_to_screen_pt(LONG raw_x,
                                         LONG x_min,
                                         LONG x_max,
                                         LONG raw_y,
                                         LONG y_min,
                                         LONG y_max,
-                                        const RECT& mon_rect) {
+                                        const RECT& mon_rect,
+                                        DWORD display_orientation = DMDO_DEFAULT) {
   const double xr = static_cast<double>(std::max<LONG>(x_max - x_min, 1));
   const double yr = static_cast<double>(std::max<LONG>(y_max - y_min, 1));
   const double nx = std::clamp(static_cast<double>(raw_x - x_min) / xr, 0.0, 1.0);
   const double ny = std::clamp(static_cast<double>(raw_y - y_min) / yr, 0.0, 1.0);
+  double sx = nx;
+  double sy = ny;
+  switch (display_orientation) {
+    case DMDO_90:
+      sx = 1.0 - ny;
+      sy = nx;
+      break;
+    case DMDO_180:
+      sx = 1.0 - nx;
+      sy = 1.0 - ny;
+      break;
+    case DMDO_270:
+      sx = ny;
+      sy = 1.0 - nx;
+      break;
+    default:
+      break;
+  }
   const double mw = static_cast<double>(std::max<LONG>(mon_rect.right - mon_rect.left, 1));
   const double mh = static_cast<double>(std::max<LONG>(mon_rect.bottom - mon_rect.top, 1));
   POINT out{};
-  out.x = mon_rect.left + static_cast<LONG>(std::lround(nx * mw));
-  out.y = mon_rect.top + static_cast<LONG>(std::lround(ny * mh));
+  out.x = mon_rect.left + static_cast<LONG>(std::lround(sx * mw));
+  out.y = mon_rect.top + static_cast<LONG>(std::lround(sy * mh));
   return out;
 }
 
@@ -897,16 +965,72 @@ struct RawTouchFrameTracker {
   }
 };
 
+// Screen bezel / edge zones for full-screen single-finger touch gestures.
+enum class ScreenEdgeZone {
+  None = 0,
+  Top,
+  Bottom,
+  Left,
+  Right,
+};
+
+inline int compute_bottom_edge_zone_px(const RECT& mon_rect) {
+  const int mon_w = std::max<int>(mon_rect.right - mon_rect.left, 1);
+  const int mon_h = std::max<int>(mon_rect.bottom - mon_rect.top, 1);
+  const int min_dim = std::min(mon_w, mon_h);
+  return std::clamp(static_cast<int>(std::lround(min_dim * 0.036)), 28, 48);
+}
+
+inline int compute_side_edge_zone_px(const RECT& mon_rect) {
+  const int mon_w = std::max<int>(mon_rect.right - mon_rect.left, 1);
+  const int mon_h = std::max<int>(mon_rect.bottom - mon_rect.top, 1);
+  const int min_dim = std::min(mon_w, mon_h);
+  return std::clamp(static_cast<int>(std::lround(min_dim * 0.028)), 20, 40);
+}
+
+inline int compute_top_left_corner_zone_px(const RECT& mon_rect,
+                                           int panel_h_px) {
+  const int mon_w = std::max<int>(mon_rect.right - mon_rect.left, 1);
+  const int mon_h = std::max<int>(mon_rect.bottom - mon_rect.top, 1);
+  const int min_dim = std::min(mon_w, mon_h);
+  return std::max(panel_h_px + 28,
+                  std::clamp(static_cast<int>(std::lround(min_dim * 0.065)),
+                             56, 112));
+}
+
+inline bool is_in_top_left_corner_zone(POINT pt,
+                                       const RECT& mon_rect,
+                                       int panel_h_px) {
+  const int corner_px = compute_top_left_corner_zone_px(mon_rect, panel_h_px);
+  return pt.x >= mon_rect.left && pt.x <= mon_rect.left + corner_px &&
+         pt.y >= mon_rect.top && pt.y <= mon_rect.top + corner_px;
+}
+
+inline ScreenEdgeZone classify_screen_edge_zone(POINT pt,
+                                                const RECT& mon_rect,
+                                                int panel_h_px) {
+  const int top_zone = std::max(panel_h_px + 12, 44);
+  const int bottom_zone = compute_bottom_edge_zone_px(mon_rect);
+  const int side_zone = compute_side_edge_zone_px(mon_rect);
+  if (pt.y >= mon_rect.bottom - bottom_zone)
+    return ScreenEdgeZone::Bottom;
+  if (pt.y <= mon_rect.top + top_zone)
+    return ScreenEdgeZone::Top;
+  if (pt.x <= mon_rect.left + side_zone)
+    return ScreenEdgeZone::Left;
+  if (pt.x >= mon_rect.right - side_zone)
+    return ScreenEdgeZone::Right;
+  return ScreenEdgeZone::None;
+}
+
 // Desktop-level global touchscreen gestures recognized via Raw HID Digitizer
 // (UsagePage 0x0D / Usage 0x04) while Overview is closed (#26).
 enum class DesktopTouchGestureAction {
   None = 0,
-  OpenOverview,       // 3-finger swipe up, bottom-edge 1-finger up, or top-left 1-finger down
+  OpenOverview,       // 3-finger up, bottom-edge up, or top-left corner inward
   ShowDesktop,        // 3-finger swipe down on desktop
-  WorkspaceNext,      // 3-finger or 4-finger swipe left (natural GNOME direction)
-  WorkspacePrev,      // 3-finger or 4-finger swipe right (natural GNOME direction)
-  OpenCalendar,       // top-center 1-finger swipe down
-  OpenQuickSettings,  // top-right 1-finger swipe down
+  WorkspaceNext,      // 3/4-finger swipe left or bottom-edge swipe left
+  WorkspacePrev,      // 3/4-finger swipe right or bottom-edge swipe right
 };
 
 // Pure host-testable classifier for global desktop touchscreen gestures.
@@ -947,33 +1071,84 @@ inline DesktopTouchGestureAction resolve_desktop_touchscreen_gesture(
     return DesktopTouchGestureAction::None;
   }
 
-  // 1-finger edge swipes (bottom-edge up -> Overview; top-edge down ->
-  // Overview / Calendar / Quick Settings by horizontal third). Never fire if
-  // 2+ fingers ever touched during this gesture.
-  if (max_fingers == 1 && elapsed_us <= 800000) {
-    const int top_zone = std::max(panel_h_px + 12, 44);
-    const int bottom_zone = std::max(28, mon_h / 45);
-    const double edge_thresh =
-        std::clamp(static_cast<double>(min_dim) * 0.045, 48.0, 96.0);
-
-    if (first_start_pt.y >= mon_rect.bottom - bottom_zone &&
-        avg_dy <= -edge_thresh && ady > adx * 1.35) {
-      return DesktopTouchGestureAction::OpenOverview;
+  // Full-screen 1-finger edge/corner gestures (never fire if 2+ fingers ever
+  // touched during the gesture).
+  if (max_fingers == 1 && elapsed_us <= 1200000) {
+    // Top-left corner inward diagonal swipe -> Open Overview (triggers live
+    // as soon as threshold is crossed, or on lift for quick flicks).
+    if (is_in_top_left_corner_zone(first_start_pt, mon_rect, panel_h_px)) {
+      if (is_gesture_end || active_fingers == 1) {
+        const double corner_thresh =
+            std::clamp(static_cast<double>(min_dim) * 0.055, 56.0, 120.0);
+        const double min_axis = corner_thresh * 0.30;
+        if (avg_dx >= min_axis && avg_dy >= min_axis &&
+            std::hypot(avg_dx, avg_dy) >= corner_thresh) {
+          return DesktopTouchGestureAction::OpenOverview;
+        }
+      }
     }
-    if (first_start_pt.y <= mon_rect.top + top_zone &&
-        avg_dy >= edge_thresh && ady > adx * 1.35) {
-      const double rel_x =
-          static_cast<double>(first_start_pt.x - mon_rect.left) /
-          static_cast<double>(mon_w);
-      if (rel_x < 0.33)
-        return DesktopTouchGestureAction::OpenOverview;
-      if (rel_x < 0.67)
-        return DesktopTouchGestureAction::OpenCalendar;
-      return DesktopTouchGestureAction::OpenQuickSettings;
+
+    // Bottom-edge discrete swipes fire on finger lift (continuous bottom-edge
+    // upward scrub is handled directly in Branch B).
+    if (is_gesture_end) {
+      const double edge_thresh =
+          std::clamp(static_cast<double>(min_dim) * 0.045, 48.0, 96.0);
+      const ScreenEdgeZone zone =
+          classify_screen_edge_zone(first_start_pt, mon_rect, panel_h_px);
+      if (zone == ScreenEdgeZone::Bottom) {
+        if (avg_dy <= -edge_thresh && ady > adx * 1.35)
+          return DesktopTouchGestureAction::OpenOverview;
+        if (adx >= edge_thresh && adx > ady * 1.40) {
+          return (avg_dx < 0.0) ? DesktopTouchGestureAction::WorkspaceNext
+                                : DesktopTouchGestureAction::WorkspacePrev;
+        }
+      }
     }
   }
 
   return DesktopTouchGestureAction::None;
+}
+
+// Single-finger full-screen bezel/edge gestures while Overview is open.
+enum class OverviewEdgeSwipeAction {
+  None = 0,
+  BackOrDismiss,      // left-edge right or right-edge left (Overview "Back")
+};
+
+inline OverviewEdgeSwipeAction resolve_overview_edge_swipe(
+    POINT first_start_pt,
+    double dx,
+    double dy,
+    const RECT& mon_rect,
+    int panel_h_px,
+    int64_t elapsed_us) {
+  if (elapsed_us > 1200000)
+    return OverviewEdgeSwipeAction::None;
+  const int mon_w = std::max<int>(mon_rect.right - mon_rect.left, 1);
+  const int mon_h = std::max<int>(mon_rect.bottom - mon_rect.top, 1);
+  const int min_dim = std::min(mon_w, mon_h);
+  const double edge_thresh =
+      std::clamp(static_cast<double>(min_dim) * 0.045, 48.0, 96.0);
+  const double adx = std::fabs(dx);
+  const double ady = std::fabs(dy);
+  const ScreenEdgeZone zone =
+      classify_screen_edge_zone(first_start_pt, mon_rect, panel_h_px);
+
+  switch (zone) {
+    case ScreenEdgeZone::Left:
+      if (dx >= edge_thresh && adx > ady * 1.45)
+        return OverviewEdgeSwipeAction::BackOrDismiss;
+      break;
+    case ScreenEdgeZone::Right:
+      if (dx <= -edge_thresh && adx > ady * 1.45)
+        return OverviewEdgeSwipeAction::BackOrDismiss;
+      break;
+    case ScreenEdgeZone::Top:
+    case ScreenEdgeZone::Bottom:
+    case ScreenEdgeZone::None:
+      break;
+  }
+  return OverviewEdgeSwipeAction::None;
 }
 
 // Pure host-testable classifier for 3-finger swipes while Overview is open.
@@ -1003,6 +1178,26 @@ inline OverviewTouchSwipeAction resolve_overview_three_finger_swipe(
                           : OverviewTouchSwipeAction::WorkspacePrev;
   }
   return OverviewTouchSwipeAction::None;
+}
+
+// Pure host-testable evaluator for Windows 11's system 3/4-finger touchscreen
+// gesture registry toggle (HKCU\Control Panel\Desktop\TouchGestureSetting):
+//   missing or non-zero => system 3/4-finger touch gestures are ENABLED (may conflict)
+//   0                   => system 3/4-finger touch gestures are DISABLED (conflict-free)
+inline bool evaluate_windows_touch_gesture_setting(bool has_value,
+                                                   uint32_t value) {
+  return !has_value || (value != 0u);
+}
+
+inline bool query_windows_touch_gesture_setting_enabled() {
+  DWORD val = 1u;
+  DWORD sz = sizeof(val);
+  DWORD type = 0;
+  const LSTATUS st = RegGetValueW(HKEY_CURRENT_USER,
+                                  L"Control Panel\\Desktop",
+                                  L"TouchGestureSetting",
+                                  RRF_RT_REG_DWORD, &type, &val, &sz);
+  return evaluate_windows_touch_gesture_setting(st == ERROR_SUCCESS, val);
 }
 
 // Pure lockstep multi-monitor tick dedup helper: when the master (foreground /
@@ -1103,6 +1298,25 @@ inline bool should_costep_peer_overview_view(double self_refresh_hz,
     return false;
   return !should_skip_duplicate_synced_tick(now_us, peer_last_step_us,
                                             peer_frame_budget_us);
+}
+
+// Pure multi-monitor Overview close activation rule: determine whether a
+// closing OverviewView should claim & transfer Win32 foreground to the pending
+// target window right now (BEFORE hiding its own m_hwnd).
+// Crucially, if the closing view currently owns GetForegroundWindow(), it MUST
+// transfer foreground to @g_pending_activate_hwnd immediately — even when the
+// target window lives on another monitor — so hiding the foreground Overview
+// HWND never hands Win32 foreground back to the previously active window and
+// strips our process of foreground lock before the sibling view closes.
+inline bool should_take_pending_activate_on_hide(bool has_pending,
+                                                 bool same_monitor,
+                                                 bool was_overview_fg,
+                                                 bool other_view_open,
+                                                 bool other_view_visible) {
+  if (!has_pending)
+    return false;
+  return same_monitor || was_overview_fg ||
+         (!other_view_open && !other_view_visible);
 }
 
 }  // namespace winome

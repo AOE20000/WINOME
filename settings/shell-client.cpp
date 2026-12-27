@@ -200,6 +200,7 @@ bool apply_local_kv(WinomeConfig* cfg,
   if (key == "parse_title_unread_badges")     { cfg->parse_title_unread_badges = b; return true; }
   if (key == "show_ime_indicator")            { cfg->show_ime_indicator = b; return true; }
   if (key == "touch_gestures_enabled")        { cfg->touch_gestures_enabled = b; return true; }
+  if (key == "allow_windows_snap_bar")        { cfg->allow_windows_snap_bar = b; return true; }
   if (key == "game_quiet_mode")               { cfg->game_quiet_mode = b; return true; }
   if (key == "developer_mode")                { cfg->developer_mode = b; return true; }
   return false;
@@ -1313,6 +1314,18 @@ bool send_plugin_ui_event(const std::string& plugin_id,
   std::string resp;
   return shell_ipc_query(req, &resp, 1500) &&
          resp.find("\"ok\":true") != std::string::npos;
+}
+
+bool poll_shell_events(uint64_t after_seq, ShellEventsPollResult* out) {
+  if (out == nullptr)
+    return false;
+  char req[96];
+  std::snprintf(req, sizeof(req), "{\"cmd\":\"events.poll\",\"index\":%llu}",
+                static_cast<unsigned long long>(after_seq));
+  std::string resp;
+  if (!shell_ipc_query(req, &resp, 450))
+    return false;
+  return parse_shell_events_poll_json(resp, out);
 }
 
 std::string normalize_panel_id(const std::string& raw) {

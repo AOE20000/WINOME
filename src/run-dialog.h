@@ -80,10 +80,37 @@ bool execute_run_command_string_ex(const std::string& raw_cmd,
                                    const RunDialogCallbacks& cbs,
                                    std::string* out_err);
 
+// Build CLI arguments for spawning the isolated out-of-process Alt+F2 helper
+// (`winome.exe --run-dialog --shell-pid <pid> [--open] [--safe-mode]`).
+inline std::wstring build_run_dialog_helper_args(DWORD shell_pid,
+                                                 bool open_immediately,
+                                                 bool safe_mode) {
+  std::wstring args = L"--run-dialog";
+  if (shell_pid != 0) {
+    args += L" --shell-pid ";
+    args += std::to_wstring(shell_pid);
+  }
+  if (open_immediately)
+    args += L" --open";
+  if (safe_mode)
+    args += L" --safe-mode";
+  return args;
+}
+
 void run_dialog_init(const RunDialogCallbacks& cbs);
 void run_dialog_open();
 void run_dialog_close();
 void run_dialog_toggle();
 void run_dialog_toggle_async();
+void run_dialog_shutdown_helper();
+
+// Entry point for the independent out-of-process Alt+F2 Run Dialog helper
+// (`winome.exe --run-dialog`). Runs on its own GTK4 loop so Alt+F2 remains
+// responsive (and can rescue/restart a hung shell via `r` / `quit`) even if
+// the main shell's UI thread is completely stalled.
+int run_standalone_run_dialog_main(DWORD shell_pid,
+                                   bool open_immediately,
+                                   bool safe_mode,
+                                   void (*emergency_restore_cb)() = nullptr);
 
 }  // namespace winome

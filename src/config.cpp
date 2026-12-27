@@ -278,6 +278,7 @@ void sanitize_config(WinomeConfig* cfg) {
   if (cfg->font_profile != "system" && cfg->font_profile != "adwaita")
     cfg->font_profile = "system";
   cfg->hot_corner_cooldown_ms = std::clamp(cfg->hot_corner_cooldown_ms, 100, 5000);
+  cfg->animation_speed_percent = std::clamp(cfg->animation_speed_percent, 25, 400);
 }
 
 bool read_file_utf8(const std::wstring& path, std::string* out) {
@@ -556,6 +557,24 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += ",";
   out += nl;
   out += ind;
+  out += "\"allow_windows_snap_bar\":";
+  out += sp;
+  out += cfg.allow_windows_snap_bar ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"animations_enabled\":";
+  out += sp;
+  out += cfg.animations_enabled ? "true" : "false";
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"animation_speed_percent\":";
+  out += sp;
+  out += std::to_string(cfg.animation_speed_percent);
+  out += ",";
+  out += nl;
+  out += ind;
   out += "\"game_quiet_mode\":";
   out += sp;
   out += cfg.game_quiet_mode ? "true" : "false";
@@ -721,6 +740,12 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_bool(json, &pos, &cfg.show_ime_indicator);
     else if (key == "touch_gestures_enabled")
       ok = parse_json_bool(json, &pos, &cfg.touch_gestures_enabled);
+    else if (key == "animations_enabled")
+      ok = parse_json_bool(json, &pos, &cfg.animations_enabled);
+    else if (key == "animation_speed_percent")
+      ok = parse_json_int(json, &pos, &cfg.animation_speed_percent);
+    else if (key == "allow_windows_snap_bar")
+      ok = parse_json_bool(json, &pos, &cfg.allow_windows_snap_bar);
     else if (key == "game_quiet_mode")
       ok = parse_json_bool(json, &pos, &cfg.game_quiet_mode);
     else if (key == "developer_mode")

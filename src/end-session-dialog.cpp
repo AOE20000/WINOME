@@ -13,6 +13,8 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
+#include "shell-layer-manager.h"
+#include "ui-scale.h"
 
 #include <gtk/gtk.h>
 #include <gdk/win32/gdkwin32.h>
@@ -22,6 +24,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -41,7 +44,9 @@ struct EndSessionState {
   GtkWidget* desc_label = nullptr;           // .message-dialog-description
   GtkWidget* cancel_btn = nullptr;
   GtkWidget* confirm_btn = nullptr;
+  ShellOverlayShowPipeline show_pipeline;
   std::vector<GtkWidget*> extra_lightboxes;  // secondary monitor dimmers
+  std::vector<std::unique_ptr<ShellOverlayShowPipeline>> extra_pipelines;
   guint timer_id = 0;
   gint64 start_monotonic_us = 0;
   int total_seconds = kDefaultCountdownSeconds;
@@ -68,33 +73,32 @@ std::string current_display_user_name() {
   return {};
 }
 
-void place_fullscreen_lightbox(GtkWidget* win, const RECT& mon_rc,
-                               bool activate) {
-  if (win == nullptr)
-    return;
-  GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(win));
-  if (surf == nullptr)
-    return;
-  HWND hwnd = static_cast<HWND>(gdk_win32_surface_get_handle(surf));
+bool prepare_fullscreen_lightbox_rect(HWND hwnd,
+                                      const RECT& mon_rc,
+                                      RECT* out_rect) {
   if (hwnd == nullptr || !IsWindow(hwnd))
-    return;
+    return false;
 
   LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
   SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
                     (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & ~WS_EX_APPWINDOW);
+  harden_shell_overlay_hwnd(hwnd, false);
 
   const int x = mon_rc.left;
   const int y = mon_rc.top;
   const int w = std::max<int>(mon_rc.right - mon_rc.left, 1);
   const int h = std::max<int>(mon_rc.bottom - mon_rc.top, 1);
-  UINT flags = SWP_SHOWWINDOW | (activate ? 0u : SWP_NOACTIVATE);
-  SetWindowPos(hwnd, HWND_TOPMOST, x, y, w, h, flags);
-  if (activate) {
-    winome::acquire_shell_foreground(hwnd);
-  }
+  if (out_rect != nullptr)
+    *out_rect = RECT{x, y, x + w, y + h};
+  return true;
 }
 
 void destroy_extra_lightboxes() {
+  for (auto& pipe : g_dlg.extra_pipelines) {
+    if (pipe)
+      pipe->cancel(true);
+  }
+  g_dlg.extra_pipelines.clear();
   std::vector<GtkWidget*> extras = std::move(g_dlg.extra_lightboxes);
   g_dlg.extra_lightboxes.clear();
   for (GtkWidget* w : extras) {
@@ -278,6 +282,7 @@ void on_dialog_destroy(GtkWidget* widget, gpointer ud G_GNUC_UNUSED) {
     g_source_remove(g_dlg.timer_id);
     g_dlg.timer_id = 0;
   }
+  g_dlg.show_pipeline.cancel(true);
   destroy_extra_lightboxes();
   g_dlg.window = nullptr;
   g_dlg.dialog_card = nullptr;
@@ -311,18 +316,6 @@ GtkWidget* create_secondary_lightbox_window(const MonitorDescriptor& mon) {
   gtk_window_set_default_size(GTK_WINDOW(win), log_w, log_h);
   gtk_widget_set_opacity(win, 0.0);
 
-  auto* rc_copy = new RECT(mon.monitor_rect);
-  g_object_set_data_full(G_OBJECT(win), "winome-mon-rc", rc_copy,
-                         [](gpointer p) { delete static_cast<RECT*>(p); });
-  g_signal_connect(win, "map",
-                   G_CALLBACK(+[](GtkWidget* w, gpointer) {
-                     if (auto* rc = static_cast<RECT*>(
-                             g_object_get_data(G_OBJECT(w), "winome-mon-rc"))) {
-                       place_fullscreen_lightbox(w, *rc, false);
-                     }
-                   }),
-                   nullptr);
-
   // Clicking or pressing Escape on a secondary monitor dimmer keeps focus on
   // the primary modal dialog (Escape cancels).
   GtkEventController* key_ctrl = gtk_event_controller_key_new();
@@ -338,9 +331,20 @@ GtkWidget* create_secondary_lightbox_window(const MonitorDescriptor& mon) {
       }),
       nullptr);
 
-  gtk_widget_realize(win);
-  place_fullscreen_lightbox(win, mon.monitor_rect, false);
-  gtk_widget_set_visible(win, TRUE);
+  auto pipe = std::make_unique<ShellOverlayShowPipeline>();
+  ShellOverlayShowConfig cfg{};
+  cfg.band = ShellLayerBand::L1_EmergencyModal;
+  cfg.sub_order = shell_layer_sub::kL1EndSessionBackdrop;
+  cfg.monitor = mon.hmonitor;
+  cfg.activate_foreground = false;
+  cfg.fade_widget = win;
+  cfg.fade_duration_ms = kModalFadeMs;
+  const RECT mon_rc = mon.monitor_rect;
+  cfg.compute_rect = [mon_rc](HWND hwnd, RECT* out_rc) {
+    return prepare_fullscreen_lightbox_rect(hwnd, mon_rc, out_rc);
+  };
+  pipe->begin_show(win, cfg);
+  g_dlg.extra_pipelines.push_back(std::move(pipe));
   return win;
 }
 
@@ -617,7 +621,13 @@ void show_end_session_dialog(EndSessionAction action,
   gtk_box_append(GTK_BOX(btns), confirm_btn);
 
   gtk_box_append(GTK_BOX(box), btns);
-  gtk_box_append(GTK_BOX(lightbox), box);
+  GtkWidget* card_scale_bin = winome_ui_scale_bin_new(box);
+  gtk_widget_set_halign(card_scale_bin, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign(card_scale_bin, GTK_ALIGN_CENTER);
+  gtk_widget_set_hexpand(card_scale_bin, TRUE);
+  gtk_widget_set_vexpand(card_scale_bin, TRUE);
+  winome_ui_scale_bin_sync_for_monitor(card_scale_bin, primary_desc.hmonitor);
+  gtk_box_append(GTK_BOX(lightbox), card_scale_bin);
   gtk_window_set_child(GTK_WINDOW(dlg), lightbox);
 
   GtkEventController* key_ctrl = gtk_event_controller_key_new();
@@ -636,18 +646,6 @@ void show_end_session_dialog(EndSessionAction action,
       nullptr);
   g_signal_connect(dlg, "destroy", G_CALLBACK(on_dialog_destroy), nullptr);
 
-  auto* rc_copy = new RECT(primary_desc.monitor_rect);
-  g_object_set_data_full(G_OBJECT(dlg), "winome-mon-rc", rc_copy,
-                         [](gpointer p) { delete static_cast<RECT*>(p); });
-  g_signal_connect(dlg, "map",
-                   G_CALLBACK(+[](GtkWidget* w, gpointer) {
-                     if (auto* rc = static_cast<RECT*>(
-                             g_object_get_data(G_OBJECT(w), "winome-mon-rc"))) {
-                       place_fullscreen_lightbox(w, *rc, true);
-                     }
-                   }),
-                   nullptr);
-
   const int scale = std::max<int>(
       static_cast<int>(std::lround(primary_desc.dpi_x / 96.0)), 1);
   const int log_w = std::max<int>(
@@ -659,20 +657,27 @@ void show_end_session_dialog(EndSessionAction action,
   gtk_window_set_default_size(GTK_WINDOW(dlg), log_w, log_h);
   gtk_widget_set_opacity(dlg, 0.0);
 
-  gtk_widget_realize(dlg);
-  place_fullscreen_lightbox(dlg, primary_desc.monitor_rect, true);
-  gtk_widget_set_visible(dlg, TRUE);
-  gtk_window_present(GTK_WINDOW(dlg));
-  // Do not light up a :focus-visible ring on Cancel immediately on mouse open
-  // or screenshot; Escape cancels and Tab/Arrow focuses starting from Cancel.
-  gtk_window_set_focus(GTK_WINDOW(dlg), nullptr);
-  gtk_window_set_focus_visible(GTK_WINDOW(dlg), FALSE);
-
-  for (GtkWidget* extra : g_dlg.extra_lightboxes) {
-    if (extra != nullptr && GTK_IS_WIDGET(extra))
-      tween_opacity(extra, 0.0, 1.0, kModalFadeMs, Ease::ease_out_quad);
-  }
-  tween_opacity(dlg, 0.0, 1.0, kModalFadeMs, Ease::ease_out_quad);
+  ShellOverlayShowConfig primary_cfg{};
+  primary_cfg.band = ShellLayerBand::L1_EmergencyModal;
+  primary_cfg.sub_order = shell_layer_sub::kL1EndSessionPrimary;
+  primary_cfg.monitor = primary_desc.hmonitor;
+  primary_cfg.activate_foreground = true;
+  primary_cfg.fade_widget = dlg;
+  primary_cfg.fade_duration_ms = kModalFadeMs;
+  const RECT primary_rc = primary_desc.monitor_rect;
+  primary_cfg.compute_rect = [primary_rc](HWND hwnd, RECT* out_rc) {
+    return prepare_fullscreen_lightbox_rect(hwnd, primary_rc, out_rc);
+  };
+  primary_cfg.on_revealed = [](HWND /*hwnd*/) {
+    if (g_dlg.window != nullptr && GTK_IS_WIDGET(g_dlg.window)) {
+      gtk_window_present(GTK_WINDOW(g_dlg.window));
+      // Do not light up a :focus-visible ring on Cancel immediately on mouse
+      // open or screenshot; Escape cancels and Tab/Arrow focuses from Cancel.
+      gtk_window_set_focus(GTK_WINDOW(g_dlg.window), nullptr);
+      gtk_window_set_focus_visible(GTK_WINDOW(g_dlg.window), FALSE);
+    }
+  };
+  g_dlg.show_pipeline.begin_show(dlg, primary_cfg);
 
   g_dlg.timer_id = g_timeout_add_seconds(1, on_countdown_tick, nullptr);
 }
@@ -683,6 +688,7 @@ void close_end_session_dialog() {
     g_source_remove(g_dlg.timer_id);
     g_dlg.timer_id = 0;
   }
+  g_dlg.show_pipeline.cancel(true);
   destroy_extra_lightboxes();
   if (g_dlg.window != nullptr) {
     GtkWidget* w = g_dlg.window;

@@ -8,6 +8,8 @@
 #include "fullscreen-watcher.h"
 #include "host-utils.h"
 #include "native-taskbar.h"
+#include "shell-layer-manager.h"
+#include "ui-scale.h"
 
 #include <dwmapi.h>
 #include <gdk/win32/gdkwin32.h>
@@ -78,7 +80,11 @@ struct MonitorManagerState {
   guint launch_watch_timer_id = 0;
   HMONITOR launch_target_mon = nullptr;
   RECT launch_target_work{};
+  gint64 launch_start_ms = 0;
   gint64 launch_deadline_ms = 0;
+  DWORD launch_preferred_pid = 0;
+  HWND launch_initial_fg = nullptr;
+  bool launch_allow_existing_fg = false;
   std::unordered_set<HWND> launch_baseline;
 };
 
@@ -184,11 +190,8 @@ int resolved_panel_height() {
 
 int resolved_physical_panel_height(HMONITOR mon, const RECT& mon_rect) {
   const int logical_h = resolved_panel_height();
-  UINT dx = 96;
-  UINT dy = 96;
-  if (mon != nullptr)
-    query_monitor_dpi(mon, &dx, &dy);
-  const int scaled = compute_panel_physical_height_for_dpi(logical_h, dy);
+  const MonitorUiScale s = ui_scale_for_monitor(mon);
+  const int scaled = compute_fractional_panel_height_px(logical_h, s);
   return clamp_panel_height_for_monitor(mon_rect, scaled, 32);
 }
 
@@ -249,7 +252,14 @@ bool has_visible_secondary_taskbar_on_monitor(HMONITOR hmon) {
 void apply_secondary_monitor_workarea(SecondaryPanelSlot* slot,
                                       HMONITOR hmon,
                                       const RECT& mon_rect,
-                                      int panel_h) {
+                                      int panel_h,
+                                      int* out_retry_delay_ms = nullptr) {
+  auto record_retry = [&](int delay_ms) {
+    if (out_retry_delay_ms == nullptr || delay_ms <= 0)
+      return;
+    if (*out_retry_delay_ms <= 0 || delay_ms < *out_retry_delay_ms)
+      *out_retry_delay_ms = delay_ms;
+  };
   if (hmon == nullptr || panel_h <= 0 ||
       mon_rect.right <= mon_rect.left || mon_rect.bottom <= mon_rect.top) {
     return;
@@ -282,16 +292,28 @@ void apply_secondary_monitor_workarea(SecondaryPanelSlot* slot,
     }
     return;
   }
-  if (NativeTaskbar::is_rehide_contending())
+  if (NativeTaskbar::is_rehide_contending()) {
+    record_retry(static_cast<int>(TaskbarRehideTracker::kWorkareaSettleCooldownMs));
     return;
+  }
   const bool bg_fs = is_monitor_bg_fullscreen(hmon);
   if (bg_fs)
     return;
   if (slot != nullptr) {
     const WorkareaAssertAction act = slot->workarea_guard.evaluate(
         now_ms, want, mi.rcWork, true, false, false, bg_fs);
-    if (act != WorkareaAssertAction::Apply)
+    if (act != WorkareaAssertAction::Apply) {
+      if (act == WorkareaAssertAction::DeferBackoff ||
+          act == WorkareaAssertAction::DeferCooldown) {
+        const int defer_ms = slot->workarea_guard.remaining_defer_ms(now_ms);
+        g_print("[workarea-sec] defer: %s %dms current=(%ld,%ld,%ld,%ld) want=(%ld,%ld,%ld,%ld)\n",
+                act == WorkareaAssertAction::DeferBackoff ? "backoff" : "cooldown",
+                defer_ms, mi.rcWork.left, mi.rcWork.top, mi.rcWork.right,
+                mi.rcWork.bottom, want.left, want.top, want.right, want.bottom);
+        record_retry(defer_ms);
+      }
       return;
+    }
   }
   const RECT old_work = mi.rcWork;
   if (SystemParametersInfoW(SPI_SETWORKAREA, 0, &want, 0)) {
@@ -313,8 +335,11 @@ void destroy_secondary_slot(SecondaryPanelSlot* slot,
   const RECT old_rect = slot->rect;
   slot->window = nullptr;
   slot->hwnd = nullptr;
-  if (hwnd != nullptr && g_mm.cbs.unregister_panel != nullptr)
-    g_mm.cbs.unregister_panel(hwnd);
+  if (hwnd != nullptr) {
+    ShellLayerManager::instance().unregister_window(hwnd);
+    if (g_mm.cbs.unregister_panel != nullptr)
+      g_mm.cbs.unregister_panel(hwnd);
+  }
   if (win != nullptr)
     gtk_window_destroy(GTK_WINDOW(win));
   restore_secondary_monitor_workarea(old_rect, broadcast_change);
@@ -334,9 +359,19 @@ void position_panel_hwnd(HWND hwnd, const RECT& mon_rect, int height,
   if (w <= 0 || height <= 0)
     return;
 
-  const UINT flags = SWP_NOACTIVATE | (show_window ? SWP_SHOWWINDOW : 0u);
-  SetWindowPos(hwnd, top_band ? HWND_TOPMOST : HWND_NOTOPMOST,
-               mon_rect.left, mon_rect.top, w, height, flags);
+  if (top_band) {
+    const RECT panel_rc{mon_rect.left, mon_rect.top, mon_rect.left + w,
+                        mon_rect.top + height};
+    HMONITOR mon = MonitorFromRect(&mon_rect, MONITOR_DEFAULTTONEAREST);
+    ShellLayerManager::instance().place_and_commit(
+        hwnd, ShellLayerBand::L4b_PanelHost, mon, &panel_rc, show_window,
+        /*activate=*/false);
+  } else {
+    ShellLayerManager::instance().unregister_window(hwnd);
+    const UINT flags = SWP_NOACTIVATE | (show_window ? SWP_SHOWWINDOW : 0u);
+    SetWindowPos(hwnd, HWND_NOTOPMOST, mon_rect.left, mon_rect.top, w, height,
+                 flags);
+  }
 
   LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
   LONG_PTR want = (ex & ~WS_EX_APPWINDOW) | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
@@ -366,6 +401,10 @@ void on_secondary_realize(GtkWidget* widget, gpointer user_data) {
   if (slot_mon == nullptr)
     slot_mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
 
+  if (GtkWidget* sbin = static_cast<GtkWidget*>(
+          g_object_get_data(G_OBJECT(widget), "panel-scale-bin"))) {
+    winome_ui_scale_bin_sync_for_monitor(sbin, slot_mon);
+  }
   const int panel_h = resolved_physical_panel_height(slot_mon, *target_rect);
   position_panel_hwnd(hwnd, *target_rect, panel_h, true,
                       !is_monitor_panel_hidden(slot_mon));
@@ -605,6 +644,16 @@ LRESULT CALLBACK watcher_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         const guint delay_ms = static_cast<guint>(std::max(100, raw_delay));
         g_mm.workarea_idle_id =
             g_timeout_add(delay_ms, idle_handle_workarea_change, nullptr);
+      } else if (area != nullptr &&
+                 (_wcsicmp(area, L"ConvertibleSlateMode") == 0 ||
+                  _wcsicmp(area, L"UserInteractionMode") == 0)) {
+        if (ui_scale_refresh_tablet_mode()) {
+          invalidate_monitor_cache();
+          if (g_mm.display_debounce_id != 0)
+            g_source_remove(g_mm.display_debounce_id);
+          g_mm.display_debounce_id =
+              g_timeout_add(120, debounce_display_change, nullptr);
+        }
       } else if (area != nullptr &&
                  (_wcsicmp(area, L"ImmersiveColorSet") == 0 ||
                   _wcsicmp(area, L"WindowsThemeElement") == 0 ||
@@ -1012,7 +1061,10 @@ void monitor_manager_sync_impl(bool emit_display_changed) {
 
   if (!get_config().multi_monitor_panels ||
       g_mm.cbs.create_secondary_panel == nullptr) {
+    const bool had_secondary = !g_mm.secondary_panels.empty();
     destroy_all_secondary_panels(/*broadcast_change=*/false);
+    if (had_secondary && g_mm.cbs.on_workarea_changed != nullptr)
+      g_mm.cbs.on_workarea_changed();
     return;
   }
 
@@ -1093,18 +1145,47 @@ void monitor_manager_sync_impl(bool emit_display_changed) {
     }
   }
   monitor_manager_apply_secondary_workareas();
+  if (g_mm.cbs.on_workarea_changed != nullptr)
+    g_mm.cbs.on_workarea_changed();
 }
 
 }  // namespace
 
-void monitor_manager_apply_secondary_workareas() {
+void monitor_manager_apply_secondary_workareas(int* out_retry_delay_ms) {
+  if (out_retry_delay_ms != nullptr)
+    *out_retry_delay_ms = 0;
   if (!g_mm.initialized || !get_config().multi_monitor_panels)
     return;
   const int panel_h = resolved_panel_height();
   for (auto& slot : g_mm.secondary_panels) {
-    if (slot.hmonitor != nullptr && slot.hwnd != nullptr && IsWindow(slot.hwnd))
-      apply_secondary_monitor_workarea(&slot, slot.hmonitor, slot.rect, panel_h);
+    if (slot.hmonitor != nullptr && slot.hwnd != nullptr && IsWindow(slot.hwnd)) {
+      apply_secondary_monitor_workarea(&slot, slot.hmonitor, slot.rect, panel_h,
+                                       out_retry_delay_ms);
+    }
   }
+}
+
+std::vector<AppBarBandTarget> monitor_manager_secondary_appbar_targets() {
+  std::vector<AppBarBandTarget> out;
+  if (!g_mm.initialized || !get_config().multi_monitor_panels)
+    return out;
+  out.reserve(g_mm.secondary_panels.size());
+  for (const auto& slot : g_mm.secondary_panels) {
+    if (slot.hmonitor == nullptr || slot.window == nullptr)
+      continue;
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (!GetMonitorInfoW(slot.hmonitor, &mi) ||
+        (mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
+      continue;
+    }
+    const int phys_h =
+        resolved_physical_panel_height(slot.hmonitor, mi.rcMonitor);
+    if (phys_h <= 0)
+      continue;
+    out.push_back(AppBarBandTarget{mi.rcMonitor, phys_h});
+  }
+  return out;
 }
 
 void monitor_manager_reset_secondary_workarea_guards() {
@@ -1157,8 +1238,94 @@ UINT monitor_manager_dpi_for_monitor(HMONITOR mon) {
 }
 
 int monitor_manager_panel_physical_height(HMONITOR mon, int logical_h) {
-  return compute_panel_physical_height_for_dpi(
-      logical_h, monitor_manager_dpi_for_monitor(mon));
+  return compute_fractional_panel_height_px(logical_h, ui_scale_for_monitor(mon));
+}
+
+DisplayRotation monitor_manager_get_display_rotation(HMONITOR mon) {
+  if (mon == nullptr)
+    mon = monitor_manager_active_monitor();
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (mon == nullptr || !GetMonitorInfoW(mon, &mi))
+    return DisplayRotation::Deg0;
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  if (!EnumDisplaySettingsExW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm, 0))
+    return DisplayRotation::Deg0;
+  switch (dm.dmDisplayOrientation) {
+    case DMDO_90:
+      return DisplayRotation::Deg90;
+    case DMDO_180:
+      return DisplayRotation::Deg180;
+    case DMDO_270:
+      return DisplayRotation::Deg270;
+    default:
+      return DisplayRotation::Deg0;
+  }
+}
+
+bool monitor_manager_set_display_rotation(HMONITOR mon,
+                                          DisplayRotation target_rot) {
+  if (mon == nullptr)
+    mon = monitor_manager_active_monitor();
+  MONITORINFOEXW mi{};
+  mi.cbSize = sizeof(mi);
+  if (mon == nullptr || !GetMonitorInfoW(mon, &mi))
+    return false;
+
+  DEVMODEW dm{};
+  dm.dmSize = sizeof(dm);
+  if (!EnumDisplaySettingsExW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm, 0))
+    return false;
+
+  DisplayRotation cur_rot = DisplayRotation::Deg0;
+  if (dm.dmDisplayOrientation == DMDO_90)
+    cur_rot = DisplayRotation::Deg90;
+  else if (dm.dmDisplayOrientation == DMDO_180)
+    cur_rot = DisplayRotation::Deg180;
+  else if (dm.dmDisplayOrientation == DMDO_270)
+    cur_rot = DisplayRotation::Deg270;
+
+  if (cur_rot == target_rot)
+    return true;
+
+  DWORD next_w = dm.dmPelsWidth;
+  DWORD next_h = dm.dmPelsHeight;
+  compute_rotated_display_mode(dm.dmPelsWidth, dm.dmPelsHeight, cur_rot,
+                               target_rot, &next_w, &next_h);
+  dm.dmPelsWidth = next_w;
+  dm.dmPelsHeight = next_h;
+  dm.dmDisplayOrientation = static_cast<DWORD>(target_rot);
+  dm.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+
+  if (ChangeDisplaySettingsExW(mi.szDevice, &dm, nullptr, CDS_TEST, nullptr) !=
+      DISP_CHANGE_SUCCESSFUL) {
+    g_print("[mon] rotation CDS_TEST failed dev=%ls target=%u\n", mi.szDevice,
+            static_cast<unsigned>(target_rot));
+    return false;
+  }
+  const LONG res = ChangeDisplaySettingsExW(
+      mi.szDevice, &dm, nullptr, CDS_UPDATEREGISTRY, nullptr);
+  if (res != DISP_CHANGE_SUCCESSFUL) {
+    g_print("[mon] rotation failed dev=%ls target=%u rc=%ld\n", mi.szDevice,
+            static_cast<unsigned>(target_rot), res);
+    return false;
+  }
+  g_print("[mon] rotated dev=%ls %u -> %u (%lux%lu)\n", mi.szDevice,
+          static_cast<unsigned>(cur_rot), static_cast<unsigned>(target_rot),
+          static_cast<unsigned long>(next_w),
+          static_cast<unsigned long>(next_h));
+  invalidate_monitor_cache();
+  if (g_mm.display_debounce_id != 0)
+    g_source_remove(g_mm.display_debounce_id);
+  g_mm.display_debounce_id = g_timeout_add(120, debounce_display_change, nullptr);
+  return true;
+}
+
+bool monitor_manager_rotate_display_clockwise(HMONITOR mon) {
+  const DisplayRotation cur = monitor_manager_get_display_rotation(mon);
+  return monitor_manager_set_display_rotation(
+      mon, next_display_rotation_clockwise(cur));
 }
 
 std::vector<RECT> monitor_manager_secondary_workarea_rects() {
@@ -1180,30 +1347,40 @@ void cancel_launch_watch() {
   }
   g_mm.launch_target_mon = nullptr;
   g_mm.launch_target_work = RECT{};
+  g_mm.launch_start_ms = 0;
   g_mm.launch_deadline_ms = 0;
+  g_mm.launch_preferred_pid = 0;
+  g_mm.launch_initial_fg = nullptr;
+  g_mm.launch_allow_existing_fg = false;
   g_mm.launch_baseline.clear();
 }
 
 bool is_manageable_launched_window(HWND hwnd) {
-  if (hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd))
+  if (hwnd == nullptr || !IsWindow(hwnd) || !IsWindowVisible(hwnd) ||
+      IsIconic(hwnd)) {
     return false;
+  }
   DWORD pid = 0;
   GetWindowThreadProcessId(hwnd, &pid);
   if (pid == 0 || pid == GetCurrentProcessId())
     return false;
   const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
   const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-  if ((style & WS_CHILD) != 0 || (ex & WS_EX_TOOLWINDOW) != 0)
+  if ((style & WS_CHILD) != 0 ||
+      (ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) != 0) {
     return false;
+  }
   if (GetWindow(hwnd, GW_OWNER) != nullptr && (ex & WS_EX_APPWINDOW) == 0)
     return false;
 
   wchar_t cls[128] = {};
   if (GetClassNameW(hwnd, cls, 128) > 0) {
-    if (std::wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+    if (std::wcscmp(cls, L"#32768") == 0 ||
+        std::wcscmp(cls, L"Shell_TrayWnd") == 0 ||
         std::wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0 ||
         std::wcscmp(cls, L"Progman") == 0 ||
-        std::wcscmp(cls, L"WorkerW") == 0) {
+        std::wcscmp(cls, L"WorkerW") == 0 ||
+        is_system_zorder_overlay_class(cls)) {
       return false;
     }
   }
@@ -1229,18 +1406,26 @@ bool is_manageable_launched_window(HWND hwnd) {
 }
 
 struct CollectLaunchCtx {
-  std::vector<HWND>* list = nullptr;
-  const std::unordered_set<HWND>* skip = nullptr;
+  std::vector<LaunchWatchCandidate>* list = nullptr;
+  const std::unordered_set<HWND>* baseline = nullptr;
+  HWND fg = nullptr;
 };
 
 BOOL CALLBACK collect_launch_windows_proc(HWND hwnd, LPARAM lp) {
   auto* ctx = reinterpret_cast<CollectLaunchCtx*>(lp);
   if (ctx == nullptr || ctx->list == nullptr)
     return TRUE;
-  if (ctx->skip != nullptr && ctx->skip->find(hwnd) != ctx->skip->end())
+  if (!is_manageable_launched_window(hwnd))
     return TRUE;
-  if (is_manageable_launched_window(hwnd))
-    ctx->list->push_back(hwnd);
+  DWORD pid = 0;
+  GetWindowThreadProcessId(hwnd, &pid);
+  LaunchWatchCandidate c{};
+  c.hwnd = hwnd;
+  c.pid = pid;
+  c.in_baseline =
+      (ctx->baseline != nullptr && ctx->baseline->find(hwnd) != ctx->baseline->end());
+  c.is_foreground = (hwnd == ctx->fg);
+  ctx->list->push_back(c);
   return TRUE;
 }
 
@@ -1252,21 +1437,24 @@ gboolean launch_monitor_watch_tick(gpointer G_GNUC_UNUSED data) {
     return G_SOURCE_REMOVE;
   }
 
-  std::vector<HWND> current;
-  CollectLaunchCtx ctx{&current, &g_mm.launch_baseline};
+  HWND fg = GetForegroundWindow();
+  std::vector<LaunchWatchCandidate> current;
+  CollectLaunchCtx ctx{&current, &g_mm.launch_baseline, fg};
   EnumWindows(collect_launch_windows_proc, reinterpret_cast<LPARAM>(&ctx));
 
-  HWND fg = GetForegroundWindow();
-  HWND cand = nullptr;
-  for (HWND h : current) {
-    if (h == fg) {
-      cand = h;
-      break;
+  bool allow_unknown_pid_existing = false;
+  if (g_mm.launch_allow_existing_fg && g_mm.launch_preferred_pid == 0 &&
+      (now_ms - g_mm.launch_start_ms) <= 650) {
+    POINT pt{};
+    if (GetCursorPos(&pt) &&
+        MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) == g_mm.launch_target_mon) {
+      allow_unknown_pid_existing = true;
     }
-    if (cand == nullptr)
-      cand = h;
   }
 
+  HWND cand = pick_launched_window_candidate(
+      current, g_mm.launch_initial_fg, g_mm.launch_preferred_pid,
+      g_mm.launch_allow_existing_fg, allow_unknown_pid_existing);
   if (cand == nullptr)
     return G_SOURCE_CONTINUE;
 
@@ -1299,8 +1487,10 @@ gboolean launch_monitor_watch_tick(gpointer G_GNUC_UNUSED data) {
     ShowWindow(cand, SW_MAXIMIZE);
   AllowSetForegroundWindow(ASFW_ANY);
   SetForegroundWindow(cand);
-  g_print("[mon] relocated launched window %p -> mon=%p (%ld,%ld %dx%d)\n",
-          static_cast<void*>(cand), static_cast<void*>(g_mm.launch_target_mon),
+  g_print("[mon] relocated window %p (pid=%lu) -> mon=%p (%ld,%ld %dx%d)\n",
+          static_cast<void*>(cand),
+          static_cast<unsigned long>(g_mm.launch_preferred_pid),
+          static_cast<void*>(g_mm.launch_target_mon),
           dst.left, dst.top, dst_w, dst_h);
 
   g_mm.launch_watch_timer_id = 0;
@@ -1327,7 +1517,10 @@ HMONITOR monitor_manager_monitor_for_widget(GtkWidget* widget) {
   return monitor_manager_active_monitor();
 }
 
-void watch_launched_window_for_monitor(HMONITOR target_monitor) {
+void watch_window_activation_for_monitor(HMONITOR target_monitor,
+                                         DWORD preferred_pid,
+                                         bool allow_existing_foreground,
+                                         int timeout_ms) {
   if (target_monitor == nullptr || !gtk_is_initialized())
     return;
   if (enumerate_monitors().size() <= 1)
@@ -1338,16 +1531,26 @@ void watch_launched_window_for_monitor(HMONITOR target_monitor) {
     return;
 
   cancel_launch_watch();
-  std::vector<HWND> existing;
-  CollectLaunchCtx ctx{&existing, nullptr};
+  std::vector<LaunchWatchCandidate> existing;
+  CollectLaunchCtx ctx{&existing, nullptr, nullptr};
   EnumWindows(collect_launch_windows_proc, reinterpret_cast<LPARAM>(&ctx));
-  for (HWND h : existing)
-    g_mm.launch_baseline.insert(h);
+  for (const auto& c : existing)
+    g_mm.launch_baseline.insert(c.hwnd);
+
+  const gint64 now_ms = g_get_monotonic_time() / 1000;
   g_mm.launch_target_mon = target_monitor;
   g_mm.launch_target_work = mi.rcWork;
-  g_mm.launch_deadline_ms = g_get_monotonic_time() / 1000 + 5000;
+  g_mm.launch_start_ms = now_ms;
+  g_mm.launch_deadline_ms = now_ms + std::max(timeout_ms, 500);
+  g_mm.launch_preferred_pid = preferred_pid;
+  g_mm.launch_initial_fg = GetForegroundWindow();
+  g_mm.launch_allow_existing_fg = allow_existing_foreground;
   g_mm.launch_watch_timer_id =
-      g_timeout_add(120, launch_monitor_watch_tick, nullptr);
+      g_timeout_add(80, launch_monitor_watch_tick, nullptr);
+}
+
+void watch_launched_window_for_monitor(HMONITOR target_monitor) {
+  watch_window_activation_for_monitor(target_monitor, 0, false, 5000);
 }
 
 void monitor_manager_init(HWND primary_panel_hwnd,

@@ -48,6 +48,7 @@
 #include "quick-settings.h"
 #include "run-dialog.h"
 #include "shell-ipc.h"
+#include "shell-layer-manager.h"
 #include "shell-panel.h"
 #include "win-event-hook.h"
 #include "fullscreen-watcher.h"
@@ -227,19 +228,46 @@ verify_and_clear_lingering_top_workarea (const RECT &monitor_rect)
 
   // Give Explorer a short window after ABM_SETSTATE + ShowWindowAsync to
   // finish recalculating the taskbar workarea, then verify no stale top
-  // panel strip (work.top > monitor.top) was carried over.
+  // panel strip (work.top > monitor.top) was carried over on primary or
+  // secondary displays.
+  const bool top_docked = is_native_taskbar_docked_top ();
   for (int pass = 0; pass < 2; ++pass) {
     Sleep (pass == 0 ? 60 : 80);
+    bool any_fixed = false;
     RECT cur {};
-    if (!SystemParametersInfoW (SPI_GETWORKAREA, 0, &cur, 0))
-      break;
-    RECT fixed {};
-    if (winome::compute_repaired_workarea_after_exit (
-            ref_mon, cur, is_native_taskbar_docked_top (), &fixed)) {
-      SystemParametersInfoW (SPI_SETWORKAREA, 0, &fixed, SPIF_SENDCHANGE);
-    } else {
-      break;
+    if (SystemParametersInfoW (SPI_GETWORKAREA, 0, &cur, 0)) {
+      RECT fixed {};
+      if (winome::compute_repaired_workarea_after_exit (
+              ref_mon, cur, top_docked, &fixed)) {
+        SystemParametersInfoW (SPI_SETWORKAREA, 0, &fixed, SPIF_SENDCHANGE);
+        any_fixed = true;
+      }
     }
+    struct SecVerifyCtx {
+      bool top_docked = false;
+      bool any_fixed = false;
+    } sctx{top_docked, false};
+    EnumDisplayMonitors (
+        nullptr, nullptr,
+        +[] (HMONITOR hmon, HDC, LPRECT, LPARAM lp) -> BOOL {
+          auto *ctx = reinterpret_cast<SecVerifyCtx *> (lp);
+          MONITORINFO mi{};
+          mi.cbSize = sizeof (mi);
+          if (ctx == nullptr || !GetMonitorInfoW (hmon, &mi) ||
+              (mi.dwFlags & MONITORINFOF_PRIMARY) != 0) {
+            return TRUE;
+          }
+          RECT fixed {};
+          if (winome::compute_repaired_workarea_after_exit (
+                  mi.rcMonitor, mi.rcWork, ctx->top_docked, &fixed)) {
+            SystemParametersInfoW (SPI_SETWORKAREA, 0, &fixed, SPIF_SENDCHANGE);
+            ctx->any_fixed = true;
+          }
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM> (&sctx));
+    if (!any_fixed && !sctx.any_fixed)
+      break;
   }
 }
 
@@ -787,10 +815,11 @@ position_panel (GtkWidget *panel)
           monitor, winome_shell_panel_height ()),
       32);
 
-  SetWindowPos (hwnd, HWND_TOPMOST,
-                mi.rcMonitor.left, mi.rcMonitor.top,
-                width, height,
-                SWP_SHOWWINDOW | SWP_NOACTIVATE);
+  const RECT panel_rc{mi.rcMonitor.left, mi.rcMonitor.top,
+                      mi.rcMonitor.left + width, mi.rcMonitor.top + height};
+  winome::ShellLayerManager::instance ().place_and_commit (
+      hwnd, winome::ShellLayerBand::L4b_PanelHost, monitor, &panel_rc,
+      /*show_window=*/true, /*activate=*/false);
   winome::tray_host_set_panel_hwnd (hwnd);
 
   // The panel is shell chrome: keep it out of Alt-Tab and the taskbar, and
@@ -853,6 +882,7 @@ position_panel (GtkWidget *panel)
   mm_cbs.on_display_changed = [] (const RECT &primary_rect) {
     g_primary_monitor = primary_rect;
     save_recovery_workarea (g_primary_monitor);
+    winome_shell_panel_sync_scale_all ();
     winome::reset_workarea_assert_guard ();
     winome::NativeTaskbar::request_rehide_async (nullptr, true, false);
     winome::invalidate_brightness_cache ();
@@ -1266,6 +1296,23 @@ create_control_window (void)
           },
           reinterpret_cast<gpointer> (static_cast<intptr_t> (act)));
     };
+    tp_cbs.on_swipe_begin = +[] (winome::SwipeOrientation ori,
+                                 double initial_delta,
+                                 double time_ms) -> bool {
+      const double dist = (ori == winome::SwipeOrientation::Horizontal)
+                              ? winome::swipe_const::kTouchpadBaseWidth
+                              : winome::swipe_const::kTouchpadBaseHeight;
+      return winome::overview_swipe_begin (nullptr, ori, true, dist,
+                                           initial_delta, time_ms, false);
+    };
+    tp_cbs.on_swipe_update = +[] (winome::SwipeOrientation ori,
+                                  double delta, double time_ms) {
+      winome::overview_swipe_update (nullptr, ori, delta, time_ms);
+    };
+    tp_cbs.on_swipe_end = +[] (winome::SwipeOrientation ori,
+                               double time_ms, bool cancelled) {
+      winome::overview_swipe_end (nullptr, ori, time_ms, cancelled);
+    };
     winome::touchpad_gestures_set_enabled (
         winome::get_config ().touch_gestures_enabled);
     winome::touchpad_gestures_attach (g_control_hwnd, tp_cbs);
@@ -1455,6 +1502,8 @@ apply_config_set_kv (const std::string &key, const std::string &val)
     ok = parse_bool (&cfg.show_ime_indicator);
   else if (key == "touch_gestures_enabled")
     ok = parse_bool (&cfg.touch_gestures_enabled);
+  else if (key == "allow_windows_snap_bar")
+    ok = parse_bool (&cfg.allow_windows_snap_bar);
   else if (key == "game_quiet_mode")
     ok = parse_bool (&cfg.game_quiet_mode);
   else if (key == "hot_corner_cooldown_ms") {
@@ -1490,6 +1539,7 @@ apply_config_set_kv (const std::string &key, const std::string &val)
       key == "unify_rounded_corners") {
     schedule_theme_sync_when_idle ();
   }
+  winome::ipc_publish_shell_event ("config.changed", key);
   return true;
 }
 
@@ -1624,7 +1674,7 @@ on_activate (GtkApplication      *app,
         "clock_show_seconds", "show_battery_percentage", "auto_time_sync",
         "custom_win_x_menu", "show_app_unread_badges",
         "parse_title_unread_badges", "show_ime_indicator",
-        "touch_gestures_enabled", "game_quiet_mode",
+        "touch_gestures_enabled", "allow_windows_snap_bar", "game_quiet_mode",
         "hot_corner_cooldown_ms", "language", "clock_format",
         "live_wallpaper_mode", "multi_monitor_workspace_mode",
         "font_profile"};
@@ -2203,12 +2253,16 @@ on_activate (GtkApplication      *app,
                            const std::string &app_name) {
     winome::notify_shell (title, body, app_name);
   };
-  plugin_cbs.plugins_changed = winome::refresh_looking_glass_plugins;
+  plugin_cbs.plugins_changed = +[] () {
+    winome::refresh_looking_glass_plugins ();
+    winome::ipc_publish_shell_event ("plugins.changed");
+  };
   plugin_cbs.ui_slots_changed = +[] () {
     winome_shell_panel_refresh_ui_slots ();
     winome_quick_settings_refresh_ui_slots ();
     winome_calendar_refresh_ui_slots ();
     winome::overview_refresh_search_plugins ();
+    winome::ipc_publish_shell_event ("ui_slots.changed");
   };
   plugin_cbs.dialog_show = +[] (const winome::PluginDialogSpec &spec) {
     winome::show_plugin_dialog_gtk (
@@ -2311,6 +2365,7 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   g_gtk_app = nullptr;
 
   winome::run_dialog_close ();
+  winome::run_dialog_shutdown_helper ();
   winome::close_looking_glass ();
   winome::close_end_session_dialog ();
   winome::close_settings_window ();
@@ -2549,6 +2604,23 @@ main (int argc, char **argv)
     if (std::string (argv[i]) == "--watchdog" && i + 1 < argc) {
       DWORD pid = static_cast<DWORD> (std::strtoul (argv[i + 1], nullptr, 10));
       return run_watchdog_mode (pid, !no_crash_ui);
+    }
+    if (std::string (argv[i]) == "--run-dialog") {
+      DWORD shell_pid = 0;
+      bool open_now = false;
+      for (int j = 1; j < argc; ++j) {
+        const std::string a (argv[j]);
+        if (a == "--shell-pid" && j + 1 < argc)
+          shell_pid = static_cast<DWORD> (std::strtoul (argv[j + 1], nullptr, 10));
+        else if (a == "--open")
+          open_now = true;
+      }
+      init_crash_paths ();
+      return winome::run_standalone_run_dialog_main (
+          shell_pid, open_now, winome::is_safe_mode (), +[] () {
+            apply_and_clear_recovery (true, nullptr, true);
+            winome::restore_suppressed_shell_windows ();
+          });
     }
     if (std::string (argv[i]) == "--crash-ui") {
       return run_watchdog_mode (0, true);

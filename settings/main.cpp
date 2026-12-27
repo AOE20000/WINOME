@@ -164,10 +164,15 @@ void connect_system_worker_best_effort(winome::settings::SettingsContext* ctx,
   opts.domain = "system";
   opts.auto_spawn_standalone = false;
   opts.connect_timeout_ms = connect_timeout_ms;
+  opts.on_event = [ctx](const std::string& ev, const std::string& data) {
+    ctx->dispatch_system_worker_event(ev, data);
+  };
   std::string err;
   if (ctx->system_worker.connect(opts, &err)) {
     winome::WorkerServiceInfo info;
     if (ctx->system_worker.query_info(&info, &err, info_timeout_ms)) {
+      std::string sub_err;
+      (void)ctx->system_worker.subscribe({"system.status"}, &sub_err, 600);
       ctx->system_worker_connected = true;
       ctx->system_worker_info = info;
       return;
@@ -239,9 +244,16 @@ void start_parallel_bootstrap(AppState* state) {
       opts.domain = "system";
       opts.auto_spawn_standalone = false;
       opts.connect_timeout_ms = 350;
+      opts.on_event = [ctx = &state->ctx](const std::string& ev,
+                                          const std::string& data) {
+        ctx->dispatch_system_worker_event(ev, data);
+      };
       std::string err;
       if (state->ctx.system_worker.connect(opts, &err)) {
         if (state->ctx.system_worker.query_info(&worker_info, &err, 450)) {
+          std::string sub_err;
+          (void)state->ctx.system_worker.subscribe({"system.status"}, &sub_err,
+                                                   600);
           worker_ok = true;
         } else {
           state->ctx.system_worker.disconnect();

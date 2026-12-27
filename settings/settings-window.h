@@ -7,9 +7,14 @@
 #pragma once
 
 #include "settings-context.h"
+#include "settings-sync.h"
 
 #include <adwaita.h>
 
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 
 namespace winome::settings {
@@ -90,9 +95,13 @@ class SettingsWindow {
                                           gpointer ud);
   static gboolean on_config_sync_debounce(gpointer ud);
   static gboolean on_reconnect_poll_tick(gpointer ud);
+  static gboolean on_system_status_event_idle(gpointer ud);
+  static gboolean on_active_panel_partial_refresh_tick(gpointer ud);
+  static gboolean on_shell_events_debounce(gpointer ud);
 
   void build_ui(AdwApplication* app);
   void mount_plugin_panel_slots();
+  void sync_plugin_panel_slots();
   void register_single_instance_window();
   void destroy_single_instance_window();
   static LRESULT CALLBACK single_instance_wnd_proc(HWND hwnd,
@@ -100,6 +109,13 @@ class SettingsWindow {
                                                    WPARAM wp,
                                                    LPARAM lp);
   void start_config_sync_monitor();
+  void bind_system_worker_events();
+  void handle_system_status_json(const std::string& data_json);
+  void schedule_active_panel_partial_refresh();
+  void refresh_single_panel_preserving_scroll(const std::string& panel_id);
+  void init_shell_event_cursor_if_needed();
+  void schedule_shell_event_poll();
+  void handle_shell_events_poll();
   void ensure_reconnect_timer_if_offline();
   void schedule_external_config_refresh(bool force_active_panel = false);
   void refresh_from_external_config(bool force_active_panel = false);
@@ -141,6 +157,15 @@ class SettingsWindow {
   guint config_sync_timer_id_ = 0;
   bool pending_force_active_refresh_ = false;
   guint reconnect_timer_id_ = 0;
+  guint active_panel_refresh_timer_id_ = 0;
+  guint shell_events_timer_id_ = 0;
+  uint64_t last_shell_event_seq_ = 0;
+  bool shell_event_seq_initialized_ = false;
+  SystemStatusSyncState last_system_status_{};
+  std::shared_ptr<std::atomic<bool>> alive_token_;
+  std::mutex pending_sys_mu_;
+  std::string pending_sys_json_;
+  std::atomic<bool> pending_sys_idle_queued_{false};
   GtkCssProvider* accent_css_provider_ = nullptr;
   HWND single_instance_hwnd_ = nullptr;
 };

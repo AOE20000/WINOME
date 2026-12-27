@@ -10,7 +10,9 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
+#include "shell-layer-manager.h"
 #include "st-engine.h"
+#include "ui-scale.h"
 #include "system-status.h"
 
 #include <gtk/gtk.h>
@@ -73,6 +75,7 @@ constexpr int kBannerAnimMs = 200; // messageTray.js ANIMATION_TIME
 constexpr int kBannerTimeoutMs = 4500;
 
 GtkWidget* g_banner_window = nullptr;
+GtkWidget* g_banner_scale_bin = nullptr;
 GtkWidget* g_banner_wrap = nullptr;
 GtkWidget* g_banner_app_label = nullptr;
 GtkWidget* g_banner_title_label = nullptr;
@@ -81,6 +84,7 @@ GtkWidget* g_banner_icon_img = nullptr;
 GtkWidget* g_banner_logo_pic = nullptr;
 GtkWidget* g_banner_hero_pic = nullptr;
 GtkWidget* g_banner_actions_box = nullptr;
+ShellOverlayShowPipeline g_banner_show_pipeline;
 
 GdkTexture* load_safe_local_notif_texture(const std::string& path_utf8) {
   if (path_utf8.empty())
@@ -137,6 +141,7 @@ void dismiss_banner_immediately() {
   ++g_banner_anim_gen;
   cancel_banner_hide_timer();
   g_banner_hovered = false;
+  g_banner_show_pipeline.cancel(true);
   if (g_banner_window != nullptr)
     gtk_widget_set_visible(g_banner_window, FALSE);
   g_banner_current_key = 0;
@@ -155,6 +160,7 @@ gboolean on_banner_timeout(gpointer G_GNUC_UNUSED data) {
                 kBannerAnimMs, Ease::ease_out_quad, [gen] {
                   if (gen != g_banner_anim_gen)
                     return;
+                  g_banner_show_pipeline.cancel(true);
                   if (g_banner_window != nullptr)
                     gtk_widget_set_visible(g_banner_window, FALSE);
                   g_banner_current_key = 0;
@@ -282,15 +288,12 @@ int banner_min_width() {
   return 360;
 }
 
-void position_banner_window(GtkWidget* window) {
-  if (window == nullptr)
-    return;
-  GdkSurface* surface = gtk_native_get_surface(GTK_NATIVE(window));
-  if (surface == nullptr)
-    return;
-  HWND hwnd = gdk_win32_surface_get_handle(surface);
-  if (hwnd == nullptr)
-    return;
+bool compute_banner_rect(GtkWidget* window,
+                         HWND hwnd,
+                         HMONITOR mon,
+                         RECT* out_rect) {
+  if (window == nullptr || hwnd == nullptr || !IsWindow(hwnd))
+    return false;
 
   LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
   SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
@@ -298,22 +301,29 @@ void position_banner_window(GtkWidget* window) {
                         ~WS_EX_APPWINDOW);
   harden_shell_overlay_hwnd(hwnd);
 
-  gtk_widget_realize(window);
+  const double resid =
+      (g_banner_scale_bin != nullptr)
+          ? winome_ui_scale_bin_sync_for_monitor(g_banner_scale_bin, mon)
+          : 1.0;
+  GtkWidget* measure_root =
+      g_banner_scale_bin != nullptr ? g_banner_scale_bin : window;
+
   int min_w = 0, nat_w = 420;
   int min_h = 0, nat_h = 72;
-  gtk_widget_measure(window, GTK_ORIENTATION_HORIZONTAL, -1,
+  gtk_widget_measure(measure_root, GTK_ORIENTATION_HORIZONTAL, -1,
                      &min_w, &nat_w, nullptr, nullptr);
-  const int w = std::max(min_w, banner_min_width());
-  gtk_widget_measure(window, GTK_ORIENTATION_VERTICAL, w,
+  const int scaled_min_w =
+      static_cast<int>(std::ceil(banner_min_width() * resid));
+  const int w = std::max(min_w, scaled_min_w);
+  gtk_widget_measure(measure_root, GTK_ORIENTATION_VERTICAL, w,
                      &min_h, &nat_h, nullptr, nullptr);
-  const int h = std::max(nat_h, 64);
+  const int h = std::max(nat_h, static_cast<int>(std::ceil(64.0 * resid)));
   gtk_window_set_default_size(GTK_WINDOW(window), w, h);
 
   const int scale = std::max(gtk_widget_get_scale_factor(window), 1);
   const int phys_w = w * scale;
   const int phys_h = h * scale;
 
-  HMONITOR mon = monitor_manager_active_monitor();
   MONITORINFO mi{};
   mi.cbSize = sizeof(mi);
   if (mon == nullptr || !GetMonitorInfoW(mon, &mi)) {
@@ -336,9 +346,11 @@ void position_banner_window(GtkWidget* window) {
     }
   }
 
-  int x = mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left - phys_w) / 2;
-  SetWindowPos(hwnd, HWND_TOPMOST, x, top_y, phys_w, phys_h,
-               SWP_NOACTIVATE | SWP_SHOWWINDOW);
+  const int x =
+      mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left - phys_w) / 2;
+  if (out_rect != nullptr)
+    *out_rect = RECT{x, top_y, x + phys_w, top_y + phys_h};
+  return true;
 }
 
 void ensure_banner_window() {
@@ -457,7 +469,8 @@ void ensure_banner_window() {
   gtk_box_append(GTK_BOX(msg_box), content);
   gtk_box_append(GTK_BOX(g_banner_wrap), msg_box);
 
-  gtk_window_set_child(GTK_WINDOW(g_banner_window), g_banner_wrap);
+  g_banner_scale_bin = winome_ui_scale_bin_new(g_banner_wrap);
+  gtk_window_set_child(GTK_WINDOW(g_banner_window), g_banner_scale_bin);
 }
 
 void show_banner_main(const ShellNotification& notif) {
@@ -526,23 +539,21 @@ void show_banner_main(const ShellNotification& notif) {
   ++g_banner_anim_gen;
 
   gtk_widget_set_sensitive(g_banner_wrap, TRUE);
-  gtk_widget_set_opacity(g_banner_wrap, 0.0);
-  gtk_widget_set_visible(g_banner_window, TRUE);
-  position_banner_window(g_banner_window);
-  const uint64_t show_gen = g_banner_anim_gen;
-  g_idle_add(
-      [](gpointer ud) -> gboolean {
-        const auto expected = reinterpret_cast<uintptr_t>(ud);
-        if (static_cast<uint64_t>(expected) == g_banner_anim_gen &&
-            g_banner_window != nullptr &&
-            gtk_widget_get_visible(g_banner_window)) {
-          position_banner_window(g_banner_window);
-        }
-        return G_SOURCE_REMOVE;
-      },
-      reinterpret_cast<gpointer>(static_cast<uintptr_t>(show_gen)));
+  HMONITOR mon = monitor_manager_active_monitor();
+  if (mon == nullptr)
+    mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
 
-  tween_opacity(g_banner_wrap, 0.0, 1.0, kBannerAnimMs, Ease::ease_out_quad);
+  ShellOverlayShowConfig show_cfg{};
+  show_cfg.band = ShellLayerBand::L2_TransientFeedback;
+  show_cfg.sub_order = shell_layer_sub::kL2NotificationBanner;
+  show_cfg.monitor = mon;
+  show_cfg.activate_foreground = false;
+  show_cfg.fade_widget = g_banner_wrap;
+  show_cfg.fade_duration_ms = kBannerAnimMs;
+  show_cfg.compute_rect = [mon](HWND hwnd, RECT* out_rc) {
+    return compute_banner_rect(g_banner_window, hwnd, mon, out_rc);
+  };
+  g_banner_show_pipeline.begin_show(g_banner_window, show_cfg);
   schedule_banner_hide();
 }
 
@@ -851,6 +862,7 @@ void notifications_shutdown() {
   if (g_banner_window != nullptr) {
     gtk_window_destroy(GTK_WINDOW(g_banner_window));
     g_banner_window = nullptr;
+    g_banner_scale_bin = nullptr;
     g_banner_wrap = nullptr;
     g_banner_actions_box = nullptr;
   }

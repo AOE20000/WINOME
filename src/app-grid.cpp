@@ -13,15 +13,20 @@
 #include "app-grid-layout.h"
 #include "app-index.h"
 #include "config.h"
+#include "anim-driver.h"
 #include "easing.h"
 #include "fonts.h"
 #include "host-utils.h"
 #include "i18n.h"
+#include "jump-list.h"
 #include "monitor-manager.h"
 #include "notifications.h"
 #include "overview-secondary.h"
 #include "plugin-host.h"
+#include "shell-layer-manager.h"
 #include "st-engine.h"
+#include "swipe-tracker.h"
+#include "ui-scale.h"
 
 #include <gdk/win32/gdkwin32.h>
 #include <objbase.h>
@@ -50,8 +55,23 @@ constexpr int kFolderCols = 3;
 constexpr int kFolderRows = 3;
 constexpr int kFolderPageSize = kFolderCols * kFolderRows;
 constexpr double kDragStartThresholdPx = 8.0;
-constexpr guint kEdgeDwellFlipMs = 450;
+constexpr guint kEdgeDwellFlipMs = 500;
+constexpr guint kDelayedMoveTimeoutMs = 200;    // GNOME appDisplay.js DELAYED_MOVE_TIMEOUT
+constexpr guint kFolderPreviewDelayMs = 500;    // GNOME appDisplay.js AppIcon._setHoveringByDnd
+constexpr double kFolderSubiconFraction = 0.4;  // GNOME appDisplay.js FOLDER_SUBICON_FRACTION
+constexpr double kDividerLeewayPx = 20.0;       // GNOME iconGrid.js LEFT/RIGHT_DIVIDER_LEEWAY
+constexpr double kIconPositionDelayMs = 10.0;   // GNOME iconGrid.js ICON_POSITION_DELAY
+constexpr double kIconMoveDurationMs = 200.0;   // GNOME animateIconPosition EASE_OUT_QUAD
+constexpr double kFolderDialogAnimMs = 200.0;   // GNOME appDisplay.js FOLDER_DIALOG_ANIMATION_TIME
+constexpr guint kTouchTileLongPressMs = 280;    // touch hold before icon drag arms (short swipe flips pages)
 constexpr double kEdgeHintWidthPx = 72.0;
+
+inline AnimPolicy
+current_grid_anim_policy (void)
+{
+  const WinomeConfig &cfg = get_config ();
+  return AnimPolicy::make (cfg.animations_enabled, cfg.animation_speed_percent);
+}
 
 // Lightweight texture widget rendering cached app icons with GPU linear
 // downscaling so 2x HiDPI icons never look pixelated or blurry.
@@ -60,6 +80,7 @@ struct WinomeAppIcon {
   GdkTexture *texture;
   GtkIconPaintable *fallback;
   int icon_size;
+  double icon_scale;
 };
 
 struct WinomeAppIconClass {
@@ -99,6 +120,18 @@ winome_app_icon_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
   if (w <= 0 || h <= 0)
     return;
 
+  const double sc = std::clamp (self->icon_scale, 0.1, 2.0);
+  const bool scaled = std::abs (sc - 1.0) > 1e-3;
+  if (scaled) {
+    gtk_snapshot_save (snapshot);
+    graphene_point_t p_in = GRAPHENE_POINT_INIT (w * 0.5f, h * 0.5f);
+    graphene_point_t p_out = GRAPHENE_POINT_INIT (-w * 0.5f, -h * 0.5f);
+    gtk_snapshot_translate (snapshot, &p_in);
+    gtk_snapshot_scale (snapshot, static_cast<float> (sc),
+                        static_cast<float> (sc));
+    gtk_snapshot_translate (snapshot, &p_out);
+  }
+
   if (self->texture != nullptr) {
     double tw = gdk_texture_get_width (self->texture);
     double th = gdk_texture_get_height (self->texture);
@@ -112,6 +145,8 @@ winome_app_icon_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       gtk_snapshot_append_scaled_texture (
           snapshot, self->texture, GSK_SCALING_FILTER_LINEAR, &r);
     }
+    if (scaled)
+      gtk_snapshot_restore (snapshot);
     return;
   }
 
@@ -136,6 +171,8 @@ winome_app_icon_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       gdk_paintable_snapshot (GDK_PAINTABLE (self->fallback), snapshot, w, h);
     }
   }
+  if (scaled)
+    gtk_snapshot_restore (snapshot);
 }
 
 void
@@ -153,6 +190,7 @@ winome_app_icon_init (WinomeAppIcon *self)
   self->texture = nullptr;
   self->fallback = nullptr;
   self->icon_size = 64;
+  self->icon_scale = 1.0;
 }
 
 void
@@ -188,9 +226,25 @@ winome_app_icon_set_texture (GtkWidget *widget, GdkTexture *texture)
   }
 }
 
+void
+winome_app_icon_set_scale (GtkWidget *widget, double scale)
+{
+  if (widget == nullptr || !GTK_IS_WIDGET (widget))
+    return;
+  WinomeAppIcon *self = WINOME_APP_ICON (widget);
+  const double clamped = std::clamp (scale, 0.1, 2.0);
+  if (std::abs (self->icon_scale - clamped) > 1e-4) {
+    self->icon_scale = clamped;
+    gtk_widget_queue_draw (widget);
+  }
+}
+
 // Fixed-size grid cell wrapper matching GNOME IconGridLayout: always reports
 // exact (slot_w x slot_h) to GtkGrid while allowing its child tile button to
-// expand downward independently on hover without shifting any sibling or row.
+// expand downward independently on hover without shifting any sibling or row,
+// plus staggered FLIP position animation (iconGrid.js animateIconPosition),
+// source tile scaleAndFade/undoScaleAndFade (appDisplay.js:1958), and
+// 500ms folder-creation icon sub-scaling (FOLDER_SUBICON_FRACTION = 0.4).
 struct WinomeAppTileSlot {
   GtkWidget parent_instance;
   GtkWidget *child;
@@ -198,6 +252,21 @@ struct WinomeAppTileSlot {
   int slot_h;
   int max_down_overflow;
   int max_up_overflow;
+  double nudge_start_x;
+  double nudge_start_y;
+  double nudge_cur_x;
+  double nudge_cur_y;
+  double nudge_target_x;
+  double nudge_target_y;
+  double nudge_elapsed_ms;
+  double nudge_duration_ms;
+  bool nudge_use_flip;
+  double tile_scale_cur;
+  double tile_scale_target;
+  double tile_opacity_cur;
+  double tile_opacity_target;
+  double preview_subicon_cur;
+  double preview_subicon_target;
 };
 
 struct WinomeAppTileSlotClass {
@@ -255,6 +324,50 @@ winome_app_tile_slot_size_allocate (GtkWidget *widget, int width, int height,
 }
 
 void
+winome_app_tile_slot_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
+{
+  WinomeAppTileSlot *self = WINOME_APP_TILE_SLOT (widget);
+  if (self->child == nullptr)
+    return;
+  if (self->tile_opacity_cur <= 0.005)
+    return;
+
+  const bool has_nudge = (std::abs (self->nudge_cur_x) > 0.1 ||
+                          std::abs (self->nudge_cur_y) > 0.1);
+  const bool has_scale = std::abs (self->tile_scale_cur - 1.0) > 1e-3;
+  const bool has_opacity = self->tile_opacity_cur < 0.995;
+
+  if (has_opacity)
+    gtk_snapshot_push_opacity (snapshot, static_cast<float> (self->tile_opacity_cur));
+  if (has_nudge || has_scale) {
+    gtk_snapshot_save (snapshot);
+    if (has_nudge) {
+      graphene_point_t pt = GRAPHENE_POINT_INIT (
+          static_cast<float> (self->nudge_cur_x),
+          static_cast<float> (self->nudge_cur_y));
+      gtk_snapshot_translate (snapshot, &pt);
+    }
+    if (has_scale) {
+      const float cx = static_cast<float> (gtk_widget_get_width (widget)) * 0.5f;
+      const float cy = static_cast<float> (gtk_widget_get_height (widget)) * 0.5f;
+      const float s = static_cast<float> (std::clamp (self->tile_scale_cur, 0.1, 2.0));
+      graphene_point_t p_in = GRAPHENE_POINT_INIT (cx, cy);
+      graphene_point_t p_out = GRAPHENE_POINT_INIT (-cx, -cy);
+      gtk_snapshot_translate (snapshot, &p_in);
+      gtk_snapshot_scale (snapshot, s, s);
+      gtk_snapshot_translate (snapshot, &p_out);
+    }
+  }
+
+  gtk_widget_snapshot_child (widget, self->child, snapshot);
+
+  if (has_nudge || has_scale)
+    gtk_snapshot_restore (snapshot);
+  if (has_opacity)
+    gtk_snapshot_pop (snapshot);
+}
+
+void
 winome_app_tile_slot_dispose (GObject *object)
 {
   WinomeAppTileSlot *self = WINOME_APP_TILE_SLOT (object);
@@ -270,6 +383,21 @@ winome_app_tile_slot_init (WinomeAppTileSlot *self)
   self->slot_h = 128;
   self->max_down_overflow = 96;
   self->max_up_overflow = 0;
+  self->nudge_start_x = 0.0;
+  self->nudge_start_y = 0.0;
+  self->nudge_cur_x = 0.0;
+  self->nudge_cur_y = 0.0;
+  self->nudge_target_x = 0.0;
+  self->nudge_target_y = 0.0;
+  self->nudge_elapsed_ms = 0.0;
+  self->nudge_duration_ms = kIconMoveDurationMs;
+  self->nudge_use_flip = false;
+  self->tile_scale_cur = 1.0;
+  self->tile_scale_target = 1.0;
+  self->tile_opacity_cur = 1.0;
+  self->tile_opacity_target = 1.0;
+  self->preview_subicon_cur = 1.0;
+  self->preview_subicon_target = 1.0;
   gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
 }
 
@@ -280,6 +408,609 @@ winome_app_tile_slot_class_init (WinomeAppTileSlotClass *klass)
   GtkWidgetClass *wclass = GTK_WIDGET_CLASS (klass);
   wclass->measure = winome_app_tile_slot_measure;
   wclass->size_allocate = winome_app_tile_slot_size_allocate;
+  wclass->snapshot = winome_app_tile_slot_snapshot;
+}
+
+// Centered snapshot-scale wrapper for AppFolderDialog open/close zoom
+// transitions without triggering per-frame DXGI ResizeBuffers().
+struct WinomeFolderZoomBin {
+  GtkWidget parent_instance;
+  GtkWidget *child;
+  double scale;
+};
+
+struct WinomeFolderZoomBinClass {
+  GtkWidgetClass parent_class;
+};
+
+#define WINOME_TYPE_FOLDER_ZOOM_BIN (winome_folder_zoom_bin_get_type ())
+#define WINOME_FOLDER_ZOOM_BIN(obj) \
+  (G_TYPE_CHECK_INSTANCE_CAST ((obj), WINOME_TYPE_FOLDER_ZOOM_BIN, WinomeFolderZoomBin))
+
+G_DEFINE_TYPE (WinomeFolderZoomBin, winome_folder_zoom_bin, GTK_TYPE_WIDGET)
+
+void
+winome_folder_zoom_bin_measure (GtkWidget *widget, GtkOrientation orientation,
+                                int for_size, int *minimum, int *natural,
+                                int *minimum_baseline, int *natural_baseline)
+{
+  WinomeFolderZoomBin *self = WINOME_FOLDER_ZOOM_BIN (widget);
+  if (self->child != nullptr && gtk_widget_should_layout (self->child)) {
+    gtk_widget_measure (self->child, orientation, for_size, minimum, natural,
+                        minimum_baseline, natural_baseline);
+    return;
+  }
+  if (minimum) *minimum = 0;
+  if (natural) *natural = 0;
+  if (minimum_baseline) *minimum_baseline = -1;
+  if (natural_baseline) *natural_baseline = -1;
+}
+
+void
+winome_folder_zoom_bin_size_allocate (GtkWidget *widget, int width, int height,
+                                      int baseline)
+{
+  WinomeFolderZoomBin *self = WINOME_FOLDER_ZOOM_BIN (widget);
+  if (self->child != nullptr && gtk_widget_should_layout (self->child)) {
+    GtkAllocation alloc{0, 0, width, height};
+    gtk_widget_size_allocate (self->child, &alloc, baseline);
+  }
+}
+
+void
+winome_folder_zoom_bin_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
+{
+  WinomeFolderZoomBin *self = WINOME_FOLDER_ZOOM_BIN (widget);
+  if (self->child == nullptr)
+    return;
+  const double s = std::clamp (self->scale, 0.05, 2.0);
+  if (std::abs (s - 1.0) > 1e-3) {
+    const float cx = static_cast<float> (gtk_widget_get_width (widget)) * 0.5f;
+    const float cy = static_cast<float> (gtk_widget_get_height (widget)) * 0.5f;
+    gtk_snapshot_save (snapshot);
+    graphene_point_t p_in = GRAPHENE_POINT_INIT (cx, cy);
+    graphene_point_t p_out = GRAPHENE_POINT_INIT (-cx, -cy);
+    gtk_snapshot_translate (snapshot, &p_in);
+    gtk_snapshot_scale (snapshot, static_cast<float> (s),
+                        static_cast<float> (s));
+    gtk_snapshot_translate (snapshot, &p_out);
+    gtk_widget_snapshot_child (widget, self->child, snapshot);
+    gtk_snapshot_restore (snapshot);
+    return;
+  }
+  gtk_widget_snapshot_child (widget, self->child, snapshot);
+}
+
+void
+winome_folder_zoom_bin_dispose (GObject *object)
+{
+  WinomeFolderZoomBin *self = WINOME_FOLDER_ZOOM_BIN (object);
+  g_clear_pointer (&self->child, gtk_widget_unparent);
+  G_OBJECT_CLASS (winome_folder_zoom_bin_parent_class)->dispose (object);
+}
+
+// Continuous 1:1 horizontal App Grid pager replacing GtkStack (#59 / #8):
+// renders active + adjacent page side-by-side via GPU GskTransform translation
+// during finger scrubbing or animated page transitions, with zero off-screen
+// rasterization overhead when settled at an integer page index.
+constexpr double kPagerPageGapPx = 36.0;
+
+struct WinomeAppGridPager {
+  GtkWidget parent_instance;
+  std::vector<GtkWidget *> *pages;
+  double pos;
+  double anim_from;
+  double anim_to;
+  gint64 anim_start_us;
+  guint anim_dur_ms;
+  guint anim_tick_id;
+  bool anim_use_spring;
+  winome::RetargetableSpring *anim_spring;
+  winome::VBlankSwipeSmoother *swipe_smoother;
+  double swipe_target_pos;
+  bool swipe_render_dirty;
+  guint swipe_tick_id;
+};
+
+struct WinomeAppGridPagerClass {
+  GtkWidgetClass parent_class;
+};
+
+#define WINOME_TYPE_APP_GRID_PAGER (winome_app_grid_pager_get_type ())
+#define WINOME_APP_GRID_PAGER(obj) \
+  (G_TYPE_CHECK_INSTANCE_CAST ((obj), WINOME_TYPE_APP_GRID_PAGER, WinomeAppGridPager))
+
+G_DEFINE_TYPE (WinomeAppGridPager, winome_app_grid_pager, GTK_TYPE_WIDGET)
+
+void
+pager_stop_swipe_tick (WinomeAppGridPager *self)
+{
+  if (self != nullptr && self->swipe_tick_id != 0) {
+    gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->swipe_tick_id);
+    self->swipe_tick_id = 0;
+  }
+  if (self != nullptr) {
+    self->swipe_render_dirty = false;
+    if (self->swipe_smoother != nullptr)
+      self->swipe_smoother->reset ();
+  }
+}
+
+void
+pager_cancel_anim (WinomeAppGridPager *self)
+{
+  pager_stop_swipe_tick (self);
+  if (self != nullptr && self->anim_tick_id != 0) {
+    gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->anim_tick_id);
+    self->anim_tick_id = 0;
+  }
+  if (self != nullptr) {
+    self->anim_use_spring = false;
+    if (self->anim_spring != nullptr)
+      self->anim_spring->reset (self->pos);
+  }
+}
+
+void
+pager_sync_child_visibility (WinomeAppGridPager *self)
+{
+  if (self == nullptr || self->pages == nullptr)
+    return;
+  const bool settled =
+      (self->anim_tick_id == 0 && self->swipe_tick_id == 0 &&
+       std::fabs (self->pos - std::round (self->pos)) < 0.002);
+  const int settled_idx = static_cast<int> (std::lround (self->pos));
+  for (size_t i = 0; i < self->pages->size (); ++i) {
+    GtkWidget *pg = (*self->pages)[i];
+    if (pg == nullptr)
+      continue;
+    const bool vis =
+        settled ? (static_cast<int> (i) == settled_idx)
+                : (std::fabs (static_cast<double> (i) - self->pos) < 1.25);
+    if (gtk_widget_get_child_visible (pg) != (vis ? TRUE : FALSE))
+      gtk_widget_set_child_visible (pg, vis ? TRUE : FALSE);
+  }
+}
+
+void
+winome_app_grid_pager_measure (GtkWidget *widget, GtkOrientation orientation,
+                               int for_size, int *minimum, int *natural,
+                               int *minimum_baseline, int *natural_baseline)
+{
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (widget);
+  int min_v = 0;
+  int nat_v = 0;
+  if (self->pages != nullptr) {
+    for (GtkWidget *pg : *self->pages) {
+      if (pg == nullptr || !gtk_widget_get_visible (pg))
+        continue;
+      int cm = 0, cn = 0;
+      gtk_widget_measure (pg, orientation, for_size, &cm, &cn, nullptr, nullptr);
+      min_v = std::max (min_v, cm);
+      nat_v = std::max (nat_v, cn);
+    }
+  }
+  if (minimum)
+    *minimum = min_v;
+  if (natural)
+    *natural = std::max (min_v, nat_v);
+  if (minimum_baseline)
+    *minimum_baseline = -1;
+  if (natural_baseline)
+    *natural_baseline = -1;
+}
+
+void
+winome_app_grid_pager_size_allocate (GtkWidget *widget, int width, int height,
+                                     int baseline)
+{
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (widget);
+  if (self->pages == nullptr || self->pages->empty ())
+    return;
+  const double stride = std::max (static_cast<double> (width), 1.0) + kPagerPageGapPx;
+  for (size_t i = 0; i < self->pages->size (); ++i) {
+    GtkWidget *pg = (*self->pages)[i];
+    if (pg == nullptr || !gtk_widget_get_child_visible (pg))
+      continue;
+    const double dx = (static_cast<double> (i) - self->pos) * stride;
+    if (std::fabs (dx) < 0.25) {
+      gtk_widget_allocate (pg, width, height, baseline, nullptr);
+    } else {
+      graphene_point_t pt = GRAPHENE_POINT_INIT (static_cast<float> (dx), 0.0f);
+      GskTransform *xf = gsk_transform_translate (nullptr, &pt);
+      gtk_widget_allocate (pg, width, height, -1, xf);
+    }
+  }
+}
+
+void
+winome_app_grid_pager_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
+{
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (widget);
+  if (self->pages == nullptr || self->pages->empty ())
+    return;
+  const bool moving =
+      (self->anim_tick_id != 0 || self->swipe_tick_id != 0 ||
+       std::fabs (self->pos - std::round (self->pos)) >= 0.002);
+  for (size_t i = 0; i < self->pages->size (); ++i) {
+    GtkWidget *pg = (*self->pages)[i];
+    if (pg == nullptr || !gtk_widget_get_child_visible (pg))
+      continue;
+    if (!moving) {
+      gtk_widget_snapshot_child (widget, pg, snapshot);
+      continue;
+    }
+    const double dist = std::fabs (static_cast<double> (i) - self->pos);
+    const float alpha = static_cast<float> (
+        std::clamp (1.0 - std::max (dist - 0.15, 0.0) * 0.65, 0.15, 1.0));
+    if (alpha < 0.995f)
+      gtk_snapshot_push_opacity (snapshot, alpha);
+    gtk_widget_snapshot_child (widget, pg, snapshot);
+    if (alpha < 0.995f)
+      gtk_snapshot_pop (snapshot);
+  }
+}
+
+gboolean
+pager_swipe_tick (GtkWidget *widget, GdkFrameClock *clock G_GNUC_UNUSED,
+                  gpointer user_data G_GNUC_UNUSED)
+{
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (widget);
+  if (self->swipe_smoother == nullptr) {
+    self->swipe_tick_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  const bool dirty = self->swipe_render_dirty;
+  self->swipe_render_dirty = false;
+  double vis = self->pos;
+  if (self->swipe_smoother->step (self->swipe_target_pos, dirty, &vis)) {
+    self->pos = vis;
+    pager_sync_child_visibility (self);
+    gtk_widget_queue_allocate (widget);
+    gtk_widget_queue_draw (widget);
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+gboolean
+pager_anim_tick (GtkWidget *widget, GdkFrameClock *clock, gpointer user_data)
+{
+  (void)user_data;
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (widget);
+  const gint64 now_us = gdk_frame_clock_get_frame_time (clock);
+  if (self->anim_start_us <= 0)
+    self->anim_start_us = now_us - 8000;
+
+  bool done = false;
+  if (self->anim_use_spring && self->anim_spring != nullptr &&
+      self->anim_spring->active ()) {
+    double next_pos = self->anim_to;
+    done = !self->anim_spring->tick (now_us, &next_pos);
+    self->pos = next_pos;
+  } else if (self->anim_dur_ms == 0u) {
+    self->pos = self->anim_to;
+    done = true;
+  } else {
+    const double dur = static_cast<double> (std::max (self->anim_dur_ms, 1u));
+    double t = static_cast<double> (now_us - self->anim_start_us) / 1000.0 / dur;
+    if (t < 0.0)
+      t = 0.0;
+    if (t >= 1.0) {
+      self->pos = self->anim_to;
+      done = true;
+    } else {
+      const double e = ease_sample (Ease::ease_out_cubic, t);
+      self->pos = self->anim_from + (self->anim_to - self->anim_from) * e;
+    }
+  }
+  if (done) {
+    self->anim_tick_id = 0;
+    self->anim_use_spring = false;
+    if (self->anim_spring != nullptr)
+      self->anim_spring->reset (self->pos);
+    pager_sync_child_visibility (self);
+    gtk_widget_queue_allocate (widget);
+    gtk_widget_queue_draw (widget);
+    return G_SOURCE_REMOVE;
+  }
+  pager_sync_child_visibility (self);
+  gtk_widget_queue_allocate (widget);
+  gtk_widget_queue_draw (widget);
+  return G_SOURCE_CONTINUE;
+}
+
+void
+winome_app_grid_pager_dispose (GObject *object)
+{
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (object);
+  pager_cancel_anim (self);
+  if (self->pages != nullptr) {
+    for (GtkWidget *pg : *self->pages) {
+      if (pg != nullptr)
+        gtk_widget_unparent (pg);
+    }
+    self->pages->clear ();
+  }
+  G_OBJECT_CLASS (winome_app_grid_pager_parent_class)->dispose (object);
+}
+
+void
+winome_app_grid_pager_finalize (GObject *object)
+{
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (object);
+  delete self->pages;
+  self->pages = nullptr;
+  delete self->anim_spring;
+  self->anim_spring = nullptr;
+  delete self->swipe_smoother;
+  self->swipe_smoother = nullptr;
+  G_OBJECT_CLASS (winome_app_grid_pager_parent_class)->finalize (object);
+}
+
+void
+winome_app_grid_pager_init (WinomeAppGridPager *self)
+{
+  self->pages = new std::vector<GtkWidget *> ();
+  self->pos = 0.0;
+  self->anim_from = 0.0;
+  self->anim_to = 0.0;
+  self->anim_start_us = 0;
+  self->anim_dur_ms = 250;
+  self->anim_tick_id = 0;
+  self->anim_use_spring = false;
+  self->anim_spring = nullptr;
+  self->swipe_smoother = new winome::VBlankSwipeSmoother ();
+  self->swipe_target_pos = 0.0;
+  self->swipe_render_dirty = false;
+  self->swipe_tick_id = 0;
+  gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
+}
+
+void
+winome_app_grid_pager_class_init (WinomeAppGridPagerClass *klass)
+{
+  GObjectClass *oc = G_OBJECT_CLASS (klass);
+  oc->dispose = winome_app_grid_pager_dispose;
+  oc->finalize = winome_app_grid_pager_finalize;
+  GtkWidgetClass *wc = GTK_WIDGET_CLASS (klass);
+  wc->measure = winome_app_grid_pager_measure;
+  wc->size_allocate = winome_app_grid_pager_size_allocate;
+  wc->snapshot = winome_app_grid_pager_snapshot;
+}
+
+GtkWidget *
+winome_app_grid_pager_new ()
+{
+  return GTK_WIDGET (g_object_new (WINOME_TYPE_APP_GRID_PAGER, nullptr));
+}
+
+void
+pager_clear (GtkWidget *pager)
+{
+  if (pager == nullptr)
+    return;
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (pager);
+  pager_cancel_anim (self);
+  if (self->pages != nullptr) {
+    for (GtkWidget *pg : *self->pages) {
+      if (pg != nullptr)
+        gtk_widget_unparent (pg);
+    }
+    self->pages->clear ();
+  }
+  self->pos = 0.0;
+  gtk_widget_queue_resize (pager);
+}
+
+void
+pager_add_page (GtkWidget *pager, GtkWidget *page)
+{
+  if (pager == nullptr || page == nullptr)
+    return;
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (pager);
+  self->pages->push_back (page);
+  gtk_widget_set_parent (page, pager);
+  pager_sync_child_visibility (self);
+  gtk_widget_queue_resize (pager);
+}
+
+void
+pager_remove_last_page (GtkWidget *pager)
+{
+  if (pager == nullptr)
+    return;
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (pager);
+  if (self->pages == nullptr || self->pages->empty ())
+    return;
+  GtkWidget *last = self->pages->back ();
+  self->pages->pop_back ();
+  if (last != nullptr)
+    gtk_widget_unparent (last);
+  const double max_p =
+      self->pages->empty () ? 0.0 : static_cast<double> (self->pages->size () - 1);
+  self->pos = std::clamp (self->pos, 0.0, max_p);
+  pager_sync_child_visibility (self);
+  gtk_widget_queue_resize (pager);
+}
+
+GtkWidget *
+pager_get_page (GtkWidget *pager, int index)
+{
+  if (pager == nullptr || index < 0)
+    return nullptr;
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (pager);
+  if (self->pages == nullptr ||
+      static_cast<size_t> (index) >= self->pages->size ()) {
+    return nullptr;
+  }
+  return (*self->pages)[static_cast<size_t> (index)];
+}
+
+double
+pager_get_pos (GtkWidget *pager)
+{
+  if (pager == nullptr)
+    return 0.0;
+  return WINOME_APP_GRID_PAGER (pager)->pos;
+}
+
+void
+pager_set_pos_immediate (GtkWidget *pager, double pos)
+{
+  if (pager == nullptr)
+    return;
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (pager);
+  pager_cancel_anim (self);
+  self->pos = pos;
+  pager_sync_child_visibility (self);
+  gtk_widget_queue_allocate (pager);
+  gtk_widget_queue_draw (pager);
+}
+
+// Coalesce high-frequency 120Hz touch/HID swipe updates onto GdkFrameClock
+// VBlank (matching Overview's swipe_render_tick) so App Grid scrubbing never
+// triggers synchronous per-packet GTK4 reallocation & Cairo full redraws.
+void
+pager_set_swipe_target (GtkWidget *pager, double target_pos)
+{
+  if (pager == nullptr)
+    return;
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (pager);
+  if (self->anim_tick_id != 0) {
+    gtk_widget_remove_tick_callback (pager, self->anim_tick_id);
+    self->anim_tick_id = 0;
+    self->anim_use_spring = false;
+    if (self->anim_spring != nullptr)
+      self->anim_spring->reset (self->pos);
+  }
+  self->swipe_target_pos = target_pos;
+  self->swipe_render_dirty = true;
+  if (self->swipe_smoother == nullptr)
+    self->swipe_smoother = new winome::VBlankSwipeSmoother ();
+  if (!self->swipe_smoother->initialized ())
+    self->swipe_smoother->snap (self->pos);
+  if (self->swipe_tick_id == 0) {
+    self->swipe_tick_id = gtk_widget_add_tick_callback (
+        pager, pager_swipe_tick, nullptr, nullptr);
+  }
+}
+
+void
+pager_animate_to_spring (GtkWidget *pager, int target_page, double velocity_per_sec)
+{
+  if (pager == nullptr)
+    return;
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (pager);
+  const int max_p =
+      (self->pages == nullptr || self->pages->empty ())
+          ? 0
+          : static_cast<int> (self->pages->size ()) - 1;
+  const double to = static_cast<double> (std::clamp (target_page, 0, max_p));
+  const AnimPolicy policy = current_grid_anim_policy ();
+  if (!policy.enabled ||
+      (std::fabs (self->pos - to) < 0.002 &&
+       std::fabs (velocity_per_sec) < 0.05)) {
+    pager_set_pos_immediate (pager, to);
+    return;
+  }
+  pager_cancel_anim (self);
+  if (self->anim_spring == nullptr)
+    self->anim_spring = new winome::RetargetableSpring ();
+  self->anim_from = self->pos;
+  self->anim_to = to;
+  self->anim_start_us = 0;
+  self->anim_dur_ms = policy.scale_duration_ms (220u);
+  self->anim_use_spring = true;
+  if (!self->anim_spring->start (self->pos, to, velocity_per_sec, 0, policy)) {
+    pager_set_pos_immediate (pager, to);
+    return;
+  }
+  pager_sync_child_visibility (self);
+  self->anim_tick_id =
+      gtk_widget_add_tick_callback (pager, pager_anim_tick, nullptr, nullptr);
+  gtk_widget_queue_allocate (pager);
+  gtk_widget_queue_draw (pager);
+}
+
+void
+pager_animate_to (GtkWidget *pager, int target_page, guint duration_ms = 250)
+{
+  if (pager == nullptr)
+    return;
+  WinomeAppGridPager *self = WINOME_APP_GRID_PAGER (pager);
+  const int max_p =
+      (self->pages == nullptr || self->pages->empty ())
+          ? 0
+          : static_cast<int> (self->pages->size ()) - 1;
+  const double to = static_cast<double> (std::clamp (target_page, 0, max_p));
+  const AnimPolicy policy = current_grid_anim_policy ();
+  const guint eff_dur = policy.scale_duration_ms (duration_ms);
+  if (eff_dur == 0u || std::fabs (self->pos - to) < 0.002) {
+    pager_set_pos_immediate (pager, to);
+    return;
+  }
+  double inherited_v = 0.0;
+  if (self->anim_tick_id != 0 && self->anim_use_spring &&
+      self->anim_spring != nullptr && self->anim_spring->active ()) {
+    inherited_v = self->anim_spring->sample_velocity_at (g_get_monotonic_time ());
+  }
+  if (std::fabs (inherited_v) > 0.05) {
+    pager_animate_to_spring (pager, target_page, inherited_v);
+    return;
+  }
+  pager_cancel_anim (self);
+  self->anim_from = self->pos;
+  self->anim_to = to;
+  self->anim_start_us = 0;
+  self->anim_dur_ms = std::clamp (eff_dur, 1u, 1000u);
+  pager_sync_child_visibility (self);
+  self->anim_tick_id =
+      gtk_widget_add_tick_callback (pager, pager_anim_tick, nullptr, nullptr);
+  gtk_widget_queue_allocate (pager);
+  gtk_widget_queue_draw (pager);
+}
+
+void
+winome_folder_zoom_bin_init (WinomeFolderZoomBin *self)
+{
+  self->child = nullptr;
+  self->scale = 1.0;
+  gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
+}
+
+void
+winome_folder_zoom_bin_class_init (WinomeFolderZoomBinClass *klass)
+{
+  G_OBJECT_CLASS (klass)->dispose = winome_folder_zoom_bin_dispose;
+  GtkWidgetClass *wclass = GTK_WIDGET_CLASS (klass);
+  wclass->measure = winome_folder_zoom_bin_measure;
+  wclass->size_allocate = winome_folder_zoom_bin_size_allocate;
+  wclass->snapshot = winome_folder_zoom_bin_snapshot;
+}
+
+GtkWidget *
+winome_folder_zoom_bin_new (GtkWidget *child)
+{
+  auto *bin = static_cast<WinomeFolderZoomBin *> (
+      g_object_new (WINOME_TYPE_FOLDER_ZOOM_BIN, nullptr));
+  bin->child = child;
+  bin->scale = 1.0;
+  if (child != nullptr)
+    gtk_widget_set_parent (child, GTK_WIDGET (bin));
+  return GTK_WIDGET (bin);
+}
+
+void
+winome_folder_zoom_bin_set_scale (GtkWidget *bin_w, double scale)
+{
+  if (bin_w == nullptr)
+    return;
+  auto *bin = WINOME_FOLDER_ZOOM_BIN (bin_w);
+  const double clamped = std::clamp (scale, 0.05, 2.0);
+  if (std::abs (bin->scale - clamped) > 1e-4) {
+    bin->scale = clamped;
+    gtk_widget_queue_draw (bin_w);
+  }
 }
 
 GtkWidget *
@@ -453,14 +1184,29 @@ enum class GridDropAction {
 struct MainDragState {
   bool pressed = false;
   bool active = false;
+  bool is_touch = false;
+  bool long_press_armed = false;
+  guint long_press_timer = 0;
   bool is_folder = false;
   std::string item_id;
   AppGridItem item;
   int src_page = -1;
   int src_index = -1;
+  int cur_page = -1;
+  int cur_index = -1;
+  bool layout_mutated = false;
+  AppGridLayout pre_drag_layout;
+  int pre_drag_page = 0;
   GtkWidget *src_tile = nullptr;
   GtkWidget *ghost = nullptr;
+  int ghost_size = 56;
   GtkWidget *drop_tile = nullptr;
+  GtkWidget *folder_preview_tile = nullptr;
+  guint folder_preview_timer = 0;
+  bool folder_preview_active = false;
+  guint delayed_move_timer = 0;
+  int pending_move_page = -1;
+  int pending_move_index = -1;
   double start_x = 0.0;
   double start_y = 0.0;
   double grab_off_x = 0.0;
@@ -482,8 +1228,15 @@ struct FolderDragState {
   std::string folder_id;
   AppEntry entry;
   int src_index = -1;
+  int cur_index = -1;
+  bool layout_mutated = false;
+  AppGridLayout pre_drag_layout;
+  int pre_drag_fpage = 0;
   GtkWidget *src_tile = nullptr;
   GtkWidget *ghost = nullptr;
+  int ghost_size = 52;
+  guint delayed_move_timer = 0;
+  int pending_move_index = -1;
   double start_x = 0.0;
   double start_y = 0.0;
   double grab_off_x = 0.0;
@@ -518,9 +1271,16 @@ struct WinomeAppGrid {
   // AppFolderDialog state.
   GtkWidget *folder_window = nullptr;
   GtkWidget *folder_overlay = nullptr;
+  GtkWidget *folder_zoom_bin = nullptr;
   GtkWidget *folder_drag_layer = nullptr;
   GtkWidget *folder_drop_indicator = nullptr;
   GtkWidget *folder_card = nullptr;
+  GtkWidget *folder_src_tile = nullptr;
+  bool folder_has_src_bounds = false;
+  double folder_src_cx_px = 0.0;
+  double folder_src_cy_px = 0.0;
+  double folder_src_size_px = 0.0;
+  bool folder_animating_open = false;
   GtkWidget *folder_title_stack = nullptr;
   GtkWidget *folder_title_lbl = nullptr;
   GtkWidget *folder_name_entry = nullptr;
@@ -530,10 +1290,15 @@ struct WinomeAppGrid {
   GtkWidget *folder_next_btn = nullptr;
   GtkWidget *folder_indicators_box = nullptr;
   HWND folder_hwnd = nullptr;
+  ShellOverlayShowPipeline *folder_show_pipeline = nullptr;
+  GtkWidget *closing_folder_window = nullptr;
+  HWND closing_folder_hwnd = nullptr;
   RECT folder_want{};
   int folder_dlg_size = 560;
   int folder_icon_size = 72;
   int folder_tile_size = 128;
+  int folder_col_spacing = 20;
+  int folder_row_spacing = 18;
   int folder_page = 0;
   int folder_total_pages = 1;
   bool folder_editing_name = false;
@@ -542,6 +1307,16 @@ struct WinomeAppGrid {
   guint folder_pos_idle = 0;
   guint folder_fade_source = 0;
   gint64 folder_fade_start_us = 0;
+  guint main_nudge_tick_id = 0;
+  gint64 main_nudge_last_us = 0;
+  guint folder_nudge_tick_id = 0;
+  gint64 folder_nudge_last_us = 0;
+  int last_grid_cols = 6;
+  int last_grid_rows = 4;
+  int last_tile_w = 128;
+  int last_tile_h = 128;
+  int last_col_spacing = 12;
+  int last_row_spacing = 12;
   std::string open_folder_id;
   std::vector<GtkWidget *> folder_page_dots;
 
@@ -567,6 +1342,11 @@ struct WinomeAppGrid {
   AppGridAsyncState *async = nullptr;
   MainDragState *main_drag = nullptr;
   FolderDragState *folder_drag = nullptr;
+  SwipeTrackerEngine *page_swipe = nullptr;
+  bool page_swipe_is_touchpad = false;
+  bool bg_swipe_pressed = false;
+  bool bg_swipe_active = false;
+  double bg_swipe_last_x = 0.0;
 
   int page = 0;
   int total_pages = 1;
@@ -600,6 +1380,9 @@ struct WinomeAppGrid {
   int ext_drop_index = -1;
   std::string ext_drop_target_id;
   GtkWidget *ext_drop_tile = nullptr;
+  GtkWidget *ext_preview_tile = nullptr;
+  guint ext_preview_timer = 0;
+  bool ext_preview_active = false;
 };
 
 struct WinomeAppGridClass {
@@ -626,14 +1409,15 @@ struct FolderTileCtx {
   int slot_idx = -1;
 };
 
-void rebuild_all_pages (WinomeAppGrid *self);
+void rebuild_all_pages (WinomeAppGrid *self, bool preserve_drag = false);
 void update_running_dots_in_place (WinomeAppGrid *self);
-bool close_folder_dialog (WinomeAppGrid *self);
+bool close_folder_dialog (WinomeAppGrid *self, bool immediate = false);
+void finish_closing_folder_immediately (WinomeAppGrid *self);
 void open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
                          bool start_rename = false, int initial_page = 0);
 void maybe_start_icon_worker (WinomeAppGrid *self);
-void cancel_main_drag (WinomeAppGrid *self);
-void cancel_folder_drag (WinomeAppGrid *self);
+void cancel_main_drag (WinomeAppGrid *self, bool restore_layout = true);
+void cancel_folder_drag (WinomeAppGrid *self, bool restore_layout = true);
 void commit_layout_and_rebuild (WinomeAppGrid *self,
                                 bool reopen_folder = false,
                                 const std::string &folder_id = "",
@@ -947,8 +1731,10 @@ promote_popover_hwnd_topmost (GtkWidget *popover)
   SetWindowLongPtrW (hwnd, GWL_EXSTYLE,
                      (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) &
                          ~WS_EX_APPWINDOW);
-  SetWindowPos (hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+  ShellLayerManager::instance ().place_and_commit (
+      hwnd, ShellLayerBand::L3_InteractivePopover, nullptr, nullptr,
+      /*show_window=*/false, /*activate=*/false, shell_layer_sub::kL3Popover,
+      /*bump_activation=*/true);
 }
 
 static void
@@ -1109,6 +1895,49 @@ show_tile_context_menu (GtkWidget *tile, WinomeAppGrid *self,
       ++shown;
     }
     gtk_box_append (GTK_BOX (box), make_menu_separator ());
+  }
+
+  // Zero-injection Windows Jump List recent items / tasks (matching Dash, #8).
+  {
+    const std::wstring &jl_exe =
+        !entry.target_exe.empty () ? entry.target_exe : entry.launch_path;
+    const auto jl_items = jump_list_query_for_app (entry.id, jl_exe, 5);
+    if (!jl_items.empty ()) {
+      GtkWidget *jhdr = gtk_label_new (tr ("Recent & Tasks", "最近使用与任务"));
+      gtk_label_set_xalign (GTK_LABEL (jhdr), 0.0f);
+      gtk_widget_add_css_class (jhdr, "popup-menu-item");
+      gtk_widget_add_css_class (jhdr, "popup-inactive-menu-item");
+      gtk_widget_set_sensitive (jhdr, FALSE);
+      gtk_box_append (GTK_BOX (box), jhdr);
+
+      struct GridJumpCtx {
+        WinomeAppGrid *self;
+        JumpListEntry entry;
+      };
+      for (const JumpListEntry &je : jl_items) {
+        auto *jctx = new GridJumpCtx{self, je};
+        GtkWidget *jbtn = make_menu_button (
+            je.title.c_str (),
+            G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+              auto *p = static_cast<GridJumpCtx *> (ud);
+              if (p == nullptr)
+                return;
+              WinomeAppGrid *s = p->self;
+              JumpListEntry copy = p->entry;
+              if (s != nullptr)
+                app_grid_close_menu (GTK_WIDGET (s));
+              jump_list_launch_entry (copy);
+              if (s != nullptr && s->on_launch_done != nullptr)
+                s->on_launch_done (s->user_data);
+            }),
+            jctx, true);
+        g_object_set_data_full (
+            G_OBJECT (jbtn), "winome-grid-jl-ctx", jctx,
+            [] (gpointer p) { delete static_cast<GridJumpCtx *> (p); });
+        gtk_box_append (GTK_BOX (box), jbtn);
+      }
+      gtk_box_append (GTK_BOX (box), make_menu_separator ());
+    }
   }
 
   bool is_running = !running.empty ();
@@ -1349,6 +2178,7 @@ on_tile_long_press (GtkGestureLongPress *gesture, double x G_GNUC_UNUSED,
   }
   GtkWidget *tile =
       gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
+  cancel_main_drag (ctx->self, false);
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
   if (tile != nullptr) {
     g_object_set_data (G_OBJECT (tile), "winome-tile-lp-us",
@@ -1381,6 +2211,7 @@ on_folder_tile_long_press (GtkGestureLongPress *gesture, double x G_GNUC_UNUSED,
     return;
   GtkWidget *tile =
       gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
+  cancel_main_drag (ctx->self, false);
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
   if (tile != nullptr) {
     g_object_set_data (G_OBJECT (tile), "winome-tile-lp-us",
@@ -1537,21 +2368,20 @@ update_page_controls (WinomeAppGrid *self)
 }
 
 void
-switch_to_page (WinomeAppGrid *self, int target_page)
+switch_to_page (WinomeAppGrid *self, int target_page, guint duration_ms = 250)
 {
   if (self == nullptr)
     return;
   int clamped = std::clamp (target_page, 0, std::max (self->total_pages - 1, 0));
-  if (clamped == self->page)
+  if (clamped == self->page &&
+      (self->pages_stack == nullptr ||
+       std::fabs (pager_get_pos (self->pages_stack) - clamped) < 0.002)) {
     return;
+  }
   app_grid_close_menu (GTK_WIDGET (self));
   self->page = clamped;
-  if (self->pages_stack != nullptr) {
-    std::string page_name = "page-" + std::to_string (self->page);
-    gtk_stack_set_visible_child_full (
-        GTK_STACK (self->pages_stack), page_name.c_str (),
-        GTK_STACK_TRANSITION_TYPE_SLIDE_LEFT_RIGHT);
-  }
+  if (self->pages_stack != nullptr)
+    pager_animate_to (self->pages_stack, self->page, duration_ms);
   update_page_controls (self);
 }
 
@@ -1939,6 +2769,7 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
       G_OBJECT (btn), "winome-tile-action", ctx,
       [] (gpointer p) { delete static_cast<TileActionCtx *> (p); });
   g_object_set_data (G_OBJECT (btn), "winome-running-dot", dot);
+  g_object_set_data (G_OBJECT (btn), "winome-tile-icon", icon_w);
   g_signal_connect (btn, "clicked", G_CALLBACK (on_tile_clicked), ctx);
 
   GtkGesture *mclick = gtk_gesture_click_new ();
@@ -1967,12 +2798,20 @@ build_app_tile (WinomeAppGrid *self, const AppEntry &entry, int icon_size,
 
 GtkWidget *
 build_drag_ghost_widget (WinomeAppGrid *self, const AppGridItem &item,
-                         int icon_size, int tile_size)
+                         int icon_size, int *out_ghost_size)
 {
-  GtkWidget *ghost = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+  // Match upstream GNOME AppIcon.getDragActor() (appDisplay.js:3083):
+  // bare shrunken icon texture (Dash icon size) with NO background box, NO
+  // shadow, and NO text label.
+  const int ghost_icon_sz =
+      std::clamp (static_cast<int> (std::lround (icon_size * 0.68)), 36, 64);
+  if (out_ghost_size != nullptr)
+    *out_ghost_size = ghost_icon_sz;
+
+  GtkWidget *ghost = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class (ghost, "app-grid-drag-ghost");
   gtk_widget_set_can_target (ghost, FALSE);
-  gtk_widget_set_size_request (ghost, tile_size, tile_size);
+  gtk_widget_set_size_request (ghost, ghost_icon_sz, ghost_icon_sz);
   gtk_widget_set_halign (ghost, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (ghost, GTK_ALIGN_CENTER);
 
@@ -1983,14 +2822,14 @@ build_drag_ghost_widget (WinomeAppGrid *self, const AppGridItem &item,
 
   if (item.kind == AppGridItemKind::Folder) {
     GtkWidget *grid = gtk_grid_new ();
-    gtk_grid_set_column_spacing (GTK_GRID (grid), 6);
-    gtk_grid_set_row_spacing (GTK_GRID (grid), 6);
+    gtk_grid_set_column_spacing (GTK_GRID (grid), 4);
+    gtk_grid_set_row_spacing (GTK_GRID (grid), 4);
     gtk_grid_set_column_homogeneous (GTK_GRID (grid), TRUE);
     gtk_grid_set_row_homogeneous (GTK_GRID (grid), TRUE);
-    gtk_widget_set_size_request (grid, icon_size, icon_size);
+    gtk_widget_set_size_request (grid, ghost_icon_sz, ghost_icon_sz);
     gtk_widget_set_halign (grid, GTK_ALIGN_CENTER);
     int mini_px =
-        std::max (static_cast<int> (std::floor (icon_size * 0.4)), 16);
+        std::max (static_cast<int> (std::floor (ghost_icon_sz * 0.42)), 14);
     size_t limit = std::min<size_t> (item.children.size (), 4);
     for (size_t i = 0; i < 4; ++i) {
       GtkWidget *cell = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
@@ -2009,7 +2848,7 @@ build_drag_ghost_widget (WinomeAppGrid *self, const AppGridItem &item,
     }
     gtk_box_append (GTK_BOX (ghost), grid);
   } else {
-    GtkWidget *icon_w = winome_app_icon_new (icon_size);
+    GtkWidget *icon_w = winome_app_icon_new (ghost_icon_sz);
     if (GdkTexture *tex = app_icon_cache_lookup (item.app.id, load_px)) {
       winome_app_icon_set_texture (icon_w, tex);
       g_object_unref (tex);
@@ -2017,13 +2856,6 @@ build_drag_ghost_widget (WinomeAppGrid *self, const AppGridItem &item,
     gtk_widget_set_halign (icon_w, GTK_ALIGN_CENTER);
     gtk_box_append (GTK_BOX (ghost), icon_w);
   }
-
-  GtkWidget *lbl = gtk_label_new (item.title.c_str ());
-  gtk_label_set_lines (GTK_LABEL (lbl), 1);
-  gtk_label_set_ellipsize (GTK_LABEL (lbl), PANGO_ELLIPSIZE_END);
-  gtk_label_set_max_width_chars (GTK_LABEL (lbl), 12);
-  gtk_widget_set_halign (lbl, GTK_ALIGN_CENTER);
-  gtk_box_append (GTK_BOX (ghost), lbl);
 
   return ghost;
 }
@@ -2066,11 +2898,26 @@ folder_apply_window_want (WinomeAppGrid *self)
   const int h = self->folder_want.bottom - self->folder_want.top;
   if (w <= 0 || h <= 0)
     return;
-  UINT flags = SWP_NOOWNERZORDER | SWP_SHOWWINDOW;
-  if (!self->folder_editing_name)
-    flags |= SWP_NOACTIVATE;
-  SetWindowPos (hwnd, HWND_TOPMOST, self->folder_want.left,
-                self->folder_want.top, w, h, flags);
+  int pos_x = self->folder_want.left;
+  int pos_y = self->folder_want.top;
+  if (self->folder_animating_open) {
+    const double elapsed_ms =
+        static_cast<double> (g_get_monotonic_time () -
+                             self->folder_fade_start_us) /
+        1000.0;
+    const AppFolderZoomFrame f = compute_app_folder_zoom_frame (
+        elapsed_ms / 200.0, true, self->folder_has_src_bounds,
+        self->folder_src_cx_px, self->folder_src_cy_px,
+        self->folder_src_size_px, self->folder_want);
+    pos_x = f.win_left;
+    pos_y = f.win_top;
+  }
+  RECT target_rc{pos_x, pos_y, pos_x + w, pos_y + h};
+  HMONITOR fmon = MonitorFromRect (&target_rc, MONITOR_DEFAULTTONEAREST);
+  ShellLayerManager::instance ().place_and_commit (
+      hwnd, ShellLayerBand::L5_OverviewChrome, fmon, &target_rc,
+      /*show_window=*/true, /*activate=*/self->folder_editing_name,
+      shell_layer_sub::kL5FolderDialog, /*bump_activation=*/true);
   if (self->on_folder_toggled != nullptr)
     self->on_folder_toggled (true, self->folder_toggled_data);
 }
@@ -2138,11 +2985,24 @@ folder_fade_tick (GtkWidget *widget, GdkFrameClock *clock G_GNUC_UNUSED,
       static_cast<double> (g_get_monotonic_time () -
                            self->folder_fade_start_us) /
       1000.0;
-  constexpr double kFadeMs = 170.0;
-  double t = std::clamp (elapsed_ms / kFadeMs, 0.0, 1.0);
-  double eased = 1.0 - (1.0 - t) * (1.0 - t);
-  gtk_widget_set_opacity (self->folder_card, eased);
+  const double t = std::clamp (elapsed_ms / kFolderDialogAnimMs, 0.0, 1.0);
+  const AppFolderZoomFrame f = compute_app_folder_zoom_frame (
+      t, true, self->folder_has_src_bounds, self->folder_src_cx_px,
+      self->folder_src_cy_px, self->folder_src_size_px, self->folder_want);
+  if (self->folder_zoom_bin != nullptr)
+    winome_folder_zoom_bin_set_scale (self->folder_zoom_bin, f.scale);
+  gtk_widget_set_opacity (self->folder_card, f.opacity);
+  if (self->content_box != nullptr)
+    gtk_widget_set_opacity (self->content_box, f.bg_opacity);
+  if (self->folder_src_tile != nullptr && GTK_IS_WIDGET (self->folder_src_tile))
+    gtk_widget_set_opacity (self->folder_src_tile, f.src_opacity);
+  if (self->folder_hwnd != nullptr && IsWindow (self->folder_hwnd)) {
+    SetWindowPos (self->folder_hwnd, nullptr, f.win_left, f.win_top, 0, 0,
+                  SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                      SWP_NOOWNERZORDER);
+  }
   if (t >= 1.0) {
+    self->folder_animating_open = false;
     self->folder_fade_source = 0;
     return G_SOURCE_REMOVE;
   }
@@ -2388,7 +3248,7 @@ get_active_main_page_grid (WinomeAppGrid *self)
 {
   if (self == nullptr || self->pages_stack == nullptr)
     return nullptr;
-  GtkWidget *vis = gtk_stack_get_visible_child (GTK_STACK (self->pages_stack));
+  GtkWidget *vis = pager_get_page (self->pages_stack, self->page);
   if (vis == nullptr)
     return nullptr;
   if (GTK_IS_GRID (vis))
@@ -2418,16 +3278,657 @@ widget_bounds_in_ancestor (GtkWidget *widget, GtkWidget *ancestor,
 }
 
 void
-cancel_folder_drag (WinomeAppGrid *self)
+step_grid_nudge_slots (GtkWidget *grid, double dt_ms, bool *out_any_moving)
+{
+  if (out_any_moving != nullptr)
+    *out_any_moving = false;
+  if (grid == nullptr || !GTK_IS_WIDGET (grid))
+    return;
+  const double clamped_dt = std::clamp (dt_ms, 1.0, 50.0);
+  const double alpha = 1.0 - std::exp (-clamped_dt / 42.0);
+  bool moving = false;
+  for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+       cell = gtk_widget_get_next_sibling (cell)) {
+    if (!WINOME_IS_APP_TILE_SLOT (cell))
+      continue;
+    auto *slot = WINOME_APP_TILE_SLOT (cell);
+    bool dirty = false;
+
+    if (slot->nudge_use_flip) {
+      slot->nudge_elapsed_ms += clamped_dt;
+      if (slot->nudge_elapsed_ms <= 0.0) {
+        slot->nudge_cur_x = slot->nudge_start_x;
+        slot->nudge_cur_y = slot->nudge_start_y;
+        moving = true;
+      } else {
+        const double dur = std::max (slot->nudge_duration_ms, 1.0);
+        const double t = std::clamp (slot->nudge_elapsed_ms / dur, 0.0, 1.0);
+        // Upstream GNOME iconGrid.js animateIconPosition: EASE_OUT_QUAD.
+        const double eased = 1.0 - (1.0 - t) * (1.0 - t);
+        slot->nudge_cur_x = slot->nudge_start_x * (1.0 - eased);
+        slot->nudge_cur_y = slot->nudge_start_y * (1.0 - eased);
+        dirty = true;
+        if (t >= 1.0) {
+          slot->nudge_cur_x = 0.0;
+          slot->nudge_cur_y = 0.0;
+          slot->nudge_use_flip = false;
+        } else {
+          moving = true;
+        }
+      }
+    } else {
+      const double dx = slot->nudge_target_x - slot->nudge_cur_x;
+      const double dy = slot->nudge_target_y - slot->nudge_cur_y;
+      if (std::abs (dx) > 0.25 || std::abs (dy) > 0.25) {
+        slot->nudge_cur_x += dx * alpha;
+        slot->nudge_cur_y += dy * alpha;
+        dirty = true;
+        moving = true;
+      } else if (slot->nudge_cur_x != slot->nudge_target_x ||
+                 slot->nudge_cur_y != slot->nudge_target_y) {
+        slot->nudge_cur_x = slot->nudge_target_x;
+        slot->nudge_cur_y = slot->nudge_target_y;
+        dirty = true;
+      }
+    }
+
+    const double ds = slot->tile_scale_target - slot->tile_scale_cur;
+    if (std::abs (ds) > 0.005) {
+      slot->tile_scale_cur += ds * alpha;
+      dirty = true;
+      moving = true;
+    } else if (slot->tile_scale_cur != slot->tile_scale_target) {
+      slot->tile_scale_cur = slot->tile_scale_target;
+      dirty = true;
+    }
+
+    const double dop = slot->tile_opacity_target - slot->tile_opacity_cur;
+    if (std::abs (dop) > 0.01) {
+      slot->tile_opacity_cur += dop * alpha;
+      dirty = true;
+      moving = true;
+    } else if (slot->tile_opacity_cur != slot->tile_opacity_target) {
+      slot->tile_opacity_cur = slot->tile_opacity_target;
+      dirty = true;
+    }
+
+    const double dp = slot->preview_subicon_target - slot->preview_subicon_cur;
+    if (std::abs (dp) > 0.005) {
+      slot->preview_subicon_cur += dp * alpha;
+      if (slot->child != nullptr) {
+        if (auto *ic = GTK_WIDGET (
+                g_object_get_data (G_OBJECT (slot->child), "winome-tile-icon"))) {
+          winome_app_icon_set_scale (ic, slot->preview_subicon_cur);
+        }
+      }
+      moving = true;
+    } else if (slot->preview_subicon_cur != slot->preview_subicon_target) {
+      slot->preview_subicon_cur = slot->preview_subicon_target;
+      if (slot->child != nullptr) {
+        if (auto *ic = GTK_WIDGET (
+                g_object_get_data (G_OBJECT (slot->child), "winome-tile-icon"))) {
+          winome_app_icon_set_scale (ic, slot->preview_subicon_cur);
+        }
+      }
+    }
+
+    if (dirty)
+      gtk_widget_queue_draw (cell);
+  }
+  if (out_any_moving != nullptr)
+    *out_any_moving = moving;
+}
+
+gboolean
+main_nudge_tick_cb (GtkWidget *widget G_GNUC_UNUSED,
+                    GdkFrameClock *clock G_GNUC_UNUSED,
+                    gpointer user_data)
+{
+  auto *self = WINOME_APP_GRID (user_data);
+  if (self == nullptr)
+    return G_SOURCE_REMOVE;
+  const gint64 now_us = g_get_monotonic_time ();
+  const double dt_ms =
+      (self->main_nudge_last_us > 0)
+          ? static_cast<double> (now_us - self->main_nudge_last_us) / 1000.0
+          : 16.67;
+  self->main_nudge_last_us = now_us;
+  bool any_moving = false;
+  step_grid_nudge_slots (get_active_main_page_grid (self), dt_ms, &any_moving);
+  if (!any_moving) {
+    self->main_nudge_tick_id = 0;
+    self->main_nudge_last_us = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+gboolean
+folder_nudge_tick_cb (GtkWidget *widget G_GNUC_UNUSED,
+                      GdkFrameClock *clock G_GNUC_UNUSED,
+                      gpointer user_data)
+{
+  auto *self = WINOME_APP_GRID (user_data);
+  if (self == nullptr || self->folder_window == nullptr)
+    return G_SOURCE_REMOVE;
+  const gint64 now_us = g_get_monotonic_time ();
+  const double dt_ms =
+      (self->folder_nudge_last_us > 0)
+          ? static_cast<double> (now_us - self->folder_nudge_last_us) / 1000.0
+          : 16.67;
+  self->folder_nudge_last_us = now_us;
+  bool any_moving = false;
+  step_grid_nudge_slots (get_active_folder_page_grid (self), dt_ms, &any_moving);
+  if (!any_moving) {
+    self->folder_nudge_tick_id = 0;
+    self->folder_nudge_last_us = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+void
+ensure_grid_nudge_tick (WinomeAppGrid *self, bool is_folder_grid)
+{
+  if (self == nullptr)
+    return;
+  if (is_folder_grid) {
+    if (self->folder_nudge_tick_id == 0 && self->folder_window != nullptr) {
+      self->folder_nudge_last_us = g_get_monotonic_time ();
+      self->folder_nudge_tick_id = gtk_widget_add_tick_callback (
+          self->folder_window, folder_nudge_tick_cb, self, nullptr);
+    }
+  } else {
+    if (self->main_nudge_tick_id == 0) {
+      self->main_nudge_last_us = g_get_monotonic_time ();
+      self->main_nudge_tick_id = gtk_widget_add_tick_callback (
+          GTK_WIDGET (self), main_nudge_tick_cb, self, nullptr);
+    }
+  }
+}
+
+void
+set_tile_scale_and_fade (WinomeAppGrid *self, GtkWidget *tile,
+                         bool is_folder_grid, bool faded, bool immediate)
+{
+  if (tile == nullptr || !GTK_IS_WIDGET (tile))
+    return;
+  GtkWidget *parent = gtk_widget_get_parent (tile);
+  if (parent == nullptr || !WINOME_IS_APP_TILE_SLOT (parent))
+    return;
+  auto *slot = WINOME_APP_TILE_SLOT (parent);
+  slot->tile_scale_target = faded ? 0.5 : 1.0;
+  slot->tile_opacity_target = faded ? 0.0 : 1.0;
+  if (immediate) {
+    slot->tile_scale_cur = slot->tile_scale_target;
+    slot->tile_opacity_cur = slot->tile_opacity_target;
+    gtk_widget_queue_draw (parent);
+  } else {
+    ensure_grid_nudge_tick (self, is_folder_grid);
+  }
+}
+
+void
+apply_tile_folder_preview (WinomeAppGrid *self, GtkWidget *tile, bool active)
+{
+  if (tile == nullptr || !GTK_IS_WIDGET (tile))
+    return;
+  if (active)
+    gtk_widget_add_css_class (tile, "drop-target");
+  else
+    gtk_widget_remove_css_class (tile, "drop-target");
+  if (auto *lbl = GTK_WIDGET (
+          g_object_get_data (G_OBJECT (tile), "winome-tile-label"))) {
+    gtk_widget_set_opacity (lbl, active ? 0.0 : 1.0);
+  }
+  GtkWidget *parent = gtk_widget_get_parent (tile);
+  if (parent != nullptr && WINOME_IS_APP_TILE_SLOT (parent)) {
+    auto *slot = WINOME_APP_TILE_SLOT (parent);
+    slot->preview_subicon_target = active ? kFolderSubiconFraction : 1.0;
+    ensure_grid_nudge_tick (self, false);
+  }
+}
+
+void
+reset_grid_drag_nudge (WinomeAppGrid *self, GtkWidget *grid, bool is_folder_grid,
+                       bool immediate = false)
+{
+  if (grid == nullptr || !GTK_IS_WIDGET (grid))
+    return;
+  bool any_change = false;
+  for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+       cell = gtk_widget_get_next_sibling (cell)) {
+    if (!WINOME_IS_APP_TILE_SLOT (cell))
+      continue;
+    auto *slot = WINOME_APP_TILE_SLOT (cell);
+    slot->nudge_use_flip = false;
+    slot->nudge_target_x = 0.0;
+    slot->nudge_target_y = 0.0;
+    if (immediate) {
+      if (slot->nudge_cur_x != 0.0 || slot->nudge_cur_y != 0.0) {
+        slot->nudge_cur_x = 0.0;
+        slot->nudge_cur_y = 0.0;
+        gtk_widget_queue_draw (cell);
+      }
+    } else if (std::abs (slot->nudge_cur_x) > 0.1 ||
+               std::abs (slot->nudge_cur_y) > 0.1) {
+      any_change = true;
+    }
+  }
+  if (any_change)
+    ensure_grid_nudge_tick (self, is_folder_grid);
+}
+
+void
+update_grid_drag_nudge (WinomeAppGrid *self, GtkWidget *grid,
+                        bool is_folder_grid, int src_idx, int insert_idx,
+                        bool same_page)
+{
+  if (self == nullptr || grid == nullptr || !GTK_IS_WIDGET (grid))
+    return;
+
+  struct CellGeom {
+    WinomeAppTileSlot *slot = nullptr;
+    GtkWidget *cell = nullptr;
+    GtkWidget *tile = nullptr;
+    int slot_idx = -1;
+    double x = 0.0;
+    double y = 0.0;
+    double w = 0.0;
+    double h = 0.0;
+  };
+  std::vector<CellGeom> cells;
+  for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+       cell = gtk_widget_get_next_sibling (cell)) {
+    if (!WINOME_IS_APP_TILE_SLOT (cell))
+      continue;
+    double cx = 0, cy = 0, cw = 0, ch = 0;
+    if (!widget_bounds_in_ancestor (cell, grid, &cx, &cy, &cw, &ch))
+      continue;
+    GtkWidget *tile = unwrap_tile_btn (cell);
+    int sidx = -1;
+    if (auto *tctx = static_cast<TileActionCtx *> (
+            g_object_get_data (G_OBJECT (tile), "winome-tile-action"))) {
+      sidx = tctx->slot_idx;
+    } else if (auto *fctx = static_cast<FolderTileCtx *> (
+                   g_object_get_data (G_OBJECT (tile), "winome-folder-action"))) {
+      sidx = fctx->slot_idx;
+    }
+    cells.push_back (CellGeom{WINOME_APP_TILE_SLOT (cell), cell, tile, sidx,
+                              cx, cy, cw, ch});
+  }
+  if (cells.empty ())
+    return;
+
+  int base_slot = cells[0].slot_idx;
+  for (const auto &c : cells) {
+    if (c.slot_idx >= 0 && (base_slot < 0 || c.slot_idx < base_slot))
+      base_slot = c.slot_idx;
+  }
+  if (base_slot < 0)
+    base_slot = 0;
+
+  const int local_src = (same_page && src_idx >= base_slot)
+                            ? (src_idx - base_slot)
+                            : -1;
+  const int local_ins = (insert_idx >= base_slot) ? (insert_idx - base_slot) : -1;
+  const int cols = is_folder_grid ? kFolderCols : std::max (self->last_grid_cols, 1);
+  const int page_cap =
+      is_folder_grid ? kFolderPageSize : std::max (self->current_page_size, 1);
+  const double col_pitch =
+      is_folder_grid ? (self->folder_tile_size + self->folder_col_spacing)
+                     : (self->last_tile_w + self->last_col_spacing);
+  const double row_pitch =
+      is_folder_grid ? (self->folder_tile_size + self->folder_row_spacing)
+                     : (self->last_tile_h + self->last_row_spacing);
+
+  bool need_tick = false;
+  for (size_t i = 0; i < cells.size (); ++i) {
+    auto &c = cells[i];
+    const int local_i =
+        (c.slot_idx >= base_slot) ? (c.slot_idx - base_slot)
+                                  : static_cast<int> (i);
+    double want_dx = 0.0;
+    double want_dy = 0.0;
+    double want_op = 1.0;
+    if (local_ins >= 0) {
+      const int target_local = compute_app_grid_drag_nudge_slot (
+          local_i, local_src, local_ins, same_page);
+      if (target_local != local_i) {
+        if (target_local >= 0 && target_local < page_cap) {
+          const int dst_r = target_local / cols;
+          const int dst_c = target_local % cols;
+          const int src_r = local_i / cols;
+          const int src_c = local_i % cols;
+          want_dx = (dst_c - src_c) * col_pitch;
+          want_dy = (dst_r - src_r) * row_pitch;
+        } else if (target_local >= page_cap) {
+          // Last item overflows onto page+1: smoothly fade out while cascading.
+          want_op = 0.0;
+        }
+      }
+    }
+
+    c.slot->nudge_use_flip = false;
+    if (std::abs (c.slot->nudge_target_x - want_dx) > 0.1 ||
+        std::abs (c.slot->nudge_target_y - want_dy) > 0.1 ||
+        std::abs (c.slot->tile_opacity_target - want_op) > 0.01 ||
+        std::abs (c.slot->nudge_cur_x - want_dx) > 0.25 ||
+        std::abs (c.slot->nudge_cur_y - want_dy) > 0.25 ||
+        std::abs (c.slot->tile_opacity_cur - want_op) > 0.01) {
+      c.slot->nudge_target_x = want_dx;
+      c.slot->nudge_target_y = want_dy;
+      c.slot->tile_opacity_target = want_op;
+      need_tick = true;
+    }
+  }
+  if (need_tick)
+    ensure_grid_nudge_tick (self, is_folder_grid);
+}
+
+void
+clear_folder_src_tile_weak (WinomeAppGrid *self, bool restore_opacity)
+{
+  if (self == nullptr || self->folder_src_tile == nullptr)
+    return;
+  GtkWidget *tile = self->folder_src_tile;
+  g_object_remove_weak_pointer (
+      G_OBJECT (tile), reinterpret_cast<gpointer *> (&self->folder_src_tile));
+  self->folder_src_tile = nullptr;
+  if (restore_opacity && GTK_IS_WIDGET (tile))
+    gtk_widget_set_opacity (tile, 1.0);
+}
+
+bool
+locate_folder_source_bounds (WinomeAppGrid *self, const std::string &folder_id,
+                             int scale, GtkWidget **out_tile,
+                             double *out_cx_px, double *out_cy_px,
+                             double *out_size_px)
+{
+  if (out_tile) *out_tile = nullptr;
+  if (self == nullptr || folder_id.empty ())
+    return false;
+  GtkWidget *grid = get_active_main_page_grid (self);
+  GtkRoot *root = gtk_widget_get_root (GTK_WIDGET (self));
+  if (grid == nullptr || root == nullptr)
+    return false;
+  GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (root));
+  if (surf == nullptr)
+    return false;
+  HWND host_hwnd = static_cast<HWND> (gdk_win32_surface_get_handle (surf));
+  RECT host_rc{};
+  if (host_hwnd == nullptr || !GetWindowRect (host_hwnd, &host_rc))
+    return false;
+
+  for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+       cell = gtk_widget_get_next_sibling (cell)) {
+    GtkWidget *tile = unwrap_tile_btn (cell);
+    auto *fctx = static_cast<FolderTileCtx *> (
+        g_object_get_data (G_OBJECT (tile), "winome-folder-action"));
+    if (fctx == nullptr || fctx->item.id != folder_id)
+      continue;
+    graphene_rect_t b{};
+    if (!gtk_widget_compute_bounds (tile, GTK_WIDGET (root), &b) ||
+        b.size.width <= 1.0f || b.size.height <= 1.0f) {
+      return false;
+    }
+    if (out_tile)
+      *out_tile = tile;
+    if (out_cx_px)
+      *out_cx_px = static_cast<double> (host_rc.left) +
+                   (static_cast<double> (b.origin.x) +
+                    static_cast<double> (b.size.width) * 0.5) *
+                       scale;
+    if (out_cy_px)
+      *out_cy_px = static_cast<double> (host_rc.top) +
+                   (static_cast<double> (b.origin.y) +
+                    static_cast<double> (b.size.height) * 0.44) *
+                       scale;
+    if (out_size_px)
+      *out_size_px =
+          std::min (static_cast<double> (b.size.width),
+                    static_cast<double> (b.size.height)) *
+          0.75 * scale;
+    return true;
+  }
+  return false;
+}
+
+void
+rebuild_folder_pages_in_place_for_drag (
+    WinomeAppGrid *self,
+    const std::unordered_map<std::string, std::pair<double, double>> &old_pos,
+    const std::string &drag_app_id)
+{
+  if (self == nullptr || self->folder_pages_stack == nullptr ||
+      self->open_folder_id.empty ()) {
+    return;
+  }
+  const AppGridFolder *folder_def =
+      app_grid_layout_find_folder (self->layout, self->open_folder_id);
+  if (folder_def == nullptr)
+    return;
+
+  // Resolve folder children in updated layout order.
+  std::unordered_map<std::string, const AppEntry *> by_id;
+  by_id.reserve (self->all_apps.size () * 2);
+  for (const AppEntry &e : self->all_apps)
+    by_id[e.id] = &e;
+  std::vector<AppEntry> children;
+  children.reserve (folder_def->apps.size ());
+  for (const std::string &aid : folder_def->apps) {
+    auto it = by_id.find (aid);
+    if (it != by_id.end ())
+      children.push_back (*it->second);
+  }
+
+  clear_stack_children (self->folder_pages_stack);
+  const int total_children = static_cast<int> (children.size ());
+  self->folder_total_pages =
+      compute_app_grid_page_count (total_children, kFolderPageSize);
+  self->folder_page =
+      std::clamp (self->folder_page, 0, self->folder_total_pages - 1);
+
+  const int scale =
+      std::max (gtk_widget_get_scale_factor (GTK_WIDGET (self)), 1);
+  const int label_spacing = lookup_icon_label_spacing ();
+  const int max_tile = self->folder_tile_size;
+  const int icon_size = self->folder_icon_size;
+  const int spacing_col = self->folder_col_spacing;
+  const int spacing_row = self->folder_row_spacing;
+  const int load_px =
+      (self->async != nullptr && self->async->built_load_px > 0)
+          ? self->async->built_load_px
+          : std::clamp (icon_size * std::max (scale, 2), 96, 256);
+  const int fgrid_w = kFolderCols * max_tile + (kFolderCols - 1) * spacing_col;
+  const int fgrid_h = kFolderRows * max_tile + (kFolderRows - 1) * spacing_row;
+  const int vert_reserve = (self->folder_total_pages > 1) ? 168 : 136;
+  const int folder_bottom_clearance =
+      std::max ((self->folder_dlg_size - vert_reserve - fgrid_h) / 2 + 24, 16);
+
+  int changed_count = 0;
+  for (int p = 0; p < self->folder_total_pages; ++p) {
+    GtkWidget *page_frame = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+    gtk_widget_set_size_request (page_frame, fgrid_w, fgrid_h);
+    gtk_widget_set_halign (page_frame, GTK_ALIGN_CENTER);
+    gtk_widget_set_valign (page_frame, GTK_ALIGN_CENTER);
+
+    GtkWidget *grid = gtk_grid_new ();
+    gtk_widget_add_css_class (grid, "icon-grid");
+    gtk_grid_set_column_spacing (GTK_GRID (grid), spacing_col);
+    gtk_grid_set_row_spacing (GTK_GRID (grid), spacing_row);
+    gtk_grid_set_column_homogeneous (GTK_GRID (grid), TRUE);
+    gtk_grid_set_row_homogeneous (GTK_GRID (grid), TRUE);
+    gtk_widget_set_halign (grid, GTK_ALIGN_START);
+    gtk_widget_set_valign (grid, GTK_ALIGN_START);
+
+    const int begin = p * kFolderPageSize;
+    const int end = std::min (total_children, begin + kFolderPageSize);
+    for (int i = begin; i < end; ++i) {
+      const int local = i - begin;
+      const int r = local / kFolderCols;
+      const int c = local % kFolderCols;
+      const AppEntry &child = children[static_cast<size_t> (i)];
+      const bool running =
+          !match_entry_running_windows (child, self->running_windows).empty ();
+      GtkWidget *cell = build_app_tile (
+          self, child, icon_size, load_px, self->page, i, max_tile, max_tile,
+          label_spacing, running, self->open_folder_id);
+      if (r == kFolderRows - 1) {
+        winome_app_tile_slot_set_overflow_limits (
+            cell, folder_bottom_clearance, std::max (fgrid_h - max_tile, 0));
+      }
+      gtk_grid_attach (GTK_GRID (grid), cell, c, r, 1, 1);
+
+      GtkWidget *tile = unwrap_tile_btn (cell);
+      if (!drag_app_id.empty () && child.id == drag_app_id) {
+        clear_folder_src_tile (self);
+        if (self->folder_drag != nullptr) {
+          self->folder_drag->src_tile = tile;
+          g_object_add_weak_pointer (
+              G_OBJECT (tile),
+              reinterpret_cast<gpointer *> (&self->folder_drag->src_tile));
+        }
+        gtk_widget_add_css_class (tile, "dragging");
+        set_tile_scale_and_fade (self, tile, true, true, true);
+      } else if (p == self->folder_page && WINOME_IS_APP_TILE_SLOT (cell)) {
+        auto oit = old_pos.find (child.id);
+        if (oit != old_pos.end ()) {
+          const double new_x = c * (max_tile + spacing_col);
+          const double new_y = r * (max_tile + spacing_row);
+          const double dx = oit->second.first - new_x;
+          const double dy = oit->second.second - new_y;
+          if (std::abs (dx) > 0.5 || std::abs (dy) > 0.5) {
+            auto *slot = WINOME_APP_TILE_SLOT (cell);
+            slot->nudge_use_flip = true;
+            slot->nudge_start_x = dx;
+            slot->nudge_start_y = dy;
+            slot->nudge_cur_x = dx;
+            slot->nudge_cur_y = dy;
+            slot->nudge_target_x = 0.0;
+            slot->nudge_target_y = 0.0;
+            slot->nudge_elapsed_ms = -(changed_count * kIconPositionDelayMs);
+            slot->nudge_duration_ms = kIconMoveDurationMs;
+            ++changed_count;
+          }
+        }
+      }
+    }
+    gtk_box_append (GTK_BOX (page_frame), grid);
+    std::string pname = "fpage-" + std::to_string (p);
+    gtk_stack_add_named (GTK_STACK (self->folder_pages_stack), page_frame,
+                         pname.c_str ());
+  }
+
+  std::string active_fp = "fpage-" + std::to_string (self->folder_page);
+  gtk_stack_set_visible_child_full (GTK_STACK (self->folder_pages_stack),
+                                    active_fp.c_str (),
+                                    GTK_STACK_TRANSITION_TYPE_NONE);
+  folder_update_page_controls (self);
+  if (changed_count > 0)
+    ensure_grid_nudge_tick (self, true);
+}
+
+void
+perform_live_folder_drag_move (WinomeAppGrid *self, int target_idx)
+{
+  if (self == nullptr || self->folder_drag == nullptr ||
+      !self->folder_drag->active || target_idx < 0) {
+    return;
+  }
+  FolderDragState *d = self->folder_drag;
+  const AppGridFolder *f =
+      app_grid_layout_find_folder (self->layout, d->folder_id);
+  if (f == nullptr)
+    return;
+
+  // Capture old cell positions on the visible folder page for FLIP animation.
+  std::unordered_map<std::string, std::pair<double, double>> old_pos;
+  const int begin = self->folder_page * kFolderPageSize;
+  const int end =
+      std::min (static_cast<int> (f->apps.size ()), begin + kFolderPageSize);
+  for (int i = begin; i < end; ++i) {
+    const int local = i - begin;
+    const int r = local / kFolderCols;
+    const int c = local % kFolderCols;
+    old_pos[f->apps[static_cast<size_t> (i)]] = {
+        c * (self->folder_tile_size + self->folder_col_spacing),
+        r * (self->folder_tile_size + self->folder_row_spacing)};
+  }
+
+  int cur_idx = -1;
+  for (int i = 0; i < static_cast<int> (f->apps.size ()); ++i) {
+    if (f->apps[static_cast<size_t> (i)] == d->entry.id) {
+      cur_idx = i;
+      break;
+    }
+  }
+  if (cur_idx < 0)
+    return;
+
+  if (!app_grid_layout_reorder_in_folder (&self->layout, d->folder_id, cur_idx,
+                                          target_idx)) {
+    return;
+  }
+  d->layout_mutated = true;
+  if (const AppGridFolder *nf =
+          app_grid_layout_find_folder (self->layout, d->folder_id)) {
+    for (int i = 0; i < static_cast<int> (nf->apps.size ()); ++i) {
+      if (nf->apps[static_cast<size_t> (i)] == d->entry.id) {
+        d->cur_index = i;
+        break;
+      }
+    }
+  }
+  rebuild_folder_pages_in_place_for_drag (self, old_pos, d->entry.id);
+}
+
+gboolean
+on_folder_drag_delayed_move (gpointer user_data)
+{
+  auto *self = WINOME_APP_GRID (user_data);
+  if (self == nullptr || self->folder_drag == nullptr)
+    return G_SOURCE_REMOVE;
+  FolderDragState *d = self->folder_drag;
+  d->delayed_move_timer = 0;
+  if (!d->active || d->outside_card || d->pending_move_index < 0)
+    return G_SOURCE_REMOVE;
+  const int idx = d->pending_move_index;
+  d->pending_move_index = -1;
+  perform_live_folder_drag_move (self, idx);
+  return G_SOURCE_REMOVE;
+}
+
+void
+cancel_folder_drag_delayed_move (WinomeAppGrid *self)
 {
   if (self == nullptr || self->folder_drag == nullptr)
     return;
   FolderDragState *d = self->folder_drag;
+  if (d->delayed_move_timer != 0) {
+    g_source_remove (d->delayed_move_timer);
+    d->delayed_move_timer = 0;
+  }
+  d->pending_move_index = -1;
+}
+
+void
+cancel_folder_drag (WinomeAppGrid *self, bool restore_layout)
+{
+  if (self == nullptr || self->folder_drag == nullptr)
+    return;
+  FolderDragState *d = self->folder_drag;
+  cancel_folder_drag_delayed_move (self);
   if (d->edge_flip_timer != 0) {
     g_source_remove (d->edge_flip_timer);
     d->edge_flip_timer = 0;
   }
+  const bool should_restore = restore_layout && d->layout_mutated;
+  GtkWidget *prev_src = d->src_tile;
   clear_folder_src_tile (self);
+  if (prev_src != nullptr && GTK_IS_WIDGET (prev_src))
+    set_tile_scale_and_fade (self, prev_src, true, false, false);
+  reset_grid_drag_nudge (self, get_active_folder_page_grid (self), true, false);
   if (d->ghost != nullptr && self->folder_drag_layer != nullptr) {
     gtk_fixed_remove (GTK_FIXED (self->folder_drag_layer), d->ghost);
     d->ghost = nullptr;
@@ -2438,9 +3939,17 @@ cancel_folder_drag (WinomeAppGrid *self)
     gtk_widget_set_opacity (self->folder_card, 1.0);
   d->pressed = false;
   d->active = false;
+  d->layout_mutated = false;
   d->hover_edge = 0;
   d->outside_card = false;
   d->target_index = -1;
+  d->cur_index = -1;
+  if (should_restore) {
+    self->layout = d->pre_drag_layout;
+    self->folder_page = d->pre_drag_fpage;
+    std::unordered_map<std::string, std::pair<double, double>> empty_pos;
+    rebuild_folder_pages_in_place_for_drag (self, empty_pos, "");
+  }
 }
 
 gboolean
@@ -2469,7 +3978,7 @@ on_folder_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
       self->folder_overlay == nullptr) {
     return;
   }
-  cancel_folder_drag (self);
+  cancel_folder_drag (self, false);
 
   GtkWidget *grid = get_active_folder_page_grid (self);
   if (grid == nullptr)
@@ -2491,9 +4000,11 @@ on_folder_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
       FolderDragState *d = self->folder_drag;
       d->pressed = true;
       d->active = false;
+      d->layout_mutated = false;
       d->folder_id = self->open_folder_id;
       d->entry = tctx->entry;
       d->src_index = tctx->slot_idx;
+      d->cur_index = tctx->slot_idx;
       d->start_x = start_x;
       d->start_y = start_y;
       d->grab_off_x = start_x - tx;
@@ -2521,11 +4032,15 @@ on_folder_drag_update (GtkGestureDrag *gesture, double offset_x,
     if (dist < kDragStartThresholdPx)
       return;
     d->active = true;
+    d->pre_drag_layout = self->layout;
+    d->pre_drag_fpage = self->folder_page;
+    d->layout_mutated = false;
     app_grid_close_menu (GTK_WIDGET (self));
     gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
     if (d->src_tile != nullptr) {
       collapse_tile_label (d->src_tile);
       gtk_widget_add_css_class (d->src_tile, "dragging");
+      set_tile_scale_and_fade (self, d->src_tile, true, true, false);
     }
     AppGridItem ghost_item;
     ghost_item.kind = AppGridItemKind::App;
@@ -2533,17 +4048,18 @@ on_folder_drag_update (GtkGestureDrag *gesture, double offset_x,
     ghost_item.title = d->entry.name;
     ghost_item.app = d->entry;
     d->ghost = build_drag_ghost_widget (self, ghost_item,
-                                        self->folder_icon_size,
-                                        self->folder_tile_size);
+                                        self->folder_icon_size, &d->ghost_size);
     gtk_fixed_put (GTK_FIXED (self->folder_drag_layer), d->ghost,
-                   d->start_x - d->grab_off_x, d->start_y - d->grab_off_y);
+                   d->start_x - d->ghost_size * 0.5,
+                   d->start_y - d->ghost_size * 0.5);
   }
 
   d->cur_x = d->start_x + offset_x;
   d->cur_y = d->start_y + offset_y;
   if (d->ghost != nullptr && self->folder_drag_layer != nullptr) {
     gtk_fixed_move (GTK_FIXED (self->folder_drag_layer), d->ghost,
-                    d->cur_x - d->grab_off_x, d->cur_y - d->grab_off_y);
+                    d->cur_x - d->ghost_size * 0.5,
+                    d->cur_y - d->ghost_size * 0.5);
   }
 
   int w = gtk_widget_get_width (self->folder_overlay);
@@ -2556,8 +4072,7 @@ on_folder_drag_update (GtkGestureDrag *gesture, double offset_x,
     gtk_widget_set_opacity (self->folder_card, outside ? 0.68 : 1.0);
 
   if (outside) {
-    if (self->folder_drop_indicator != nullptr)
-      gtk_widget_set_visible (self->folder_drop_indicator, FALSE);
+    cancel_folder_drag_delayed_move (self);
     d->target_index = -1;
     return;
   }
@@ -2583,14 +4098,14 @@ on_folder_drag_update (GtkGestureDrag *gesture, double offset_x,
     }
   }
 
-  // Hit-test folder tiles for reorder insertion indicator.
-  d->target_index = -1;
-  bool show_ind = false;
-  double ind_x = 0.0, ind_y = 0.0, ind_h = 80.0;
+  // Hit-test folder tiles using upstream DELAYED_MOVE_TIMEOUT (200ms) live reorder.
+  int want_idx = -1;
+  bool hit_self = false;
   GtkWidget *grid = get_active_folder_page_grid (self);
   if (grid != nullptr) {
     int last_idx = -1;
-    double last_r = 0.0, last_y = 0.0, last_h = 80.0;
+    const double half_h = self->folder_col_spacing * 0.5 + 2.0;
+    const double half_v = self->folder_row_spacing * 0.5 + 2.0;
     for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
          cell = gtk_widget_get_next_sibling (cell)) {
       double tx = 0, ty = 0, tw = 0, th = 0;
@@ -2604,45 +4119,36 @@ on_folder_drag_update (GtkGestureDrag *gesture, double offset_x,
       if (tctx == nullptr)
         continue;
       last_idx = tctx->slot_idx;
-      last_r = tx + tw + 4.0;
-      last_y = ty + 10.0;
-      last_h = std::max (th - 20.0, 24.0);
-      if (d->cur_x >= tx - 14.0 && d->cur_x <= tx + tw + 14.0 &&
-          d->cur_y >= ty - 12.0 && d->cur_y <= ty + th + 12.0) {
-        AppGridDragZone zone =
-            classify_tile_drag_zone (d->cur_x - tx, tw, true);
-        if (zone == AppGridDragZone::InsertBefore) {
-          d->target_index = tctx->slot_idx;
-          ind_x = tx - 6.0;
-        } else {
-          d->target_index = tctx->slot_idx + 1;
-          ind_x = tx + tw + 2.0;
+      if (d->cur_x >= tx - half_h && d->cur_x <= tx + tw + half_h &&
+          d->cur_y >= ty - half_v && d->cur_y <= ty + th + half_v) {
+        if (tctx->entry.id == d->entry.id) {
+          hit_self = true;
+          break;
         }
-        ind_y = ty + 10.0;
-        ind_h = std::max (th - 20.0, 24.0);
-        show_ind = true;
+        AppGridDragZone zone =
+            classify_tile_drag_zone_with_leeway (d->cur_x - tx, tw,
+                                                 kDividerLeewayPx, true);
+        want_idx = (zone == AppGridDragZone::InsertBefore)
+                       ? tctx->slot_idx
+                       : (tctx->slot_idx + 1);
         break;
       }
     }
-    if (!show_ind && last_idx >= 0) {
-      d->target_index = last_idx + 1;
-      ind_x = last_r;
-      ind_y = last_y;
-      ind_h = last_h;
-      show_ind = true;
-    }
+    if (!hit_self && want_idx < 0 && last_idx >= 0)
+      want_idx = last_idx + 1;
   }
 
-  if (self->folder_drop_indicator != nullptr) {
-    if (show_ind) {
-      gtk_widget_set_size_request (self->folder_drop_indicator, 4,
-                                   static_cast<int> (ind_h));
-      gtk_fixed_move (GTK_FIXED (self->folder_drag_layer),
-                      self->folder_drop_indicator, ind_x, ind_y);
-      gtk_widget_set_visible (self->folder_drop_indicator, TRUE);
-    } else {
-      gtk_widget_set_visible (self->folder_drop_indicator, FALSE);
-    }
+  d->target_index = want_idx;
+  const bool is_noop =
+      hit_self || want_idx < 0 || want_idx == d->cur_index ||
+      want_idx == d->cur_index + 1;
+  if (is_noop) {
+    cancel_folder_drag_delayed_move (self);
+  } else if (d->pending_move_index != want_idx || d->delayed_move_timer == 0) {
+    cancel_folder_drag_delayed_move (self);
+    d->pending_move_index = want_idx;
+    d->delayed_move_timer = g_timeout_add (
+        kDelayedMoveTimeoutMs, on_folder_drag_delayed_move, self);
   }
 }
 
@@ -2655,35 +4161,44 @@ on_folder_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
   if (self->folder_drag == nullptr)
     return;
   if (!self->folder_drag->active) {
-    cancel_folder_drag (self);
+    cancel_folder_drag (self, false);
     return;
   }
 
   std::string fid = self->folder_drag->folder_id;
   std::string aid = self->folder_drag->entry.id;
-  int src_idx = self->folder_drag->src_index;
-  int dst_idx = self->folder_drag->target_index;
   bool outside = self->folder_drag->outside_card;
-  int cur_fpage = self->folder_page;
 
-  cancel_folder_drag (self);
+  if (!outside && self->folder_drag->delayed_move_timer != 0 &&
+      self->folder_drag->pending_move_index >= 0) {
+    const int idx = self->folder_drag->pending_move_index;
+    cancel_folder_drag_delayed_move (self);
+    perform_live_folder_drag_move (self, idx);
+  }
+  const bool mutated = self->folder_drag->layout_mutated;
+  cancel_folder_drag (self, false);
 
   if (outside) {
-    // Dragged out of folder dialog onto the main App Grid (inserts next to folder;
-    // dissolves folder automatically if <= 1 app remains, matching GNOME Shell).
-    if (app_grid_layout_remove_from_folder (
-            &self->layout, fid, aid, -1, -1,
-            std::max (self->current_page_size, 24))) {
+    // Dragged out of folder dialog onto the main App Grid (inserts next to
+    // folder; cascades full pages and dissolves <= 1 item folders).
+    const int ps = std::max (self->current_page_size, 1);
+    app_grid_layout_enforce_page_size (&self->layout, ps);
+    if (app_grid_layout_remove_from_folder (&self->layout, fid, aid, -1, -1,
+                                            ps)) {
       commit_layout_and_rebuild (self, false);
     }
     return;
   }
 
-  if (dst_idx >= 0 && dst_idx != src_idx && dst_idx != src_idx + 1) {
-    if (app_grid_layout_reorder_in_folder (&self->layout, fid, src_idx,
-                                           dst_idx)) {
-      commit_layout_and_rebuild (self, true, fid, cur_fpage);
-    }
+  if (mutated) {
+    // Persist the live-reordered folder without closing or flickering the dialog;
+    // also update the main grid's 2x2 folder preview icons quietly.
+    save_app_grid_layout (self->layout);
+    self->seen_disk_gen = app_grid_layout_saved_generation ();
+    ++self->layout_version;
+    self->resolved_pages = resolve_app_grid_pages (
+        self->layout, self->all_apps, get_config ().pinned_apps);
+    rebuild_all_pages (self, true);
   }
 }
 
@@ -2691,15 +4206,37 @@ void
 on_folder_drag_cancel (GtkGesture *gesture G_GNUC_UNUSED,
                        GdkEventSequence *seq G_GNUC_UNUSED, gpointer user_data)
 {
-  cancel_folder_drag (WINOME_APP_GRID (user_data));
+  cancel_folder_drag (WINOME_APP_GRID (user_data), true);
+}
+
+void
+finish_closing_folder_immediately (WinomeAppGrid *self)
+{
+  if (self == nullptr || self->closing_folder_window == nullptr)
+    return;
+  GtkWidget *old_win = self->closing_folder_window;
+  g_object_remove_weak_pointer (
+      G_OBJECT (old_win),
+      reinterpret_cast<gpointer *> (&self->closing_folder_window));
+  self->closing_folder_window = nullptr;
+  self->closing_folder_hwnd = nullptr;
+  if (GTK_IS_WIDGET (old_win)) {
+    gtk_widget_set_visible (old_win, FALSE);
+    gtk_window_destroy (GTK_WINDOW (old_win));
+  }
 }
 
 bool
-close_folder_dialog (WinomeAppGrid *self)
+close_folder_dialog (WinomeAppGrid *self, bool immediate)
 {
-  if (self == nullptr || self->folder_window == nullptr)
+  if (self == nullptr)
     return false;
-  cancel_folder_drag (self);
+  if (immediate)
+    finish_closing_folder_immediately (self);
+  if (self->folder_window == nullptr)
+    return false;
+  finish_closing_folder_immediately (self);
+  cancel_folder_drag (self, true);
   if (self->folder_editing_name)
     folder_exit_rename_mode (self, true);
   app_grid_close_menu (GTK_WIDGET (self));
@@ -2712,12 +4249,32 @@ close_folder_dialog (WinomeAppGrid *self)
                                      self->folder_fade_source);
     self->folder_fade_source = 0;
   }
+  if (self->folder_nudge_tick_id != 0 && self->folder_window != nullptr) {
+    gtk_widget_remove_tick_callback (self->folder_window,
+                                     self->folder_nudge_tick_id);
+    self->folder_nudge_tick_id = 0;
+    self->folder_nudge_last_us = 0;
+  }
   GtkWidget *win = self->folder_window;
+  GtkWidget *zoom_bin = self->folder_zoom_bin;
+  GtkWidget *card = self->folder_card;
+  HWND fhwnd = self->folder_hwnd;
+  const RECT want_rc = self->folder_want;
+  const bool has_src = self->folder_has_src_bounds;
+  const double src_cx = self->folder_src_cx_px;
+  const double src_cy = self->folder_src_cy_px;
+  const double src_sz = self->folder_src_size_px;
+  GtkWidget *src_tile = self->folder_src_tile;
+  clear_folder_src_tile_weak (self, false);
+
   self->folder_window = nullptr;
   self->folder_overlay = nullptr;
+  self->folder_zoom_bin = nullptr;
   self->folder_drag_layer = nullptr;
   self->folder_drop_indicator = nullptr;
   self->folder_card = nullptr;
+  self->folder_has_src_bounds = false;
+  self->folder_animating_open = false;
   self->folder_title_stack = nullptr;
   self->folder_title_lbl = nullptr;
   self->folder_name_entry = nullptr;
@@ -2727,31 +4284,125 @@ close_folder_dialog (WinomeAppGrid *self)
   self->folder_next_btn = nullptr;
   self->folder_indicators_box = nullptr;
   self->folder_page_dots.clear ();
+  if (self->folder_show_pipeline != nullptr)
+    self->folder_show_pipeline->cancel (/*unregister_layer=*/immediate);
   self->folder_hwnd = nullptr;
   self->open_folder_id.clear ();
   self->folder_editing_name = false;
   self->folder_last_scroll_us = 0;
   self->folder_scroll_accum = 0.0;
-  // Smooth 130ms fade-out close transition matching GNOME AppFolderDialog
-  // instead of an abrupt synchronous disappearance (#8).
-  if (gtk_widget_get_visible (win) && gtk_widget_get_mapped (win)) {
+
+  if (self->content_box != nullptr)
+    gtk_widget_set_can_target (self->content_box, TRUE);
+
+  // Smooth 200ms GNOME AppFolderDialog._zoomAndFadeOut() shrinking back into
+  // the source folder icon bounding box. Keep closing_folder_hwnd registered
+  // via app_grid_get_folder_hwnd() BEFORE calling on_folder_toggled(false) so
+  // Overview's restack_locked() keeps the closing dialog ABOVE Overview for
+  // the entire transition!
+  if (!immediate && gtk_widget_get_visible (win) && gtk_widget_get_mapped (win)) {
     gtk_widget_set_can_target (win, FALSE);
+    self->closing_folder_window = win;
+    self->closing_folder_hwnd = fhwnd;
+    g_object_add_weak_pointer (
+        G_OBJECT (win),
+        reinterpret_cast<gpointer *> (&self->closing_folder_window));
+
     struct FolderCloseAnim {
+      WinomeAppGrid *owner = nullptr;
       gint64 start_us = 0;
-      double start_opacity = 1.0;
+      GtkWidget *zoom_bin = nullptr;
+      GtkWidget *card = nullptr;
+      GtkWidget *bg_box = nullptr;
+      GtkWidget *src_tile = nullptr;
+      HWND hwnd = nullptr;
+      RECT want_rc{};
+      bool has_src = false;
+      double src_cx = 0.0;
+      double src_cy = 0.0;
+      double src_sz = 0.0;
+      ~FolderCloseAnim () {
+        if (hwnd != nullptr)
+          ShellLayerManager::instance ().unregister_window (hwnd);
+        if (owner != nullptr) {
+          if (owner->closing_folder_hwnd == hwnd)
+            owner->closing_folder_hwnd = nullptr;
+          g_object_remove_weak_pointer (
+              G_OBJECT (owner), reinterpret_cast<gpointer *> (&owner));
+        }
+        if (bg_box != nullptr) {
+          g_object_remove_weak_pointer (
+              G_OBJECT (bg_box), reinterpret_cast<gpointer *> (&bg_box));
+        }
+        if (src_tile != nullptr) {
+          g_object_remove_weak_pointer (
+              G_OBJECT (src_tile), reinterpret_cast<gpointer *> (&src_tile));
+        }
+      }
     };
-    auto *anim = new FolderCloseAnim{g_get_monotonic_time (),
-                                     gtk_widget_get_opacity (win)};
+    auto *anim = new FolderCloseAnim{};
+    anim->owner = self;
+    g_object_add_weak_pointer (G_OBJECT (self),
+                               reinterpret_cast<gpointer *> (&anim->owner));
+    anim->start_us = g_get_monotonic_time ();
+    anim->zoom_bin = zoom_bin;
+    anim->card = card;
+    anim->hwnd = fhwnd;
+    anim->want_rc = want_rc;
+    anim->has_src = has_src;
+    anim->src_cx = src_cx;
+    anim->src_cy = src_cy;
+    anim->src_sz = src_sz;
+    if (self->content_box != nullptr) {
+      anim->bg_box = self->content_box;
+      g_object_add_weak_pointer (
+          G_OBJECT (anim->bg_box),
+          reinterpret_cast<gpointer *> (&anim->bg_box));
+    }
+    if (src_tile != nullptr && GTK_IS_WIDGET (src_tile)) {
+      anim->src_tile = src_tile;
+      g_object_add_weak_pointer (
+          G_OBJECT (anim->src_tile),
+          reinterpret_cast<gpointer *> (&anim->src_tile));
+    }
     gtk_widget_add_tick_callback (
         win,
         +[] (GtkWidget *w, GdkFrameClock *, gpointer ud) -> gboolean {
           auto *a = static_cast<FolderCloseAnim *> (ud);
           const double t = std::clamp (
               static_cast<double> (g_get_monotonic_time () - a->start_us) /
-                  130000.0,
+                  (kFolderDialogAnimMs * 1000.0),
               0.0, 1.0);
-          gtk_widget_set_opacity (w, a->start_opacity * (1.0 - t));
+          const AppFolderZoomFrame f = compute_app_folder_zoom_frame (
+              t, false, a->has_src, a->src_cx, a->src_cy, a->src_sz,
+              a->want_rc);
+          if (a->zoom_bin != nullptr)
+            winome_folder_zoom_bin_set_scale (a->zoom_bin, f.scale);
+          if (a->card != nullptr)
+            gtk_widget_set_opacity (a->card, f.opacity);
+          else
+            gtk_widget_set_opacity (w, f.opacity);
+          if (a->bg_box != nullptr)
+            gtk_widget_set_opacity (a->bg_box, f.bg_opacity);
+          if (a->src_tile != nullptr)
+            gtk_widget_set_opacity (a->src_tile, f.src_opacity);
+          if (a->hwnd != nullptr && IsWindow (a->hwnd)) {
+            SetWindowPos (a->hwnd, nullptr, f.win_left, f.win_top, 0, 0,
+                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                              SWP_NOOWNERZORDER);
+          }
           if (t >= 1.0) {
+            if (a->bg_box != nullptr)
+              gtk_widget_set_opacity (a->bg_box, 1.0);
+            if (a->src_tile != nullptr)
+              gtk_widget_set_opacity (a->src_tile, 1.0);
+            if (a->owner != nullptr && a->owner->closing_folder_window == w) {
+              g_object_remove_weak_pointer (
+                  G_OBJECT (w),
+                  reinterpret_cast<gpointer *> (&a->owner->closing_folder_window));
+              a->owner->closing_folder_window = nullptr;
+              a->owner->closing_folder_hwnd = nullptr;
+            }
             gtk_widget_set_visible (w, FALSE);
             gtk_window_destroy (GTK_WINDOW (w));
             return G_SOURCE_REMOVE;
@@ -2761,13 +4412,12 @@ close_folder_dialog (WinomeAppGrid *self)
         anim,
         +[] (gpointer p) { delete static_cast<FolderCloseAnim *> (p); });
   } else {
+    if (self->content_box != nullptr)
+      gtk_widget_set_opacity (self->content_box, 1.0);
+    if (src_tile != nullptr && GTK_IS_WIDGET (src_tile))
+      gtk_widget_set_opacity (src_tile, 1.0);
     gtk_widget_set_visible (win, FALSE);
     gtk_window_destroy (GTK_WINDOW (win));
-  }
-
-  if (self->content_box != nullptr) {
-    gtk_widget_set_opacity (self->content_box, 1.0);
-    gtk_widget_set_can_target (self->content_box, TRUE);
   }
   if (self->on_folder_toggled != nullptr)
     self->on_folder_toggled (false, self->folder_toggled_data);
@@ -2794,7 +4444,7 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
 {
   if (self == nullptr)
     return;
-  close_folder_dialog (self);
+  close_folder_dialog (self, true);
 
   const int scale =
       std::max (gtk_widget_get_scale_factor (GTK_WIDGET (self)), 1);
@@ -2823,30 +4473,60 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   const int work_h = std::max (log_mon_h - log_panel_h, 360);
   const int avail_above_dash = std::max (log_dash_top - log_panel_h, 360);
 
+  HMONITOR folder_mon = monitor_manager_monitor_for_widget (GTK_WIDGET (self));
+  const MonitorUiScale folder_ui_scale =
+      ui_scale_for_monitor (folder_mon, scale);
+  const double folder_resid = folder_ui_scale.residual_scale;
+  const int css_mon_w = std::max (
+      static_cast<int> (std::lround (log_mon_w / folder_resid)), 360);
+  const int css_work_h = std::max (
+      static_cast<int> (std::lround (work_h / folder_resid)), 300);
+  const int css_avail_above_dash = std::max (
+      static_cast<int> (std::lround (avail_above_dash / folder_resid)), 300);
+
   const int max_fit = std::min (
-      log_mon_w - 80,
-      std::min (static_cast<int> (std::lround (work_h * 0.69)),
-                avail_above_dash - 36));
+      css_mon_w - 64,
+      std::min (static_cast<int> (std::lround (css_work_h * 0.69)),
+                css_avail_above_dash - 24));
   const int dlg_size = std::clamp (max_fit, 360, 720);
+  const int max_win_log = std::max (
+      280, std::min (log_mon_w - 24, avail_above_dash - 12));
+  const int win_log_size = std::clamp (
+      static_cast<int> (std::lround (dlg_size * folder_resid)), 280,
+      max_win_log);
   self->folder_dlg_size = dlg_size;
 
-  const int log_x = (log_mon_w - dlg_size) / 2;
-  int log_y = log_panel_h + (work_h - dlg_size) / 2;
-  if (log_y + dlg_size > log_dash_top - 24)
-    log_y = std::max (log_panel_h + 12, log_dash_top - 24 - dlg_size);
+  const int log_x = (log_mon_w - win_log_size) / 2;
+  int log_y = log_panel_h + (work_h - win_log_size) / 2;
+  if (log_y + win_log_size > log_dash_top - 24)
+    log_y = std::max (log_panel_h + 12, log_dash_top - 24 - win_log_size);
 
   self->folder_want.left = mon_x + log_x * scale;
   self->folder_want.top = mon_y + log_y * scale;
-  self->folder_want.right = self->folder_want.left + dlg_size * scale;
-  self->folder_want.bottom = self->folder_want.top + dlg_size * scale;
+  self->folder_want.right = self->folder_want.left + win_log_size * scale;
+  self->folder_want.bottom = self->folder_want.top + win_log_size * scale;
   self->open_folder_id = folder.id;
+
+  // Capture source folder icon screen bounds so _zoomAndFadeIn expands out of
+  // the exact folder tile and _zoomAndFadeOut shrinks back into it (#8).
+  clear_folder_src_tile_weak (self, true);
+  GtkWidget *src_tile = nullptr;
+  self->folder_has_src_bounds = locate_folder_source_bounds (
+      self, folder.id, scale, &src_tile, &self->folder_src_cx_px,
+      &self->folder_src_cy_px, &self->folder_src_size_px);
+  if (src_tile != nullptr) {
+    self->folder_src_tile = src_tile;
+    g_object_add_weak_pointer (
+        G_OBJECT (src_tile),
+        reinterpret_cast<gpointer *> (&self->folder_src_tile));
+  }
 
   GtkWidget *win = gtk_window_new ();
   gtk_window_set_title (GTK_WINDOW (win), "WINOME App Folder");
   gtk_window_set_decorated (GTK_WINDOW (win), FALSE);
   gtk_window_set_resizable (GTK_WINDOW (win), FALSE);
   gtk_window_set_hide_on_close (GTK_WINDOW (win), TRUE);
-  gtk_window_set_default_size (GTK_WINDOW (win), dlg_size, dlg_size);
+  gtk_window_set_default_size (GTK_WINDOW (win), win_log_size, win_log_size);
   gtk_widget_set_name (win, "winomeAppFolderWindow");
   gtk_widget_add_css_class (win, "winome-overview");
   gtk_widget_add_css_class (win, "winome-overview-chrome");
@@ -2985,9 +4665,13 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   gtk_box_append (GTK_BOX (body), fprev);
 
   GtkWidget *fstack = gtk_stack_new ();
-  gtk_stack_set_transition_type (GTK_STACK (fstack),
-                                 GTK_STACK_TRANSITION_TYPE_SLIDE_LEFT_RIGHT);
-  gtk_stack_set_transition_duration (GTK_STACK (fstack), 220);
+  const AnimPolicy fpol = current_grid_anim_policy ();
+  gtk_stack_set_transition_type (
+      GTK_STACK (fstack),
+      fpol.enabled ? GTK_STACK_TRANSITION_TYPE_SLIDE_LEFT_RIGHT
+                   : GTK_STACK_TRANSITION_TYPE_NONE);
+  gtk_stack_set_transition_duration (GTK_STACK (fstack),
+                                     fpol.scale_duration_ms (220u));
   gtk_stack_set_hhomogeneous (GTK_STACK (fstack), FALSE);
   gtk_stack_set_vhomogeneous (GTK_STACK (fstack), FALSE);
   gtk_widget_set_overflow (fstack, GTK_OVERFLOW_VISIBLE);
@@ -3018,6 +4702,8 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   const int folder_tile_chrome_h = 24 + label_spacing + lbl_line_h + 2;
   const int spacing_col = std::clamp (dlg_size / 26, 14, 28);
   const int spacing_row = std::clamp (dlg_size / 28, 12, 24);
+  self->folder_col_spacing = spacing_col;
+  self->folder_row_spacing = spacing_row;
   const int side_reserve = (self->folder_total_pages > 1) ? 136 : 84;
   const int vert_reserve = (self->folder_total_pages > 1) ? 168 : 136;
   int max_tile_w = (dlg_size - side_reserve - 2 * spacing_col) / kFolderCols;
@@ -3124,7 +4810,14 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   }
   gtk_box_append (GTK_BOX (card), findicators);
 
-  gtk_overlay_set_child (GTK_OVERLAY (f_overlay), card);
+  GtkWidget *zoom_bin = winome_folder_zoom_bin_new (card);
+  gtk_widget_set_hexpand (zoom_bin, TRUE);
+  gtk_widget_set_vexpand (zoom_bin, TRUE);
+  const AppFolderZoomFrame init_f = compute_app_folder_zoom_frame (
+      0.0, true, self->folder_has_src_bounds, self->folder_src_cx_px,
+      self->folder_src_cy_px, self->folder_src_size_px, self->folder_want);
+  winome_folder_zoom_bin_set_scale (zoom_bin, init_f.scale);
+  gtk_overlay_set_child (GTK_OVERLAY (f_overlay), zoom_bin);
 
   GtkWidget *fdrag_layer = gtk_fixed_new ();
   gtk_widget_set_can_target (fdrag_layer, FALSE);
@@ -3156,13 +4849,17 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   g_signal_connect (fdrag, "cancel", G_CALLBACK (on_folder_drag_cancel), self);
   gtk_widget_add_controller (f_overlay, GTK_EVENT_CONTROLLER (fdrag));
 
-  gtk_window_set_child (GTK_WINDOW (win), f_overlay);
+  GtkWidget *folder_scale_bin = winome_ui_scale_bin_new (f_overlay);
+  winome_ui_scale_bin_set_scale (folder_scale_bin, folder_resid);
+  gtk_window_set_child (GTK_WINDOW (win), folder_scale_bin);
 
   self->folder_window = win;
   self->folder_overlay = f_overlay;
+  self->folder_zoom_bin = zoom_bin;
   self->folder_drag_layer = fdrag_layer;
   self->folder_drop_indicator = fdrop_ind;
   self->folder_card = card;
+  self->folder_animating_open = true;
   self->folder_title_stack = title_stack;
   self->folder_title_lbl = title_lbl;
   self->folder_name_entry = name_entry;
@@ -3174,18 +4871,58 @@ open_folder_dialog (WinomeAppGrid *self, const AppGridItem &folder,
   folder_update_page_controls (self);
 
   if (self->content_box != nullptr) {
-    gtk_widget_set_opacity (self->content_box, 0.25);
+    gtk_widget_set_opacity (self->content_box, 1.0);
     gtk_widget_set_can_target (self->content_box, FALSE);
   }
   if (self->on_folder_toggled != nullptr)
     self->on_folder_toggled (true, self->folder_toggled_data);
 
   self->folder_fade_start_us = g_get_monotonic_time ();
-  self->folder_fade_source =
-      gtk_widget_add_tick_callback (win, folder_fade_tick, self, nullptr);
 
-  gtk_widget_set_visible (win, TRUE);
-  folder_schedule_pos_apply (self);
+  if (self->folder_show_pipeline != nullptr) {
+    ShellOverlayShowConfig show_cfg{};
+    show_cfg.band = ShellLayerBand::L5_OverviewChrome;
+    show_cfg.sub_order = shell_layer_sub::kL5FolderDialog;
+    show_cfg.monitor =
+        MonitorFromRect (&self->folder_want, MONITOR_DEFAULTTONEAREST);
+    show_cfg.activate_foreground = false;
+    show_cfg.compute_rect = [self] (HWND hwnd, RECT *out_rc) -> bool {
+      if (self->folder_window == nullptr || hwnd == nullptr || !IsWindow (hwnd))
+        return false;
+      self->folder_hwnd = hwnd;
+      folder_set_hwnd_activatable (self, self->folder_editing_name);
+      harden_shell_overlay_hwnd (hwnd);
+      if (GetWindowLongPtrW (hwnd, GWLP_HWNDPARENT) != 0)
+        SetWindowLongPtrW (hwnd, GWLP_HWNDPARENT, 0);
+      const int w = self->folder_want.right - self->folder_want.left;
+      const int h = self->folder_want.bottom - self->folder_want.top;
+      if (w <= 0 || h <= 0)
+        return false;
+      const AppFolderZoomFrame f = compute_app_folder_zoom_frame (
+          0.0, true, self->folder_has_src_bounds, self->folder_src_cx_px,
+          self->folder_src_cy_px, self->folder_src_size_px, self->folder_want);
+      if (out_rc != nullptr)
+        *out_rc = RECT{f.win_left, f.win_top, f.win_left + w, f.win_top + h};
+      return true;
+    };
+    show_cfg.on_revealed = [self, win] (HWND /*hwnd*/) {
+      if (self->folder_window != win)
+        return;
+      self->folder_fade_start_us = g_get_monotonic_time ();
+      if (self->folder_fade_source == 0) {
+        self->folder_fade_source =
+            gtk_widget_add_tick_callback (win, folder_fade_tick, self, nullptr);
+      }
+      if (self->on_folder_toggled != nullptr)
+        self->on_folder_toggled (true, self->folder_toggled_data);
+    };
+    self->folder_show_pipeline->begin_show (win, show_cfg);
+  } else {
+    self->folder_fade_source =
+        gtk_widget_add_tick_callback (win, folder_fade_tick, self, nullptr);
+    gtk_widget_set_visible (win, TRUE);
+    folder_schedule_pos_apply (self);
+  }
   maybe_start_icon_worker (self);
 
   if (start_rename) {
@@ -3394,30 +5131,259 @@ remove_temp_trailing_page (WinomeAppGrid *self)
   int real_pages =
       std::max (static_cast<int> (self->resolved_pages.size ()), 1);
   if (self->pages_stack != nullptr) {
-    std::string temp_name = "page-" + std::to_string (real_pages);
-    if (GtkWidget *temp = gtk_stack_get_child_by_name (
-            GTK_STACK (self->pages_stack), temp_name.c_str ())) {
-      if (self->page >= real_pages)
-        switch_to_page (self, real_pages - 1);
-      gtk_stack_remove (GTK_STACK (self->pages_stack), temp);
-    }
+    if (self->page >= real_pages)
+      switch_to_page (self, real_pages - 1);
+    pager_remove_last_page (self->pages_stack);
   }
   self->total_pages = real_pages;
   update_page_controls (self);
 }
 
+std::string
+make_slot_flip_key (bool is_folder, const std::string &id)
+{
+  return (is_folder ? std::string ("F:") : std::string ("A:")) + id;
+}
+
 void
-cancel_main_drag (WinomeAppGrid *self)
+cancel_main_drag_delayed_move (WinomeAppGrid *self)
 {
   if (self == nullptr || self->main_drag == nullptr)
     return;
   MainDragState *d = self->main_drag;
+  if (d->delayed_move_timer != 0) {
+    g_source_remove (d->delayed_move_timer);
+    d->delayed_move_timer = 0;
+  }
+  d->pending_move_page = -1;
+  d->pending_move_index = -1;
+}
+
+void
+clear_main_folder_preview (WinomeAppGrid *self)
+{
+  if (self == nullptr || self->main_drag == nullptr)
+    return;
+  MainDragState *d = self->main_drag;
+  if (d->folder_preview_timer != 0) {
+    g_source_remove (d->folder_preview_timer);
+    d->folder_preview_timer = 0;
+  }
+  if (d->folder_preview_tile != nullptr) {
+    GtkWidget *tile = d->folder_preview_tile;
+    g_object_remove_weak_pointer (
+        G_OBJECT (tile),
+        reinterpret_cast<gpointer *> (&d->folder_preview_tile));
+    d->folder_preview_tile = nullptr;
+    if (d->folder_preview_active && GTK_IS_WIDGET (tile))
+      apply_tile_folder_preview (self, tile, false);
+  }
+  d->folder_preview_active = false;
+}
+
+gboolean
+on_main_folder_preview_timeout (gpointer user_data)
+{
+  auto *self = WINOME_APP_GRID (user_data);
+  if (self == nullptr || self->main_drag == nullptr)
+    return G_SOURCE_REMOVE;
+  MainDragState *d = self->main_drag;
+  d->folder_preview_timer = 0;
+  if (!d->active || d->folder_preview_tile == nullptr ||
+      !GTK_IS_WIDGET (d->folder_preview_tile)) {
+    return G_SOURCE_REMOVE;
+  }
+  d->folder_preview_active = true;
+  apply_tile_folder_preview (self, d->folder_preview_tile, true);
+  return G_SOURCE_REMOVE;
+}
+
+void
+arm_main_folder_preview (WinomeAppGrid *self, GtkWidget *tile)
+{
+  if (self == nullptr || self->main_drag == nullptr)
+    return;
+  MainDragState *d = self->main_drag;
+  if (d->folder_preview_tile == tile)
+    return;
+  clear_main_folder_preview (self);
+  if (tile != nullptr && GTK_IS_WIDGET (tile)) {
+    d->folder_preview_tile = tile;
+    d->folder_preview_active = false;
+    g_object_add_weak_pointer (
+        G_OBJECT (tile),
+        reinterpret_cast<gpointer *> (&d->folder_preview_tile));
+    d->folder_preview_timer = g_timeout_add (
+        kFolderPreviewDelayMs, on_main_folder_preview_timeout, self);
+  }
+}
+
+void
+perform_live_main_drag_move (WinomeAppGrid *self, int target_page,
+                             int target_idx)
+{
+  if (self == nullptr || self->main_drag == nullptr ||
+      !self->main_drag->active || target_page < 0) {
+    return;
+  }
+  MainDragState *d = self->main_drag;
+  const int ps = std::max (self->current_page_size, 1);
+  const int cols = std::max (self->last_grid_cols, 1);
+  const double col_pitch = self->last_tile_w + self->last_col_spacing;
+  const double row_pitch = self->last_tile_h + self->last_row_spacing;
+
+  // Capture old deterministic cell positions on the visible page for FLIP.
+  std::unordered_map<std::string, std::pair<double, double>> old_pos;
+  if (GtkWidget *grid = get_active_main_page_grid (self)) {
+    int local = 0;
+    for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+         cell = gtk_widget_get_next_sibling (cell), ++local) {
+      GtkWidget *tile = unwrap_tile_btn (cell);
+      const int r = local / cols;
+      const int c = local % cols;
+      if (auto *tctx = static_cast<TileActionCtx *> (
+              g_object_get_data (G_OBJECT (tile), "winome-tile-action"))) {
+        old_pos[make_slot_flip_key (false, tctx->entry.id)] = {c * col_pitch,
+                                                               r * row_pitch};
+      } else if (auto *fctx = static_cast<FolderTileCtx *> (g_object_get_data (
+                     G_OBJECT (tile), "winome-folder-action"))) {
+        old_pos[make_slot_flip_key (true, fctx->item.id)] = {c * col_pitch,
+                                                             r * row_pitch};
+      }
+    }
+  }
+
+  // Normalize layout to the actual rendered page_size so visual page boundaries
+  // match cascading multi-page overflow 1:1 (matching GNOME IconGridLayout).
+  app_grid_layout_enforce_page_size (&self->layout, ps);
+
+  int cur_p = -1, cur_i = -1;
+  if (!app_grid_layout_find_slot (self->layout, d->is_folder, d->item_id,
+                                  &cur_p, &cur_i)) {
+    return;
+  }
+  if (!app_grid_layout_move_slot (&self->layout, cur_p, cur_i, target_page,
+                                  target_idx, ps)) {
+    return;
+  }
+
+  d->layout_mutated = true;
+  d->temp_new_page_added = false;
+  int new_p = target_page, new_i = 0;
+  if (app_grid_layout_find_slot (self->layout, d->is_folder, d->item_id,
+                                 &new_p, &new_i)) {
+    d->cur_page = new_p;
+    d->cur_index = new_i;
+  }
+  self->page = std::clamp (
+      d->cur_page, 0,
+      std::max (static_cast<int> (self->layout.pages.size ()) - 1, 0));
+  self->resolved_pages = resolve_app_grid_pages (self->layout, self->all_apps,
+                                                 get_config ().pinned_apps);
+
+  // Rebuild pages in-place without disturbing the active GtkGestureDrag or ghost.
+  rebuild_all_pages (self, true);
+  set_edge_hints_dnd (self, true, d->hover_edge);
+
+  // Apply GNOME animateIconPosition staggered FLIP to every moved tile on the
+  // visible page, and keep the dragged item hidden via scaleAndFade at its new slot.
+  const std::string drag_key = make_slot_flip_key (d->is_folder, d->item_id);
+  const int new_cols = std::max (self->last_grid_cols, 1);
+  const double new_col_pitch = self->last_tile_w + self->last_col_spacing;
+  const double new_row_pitch = self->last_tile_h + self->last_row_spacing;
+  int changed_count = 0;
+  if (GtkWidget *grid = get_active_main_page_grid (self)) {
+    int local = 0;
+    for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
+         cell = gtk_widget_get_next_sibling (cell), ++local) {
+      GtkWidget *tile = unwrap_tile_btn (cell);
+      std::string key;
+      if (auto *tctx = static_cast<TileActionCtx *> (
+              g_object_get_data (G_OBJECT (tile), "winome-tile-action"))) {
+        key = make_slot_flip_key (false, tctx->entry.id);
+      } else if (auto *fctx = static_cast<FolderTileCtx *> (g_object_get_data (
+                     G_OBJECT (tile), "winome-folder-action"))) {
+        key = make_slot_flip_key (true, fctx->item.id);
+      } else {
+        continue;
+      }
+      if (key == drag_key) {
+        clear_main_src_tile (self);
+        d->src_tile = tile;
+        g_object_add_weak_pointer (
+            G_OBJECT (tile), reinterpret_cast<gpointer *> (&d->src_tile));
+        gtk_widget_add_css_class (tile, "dragging");
+        set_tile_scale_and_fade (self, tile, false, true, true);
+      } else if (WINOME_IS_APP_TILE_SLOT (cell)) {
+        auto oit = old_pos.find (key);
+        if (oit != old_pos.end ()) {
+          const int r = local / new_cols;
+          const int c = local % new_cols;
+          const double dx = oit->second.first - (c * new_col_pitch);
+          const double dy = oit->second.second - (r * new_row_pitch);
+          if (std::abs (dx) > 0.5 || std::abs (dy) > 0.5) {
+            auto *slot = WINOME_APP_TILE_SLOT (cell);
+            slot->nudge_use_flip = true;
+            slot->nudge_start_x = dx;
+            slot->nudge_start_y = dy;
+            slot->nudge_cur_x = dx;
+            slot->nudge_cur_y = dy;
+            slot->nudge_target_x = 0.0;
+            slot->nudge_target_y = 0.0;
+            slot->nudge_elapsed_ms = -(changed_count * kIconPositionDelayMs);
+            slot->nudge_duration_ms = kIconMoveDurationMs;
+            ++changed_count;
+          }
+        }
+      }
+    }
+  }
+  if (changed_count > 0)
+    ensure_grid_nudge_tick (self, false);
+}
+
+gboolean
+on_main_drag_delayed_move (gpointer user_data)
+{
+  auto *self = WINOME_APP_GRID (user_data);
+  if (self == nullptr || self->main_drag == nullptr)
+    return G_SOURCE_REMOVE;
+  MainDragState *d = self->main_drag;
+  d->delayed_move_timer = 0;
+  if (!d->active || d->pending_move_page < 0 || d->pending_move_index < 0)
+    return G_SOURCE_REMOVE;
+  const int p = d->pending_move_page;
+  const int idx = d->pending_move_index;
+  d->pending_move_page = -1;
+  d->pending_move_index = -1;
+  perform_live_main_drag_move (self, p, idx);
+  return G_SOURCE_REMOVE;
+}
+
+void
+cancel_main_drag (WinomeAppGrid *self, bool restore_layout)
+{
+  if (self == nullptr || self->main_drag == nullptr)
+    return;
+  MainDragState *d = self->main_drag;
+  if (d->long_press_timer != 0) {
+    g_source_remove (d->long_press_timer);
+    d->long_press_timer = 0;
+  }
+  d->is_touch = false;
+  d->long_press_armed = false;
+  cancel_main_drag_delayed_move (self);
+  clear_main_folder_preview (self);
   if (d->edge_flip_timer != 0) {
     g_source_remove (d->edge_flip_timer);
     d->edge_flip_timer = 0;
   }
+  const bool should_restore = restore_layout && d->layout_mutated;
+  GtkWidget *prev_src = d->src_tile;
   clear_main_drop_tile (self);
   clear_main_src_tile (self);
+  if (prev_src != nullptr && GTK_IS_WIDGET (prev_src))
+    set_tile_scale_and_fade (self, prev_src, false, false, false);
   if (d->ghost != nullptr && self->drag_layer != nullptr) {
     gtk_fixed_remove (GTK_FIXED (self->drag_layer), d->ghost);
     d->ghost = nullptr;
@@ -3429,14 +5395,24 @@ cancel_main_drag (WinomeAppGrid *self)
 
   d->pressed = false;
   d->active = false;
+  d->layout_mutated = false;
   d->hover_edge = 0;
   d->action = GridDropAction::None;
+  d->cur_page = -1;
+  d->cur_index = -1;
   d->target_page = -1;
   d->target_index = -1;
   d->target_id.clear ();
   if (self->on_dash_drop != nullptr) {
     self->on_dash_drop (std::string{}, -10000.0, -10000.0, self->root_overlay,
                         false, self->dash_drop_data);
+  }
+  if (should_restore) {
+    self->layout = d->pre_drag_layout;
+    self->page = d->pre_drag_page;
+    self->resolved_pages = resolve_app_grid_pages (self->layout, self->all_apps,
+                                                   get_config ().pinned_apps);
+    rebuild_all_pages (self, false);
   }
 }
 
@@ -3450,6 +5426,10 @@ on_main_drag_edge_dwell (gpointer user_data)
   d->edge_flip_timer = 0;
   if (!d->active)
     return G_SOURCE_REMOVE;
+
+  cancel_main_drag_delayed_move (self);
+  clear_main_folder_preview (self);
+  clear_main_drop_tile (self);
 
   if (d->hover_edge < 0 && self->page > 0) {
     switch_to_page (self, self->page - 1);
@@ -3469,9 +5449,7 @@ on_main_drag_edge_dwell (gpointer user_data)
       GtkWidget *empty_grid = gtk_grid_new ();
       gtk_widget_add_css_class (empty_grid, "icon-grid");
       gtk_box_append (GTK_BOX (empty_frame), empty_grid);
-      std::string pname = "page-" + std::to_string (new_p);
-      gtk_stack_add_named (GTK_STACK (self->pages_stack), empty_frame,
-                           pname.c_str ());
+      pager_add_page (self->pages_stack, empty_frame);
       self->total_pages = new_p + 1;
       d->temp_new_page_added = true;
       switch_to_page (self, new_p);
@@ -3481,8 +5459,46 @@ on_main_drag_edge_dwell (gpointer user_data)
   return G_SOURCE_REMOVE;
 }
 
+bool
+is_gesture_touch_input (GtkGesture *gesture)
+{
+  if (gesture != nullptr) {
+    GdkEventSequence *seq = gtk_gesture_get_last_updated_sequence (gesture);
+    GdkEvent *ev = gtk_gesture_get_last_event (gesture, seq);
+    if (ev != nullptr) {
+      const GdkEventType et = gdk_event_get_event_type (ev);
+      if (et == GDK_TOUCH_BEGIN || et == GDK_TOUCH_UPDATE ||
+          et == GDK_TOUCH_END || gdk_event_get_pointer_emulated (ev)) {
+        return true;
+      }
+      if (GdkDevice *dev = gdk_event_get_device (ev)) {
+        if (gdk_device_get_source (dev) == GDK_SOURCE_TOUCHSCREEN)
+          return true;
+      }
+    }
+  }
+  const ULONG_PTR extra = static_cast<ULONG_PTR> (GetMessageExtraInfo ());
+  return ((extra & 0xFFFFFF00UL) == 0xFF515700UL);
+}
+
+gboolean
+on_main_drag_long_press_timeout (gpointer user_data)
+{
+  auto *self = WINOME_APP_GRID (user_data);
+  if (self == nullptr || self->main_drag == nullptr)
+    return G_SOURCE_REMOVE;
+  MainDragState *d = self->main_drag;
+  d->long_press_timer = 0;
+  if (!d->pressed || d->active)
+    return G_SOURCE_REMOVE;
+  d->long_press_armed = true;
+  if (d->src_tile != nullptr && GTK_IS_WIDGET (d->src_tile))
+    set_tile_scale_and_fade (self, d->src_tile, false, true, false);
+  return G_SOURCE_REMOVE;
+}
+
 void
-on_main_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
+on_main_drag_begin (GtkGestureDrag *gesture, double start_x,
                     double start_y, gpointer user_data)
 {
   auto *self = WINOME_APP_GRID (user_data);
@@ -3490,7 +5506,8 @@ on_main_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
       self->folder_window != nullptr || self->root_overlay == nullptr) {
     return;
   }
-  cancel_main_drag (self);
+  cancel_main_drag (self, false);
+  const bool touch_input = is_gesture_touch_input (GTK_GESTURE (gesture));
 
   GtkWidget *grid = get_active_main_page_grid (self);
   if (grid == nullptr)
@@ -3512,6 +5529,8 @@ on_main_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
         d->item_id = tctx->entry.id;
         d->src_page = tctx->page_idx;
         d->src_index = tctx->slot_idx;
+        d->cur_page = tctx->page_idx;
+        d->cur_index = tctx->slot_idx;
         d->item = AppGridItem{};
         d->item.kind = AppGridItemKind::App;
         d->item.id = tctx->entry.id;
@@ -3523,12 +5542,17 @@ on_main_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
         d->item_id = fctx->item.id;
         d->src_page = fctx->page_idx;
         d->src_index = fctx->slot_idx;
+        d->cur_page = fctx->page_idx;
+        d->cur_index = fctx->slot_idx;
         d->item = fctx->item;
       } else {
         return;
       }
       d->pressed = true;
       d->active = false;
+      d->is_touch = touch_input;
+      d->long_press_armed = !touch_input;
+      d->layout_mutated = false;
       d->start_x = start_x;
       d->start_y = start_y;
       d->grab_off_x = start_x - tx;
@@ -3538,8 +5562,20 @@ on_main_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
       d->src_tile = tile;
       g_object_add_weak_pointer (
           G_OBJECT (tile), reinterpret_cast<gpointer *> (&d->src_tile));
+      if (touch_input) {
+        d->long_press_timer = g_timeout_add (
+            kTouchTileLongPressMs, on_main_drag_long_press_timeout, self);
+      }
       return;
     }
+  }
+
+  // Press landed on empty space inside a multi-page App Grid: arm 1:1
+  // horizontal page-swipe scrubbing (single-finger touch or drag, #59).
+  if (self->total_pages > 1) {
+    self->bg_swipe_pressed = true;
+    self->bg_swipe_active = false;
+    self->bg_swipe_last_x = 0.0;
   }
 }
 
@@ -3548,33 +5584,91 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
                      gpointer user_data)
 {
   auto *self = WINOME_APP_GRID (user_data);
+  if (self->bg_swipe_pressed &&
+      (self->main_drag == nullptr || !self->main_drag->pressed)) {
+    const double now_ms =
+        static_cast<double> (g_get_monotonic_time ()) / 1000.0;
+    if (!self->bg_swipe_active) {
+      if (std::hypot (offset_x, offset_y) < kDragStartThresholdPx)
+        return;
+      if (std::fabs (offset_x) < std::fabs (offset_y)) {
+        self->bg_swipe_pressed = false;
+        return;
+      }
+      const double dist =
+          std::max (static_cast<double> (self->avail_w) * 0.65, 240.0);
+      if (app_grid_swipe_begin (GTK_WIDGET (self), false, dist, now_ms)) {
+        self->bg_swipe_active = true;
+        gtk_gesture_set_state (GTK_GESTURE (gesture),
+                               GTK_EVENT_SEQUENCE_CLAIMED);
+        app_grid_swipe_update (GTK_WIDGET (self), -offset_x, now_ms);
+        self->bg_swipe_last_x = offset_x;
+      } else {
+        self->bg_swipe_pressed = false;
+      }
+      return;
+    }
+    const double step_dx = offset_x - self->bg_swipe_last_x;
+    self->bg_swipe_last_x = offset_x;
+    app_grid_swipe_update (GTK_WIDGET (self), -step_dx, now_ms);
+    return;
+  }
   if (self->main_drag == nullptr || !self->main_drag->pressed)
     return;
   MainDragState *d = self->main_drag;
 
-  double dist = std::hypot (offset_x, offset_y);
   if (!d->active) {
-    if (dist < kDragStartThresholdPx)
+    const AppGridTouchIntent intent = classify_app_grid_tile_motion (
+        d->is_touch, self->total_pages > 1, d->long_press_armed, offset_x,
+        offset_y, kDragStartThresholdPx);
+    if (intent == AppGridTouchIntent::Pending)
       return;
+    if (intent == AppGridTouchIntent::PageSwipe) {
+      // Touch moved horizontally before 280ms long-press armed: seamlessly hand
+      // off from tile press into 1:1 VBlank horizontal page swiping!
+      cancel_main_drag (self, false);
+      const double now_ms =
+          static_cast<double> (g_get_monotonic_time ()) / 1000.0;
+      const double dist =
+          std::max (static_cast<double> (self->avail_w) * 0.65, 240.0);
+      if (app_grid_swipe_begin (GTK_WIDGET (self), false, dist, now_ms)) {
+        self->bg_swipe_pressed = true;
+        self->bg_swipe_active = true;
+        gtk_gesture_set_state (GTK_GESTURE (gesture),
+                               GTK_EVENT_SEQUENCE_CLAIMED);
+        app_grid_swipe_update (GTK_WIDGET (self), -offset_x, now_ms);
+        self->bg_swipe_last_x = offset_x;
+      }
+      return;
+    }
+    if (intent == AppGridTouchIntent::CancelPress) {
+      cancel_main_drag (self, false);
+      return;
+    }
+    if (d->long_press_timer != 0) {
+      g_source_remove (d->long_press_timer);
+      d->long_press_timer = 0;
+    }
     d->active = true;
+    d->pre_drag_layout = self->layout;
+    d->pre_drag_page = self->page;
+    d->layout_mutated = false;
     app_grid_close_menu (GTK_WIDGET (self));
     gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
     if (d->src_tile != nullptr) {
       collapse_tile_label (d->src_tile);
       gtk_widget_add_css_class (d->src_tile, "dragging");
+      set_tile_scale_and_fade (self, d->src_tile, false, true, false);
     }
 
     int icon_sz =
         (self->async != nullptr && self->async->built_icon_size > 0)
             ? self->async->built_icon_size
             : 80;
-    int tile_sz =
-        (self->async != nullptr && self->async->built_tile_size > 0)
-            ? self->async->built_tile_size
-            : 132;
-    d->ghost = build_drag_ghost_widget (self, d->item, icon_sz, tile_sz);
+    d->ghost = build_drag_ghost_widget (self, d->item, icon_sz, &d->ghost_size);
     gtk_fixed_put (GTK_FIXED (self->drag_layer), d->ghost,
-                   d->start_x - d->grab_off_x, d->start_y - d->grab_off_y);
+                   d->start_x - d->ghost_size * 0.5,
+                   d->start_y - d->ghost_size * 0.5);
     set_edge_hints_dnd (self, true, 0);
   }
 
@@ -3582,7 +5676,8 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
   d->cur_y = d->start_y + offset_y;
   if (d->ghost != nullptr && self->drag_layer != nullptr) {
     gtk_fixed_move (GTK_FIXED (self->drag_layer), d->ghost,
-                    d->cur_x - d->grab_off_x, d->cur_y - d->grab_off_y);
+                    d->cur_x - d->ghost_size * 0.5,
+                    d->cur_y - d->ghost_size * 0.5);
   }
 
   // Edge-dwell page flipping.
@@ -3612,28 +5707,33 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
     }
   }
 
-  // Hit-test current page tiles for reorder / merge / add-to-folder.
-  d->action = GridDropAction::None;
-  d->target_page = self->page;
-  d->target_index = -1;
-  d->target_id.clear ();
-  clear_main_drop_tile (self);
-
   // Check if dragging an app tile down onto the Overview Dash pill below.
   if (!d->is_folder && self->on_dash_drop != nullptr &&
       self->on_dash_drop (d->item_id, d->cur_x, d->cur_y, self->root_overlay,
                           false, self->dash_drop_data)) {
-    if (self->drop_indicator != nullptr)
-      gtk_widget_set_visible (self->drop_indicator, FALSE);
+    cancel_main_drag_delayed_move (self);
+    clear_main_folder_preview (self);
+    clear_main_drop_tile (self);
+    d->action = GridDropAction::None;
     return;
   }
 
-  bool show_ind = false;
-  double ind_x = 0.0, ind_y = 0.0, ind_h = 96.0;
+  // Hit-test current page tiles matching upstream GNOME iconGrid.js
+  // getDropTarget() (20px edge leeways + half-spacing gap extension) and
+  // appDisplay.js _maybeMoveItem() (200ms delayed live move + cascade).
+  d->action = GridDropAction::None;
+  d->target_page = self->page;
+  d->target_index = -1;
+  d->target_id.clear ();
 
   GtkWidget *grid = get_active_main_page_grid (self);
   int count_on_page = 0;
-  double last_r = 0.0, last_y = 0.0, last_h = 96.0;
+  bool hit_self = false;
+  GtkWidget *want_folder_drop_tile = nullptr;
+  GtkWidget *want_app_preview_tile = nullptr;
+  const double half_h = self->last_col_spacing * 0.5 + 2.0;
+  const double half_v = self->last_row_spacing * 0.5 + 2.0;
+
   if (grid != nullptr) {
     for (GtkWidget *cell = gtk_widget_get_first_child (grid); cell != nullptr;
          cell = gtk_widget_get_next_sibling (cell)) {
@@ -3643,12 +5743,9 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
                                       &th)) {
         continue;
       }
-      last_r = tx + tw + 6.0;
-      last_y = ty + 12.0;
-      last_h = std::max (th - 24.0, 32.0);
 
-      if (d->cur_x < tx - 14.0 || d->cur_x > tx + tw + 14.0 ||
-          d->cur_y < ty - 14.0 || d->cur_y > ty + th + 14.0) {
+      if (d->cur_x < tx - half_h || d->cur_x > tx + tw + half_h ||
+          d->cur_y < ty - half_v || d->cur_y > ty + th + half_v) {
         continue;
       }
 
@@ -3670,65 +5767,77 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
         continue;
       }
 
-      // Hovering over self: no action.
+      // Hovering over self's own empty slot: cancel pending move & rest.
       if (target_is_folder == d->is_folder && tid == d->item_id) {
-        d->action = GridDropAction::None;
+        hit_self = true;
         break;
       }
 
-      AppGridDragZone zone =
-          classify_tile_drag_zone (d->cur_x - tx, tw, d->is_folder);
+      AppGridDragZone zone = classify_tile_drag_zone_with_leeway (
+          d->cur_x - tx, tw, kDividerLeewayPx, d->is_folder);
       if (zone == AppGridDragZone::OnIcon && !d->is_folder) {
         d->action = target_is_folder ? GridDropAction::AddToFolder
                                      : GridDropAction::CreateFolder;
         d->target_id = tid;
-        set_main_drop_tile (self, tile);
+        if (target_is_folder)
+          want_folder_drop_tile = tile;
+        else
+          want_app_preview_tile = tile;
       } else {
         d->action = GridDropAction::MoveSlot;
         d->target_page = self->page;
-        if (zone == AppGridDragZone::InsertBefore) {
-          d->target_index = tslot;
-          ind_x = tx - 8.0;
-        } else {
-          d->target_index = tslot + 1;
-          ind_x = tx + tw + 4.0;
-        }
-        ind_y = ty + 12.0;
-        ind_h = std::max (th - 24.0, 32.0);
-        show_ind = true;
+        d->target_index =
+            (zone == AppGridDragZone::InsertBefore) ? tslot : (tslot + 1);
       }
       break;
     }
   }
 
-  // Dropped onto empty trailing space of current page (or newly created empty page).
-  if (d->action == GridDropAction::None && edge == 0 &&
-      d->drop_tile == nullptr) {
+  // Hovering over empty trailing space of current page (or new trailing page).
+  if (!hit_self && d->action == GridDropAction::None && edge == 0) {
     if (count_on_page == 0) {
       d->action = GridDropAction::MoveSlot;
       d->target_page = self->page;
       d->target_index = 0;
-    } else if (self->page != d->src_page) {
+    } else if (self->page != d->cur_page ||
+               d->cur_index != count_on_page - 1) {
       d->action = GridDropAction::MoveSlot;
       d->target_page = self->page;
       d->target_index = count_on_page;
-      ind_x = last_r;
-      ind_y = last_y;
-      ind_h = last_h;
-      show_ind = true;
     }
   }
 
-  if (self->drop_indicator != nullptr) {
-    if (show_ind) {
-      gtk_widget_set_size_request (self->drop_indicator, 4,
-                                   static_cast<int> (ind_h));
-      gtk_fixed_move (GTK_FIXED (self->drag_layer), self->drop_indicator,
-                      ind_x, ind_y);
-      gtk_widget_set_visible (self->drop_indicator, TRUE);
-    } else {
-      gtk_widget_set_visible (self->drop_indicator, FALSE);
+  // Update folder drop highlight (immediate on FolderIcon, 500ms preview on AppIcon).
+  if (want_folder_drop_tile != nullptr) {
+    clear_main_folder_preview (self);
+    set_main_drop_tile (self, want_folder_drop_tile);
+  } else if (want_app_preview_tile != nullptr) {
+    clear_main_drop_tile (self);
+    arm_main_folder_preview (self, want_app_preview_tile);
+  } else {
+    clear_main_drop_tile (self);
+    clear_main_folder_preview (self);
+  }
+
+  // Schedule or cancel upstream 200ms DELAYED_MOVE_TIMEOUT live rearrangement.
+  if (d->action == GridDropAction::MoveSlot && d->target_index >= 0) {
+    const bool is_noop =
+        (d->target_page == d->cur_page &&
+         (d->target_index == d->cur_index ||
+          d->target_index == d->cur_index + 1));
+    if (is_noop) {
+      cancel_main_drag_delayed_move (self);
+    } else if (d->pending_move_page != d->target_page ||
+               d->pending_move_index != d->target_index ||
+               d->delayed_move_timer == 0) {
+      cancel_main_drag_delayed_move (self);
+      d->pending_move_page = d->target_page;
+      d->pending_move_index = d->target_index;
+      d->delayed_move_timer = g_timeout_add (
+          kDelayedMoveTimeoutMs, on_main_drag_delayed_move, self);
     }
+  } else {
+    cancel_main_drag_delayed_move (self);
   }
 }
 
@@ -3738,23 +5847,36 @@ on_main_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
                   gpointer user_data)
 {
   auto *self = WINOME_APP_GRID (user_data);
+  if (self->bg_swipe_pressed || self->bg_swipe_active) {
+    const bool was_active = self->bg_swipe_active;
+    self->bg_swipe_pressed = false;
+    self->bg_swipe_active = false;
+    self->bg_swipe_last_x = 0.0;
+    if (was_active) {
+      const double now_ms =
+          static_cast<double> (g_get_monotonic_time ()) / 1000.0;
+      app_grid_swipe_end (GTK_WIDGET (self), now_ms, false);
+    }
+    return;
+  }
   if (self->main_drag == nullptr)
     return;
   if (!self->main_drag->active) {
-    cancel_main_drag (self);
+    cancel_main_drag (self, false);
     return;
   }
 
-  GridDropAction action = self->main_drag->action;
-  const bool is_folder = self->main_drag->is_folder;
-  std::string item_id = self->main_drag->item_id;
-  std::string target_id = self->main_drag->target_id;
-  const double cur_x = self->main_drag->cur_x;
-  const double cur_y = self->main_drag->cur_y;
-  int src_page = self->main_drag->src_page;
-  int src_idx = self->main_drag->src_index;
-  int dst_page = self->main_drag->target_page;
-  int dst_idx = self->main_drag->target_index;
+  MainDragState *d = self->main_drag;
+  const GridDropAction action = d->action;
+  const bool is_folder = d->is_folder;
+  const std::string item_id = d->item_id;
+  const std::string target_id = d->target_id;
+  const double cur_x = d->cur_x;
+  const double cur_y = d->cur_y;
+  const int pending_p = d->pending_move_page;
+  const int pending_i = d->pending_move_index;
+  const bool had_pending_move = (d->delayed_move_timer != 0 && pending_p >= 0 &&
+                                 pending_i >= 0);
 
   bool dropped_on_dash = false;
   if (!is_folder && self->on_dash_drop != nullptr) {
@@ -3763,60 +5885,47 @@ on_main_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
                                           self->dash_drop_data);
   }
 
-  cancel_main_drag (self);
   if (dropped_on_dash) {
+    // Restore pre-drag layout before Dash sync so unpinning later remembers
+    // the app's original home slot.
+    cancel_main_drag (self, true);
     app_grid_sync_pins (GTK_WIDGET (self));
     return;
   }
 
-  bool changed = false;
-  std::string created_fid;
-  switch (action) {
-    case GridDropAction::MoveSlot: {
-      // Locate the true source position in the persistent layout (which may
-      // differ from view-paginated render pages on compact/high-DPI viewports).
-      int model_src_page = src_page;
-      int model_src_idx = src_idx;
-      for (int p = 0; p < static_cast<int> (self->layout.pages.size ()); ++p) {
-        const auto &pg = self->layout.pages[p];
-        for (int i = 0; i < static_cast<int> (pg.size ()); ++i) {
-          if (pg[i].is_folder == is_folder && pg[i].id == item_id) {
-            model_src_page = p;
-            model_src_idx = i;
-            break;
-          }
-        }
-      }
-      const int model_ps = std::max (self->current_page_size, 24);
-      changed = app_grid_layout_move_slot (&self->layout, model_src_page,
-                                           model_src_idx, dst_page, dst_idx,
-                                           model_ps);
-      if (changed)
-        self->page = dst_page;
-      break;
-    }
-    case GridDropAction::CreateFolder:
+  if (action == GridDropAction::CreateFolder ||
+      action == GridDropAction::AddToFolder) {
+    cancel_main_drag (self, false);
+    bool changed = false;
+    if (action == GridDropAction::CreateFolder) {
       changed = app_grid_layout_create_folder (
           &self->layout, item_id, target_id,
-          tr ("Unnamed Folder", "未命名文件夹"), &created_fid);
-      break;
-    case GridDropAction::AddToFolder:
+          tr ("Unnamed Folder", "未命名文件夹"), nullptr);
+    } else {
       changed =
           app_grid_layout_add_to_folder (&self->layout, item_id, target_id);
-      break;
-    case GridDropAction::None:
-      break;
+    }
+    if (changed)
+      commit_layout_and_rebuild (self, false);
+    return;
   }
 
-  if (changed) {
-    if (!created_fid.empty ()) {
-      // Match GNOME Shell: immediately show newly created folder (optional: keep on grid or open).
-      // GNOME displays the new 2x2 folder tile in-place without forcing modal popup;
-      // keeping it cleanly visible in-place feels crisp and lets user keep organizing!
-      commit_layout_and_rebuild (self, false);
-    } else {
-      commit_layout_and_rebuild (self, false);
-    }
+  // Upstream appDisplay.js acceptDrop(): if user dropped before the 200ms
+  // DELAYED_MOVE_TIMEOUT fired, execute the pending move immediately!
+  if (had_pending_move) {
+    cancel_main_drag_delayed_move (self);
+    perform_live_main_drag_move (self, pending_p, pending_i);
+  }
+
+  const bool mutated = d->layout_mutated;
+  cancel_main_drag (self, false);
+  if (mutated) {
+    save_app_grid_layout (self->layout);
+    self->seen_disk_gen = app_grid_layout_saved_generation ();
+    self->last_synced_pins = get_config ().pinned_apps;
+    ++self->layout_version;
+    if (self->async != nullptr)
+      self->async->built_layout_version = self->layout_version;
   }
 }
 
@@ -3824,7 +5933,19 @@ void
 on_main_drag_cancel (GtkGesture *gesture G_GNUC_UNUSED,
                      GdkEventSequence *seq G_GNUC_UNUSED, gpointer user_data)
 {
-  cancel_main_drag (WINOME_APP_GRID (user_data));
+  auto *self = WINOME_APP_GRID (user_data);
+  if (self->bg_swipe_pressed || self->bg_swipe_active) {
+    const bool was_active = self->bg_swipe_active;
+    self->bg_swipe_pressed = false;
+    self->bg_swipe_active = false;
+    self->bg_swipe_last_x = 0.0;
+    if (was_active) {
+      const double now_ms =
+          static_cast<double> (g_get_monotonic_time ()) / 1000.0;
+      app_grid_swipe_end (GTK_WIDGET (self), now_ms, true);
+    }
+  }
+  cancel_main_drag (self, true);
 }
 
 bool
@@ -3970,17 +6091,18 @@ commit_layout_and_rebuild (WinomeAppGrid *self, bool reopen_folder,
     }
   }
 
-  close_folder_dialog (self);
-  rebuild_all_pages (self);
+  close_folder_dialog (self, true);
+  rebuild_all_pages (self, false);
 
   if (found_reopen)
     open_folder_dialog (self, reopen_item, false, folder_page);
 }
 
 void
-rebuild_all_pages (WinomeAppGrid *self)
+rebuild_all_pages (WinomeAppGrid *self, bool preserve_drag)
 {
-  cancel_main_drag (self);
+  if (!preserve_drag)
+    cancel_main_drag (self, false);
   if (self->async != nullptr) {
     uint64_t next_gen = ++self->async->icon_gen;
     self->async->shared_gen->store (next_gen, std::memory_order_release);
@@ -3989,7 +6111,11 @@ rebuild_all_pages (WinomeAppGrid *self)
   }
 
   app_grid_close_menu (GTK_WIDGET (self));
-  clear_stack_children (self->pages_stack);
+  if (self->page_swipe != nullptr)
+    self->page_swipe->reset ();
+  self->bg_swipe_pressed = false;
+  self->bg_swipe_active = false;
+  pager_clear (self->pages_stack);
   clear_box_children (self->indicators_box);
   self->page_dots.clear ();
 
@@ -4246,6 +6372,12 @@ rebuild_all_pages (WinomeAppGrid *self)
         dim.cols * tile_w + std::max (0, dim.cols - 1) * col_spacing;
     const int grid_full_h =
         dim.rows * tile_h + std::max (0, dim.rows - 1) * row_spacing;
+    self->last_grid_cols = dim.cols;
+    self->last_grid_rows = dim.rows;
+    self->last_tile_w = tile_w;
+    self->last_tile_h = tile_h;
+    self->last_col_spacing = col_spacing;
+    self->last_row_spacing = row_spacing;
     // Actual vertical clearance below the bottom row inside body_row (strictly
     // above PageIndicators and WinomeAppGrid's GTK_OVERFLOW_HIDDEN clip edge).
     const int bottom_slack =
@@ -4302,15 +6434,10 @@ rebuild_all_pages (WinomeAppGrid *self)
       }
 
       gtk_box_append (GTK_BOX (page_frame), page_grid);
-      std::string page_name = "page-" + std::to_string (p);
-      gtk_stack_add_named (GTK_STACK (self->pages_stack), page_frame,
-                           page_name.c_str ());
+      pager_add_page (self->pages_stack, page_frame);
     }
 
-    std::string active_name = "page-" + std::to_string (self->page);
-    gtk_stack_set_visible_child_full (GTK_STACK (self->pages_stack),
-                                      active_name.c_str (),
-                                      GTK_STACK_TRANSITION_TYPE_NONE);
+    pager_set_pos_immediate (self->pages_stack, static_cast<double> (self->page));
   }
 
   update_page_controls (self);
@@ -4341,12 +6468,19 @@ winome_app_grid_dispose (GObject *object)
     self->async->pending_jobs.clear ();
     clear_icon_targets (self->async);
   }
+  if (self->main_nudge_tick_id != 0) {
+    gtk_widget_remove_tick_callback (GTK_WIDGET (self),
+                                     self->main_nudge_tick_id);
+    self->main_nudge_tick_id = 0;
+  }
+  clear_folder_src_tile_weak (self, true);
   if (self->refresh_timer != 0) {
     g_source_remove (self->refresh_timer);
     self->refresh_timer = 0;
   }
   app_grid_close_menu (GTK_WIDGET (self));
-  close_folder_dialog (self);
+  close_folder_dialog (self, true);
+  finish_closing_folder_immediately (self);
   clear_menu_tile_highlight (self);
   self->page_dots.clear ();
   G_OBJECT_CLASS (winome_app_grid_parent_class)->dispose (object);
@@ -4366,6 +6500,10 @@ winome_app_grid_finalize (GObject *object)
   using DotVecT = std::vector<GtkWidget *>;
   using StrVecT = std::vector<std::string>;
 
+  delete self->page_swipe;
+  self->page_swipe = nullptr;
+  delete self->folder_show_pipeline;
+  self->folder_show_pipeline = nullptr;
   delete self->folder_drag;
   self->folder_drag = nullptr;
   delete self->main_drag;
@@ -4405,6 +6543,8 @@ winome_app_grid_init (WinomeAppGrid *self)
   self->async = new AppGridAsyncState ();
   self->main_drag = new MainDragState ();
   self->folder_drag = new FolderDragState ();
+  self->folder_show_pipeline = new ShellOverlayShowPipeline ();
+  self->page_swipe = new SwipeTrackerEngine ();
 
   self->total_pages = 1;
   self->avail_w = 1000;
@@ -4471,13 +6611,7 @@ winome_app_grid_init (WinomeAppGrid *self)
   gtk_widget_set_hexpand (self->center_box, TRUE);
   gtk_widget_set_vexpand (self->center_box, TRUE);
 
-  self->pages_stack = gtk_stack_new ();
-  gtk_stack_set_transition_type (GTK_STACK (self->pages_stack),
-                                 GTK_STACK_TRANSITION_TYPE_SLIDE_LEFT_RIGHT);
-  gtk_stack_set_transition_duration (GTK_STACK (self->pages_stack), 250);
-  gtk_stack_set_hhomogeneous (GTK_STACK (self->pages_stack), FALSE);
-  gtk_stack_set_vhomogeneous (GTK_STACK (self->pages_stack), FALSE);
-  gtk_widget_set_overflow (self->pages_stack, GTK_OVERFLOW_VISIBLE);
+  self->pages_stack = winome_app_grid_pager_new ();
   gtk_widget_set_halign (self->pages_stack, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (self->pages_stack, GTK_ALIGN_CENTER);
   gtk_box_append (GTK_BOX (self->center_box), self->pages_stack);
@@ -4631,16 +6765,29 @@ compute_app_grid_dimensions (int avail_w, int avail_h)
   int inner_w = std::max (avail_w - 144, 240);
   int inner_h = std::max (avail_h - 68, 160);
 
-  if (avail_w < avail_h && inner_w < 700) {
+  if (avail_w < avail_h) {
+    // Portrait orientation (e.g. rotated 90°/270° monitor or tablet): use
+    // vertical 4x6 (24/page matching landscape 6x4) / 4x5 / 4x4 grid (#26).
     d.cols = 4;
-    d.rows = (inner_h >= 580) ? 5 : 4;
+    if (inner_h >= 720)
+      d.rows = 6;
+    else if (inner_h >= 540)
+      d.rows = 5;
+    else
+      d.rows = 4;
   } else if (inner_w >= 900 && inner_h >= 560) {
     d.cols = 6;
     d.rows = 4;
-  } else if (inner_w >= 960 && inner_h >= 400) {
+  } else if (inner_w >= 720 && inner_h >= 560) {
+    // Tall square-ish App Grid band (e.g. high-DPI portrait display after
+    // subtracting search, workspace preview, and dash): fill vertically with 5x4.
+    d.cols = 5;
+    d.rows = 4;
+  } else if (inner_w >= 900 && inner_h >= 260) {
+    // Wide high-DPI landscape viewport (e.g. 1920x1080 @ 150%/175%): keep 6 cols.
     d.cols = 6;
     d.rows = 3;
-  } else if (inner_w >= 680 && inner_h >= 380) {
+  } else if (inner_w >= 680 && inner_h >= 260) {
     d.cols = 5;
     d.rows = 3;
   } else {
@@ -4801,12 +6948,14 @@ void
 app_grid_reset_page (GtkWidget *grid)
 {
   WinomeAppGrid *self = WINOME_APP_GRID (grid);
-  if (self->page != 0) {
+  if (self->page_swipe != nullptr)
+    self->page_swipe->reset ();
+  if (self->page != 0 ||
+      (self->pages_stack != nullptr &&
+       std::fabs (pager_get_pos (self->pages_stack)) > 0.002)) {
     self->page = 0;
-    if (self->pages_stack != nullptr) {
-      gtk_stack_set_visible_child_full (GTK_STACK (self->pages_stack), "page-0",
-                                        GTK_STACK_TRANSITION_TYPE_NONE);
-    }
+    if (self->pages_stack != nullptr)
+      pager_set_pos_immediate (self->pages_stack, 0.0);
     update_page_controls (self);
   }
 }
@@ -5041,6 +7190,62 @@ set_ext_drop_tile (WinomeAppGrid *self, GtkWidget *tile)
   }
 }
 
+void
+clear_ext_preview_tile (WinomeAppGrid *self)
+{
+  if (self == nullptr)
+    return;
+  if (self->ext_preview_timer != 0) {
+    g_source_remove (self->ext_preview_timer);
+    self->ext_preview_timer = 0;
+  }
+  if (self->ext_preview_tile != nullptr) {
+    GtkWidget *tile = self->ext_preview_tile;
+    g_object_remove_weak_pointer (
+        G_OBJECT (tile),
+        reinterpret_cast<gpointer *> (&self->ext_preview_tile));
+    self->ext_preview_tile = nullptr;
+    if (self->ext_preview_active && GTK_IS_WIDGET (tile))
+      apply_tile_folder_preview (self, tile, false);
+  }
+  self->ext_preview_active = false;
+}
+
+gboolean
+on_ext_preview_timeout (gpointer user_data)
+{
+  auto *self = WINOME_APP_GRID (user_data);
+  if (self == nullptr)
+    return G_SOURCE_REMOVE;
+  self->ext_preview_timer = 0;
+  if (!self->ext_drop_active || self->ext_preview_tile == nullptr ||
+      !GTK_IS_WIDGET (self->ext_preview_tile)) {
+    return G_SOURCE_REMOVE;
+  }
+  self->ext_preview_active = true;
+  apply_tile_folder_preview (self, self->ext_preview_tile, true);
+  return G_SOURCE_REMOVE;
+}
+
+void
+arm_ext_preview_tile (WinomeAppGrid *self, GtkWidget *tile)
+{
+  if (self == nullptr)
+    return;
+  if (self->ext_preview_tile == tile)
+    return;
+  clear_ext_preview_tile (self);
+  if (tile != nullptr && GTK_IS_WIDGET (tile)) {
+    self->ext_preview_tile = tile;
+    self->ext_preview_active = false;
+    g_object_add_weak_pointer (
+        G_OBJECT (tile),
+        reinterpret_cast<gpointer *> (&self->ext_preview_tile));
+    self->ext_preview_timer = g_timeout_add (
+        kFolderPreviewDelayMs, on_ext_preview_timeout, self);
+  }
+}
+
 std::string
 resolve_indexed_entry_id_for_pin (WinomeAppGrid *self,
                                   const std::string &app_id)
@@ -5066,6 +7271,8 @@ app_grid_external_drag_cancel (GtkWidget *grid)
     return;
   WinomeAppGrid *self = WINOME_APP_GRID (grid);
   clear_ext_drop_tile (self);
+  clear_ext_preview_tile (self);
+  reset_grid_drag_nudge (self, get_active_main_page_grid (self), false, false);
   if (self->ext_drop_active && self->drop_indicator != nullptr)
     gtk_widget_set_visible (self->drop_indicator, FALSE);
   self->ext_drop_active = false;
@@ -5121,13 +7328,13 @@ app_grid_external_drag_motion (GtkWidget *grid, const std::string &app_id,
   self->ext_drop_page = self->page;
   self->ext_drop_index = -1;
   self->ext_drop_target_id.clear ();
-  clear_ext_drop_tile (self);
 
-  bool show_ind = false;
-  double ind_x = 0.0, ind_y = 0.0, ind_h = 96.0;
   GtkWidget *page_grid = get_active_main_page_grid (self);
   int count_on_page = 0;
-  double last_r = 24.0, last_y = 24.0, last_h = 96.0;
+  GtkWidget *want_folder_drop = nullptr;
+  GtkWidget *want_app_preview = nullptr;
+  const double half_h = self->last_col_spacing * 0.5 + 2.0;
+  const double half_v = self->last_row_spacing * 0.5 + 2.0;
   if (page_grid != nullptr) {
     for (GtkWidget *cell = gtk_widget_get_first_child (page_grid);
          cell != nullptr; cell = gtk_widget_get_next_sibling (cell)) {
@@ -5137,11 +7344,8 @@ app_grid_external_drag_motion (GtkWidget *grid, const std::string &app_id,
                                       &th)) {
         continue;
       }
-      last_r = tx + tw + 6.0;
-      last_y = ty + 12.0;
-      last_h = std::max (th - 24.0, 32.0);
-      if (dst_pt.x < tx - 14.0 || dst_pt.x > tx + tw + 14.0 ||
-          dst_pt.y < ty - 14.0 || dst_pt.y > ty + th + 14.0) {
+      if (dst_pt.x < tx - half_h || dst_pt.x > tx + tw + half_h ||
+          dst_pt.y < ty - half_v || dst_pt.y > ty + th + half_v) {
         continue;
       }
 
@@ -5163,26 +7367,21 @@ app_grid_external_drag_motion (GtkWidget *grid, const std::string &app_id,
         continue;
       }
 
-      AppGridDragZone zone =
-          classify_tile_drag_zone (dst_pt.x - tx, tw, false);
+      AppGridDragZone zone = classify_tile_drag_zone_with_leeway (
+          dst_pt.x - tx, tw, kDividerLeewayPx, false);
       if (zone == AppGridDragZone::OnIcon) {
         self->ext_drop_action = target_is_folder ? GridDropAction::AddToFolder
                                                  : GridDropAction::CreateFolder;
         self->ext_drop_target_id = tid;
-        set_ext_drop_tile (self, tile);
+        if (target_is_folder)
+          want_folder_drop = tile;
+        else
+          want_app_preview = tile;
       } else {
         self->ext_drop_action = GridDropAction::MoveSlot;
         self->ext_drop_page = self->page;
-        if (zone == AppGridDragZone::InsertBefore) {
-          self->ext_drop_index = tslot;
-          ind_x = tx - 8.0;
-        } else {
-          self->ext_drop_index = tslot + 1;
-          ind_x = tx + tw + 4.0;
-        }
-        ind_y = ty + 12.0;
-        ind_h = std::max (th - 24.0, 32.0);
-        show_ind = true;
+        self->ext_drop_index =
+            (zone == AppGridDragZone::InsertBefore) ? tslot : (tslot + 1);
       }
       break;
     }
@@ -5192,25 +7391,25 @@ app_grid_external_drag_motion (GtkWidget *grid, const std::string &app_id,
     self->ext_drop_action = GridDropAction::MoveSlot;
     self->ext_drop_page = self->page;
     self->ext_drop_index = count_on_page;
-    if (count_on_page > 0) {
-      ind_x = last_r;
-      ind_y = last_y;
-      ind_h = last_h;
-      show_ind = true;
-    }
   }
 
-  if (self->drop_indicator != nullptr) {
-    if (show_ind) {
-      gtk_widget_set_size_request (self->drop_indicator, 4,
-                                   static_cast<int> (ind_h));
-      gtk_fixed_move (GTK_FIXED (self->drag_layer), self->drop_indicator,
-                      ind_x, ind_y);
-      gtk_widget_set_visible (self->drop_indicator, TRUE);
-    } else {
-      gtk_widget_set_visible (self->drop_indicator, FALSE);
-    }
+  if (want_folder_drop != nullptr) {
+    clear_ext_preview_tile (self);
+    set_ext_drop_tile (self, want_folder_drop);
+  } else if (want_app_preview != nullptr) {
+    clear_ext_drop_tile (self);
+    arm_ext_preview_tile (self, want_app_preview);
+  } else {
+    clear_ext_drop_tile (self);
+    clear_ext_preview_tile (self);
   }
+
+  update_grid_drag_nudge (
+      self, page_grid, false, -1,
+      (self->ext_drop_action == GridDropAction::MoveSlot)
+          ? self->ext_drop_index
+          : -1,
+      false);
   return true;
 }
 
@@ -5235,16 +7434,18 @@ app_grid_external_drag_drop (GtkWidget *grid, const std::string &app_id,
     return false;
 
   // Atomically unpin all aliases from Dash favorites and place directly at
-  // the dropped App Grid slot/folder.
+  // the dropped App Grid slot/folder, cascading across full pages at the
+  // rendered page_size (matching GNOME IconGridLayout._relocateSurplusItems).
   set_app_id_pinned (entry_id, false);
   set_app_id_pinned (app_id, false);
 
-  const int model_ps = std::max (self->current_page_size, 24);
+  const int ps = std::max (self->current_page_size, 1);
+  app_grid_layout_enforce_page_size (&self->layout, ps);
   bool changed = false;
   switch (action) {
     case GridDropAction::MoveSlot:
       changed = app_grid_layout_insert_external_app (
-          &self->layout, entry_id, dst_page, dst_idx, model_ps);
+          &self->layout, entry_id, dst_page, dst_idx, ps);
       break;
     case GridDropAction::AddToFolder:
       changed = app_grid_layout_insert_external_into_folder (
@@ -5259,8 +7460,7 @@ app_grid_external_drag_drop (GtkWidget *grid, const std::string &app_id,
       break;
   }
   if (!changed) {
-    reconcile_app_grid_layout (&self->layout, self->all_apps,
-                               model_ps,
+    reconcile_app_grid_layout (&self->layout, self->all_apps, ps,
                                get_config ().pinned_apps);
   }
   commit_layout_and_rebuild (self, false);
@@ -5290,7 +7490,9 @@ app_grid_get_folder_hwnd (GtkWidget *grid)
 {
   if (grid == nullptr)
     return nullptr;
-  return WINOME_APP_GRID (grid)->folder_hwnd;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  return (self->folder_hwnd != nullptr) ? self->folder_hwnd
+                                        : self->closing_folder_hwnd;
 }
 
 void
@@ -5298,7 +7500,7 @@ app_grid_cancel_drag (GtkWidget *grid)
 {
   if (grid == nullptr || !GTK_IS_WIDGET (grid))
     return;
-  cancel_main_drag (WINOME_APP_GRID (grid));
+  cancel_main_drag (WINOME_APP_GRID (grid), true);
 }
 
 void
@@ -5339,6 +7541,93 @@ app_grid_clear_transient_tile_states (GtkWidget *grid)
     }
   }
   clear_widget_tree_transient_states (grid);
+}
+
+bool
+app_grid_swipe_begin (GtkWidget *grid, bool is_touchpad,
+                      double distance_units, double time_ms)
+{
+  if (grid == nullptr || !GTK_IS_WIDGET (grid))
+    return false;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  if (self->page_swipe == nullptr || self->pages_stack == nullptr ||
+      self->total_pages <= 1 || self->folder_window != nullptr ||
+      (self->main_drag != nullptr && self->main_drag->active)) {
+    return false;
+  }
+  app_grid_close_menu (grid);
+  std::vector<double> snaps;
+  snaps.reserve (static_cast<size_t> (self->total_pages));
+  for (int i = 0; i < self->total_pages; ++i)
+    snaps.push_back (static_cast<double> (i));
+  const double cur_pos = pager_get_pos (self->pages_stack);
+  const double dist =
+      (distance_units > 1e-4)
+          ? distance_units
+          : (is_touchpad ? swipe_const::kTouchpadBaseWidth
+                         : std::max (static_cast<double> (self->avail_w) * 0.65,
+                                     240.0));
+  self->page_swipe_is_touchpad = is_touchpad;
+  if (!self->page_swipe->confirm_swipe (
+          dist, std::move (snaps), cur_pos, static_cast<double> (self->page),
+          false, time_ms)) {
+    return false;
+  }
+  pager_set_swipe_target (self->pages_stack, cur_pos);
+  return true;
+}
+
+void
+app_grid_swipe_update (GtkWidget *grid, double delta_units, double time_ms)
+{
+  if (grid == nullptr || !GTK_IS_WIDGET (grid))
+    return;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  if (self->page_swipe == nullptr || !self->page_swipe->active () ||
+      self->pages_stack == nullptr) {
+    return;
+  }
+  const double vscale =
+      self->page_swipe_is_touchpad ? swipe_const::kTouchpadVelocityScaleX : 1.0;
+  self->page_swipe->update (time_ms, delta_units, vscale);
+  pager_set_swipe_target (self->pages_stack,
+                          self->page_swipe->visual_progress (0.20));
+}
+
+void
+app_grid_swipe_end (GtkWidget *grid, double time_ms, bool cancelled)
+{
+  if (grid == nullptr || !GTK_IS_WIDGET (grid))
+    return;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  if (self->page_swipe == nullptr || !self->page_swipe->active () ||
+      self->pages_stack == nullptr) {
+    return;
+  }
+  const double vel_dist =
+      self->page_swipe_is_touchpad
+          ? (self->page_swipe->distance () * swipe_const::kTouchpadVelocityScaleX)
+          : self->page_swipe->distance ();
+  const SwipeEndResult res =
+      self->page_swipe->end (time_ms, self->page_swipe_is_touchpad, cancelled,
+                             vel_dist);
+  if (!res.valid)
+    return;
+  const int target = std::clamp (static_cast<int> (std::lround (res.end_progress)),
+                                 0, std::max (self->total_pages - 1, 0));
+  app_grid_close_menu (GTK_WIDGET (self));
+  self->page = target;
+  pager_animate_to_spring (self->pages_stack, target, res.velocity_per_sec);
+  update_page_controls (self);
+}
+
+bool
+app_grid_is_swiping (GtkWidget *grid)
+{
+  if (grid == nullptr || !GTK_IS_WIDGET (grid))
+    return false;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  return self->page_swipe != nullptr && self->page_swipe->active ();
 }
 
 }  // namespace winome

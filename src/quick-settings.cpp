@@ -26,11 +26,13 @@
 #include "wifi-networks.h"
 #include "win-event-hook.h"
 #include "workspace-manager.h"
+#include "shell-layer-manager.h"
 #include "shell-panel.h"
 #include "background-apps.h"
 #include "plugin-host.h"
 #include "plugin-ui-gtk.h"
 #include "systray.h"
+#include "winome-version.h"
 
 #include <gdk/win32/gdkwin32.h>
 #include <windows.h>
@@ -1061,6 +1063,218 @@ on_screenshot_clicked (GtkButton *button G_GNUC_UNUSED,
     ShellExecuteW (nullptr, L"open", L"ms-screenclip:", nullptr, nullptr,
                    SW_SHOWNORMAL);
     CoUninitialize ();
+  }).detach ();
+}
+
+static bool
+file_exists_w (const std::wstring &p)
+{
+  const DWORD attr = GetFileAttributesW (p.c_str ());
+  return attr != INVALID_FILE_ATTRIBUTES &&
+         (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+static bool
+is_winome_repo_root_w (const std::wstring &dir)
+{
+  return !dir.empty () &&
+         file_exists_w (dir + L"\\build.sh") &&
+         file_exists_w (dir + L"\\meson.build");
+}
+
+static std::wstring
+find_repo_root_from_exe (const std::wstring &exe_path)
+{
+  std::wstring cur = exe_path;
+  for (int depth = 0; depth < 7; ++depth) {
+    const size_t sep = cur.find_last_of (L"\\/");
+    if (sep == std::wstring::npos || sep == 0)
+      break;
+    cur.resize (sep);
+    if (is_winome_repo_root_w (cur))
+      return cur;
+  }
+  return {};
+}
+
+static void
+persist_dev_repo_root_if_found ()
+{
+  wchar_t exe_buf[MAX_PATH * 2] = {};
+  const DWORD n = GetModuleFileNameW (nullptr, exe_buf, MAX_PATH * 2);
+  if (n == 0 || n >= MAX_PATH * 2)
+    return;
+  const std::wstring repo = find_repo_root_from_exe (std::wstring (exe_buf, n));
+  if (repo.empty ())
+    return;
+  HKEY hk = nullptr;
+  if (RegCreateKeyExW (HKEY_CURRENT_USER, L"Software\\WINOME", 0, nullptr, 0,
+                       KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS &&
+      hk != nullptr) {
+    const DWORD bytes =
+        static_cast<DWORD> ((repo.size () + 1) * sizeof (wchar_t));
+    RegSetValueExW (hk, L"DevRepoDir", 0, REG_SZ,
+                    reinterpret_cast<const BYTE *> (repo.c_str ()), bytes);
+    RegCloseKey (hk);
+  }
+}
+
+static std::wstring
+resolve_dev_repo_root (const std::wstring &exe_path)
+{
+  std::wstring repo = find_repo_root_from_exe (exe_path);
+  if (!repo.empty ())
+    return repo;
+  wchar_t env_buf[MAX_PATH * 2] = {};
+  const DWORD en =
+      GetEnvironmentVariableW (L"WINOME_REPO_DIR", env_buf, MAX_PATH * 2);
+  if (en > 0 && en < MAX_PATH * 2) {
+    std::wstring cand (env_buf, en);
+    if (is_winome_repo_root_w (cand))
+      return cand;
+  }
+  wchar_t reg_buf[MAX_PATH * 2] = {};
+  DWORD sz = sizeof (reg_buf);
+  DWORD type = 0;
+  if (RegGetValueW (HKEY_CURRENT_USER, L"Software\\WINOME", L"DevRepoDir",
+                    RRF_RT_REG_SZ, &type, reg_buf, &sz) == ERROR_SUCCESS) {
+    std::wstring cand (reg_buf);
+    if (is_winome_repo_root_w (cand))
+      return cand;
+  }
+  return {};
+}
+
+static std::wstring
+resolve_msys2_bash_exe (const std::wstring &repo_dir)
+{
+  std::vector<std::wstring> cands;
+  wchar_t env_buf[MAX_PATH * 2] = {};
+  const DWORD en =
+      GetEnvironmentVariableW (L"MSYS2_ROOT", env_buf, MAX_PATH * 2);
+  if (en > 0 && en < MAX_PATH * 2)
+    cands.push_back (std::wstring (env_buf, en) + L"\\usr\\bin\\bash.exe");
+  if (repo_dir.size () >= 2 && repo_dir[1] == L':') {
+    std::wstring same_drv;
+    same_drv.push_back (repo_dir[0]);
+    same_drv += L":\\msys64\\usr\\bin\\bash.exe";
+    cands.push_back (same_drv);
+  }
+  cands.push_back (L"E:\\msys64\\usr\\bin\\bash.exe");
+  cands.push_back (L"C:\\msys64\\usr\\bin\\bash.exe");
+  cands.push_back (L"D:\\msys64\\usr\\bin\\bash.exe");
+  for (const auto &c : cands) {
+    if (file_exists_w (c))
+      return c;
+  }
+  wchar_t found[MAX_PATH * 2] = {};
+  if (SearchPathW (nullptr, L"bash.exe", nullptr, MAX_PATH * 2, found, nullptr) >
+      0) {
+    return std::wstring (found);
+  }
+  return {};
+}
+
+static std::wstring
+escape_posix_single_quoted (const std::wstring &s)
+{
+  std::wstring out;
+  out.reserve (s.size () + 8);
+  for (wchar_t ch : s) {
+    if (ch == L'\'')
+      out += L"'\\''";
+    else
+      out.push_back (ch);
+  }
+  return out;
+}
+
+static void
+on_dev_rebuild_restart_clicked (GtkButton *button G_GNUC_UNUSED,
+                                gpointer G_GNUC_UNUSED user_data)
+{
+  static std::atomic<int64_t> s_last_launch_us{0};
+  const int64_t now_us = g_get_monotonic_time ();
+  const int64_t prev_us = s_last_launch_us.load (std::memory_order_acquire);
+  if (prev_us > 0 && (now_us - prev_us) < 3000000LL)
+    return;
+  s_last_launch_us.store (now_us, std::memory_order_release);
+
+  winome_shell_panel_close_popovers ();
+  const bool zh = winome::is_zh ();
+
+  std::thread ([zh] {
+    wchar_t exe_buf[MAX_PATH * 2] = {};
+    const DWORD n = GetModuleFileNameW (nullptr, exe_buf, MAX_PATH * 2);
+    const std::wstring exe_path =
+        (n > 0 && n < MAX_PATH * 2) ? std::wstring (exe_buf, n) : std::wstring ();
+    const std::wstring repo_dir = resolve_dev_repo_root (exe_path);
+    if (repo_dir.empty ()) {
+      MessageBoxW (
+          nullptr,
+          zh ? L"未找到 WINOME 源码目录（缺少 build.sh / meson.build）。\n"
+               L"请从构建目录运行一次，或设置环境变量 WINOME_REPO_DIR。"
+             : L"WINOME source repository (build.sh / meson.build) not found.\n"
+               L"Run once from a build directory or set WINOME_REPO_DIR.",
+          L"WINOME Dev Rebuild", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+      return;
+    }
+
+    const std::wstring bash_exe = resolve_msys2_bash_exe (repo_dir);
+    if (bash_exe.empty ()) {
+      MessageBoxW (
+          nullptr,
+          zh ? L"未找到 MSYS2 bash.exe（默认路径 E:\\msys64\\usr\\bin\\bash.exe 或 C:\\msys64\\usr\\bin\\bash.exe）。\n"
+               L"可设置环境变量 MSYS2_ROOT 指定安装目录。"
+             : L"MSYS2 bash.exe not found.\n"
+               L"Set MSYS2_ROOT to your MSYS2 installation directory.",
+          L"WINOME Dev Rebuild", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+      return;
+    }
+
+    const std::string scheme = winome::infer_dev_build_scheme_from_path (exe_path);
+    const std::wstring wscheme (scheme.begin (), scheme.end ());
+    const std::wstring posix_repo =
+        escape_posix_single_quoted (winome::win_path_to_msys_posix (repo_dir));
+
+    std::wstring cmd = L"\"";
+    cmd += bash_exe;
+    cmd += L"\" -lc \"export MSYSTEM=UCRT64; cd '";
+    cmd += posix_repo;
+    cmd += L"' && ./build.sh ";
+    cmd += wscheme;
+    cmd += L"; rc=$?; if [ $rc -ne 0 ]; then echo ''; echo '[WINOME] Build failed (exit '$rc'). Press Enter to close...'; read -r _; fi\"";
+
+    STARTUPINFOW si{};
+    si.cb = sizeof (si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_SHOWNORMAL;
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> cmd_mut (cmd.begin (), cmd.end ());
+    cmd_mut.push_back (L'\0');
+
+    // Launch in a detached console outside any job object so dev-hotswap.py
+    // can gracefully shut down this winome.exe without terminating the build.
+    DWORD flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP |
+                  CREATE_BREAKAWAY_FROM_JOB;
+    BOOL ok = CreateProcessW (bash_exe.c_str (), cmd_mut.data (), nullptr,
+                              nullptr, FALSE, flags, nullptr,
+                              repo_dir.c_str (), &si, &pi);
+    if (!ok) {
+      flags = CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP;
+      ok = CreateProcessW (bash_exe.c_str (), cmd_mut.data (), nullptr, nullptr,
+                           FALSE, flags, nullptr, repo_dir.c_str (), &si, &pi);
+    }
+    if (ok) {
+      CloseHandle (pi.hThread);
+      CloseHandle (pi.hProcess);
+      g_print ("[dev-rebuild] launched %s build in %ls\n", scheme.c_str (),
+               repo_dir.c_str ());
+    } else {
+      const DWORD gle = GetLastError ();
+      g_print ("[dev-rebuild] CreateProcessW failed gle=%lu\n",
+               static_cast<unsigned long> (gle));
+    }
   }).detach ();
 }
 
@@ -3051,8 +3265,11 @@ center_modal_window (GtkWidget *dlg, int dlg_w, int dlg_h)
   const int w = (wr.right - wr.left) > 32 ? (wr.right - wr.left) : dlg_w * scale;
   const int h = (wr.bottom - wr.top) > 32 ? (wr.bottom - wr.top) : dlg_h * scale;
   const POINT pos = winome::center_rect_in_bounds (wa, w, h, 0.5);
-  SetWindowPos (hwnd, HWND_TOPMOST, pos.x, pos.y, 0, 0,
-                SWP_NOSIZE | SWP_SHOWWINDOW);
+  const RECT modal_rc{pos.x, pos.y, pos.x + w, pos.y + h};
+  winome::ShellLayerManager::instance ().place_and_commit (
+      hwnd, winome::ShellLayerBand::L1_EmergencyModal, nullptr, &modal_rc,
+      /*show_window=*/true, /*activate=*/true,
+      winome::shell_layer_sub::kL1ModalDialog, /*bump_activation=*/true);
 }
 
 static void
@@ -3524,6 +3741,141 @@ build_wifi_menu (gpointer user_data)
   wifi_menu_refresh_async (m, TRUE);
 
   g_object_set_data_full (G_OBJECT (menu), "wifi-menu", m, wifi_menu_free);
+  return menu;
+}
+
+// --- Screen Rotation QuickMenuToggle (per-monitor one-click rotate, #26) ----
+
+struct RotationMenuTarget {
+  GtkWidget *panel = nullptr;
+  winome::DisplayRotation rotation = winome::DisplayRotation::Deg0;
+};
+
+static void set_qs_label_if_changed (GtkWidget *label, const char *text);
+static void set_qs_icon_if_changed (GtkWidget *image, const char *name);
+
+static const char *
+display_rotation_icon (winome::DisplayRotation rot)
+{
+  return (rot == winome::DisplayRotation::Deg0)
+             ? "rotation-allowed-symbolic"
+             : "object-rotate-right-symbolic";
+}
+
+static HMONITOR
+qs_panel_monitor (GtkWidget *panel)
+{
+  HMONITOR mon = winome::monitor_manager_monitor_for_widget (panel);
+  return mon != nullptr ? mon : winome::monitor_manager_active_monitor ();
+}
+
+static void
+sync_rotation_toggle_ui (GtkWidget *panel)
+{
+  if (panel == nullptr)
+    return;
+  GtkWidget *rot_toggle = static_cast<GtkWidget *> (
+      g_object_get_data (G_OBJECT (panel), "rotation-toggle"));
+  if (rot_toggle == nullptr)
+    return;
+  const HMONITOR mon = qs_panel_monitor (panel);
+  const winome::DisplayRotation rot =
+      winome::monitor_manager_get_display_rotation (mon);
+  const bool zh = winome::is_zh ();
+  GtkWidget *btn = quick_menu_toggle_button (rot_toggle);
+  if (btn != nullptr) {
+    g_signal_handlers_block_by_func (
+        btn, reinterpret_cast<gpointer> (g_object_get_data (
+                 G_OBJECT (rot_toggle), "rotation-toggle-cb")),
+        panel);
+    gtk_toggle_button_set_active (
+        GTK_TOGGLE_BUTTON (btn),
+        rot != winome::DisplayRotation::Deg0 ? TRUE : FALSE);
+    g_signal_handlers_unblock_by_func (
+        btn, reinterpret_cast<gpointer> (g_object_get_data (
+                 G_OBJECT (rot_toggle), "rotation-toggle-cb")),
+        panel);
+  }
+  MenuToggleParts *parts = static_cast<MenuToggleParts *> (
+      g_object_get_data (G_OBJECT (rot_toggle), "menu-toggle-parts"));
+  if (parts != nullptr) {
+    set_qs_label_if_changed (parts->subtitle_label,
+                             winome::display_rotation_label (rot, zh));
+    set_qs_icon_if_changed (parts->icon, display_rotation_icon (rot));
+  }
+}
+
+static void
+on_rotation_toggled (GtkToggleButton *button G_GNUC_UNUSED, gpointer user_data)
+{
+  GtkWidget *panel = GTK_WIDGET (user_data);
+  const HMONITOR mon = qs_panel_monitor (panel);
+  winome::monitor_manager_rotate_display_clockwise (mon);
+  sync_rotation_toggle_ui (panel);
+}
+
+static void
+on_rotation_menu_activate (gpointer user_data)
+{
+  auto *t = static_cast<RotationMenuTarget *> (user_data);
+  if (t == nullptr || t->panel == nullptr)
+    return;
+  const HMONITOR mon = qs_panel_monitor (t->panel);
+  winome::monitor_manager_set_display_rotation (mon, t->rotation);
+  sync_rotation_toggle_ui (t->panel);
+  winome_quick_settings_close_menu (t->panel, TRUE);
+}
+
+static void
+on_display_settings_activate (gpointer G_GNUC_UNUSED user_data)
+{
+  ShellExecuteW (nullptr, L"open", L"ms-settings:display", nullptr, nullptr,
+                 SW_SHOWNORMAL);
+}
+
+static GtkWidget *
+build_rotation_menu (gpointer user_data)
+{
+  GtkWidget *panel = GTK_WIDGET (user_data);
+  const HMONITOR mon = qs_panel_monitor (panel);
+  const winome::DisplayRotation cur =
+      winome::monitor_manager_get_display_rotation (mon);
+  const bool zh = winome::is_zh ();
+
+  static constexpr winome::DisplayRotation kAllRots[4] = {
+      winome::DisplayRotation::Deg0,
+      winome::DisplayRotation::Deg90,
+      winome::DisplayRotation::Deg180,
+      winome::DisplayRotation::Deg270,
+  };
+  RotationMenuTarget *targets = g_new0 (RotationMenuTarget, 4);
+  WinomeMenuEntry items[6] = {};
+  guint n = 0;
+  for (int i = 0; i < 4; ++i) {
+    targets[i].panel = panel;
+    targets[i].rotation = kAllRots[i];
+    items[n].label = winome::display_rotation_label (kAllRots[i], zh);
+    items[n].icon_name = display_rotation_icon (kAllRots[i]);
+    items[n].checked = (kAllRots[i] == cur);
+    items[n].callback = on_rotation_menu_activate;
+    items[n].user_data = &targets[i];
+    ++n;
+  }
+  items[n].label = nullptr;  // separator
+  ++n;
+  items[n].label = tr ("Display Settings", "显示设置");
+  items[n].icon_name = "preferences-system-symbolic";
+  items[n].checked = FALSE;
+  items[n].callback = on_display_settings_activate;
+  items[n].user_data = nullptr;
+  ++n;
+
+  GtkWidget *menu = build_quick_menu_full (
+      items, n, display_rotation_icon (cur),
+      tr ("Screen Rotation", "屏幕旋转"),
+      winome::display_rotation_label (cur, zh),
+      cur != winome::DisplayRotation::Deg0);
+  g_object_set_data_full (G_OBJECT (menu), "rotation-targets", targets, g_free);
   return menu;
 }
 
@@ -4892,6 +5244,22 @@ winome_quick_settings_new (void)
     g_signal_connect (btn, "clicked", G_CALLBACK (on_screenshot_clicked), NULL);
     gtk_box_append (GTK_BOX (row), btn);
 
+    // One-click "Build & Restart" dev button shown ONLY on timestamp builds
+    // (YYYYMMDD-HHMMSS); formal tagged releases never display this button.
+    if (winome::is_timestamp_build_version (WINOME_VERSION)) {
+      persist_dev_repo_root_if_found ();
+      btn = make_icon_button ("view-refresh-symbolic");
+      const std::string tip =
+          winome::is_zh ()
+              ? (std::string ("一键构建新版并重启（开发版 ") + WINOME_VERSION +
+                 "）")
+              : (std::string ("Build & Restart (Dev ") + WINOME_VERSION + ")");
+      gtk_widget_set_tooltip_text (btn, tip.c_str ());
+      g_signal_connect (btn, "clicked",
+                        G_CALLBACK (on_dev_rebuild_restart_clicked), NULL);
+      gtk_box_append (GTK_BOX (row), btn);
+    }
+
     // Use bundled GNOME cog-wheel-symbolic for the top-row Settings button (#45).
     const char *settings_icon = "preferences-system-symbolic";
     if (GdkDisplay *disp = gdk_display_get_default ()) {
@@ -5080,6 +5448,24 @@ winome_quick_settings_new (void)
     g_signal_connect (cast_btn, "toggled",
                       G_CALLBACK (on_cast_toggled), root);
     winome_quick_settings_grid_attach (grid, cast_btn, 1);
+
+    const winome::DisplayRotation init_rot =
+        winome::monitor_manager_get_display_rotation (
+            winome::monitor_manager_active_monitor ());
+    GtkWidget *rotation = make_quick_menu_toggle (
+        display_rotation_icon (init_rot),
+        tr ("Screen Rotation", "屏幕旋转"),
+        winome::display_rotation_label (init_rot, winome::is_zh ()),
+        build_rotation_menu, root);
+    g_object_set_data (G_OBJECT (rotation), "rotation-toggle-cb",
+                       reinterpret_cast<gpointer> (on_rotation_toggled));
+    gtk_toggle_button_set_active (
+        GTK_TOGGLE_BUTTON (quick_menu_toggle_button (rotation)),
+        init_rot != winome::DisplayRotation::Deg0 ? TRUE : FALSE);
+    g_signal_connect (quick_menu_toggle_button (rotation), "toggled",
+                      G_CALLBACK (on_rotation_toggled), root);
+    winome_quick_settings_grid_attach (grid, rotation, 1);
+    g_object_set_data (G_OBJECT (root), "rotation-toggle", rotation);
   }
 
   // Volume and brightness sliders write to the system.
@@ -5833,6 +6219,7 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
     }
   }
 
+  sync_rotation_toggle_ui (quick_settings);
   sync_background_apps_toggle (quick_settings);
   if (layout_changed)
     winome_shell_panel_sync_popover_size (quick_settings);

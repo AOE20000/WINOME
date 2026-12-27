@@ -11,6 +11,7 @@
 #include "config.h"
 #include "dev-modules.h"
 #include "plugin-ui-schema.h"
+#include "settings-sync.h"
 
 #include <cstdint>
 #include <string>
@@ -145,6 +146,10 @@ bool send_plugin_ui_event(const std::string& plugin_id,
                           const std::string& widget_id,
                           const std::string& event_type,
                           const std::string& value_json);
+
+// Polls lightweight shell change events (`config.changed`, `plugins.changed`,
+// `ui_slots.changed`, `theme.changed`) since @after_seq from running winome.exe.
+bool poll_shell_events(uint64_t after_seq, ShellEventsPollResult* out);
 
 // Resolves a normalized panel ID from legacy or alias names
 // (e.g. "behavior" -> "multitasking", "about"/"diagnostics" -> "system").

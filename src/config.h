@@ -43,6 +43,9 @@ struct WinomeConfig {
   bool parse_title_unread_badges = false; // opt-in "(N)" window title unread parsing
   bool show_ime_indicator = true;         // top-bar input method indicator & switcher
   bool touch_gestures_enabled = true;     // #23 touchscreen swipe gestures & touch-friendly controls
+  bool animations_enabled = true;         // global shell animation toggle (false = instant transitions)
+  int animation_speed_percent = 100;      // global shell animation speed multiplier (25..400, 100 = 1.0x)
+  bool allow_windows_snap_bar = true;     // allow Win11 top-center Snap Layouts bar when dragging windows
   bool game_quiet_mode = true;            // #9 auto-quiet polling when fullscreen game/anti-cheat runs
   bool developer_mode = false;
   bool taskbar_pins_imported = false;

@@ -78,4 +78,8 @@ flowchart LR
      - **多屏概览交互、触控/触控板手势与原生键盘兼容**：支持跨显示器非循环工作区预览（Shift + 滚轮 / 触屏双指滑动）、4 向甩动跨屏迁移与概览卡片右键/长按「移至屏幕 N」；新增 Raw Input 精准触控板三指手势（`touchpad-gestures.cpp`）与全局桌面/概览 Raw HID 触摸屏多指及顶底边缘手势，同时在概览中豁免 `TextInputHost.exe`/`TabTip.exe` 失焦并支持触控点搜索框调 `ITipInvocation::Toggle` 唤起原生触摸键盘；Jump List 补齐 `.automaticDestinations-ms` `DestList` v1/v3/v4 固定项优先与 `FILETIME` MRU 排序；
      - **插件全槽位与实时搜索回填**：接通 `winx.menu`、`overview.window_menu`、`run.providers` 与 `background_apps.actions` 全部扩展槽位，并上线 `overview.search_changed` → `search.results` 异步动态结果回填；
      - **稳定性与启动/多屏瓶颈根治（`dd38728`）**：禁用 Windows 下 GTK 4.18+ XDG Portal 消除 13–16s `gdbus.exe` 冷启动卡顿；为 `dev-channel` `run_on_gtk_main_sync` 引入四态状态机消除超时栈 UAF 崩溃；将运行期 VD `unpin`/批量迁移迁出 GTK 主线程、取消副屏运行期 `SPIF_SENDCHANGE` 同步阻塞、优化 `Independent` 多屏概览单次共享快照与 Worker 冷启动超时自动恢复；
-     - **GNOME 9 色 Adwaita 强调色统一**：壳体在 OKLab 色彩空间将 Windows 系统主题色吸附至 9 个原生 GNOME/Adwaita 调色板色系，`winome-settings.exe` 默认保持标准 Adwaita Blue。后续演进规划参见 [long-term-plan.md](long-term-plan.md)。
+     - **GNOME 9 色 Adwaita 强调色统一**：壳体在 OKLab 色彩空间将 Windows 系统主题色吸附至 9 个原生 GNOME/Adwaita 调色板色系，`winome-settings.exe` 默认保持标准 Adwaita Blue。
+   - **最新开发进展（全壳层级治理、统一动画/触控管线与进程外 `Alt+F2`）**：
+     - **全壳层级单点仲裁与每屏整体缩放**：落成 `ShellLayerManager`（L1–L6 统一层级治理与 `DCompOverviewChromeHost` 单窗 L5 GPU 合并浮层）、`WinomeUiScaleBin`（每屏独立分数 DPI + 平板模式自动整体缩放）及控制中心按屏一键系统方向旋转、副屏托盘开窗归位与时间戳构建一键重编重启按钮；
+     - **统一动画驱动与 1:1 全面屏触控**：抽离 `anim-driver.h`（`AnimPolicy` 全局动画开关/速率倍率 + `RetargetableSpring` 速度继承弹簧 + `VBlankSwipeSmoother`）与 `SwipeTrackerEngine`，全线打通概览/工作区/跨屏预览半空接管/应用网格 VBlank 翻页、应用网格触摸单指直接翻页 + 280ms 长按拖拽、底边 1:1 开关概览与左上角向内斜滑打开概览及原生边缘弹窗抑制，并支持在设置中可选保留 Win11 顶部 Snap Layouts 拖动栏；
+     - **独立进程外 `Alt+F2` 与概览稳健切窗**：将 `Alt+F2` 运行窗口独立至 `--run-dialog` 子进程（主壳卡死仍可唤出并自救重启，`r`/`rt`/`debugexit` 取消开发者模式限制）；修复动态壁纸退出概览/打断预览时的覆盖闪烁与非联动副屏实时窗口同步；根治概览切窗偶发回退至切换前窗口的前景锁竞态。后续演进规划参见 [long-term-plan.md](long-term-plan.md)。

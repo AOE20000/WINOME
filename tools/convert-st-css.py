@@ -1129,26 +1129,23 @@ label.popup-menu-item.popup-inactive-menu-item:disabled {
 }
 .overview-tile.dragging,
 .overview-tile.app-folder.dragging {
-  opacity: 0.24;
+  opacity: 0.0;
 }
 .overview-tile.drop-target,
 .overview-tile.app-folder.drop-target,
 .app-folder-dialog .overview-tile.drop-target {
-  background-color: alpha(@winome_accent_color, 0.24);
-  box-shadow: inset 0 0 0 2px @winome_focus_ring_strong;
+  background-color: alpha(@winome_accent_color, 0.20);
+  box-shadow: inset 0 0 0 2px alpha(@winome_accent_color, 0.80);
 }
 .app-grid-drag-ghost {
-  border-radius: 24px;
-  padding: 12px;
-  background-color: rgba(45, 45, 50, 0.92);
-  color: #fafafb;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45), inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  border-radius: 0;
+  padding: 0;
+  background-color: transparent;
+  box-shadow: none;
 }
 .app-grid-drop-indicator {
-  min-width: 4px;
-  border-radius: 999px;
-  background-color: @winome_accent_color;
-  box-shadow: 0 0 10px alpha(@winome_accent_color, 0.75);
+  min-width: 0;
+  opacity: 0.0;
 }
 .app-grid-running-dot {
   min-width: 5px;

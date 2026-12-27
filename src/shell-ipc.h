@@ -17,6 +17,15 @@
 namespace winome {
 
 inline constexpr const wchar_t* kShellPipeName = L"\\\\.\\pipe\\WINOME_Shell_IPC";
+inline constexpr const wchar_t* kSettingsSingleInstanceClassName =
+    L"WINOME_Settings_SingleInstance_Wnd";
+inline constexpr UINT kShellSettingsEventMsg = WM_APP + 0x51;
+
+struct ShellIpcEvent {
+  uint64_t seq = 0;
+  std::string topic;   // config.changed | plugins.changed | ui_slots.changed | theme.changed
+  std::string detail;
+};
 
 struct IpcCallbacks {
   void (*overview_open)() = nullptr;
@@ -95,6 +104,17 @@ std::wstring ipc_build_user_pipe_sddl(const wchar_t* user_sid_str);
 std::string ipc_dispatch_request_json(const std::string& req_json,
                                       const IpcCallbacks& cbs,
                                       const IpcClientTrust* trust = nullptr);
+
+// Records a lightweight shell change event (`config.changed`,
+// `plugins.changed`, `ui_slots.changed`, `theme.changed`) into the bounded
+// IPC event ring (queried via `events.poll`) and wakes any open
+// winome-settings.exe via non-blocking PostMessageW.
+uint64_t ipc_publish_shell_event(const std::string& topic,
+                                 const std::string& detail = {});
+uint64_t ipc_shell_event_latest_seq();
+std::vector<ShellIpcEvent> ipc_get_shell_events_since(uint64_t after_seq,
+                                                      size_t limit = 32);
+void ipc_clear_shell_events_for_test();
 
 // Starts the Named Pipe listener thread; invokes cbs on incoming commands.
 bool ipc_server_start(const IpcCallbacks& cbs);

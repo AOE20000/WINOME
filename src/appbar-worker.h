@@ -9,8 +9,59 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <vector>
 
 namespace winome {
+
+// Target top-bar AppBar reservation on a single physical monitor.
+struct AppBarBandTarget {
+  RECT monitor_rect{};
+  int strip_height = 0;
+};
+
+// Filter invalid monitor bands and deduplicate identical monitor rects while
+// preserving deterministic ordering (primary first when supplied first).
+inline std::vector<AppBarBandTarget> normalize_appbar_band_targets(
+    const std::vector<AppBarBandTarget>& raw) {
+  std::vector<AppBarBandTarget> out;
+  out.reserve(raw.size());
+  for (const auto& t : raw) {
+    if (t.monitor_rect.right <= t.monitor_rect.left ||
+        t.monitor_rect.bottom <= t.monitor_rect.top || t.strip_height <= 0) {
+      continue;
+    }
+    bool dup = false;
+    for (const auto& existing : out) {
+      if (existing.monitor_rect.left == t.monitor_rect.left &&
+          existing.monitor_rect.top == t.monitor_rect.top &&
+          existing.monitor_rect.right == t.monitor_rect.right &&
+          existing.monitor_rect.bottom == t.monitor_rect.bottom) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup)
+      out.push_back(t);
+  }
+  return out;
+}
+
+inline bool same_appbar_band_targets(
+    const std::vector<AppBarBandTarget>& a,
+    const std::vector<AppBarBandTarget>& b) {
+  if (a.size() != b.size())
+    return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].strip_height != b[i].strip_height ||
+        a[i].monitor_rect.left != b[i].monitor_rect.left ||
+        a[i].monitor_rect.top != b[i].monitor_rect.top ||
+        a[i].monitor_rect.right != b[i].monitor_rect.right ||
+        a[i].monitor_rect.bottom != b[i].monitor_rect.bottom) {
+      return false;
+    }
+  }
+  return true;
+}
 
 // Sanitize an Explorer ABM_QUERYPOS edge offset (WinRust sane_edge, #106):
 // reject negative or corrupt offsets > monitor_extent / 4 by resetting to 0.
@@ -83,15 +134,25 @@ struct AppBarWorkerCallbacks {
 // Start the background AppBar Win32 message-pump thread (idempotent).
 void appbar_worker_start(const AppBarWorkerCallbacks& cbs);
 
-// Asynchronously register (ABM_NEW) if needed and update ABE_TOP reservation
-// (ABM_QUERYPOS + sane_edge + deduplicated ABM_SETPOS) on the worker thread.
-// Call ONLY on startup, display/DPI topology change, or panel height change —
-// never from routine workarea drift correction.
+// Asynchronously register (ABM_NEW) if needed and update ABE_TOP reservations
+// (ABM_QUERYPOS + sane_edge + deduplicated ABM_SETPOS) across all active panel
+// monitors on the worker thread.
+// Call ONLY on startup, display/DPI topology change, secondary-panel change,
+// or panel height change — never from routine workarea drift correction.
+void appbar_worker_sync_top_bars_async(
+    const std::vector<AppBarBandTarget>& targets);
+
+// Single-monitor convenience wrapper for appbar_worker_sync_top_bars_async().
 void appbar_worker_sync_top_bar_async(const RECT& monitor_rect,
                                       int strip_height);
 
-// Asynchronously reset AppBar registration after Explorer restarts
-// (TaskbarCreated) and re-register ABM_NEW + ABM_SETPOS for @monitor_rect.
+// Asynchronously reset all AppBar registrations after Explorer restarts
+// (TaskbarCreated) and re-register ABM_NEW + ABM_SETPOS for @targets.
+void appbar_worker_on_explorer_restarted_async(
+    const std::vector<AppBarBandTarget>& targets);
+
+// Single-monitor convenience wrapper for
+// appbar_worker_on_explorer_restarted_async().
 void appbar_worker_on_explorer_restarted_async(const RECT& monitor_rect,
                                                int strip_height);
 

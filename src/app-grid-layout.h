@@ -9,6 +9,8 @@
 
 #include "app-index.h"
 
+#include <windows.h>
+
 #include <string>
 #include <vector>
 
@@ -170,5 +172,41 @@ bool app_grid_layout_enforce_page_size (AppGridLayout *layout, int page_size);
 AppGridDragZone classify_tile_drag_zone (double local_x,
                                          double tile_w,
                                          bool dragging_folder);
+
+// Upstream GNOME iconGrid.js getDropTarget() leeway classifier
+// (LEFT_DIVIDER_LEEWAY = 20px, RIGHT_DIVIDER_LEEWAY = 20px, clamped to 25% of
+// tile width; dragging a folder splits 50/50 since folders cannot nest).
+AppGridDragZone classify_tile_drag_zone_with_leeway (double local_x,
+                                                     double tile_w,
+                                                     double leeway_px,
+                                                     bool dragging_folder);
+
+// Per-frame interpolation for GNOME AppFolderDialog._zoomAndFadeIn /
+// _zoomAndFadeOut (200ms EASE_OUT_EXPO from source folder icon bounding box).
+struct AppFolderZoomFrame {
+  double scale = 1.0;        // Card scale around center (min_scale..1.0)
+  double opacity = 1.0;      // Card opacity (0..1)
+  double bg_opacity = 0.25;  // Background App Grid dim opacity (1.0 <-> 0.25)
+  double src_opacity = 0.0;  // Source folder icon opacity (first/second half)
+  int win_left = 0;          // Physical HWND left (SWP_NOSIZE move)
+  int win_top = 0;           // Physical HWND top
+};
+
+AppFolderZoomFrame compute_app_folder_zoom_frame (
+    double progress_01,
+    bool opening,
+    bool has_source_bounds,
+    double source_cx_px,
+    double source_cy_px,
+    double source_size_px,
+    const RECT &dialog_want_px);
+
+// Computes the visual target slot index for an existing tile at @slot_idx
+// while a drag insertion hovers at @insert_idx (matching GNOME IconGrid
+// _animateMove sibling nudge). Returns @slot_idx when no shift is needed.
+int compute_app_grid_drag_nudge_slot (int slot_idx,
+                                      int src_idx,
+                                      int insert_idx,
+                                      bool same_page);
 
 }  // namespace winome

@@ -240,11 +240,190 @@ GtkWidget* create_mouse_panel(SettingsContext* ctx) {
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(touch_grp),
       make_ext_config_switch(
-          ctx, "Touchscreen Overview Swipe Gestures",
-          "触摸屏概览滑动手势",
-          "Swipe horizontally in Overview to switch workspaces and vertically for App Grid",
-          "在活动概览中支持左右滑动切换工作区、上下滑动切换应用网格（触控设备常显关闭按钮）",
+          ctx, "Touchscreen & Full-Screen Edge Gestures",
+          "触摸屏与全面屏边缘手势",
+          "Enable 3/2-finger Overview swipes, bottom-edge Overview/workspace gestures, and top-left corner inward swipe to open Overview",
+          "开启三指/双指概览滑动、底边上滑开关概览/横扫切工作区，以及左上角向内滑动打开概览，并自动抑制原生边缘弹窗",
           "touch_gestures_enabled", ctx->config.touch_gestures_enabled));
+
+  // Windows 11 native 3/4-finger touchscreen gesture conflict check
+  // (HKCU\Control Panel\Desktop\TouchGestureSetting): modifying this key
+  // directly in registry does not hot-reload without restarting Explorer, so
+  // guide users directly to ms-settings:devices-touch where toggling applies live.
+  {
+    auto query_sys_touch_gestures_on = []() -> bool {
+      DWORD val = 1u;
+      DWORD sz = sizeof(val);
+      DWORD type = 0;
+      const LSTATUS st = RegGetValueW(HKEY_CURRENT_USER,
+                                      L"Control Panel\\Desktop",
+                                      L"TouchGestureSetting",
+                                      RRF_RT_REG_DWORD, &type, &val, &sz);
+      return (st != ERROR_SUCCESS) || (val != 0u);
+    };
+
+    GtkWidget* row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    adw_preferences_row_set_title(
+        ADW_PREFERENCES_ROW(row),
+        ctx->tr("Windows 3/4-Finger Touch Gestures",
+                "Windows 系统三指/四指触摸手势检测"));
+
+    GtkWidget* icon = gtk_image_new_from_icon_name("input-touchpad-symbolic");
+    adw_action_row_add_prefix(ADW_ACTION_ROW(row), icon);
+
+    GtkWidget* badge = gtk_label_new("");
+    gtk_widget_set_valign(badge, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(badge, "caption");
+
+    GtkWidget* refresh_btn = gtk_button_new_from_icon_name("view-refresh-symbolic");
+    gtk_widget_set_valign(refresh_btn, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(refresh_btn, "flat");
+    gtk_widget_set_tooltip_text(
+        refresh_btn, ctx->tr("Re-check system setting", "重新检测系统设置"));
+
+    GtkWidget* open_btn = gtk_button_new_with_label(
+        ctx->tr("Touch Settings", "系统触摸设置"));
+    gtk_widget_set_valign(open_btn, GTK_ALIGN_CENTER);
+
+    GtkWidget* suffix_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_valign(suffix_box, GTK_ALIGN_CENTER);
+    gtk_box_append(GTK_BOX(suffix_box), badge);
+    gtk_box_append(GTK_BOX(suffix_box), refresh_btn);
+    gtk_box_append(GTK_BOX(suffix_box), open_btn);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(row), suffix_box);
+
+    struct TouchCheckUi {
+      GtkWidget* row = nullptr;
+      GtkWidget* icon = nullptr;
+      GtkWidget* badge = nullptr;
+      GtkWidget* open_btn = nullptr;
+      bool zh = false;
+      bool window_hooked = false;
+    };
+    auto* tcu = new TouchCheckUi{row, icon, badge, open_btn, ctx->is_zh(), false};
+
+    auto sync_touch_check_ui = [](TouchCheckUi* u) {
+      if (u == nullptr || u->row == nullptr)
+        return;
+      DWORD val = 1u;
+      DWORD sz = sizeof(val);
+      DWORD type = 0;
+      const LSTATUS st = RegGetValueW(HKEY_CURRENT_USER,
+                                      L"Control Panel\\Desktop",
+                                      L"TouchGestureSetting",
+                                      RRF_RT_REG_DWORD, &type, &val, &sz);
+      const bool sys_on = (st != ERROR_SUCCESS) || (val != 0u);
+      gtk_widget_remove_css_class(u->badge, "warning");
+      gtk_widget_remove_css_class(u->badge, "success");
+      gtk_widget_remove_css_class(u->open_btn, "suggested-action");
+      if (sys_on) {
+        gtk_image_set_from_icon_name(GTK_IMAGE(u->icon), "dialog-warning-symbolic");
+        adw_action_row_set_subtitle(
+            ADW_ACTION_ROW(u->row),
+            u->zh
+                ? "检测到 Windows 原生三指/四指触摸手势仍处于开启状态，可能与 WINOME 三指概览手势冲突；建议前往系统设置关闭（关闭后即时生效）"
+                : "Windows native 3/4-finger touch gestures are ON and may conflict with WINOME's 3-finger Overview swipe. Disable in Windows Touch Settings for instant effect.");
+        gtk_label_set_text(GTK_LABEL(u->badge), u->zh ? "建议关闭" : "Enabled");
+        gtk_widget_add_css_class(u->badge, "warning");
+        gtk_widget_add_css_class(u->open_btn, "suggested-action");
+      } else {
+        gtk_image_set_from_icon_name(GTK_IMAGE(u->icon), "emblem-ok-symbolic");
+        adw_action_row_set_subtitle(
+            ADW_ACTION_ROW(u->row),
+            u->zh
+                ? "已关闭系统三指/四指触摸手势（无冲突），WINOME 可独享丝滑三指手势"
+                : "Disabled (no conflict) — WINOME handles 3-finger touchscreen gestures cleanly.");
+        gtk_label_set_text(GTK_LABEL(u->badge), u->zh ? "无冲突" : "OK");
+        gtk_widget_add_css_class(u->badge, "success");
+      }
+    };
+    (void)query_sys_touch_gestures_on;
+    sync_touch_check_ui(tcu);
+
+    g_object_set_data_full(
+        G_OBJECT(row), "winome-touch-check-ui", tcu,
+        [](gpointer p) { delete static_cast<TouchCheckUi*>(p); });
+
+    g_signal_connect(
+        refresh_btn, "clicked",
+        G_CALLBACK(+[](GtkButton*, gpointer p) {
+          auto* u = static_cast<TouchCheckUi*>(p);
+          if (u == nullptr || u->row == nullptr)
+            return;
+          DWORD val = 1u;
+          DWORD sz = sizeof(val);
+          DWORD type = 0;
+          const LSTATUS st = RegGetValueW(HKEY_CURRENT_USER,
+                                          L"Control Panel\\Desktop",
+                                          L"TouchGestureSetting",
+                                          RRF_RT_REG_DWORD, &type, &val, &sz);
+          const bool sys_on = (st != ERROR_SUCCESS) || (val != 0u);
+          gtk_widget_remove_css_class(u->badge, "warning");
+          gtk_widget_remove_css_class(u->badge, "success");
+          gtk_widget_remove_css_class(u->open_btn, "suggested-action");
+          if (sys_on) {
+            gtk_image_set_from_icon_name(GTK_IMAGE(u->icon),
+                                         "dialog-warning-symbolic");
+            adw_action_row_set_subtitle(
+                ADW_ACTION_ROW(u->row),
+                u->zh
+                    ? "检测到 Windows 原生三指/四指触摸手势仍处于开启状态，可能与 WINOME 三指概览手势冲突；建议前往系统设置关闭（关闭后即时生效）"
+                    : "Windows native 3/4-finger touch gestures are ON and may conflict with WINOME's 3-finger Overview swipe. Disable in Windows Touch Settings for instant effect.");
+            gtk_label_set_text(GTK_LABEL(u->badge),
+                               u->zh ? "建议关闭" : "Enabled");
+            gtk_widget_add_css_class(u->badge, "warning");
+            gtk_widget_add_css_class(u->open_btn, "suggested-action");
+          } else {
+            gtk_image_set_from_icon_name(GTK_IMAGE(u->icon),
+                                         "emblem-ok-symbolic");
+            adw_action_row_set_subtitle(
+                ADW_ACTION_ROW(u->row),
+                u->zh
+                    ? "已关闭系统三指/四指触摸手势（无冲突），WINOME 可独享丝滑三指手势"
+                    : "Disabled (no conflict) — WINOME handles 3-finger touchscreen gestures cleanly.");
+            gtk_label_set_text(GTK_LABEL(u->badge), u->zh ? "无冲突" : "OK");
+            gtk_widget_add_css_class(u->badge, "success");
+          }
+        }),
+        tcu);
+
+    g_signal_connect(
+        open_btn, "clicked",
+        G_CALLBACK(+[](GtkButton*, gpointer) {
+          open_windows_uri("ms-settings:devices-touch");
+        }),
+        nullptr);
+
+    // Automatically re-check when the user returns from Windows Settings.
+    g_signal_connect(
+        row, "map",
+        G_CALLBACK(+[](GtkWidget* w, gpointer p) {
+          auto* u = static_cast<TouchCheckUi*>(p);
+          if (u == nullptr || u->window_hooked)
+            return;
+          GtkRoot* root = gtk_widget_get_root(w);
+          if (root != nullptr && GTK_IS_WINDOW(root)) {
+            u->window_hooked = true;
+            g_signal_connect_object(
+                root, "notify::is-active",
+                G_CALLBACK(+[](GObject* win, GParamSpec*, gpointer ud) {
+                  if (!gtk_window_is_active(GTK_WINDOW(win)))
+                    return;
+                  auto* r = GTK_WIDGET(ud);
+                  if (auto* btn = GTK_WIDGET(
+                          g_object_get_data(G_OBJECT(r), "winome-touch-refresh-btn"))) {
+                    g_signal_emit_by_name(btn, "clicked");
+                  }
+                }),
+                w, static_cast<GConnectFlags>(0));
+          }
+        }),
+        tcu);
+    g_object_set_data(G_OBJECT(row), "winome-touch-refresh-btn", refresh_btn);
+
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(touch_grp), row);
+  }
 
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(touch_grp),

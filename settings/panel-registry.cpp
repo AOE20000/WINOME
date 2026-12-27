@@ -537,6 +537,14 @@ GtkWidget* create_multitasking_panel(SettingsContext* ctx) {
           "仅在 Dash 中突出显示当前工作区正在运行的应用",
           "dash_isolate_workspaces", ctx->config.dash_isolate_workspaces));
 
+  adw_preferences_group_add(
+      ADW_PREFERENCES_GROUP(ov_group),
+      make_switch_row(
+          ctx, "Windows Top Snap Layouts Bar", "拖动窗口时显示顶部布局指示器",
+          "Allow Windows 11's top-center Snap Layouts drop bar when dragging windows to the top edge",
+          "拖动窗口至屏幕顶部边缘时，允许显示 Windows 11 原生贴靠布局指示栏",
+          "allow_windows_snap_bar", ctx->config.allow_windows_snap_bar));
+
   // Action row: Import pinned apps from Windows Taskbar into Dash (#7)
   {
     GtkWidget* import_row = adw_action_row_new();

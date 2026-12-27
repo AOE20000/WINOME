@@ -530,7 +530,8 @@ WallpaperDrawRect
 compute_workarea_wallpaper_draw_rect_for_fit (
     double card_x, double card_y, double card_w, double card_h, double tex_w,
     double tex_h, double panel_top_ratio, WallpaperFit fit, double mon_w_px,
-    double mon_h_px, const RECT *mon_rect, const RECT *virtual_rect)
+    double mon_h_px, const RECT *mon_rect, const RECT *virtual_rect,
+    double source_w, double source_h)
 {
   WallpaperDrawRect out{};
   if (card_w <= 0.0 || card_h <= 0.0 || tex_w <= 0.0 || tex_h <= 0.0)
@@ -560,26 +561,30 @@ compute_workarea_wallpaper_draw_rect_for_fit (
       break;
     }
     case WallpaperFit::Center: {
+      const double eff_w = (source_w > 0.0) ? source_w : tex_w;
+      const double eff_h = (source_h > 0.0) ? source_h : tex_h;
       const double px_to_card =
           (mon_w_px > 0.0 && mon_h_px > 0.0)
               ? std::min (mon_w / mon_w_px, mon_h / mon_h_px)
               : 1.0;
-      out.w = tex_w * px_to_card;
-      out.h = tex_h * px_to_card;
+      out.w = eff_w * px_to_card;
+      out.h = eff_h * px_to_card;
       out.x = mon_x + (mon_w - out.w) * 0.5;
       out.y = mon_y + (mon_h - out.h) * 0.5;
       out.needs_bg_fill = true;
       break;
     }
     case WallpaperFit::Tile: {
+      const double eff_w = (source_w > 0.0) ? source_w : tex_w;
+      const double eff_h = (source_h > 0.0) ? source_h : tex_h;
       const double px_to_card =
           (mon_w_px > 0.0 && mon_h_px > 0.0)
               ? std::min (mon_w / mon_w_px, mon_h / mon_h_px)
               : 1.0;
       out.x = mon_x;
       out.y = mon_y;
-      out.w = std::max (tex_w * px_to_card, 1.0);
-      out.h = std::max (tex_h * px_to_card, 1.0);
+      out.w = std::max (eff_w * px_to_card, 1.0);
+      out.h = std::max (eff_h * px_to_card, 1.0);
       out.repeat_tile = true;
       out.needs_bg_fill = true;
       break;
@@ -639,6 +644,51 @@ compute_workarea_wallpaper_draw_rect (double card_x, double card_y,
   return compute_workarea_wallpaper_draw_rect_for_fit (
       card_x, card_y, card_w, card_h, tex_w, tex_h, panel_top_ratio,
       WallpaperFit::Fill);
+}
+
+bool
+validate_paint_desktop_capture (const uint32_t *bgra_pixels, int width,
+                                int height, uint32_t unpainted_sentinel)
+{
+  if (bgra_pixels == nullptr || width < 16 || height < 16)
+    return false;
+
+  const size_t stride = static_cast<size_t> (width);
+  const size_t last_row = static_cast<size_t> (height - 1) * stride;
+  const size_t last_col = static_cast<size_t> (width - 1);
+
+  // Check all 4 boundary edges for any pixel left unpainted by PaintDesktop
+  // (e.g. Win32k clipping negative monitor coordinates like mon_rect.left < 0).
+  for (int x = 0; x < width; ++x) {
+    if (bgra_pixels[static_cast<size_t> (x)] == unpainted_sentinel ||
+        bgra_pixels[last_row + static_cast<size_t> (x)] == unpainted_sentinel) {
+      return false;
+    }
+  }
+  for (int y = 0; y < height; ++y) {
+    const size_t row_off = static_cast<size_t> (y) * stride;
+    if (bgra_pixels[row_off] == unpainted_sentinel ||
+        bgra_pixels[row_off + last_col] == unpainted_sentinel) {
+      return false;
+    }
+  }
+
+  // Sample interior 40x40 grid: reject unpainted interior pixels or an
+  // all-zero capture (e.g. locked / secure desktop).
+  bool any_nonzero = false;
+  const int step_x = std::max (1, width / 40);
+  const int step_y = std::max (1, height / 40);
+  for (int y = step_y / 2; y < height; y += step_y) {
+    const uint32_t *row = bgra_pixels + static_cast<size_t> (y) * stride;
+    for (int x = step_x / 2; x < width; x += step_x) {
+      const uint32_t p = row[x];
+      if (p == unpainted_sentinel)
+        return false;
+      if ((p & 0x00FFFFFFu) != 0)
+        any_nonzero = true;
+    }
+  }
+  return any_nonzero;
 }
 
 }  // namespace winome

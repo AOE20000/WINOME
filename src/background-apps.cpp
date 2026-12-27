@@ -6,6 +6,7 @@
 
 #include "config.h"
 #include "i18n.h"
+#include "monitor-manager.h"
 
 #include <windows.h>
 #include <tlhelp32.h>
@@ -1125,16 +1126,28 @@ void background_apps_activate(const BackgroundAppEntry& entry,
     return;
   }
 
+  POINT pt{screen_x, screen_y};
+  if (pt.x == 0 && pt.y == 0)
+    GetCursorPos(&pt);
+  HMONITOR target_mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+
   if (!entry.app_id.empty()) {
     AppEntry app;
     if (app_index_find_by_id(entry.app_id, &app)) {
+      watch_window_activation_for_monitor(
+          target_mon, static_cast<DWORD>(entry.pid),
+          /*allow_existing_foreground=*/true, 5000);
       app_index_launch(app);
       return;
     }
   }
 
-  if (entry.hwnd != 0)
+  if (entry.hwnd != 0) {
+    watch_window_activation_for_monitor(
+        target_mon, static_cast<DWORD>(entry.pid),
+        /*allow_existing_foreground=*/true, 3000);
     app_index_activate_hwnd(reinterpret_cast<HWND>(entry.hwnd));
+  }
 }
 
 void background_apps_quit_async(const BackgroundAppEntry& entry,

@@ -41,11 +41,17 @@
 #include "perf-metrics.h"
 #include "plugin-host.h"
 #include "power-modes.h"
+#include "quick-settings.h"
 #include "run-dialog.h"
 #include "settings-window.h"
+#include "../settings/settings-sync.h"
 #include "shell-ipc.h"
+#include "shell-layer-manager.h"
 #include "shell-panel.h"
 #include "st-engine.h"
+#include "anim-driver.h"
+#include "swipe-tracker.h"
+#include "ui-scale.h"
 #include "system-status.h"
 #include "systray.h"
 #include "virtual-desktop.h"
@@ -2263,13 +2269,17 @@ void test_run_dialog_helpers() {
   CHECK(parts.arguments.empty());
   CHECK(!winome::split_run_command("   ", &parts));
 
-  // Internal commands must only trigger when developer_mode == true.
+  // Shell control/recovery commands (r / rt / debugexit / quit / restart /
+  // reload / settings) are always unlocked regardless of developer_mode;
+  // only Looking Glass (`lg`) remains gated on developer_mode == true.
   CHECK(winome::classify_run_internal_command("lg", false) ==
         winome::RunInternalAction::None);
   CHECK(winome::classify_run_internal_command("rt", false) ==
-        winome::RunInternalAction::None);
+        winome::RunInternalAction::ReloadTheme);
   CHECK(winome::classify_run_internal_command("r", false) ==
-        winome::RunInternalAction::None);
+        winome::RunInternalAction::RestartShell);
+  CHECK(winome::classify_run_internal_command("debugexit", false) ==
+        winome::RunInternalAction::DebugExit);
 
   CHECK(winome::classify_run_internal_command("lg", true) ==
         winome::RunInternalAction::OpenLookingGlass);
@@ -2279,6 +2289,12 @@ void test_run_dialog_helpers() {
         winome::RunInternalAction::RestartShell);
   CHECK(winome::classify_run_internal_command("debugexit", true) ==
         winome::RunInternalAction::DebugExit);
+
+  // Isolated out-of-process Alt+F2 helper CLI arg builder.
+  CHECK(winome::build_run_dialog_helper_args(4242, true, false) ==
+        L"--run-dialog --shell-pid 4242 --open");
+  CHECK(winome::build_run_dialog_helper_args(4242, false, true) ==
+        L"--run-dialog --shell-pid 4242 --safe-mode");
 
   // History deduplication & max cap.
   std::vector<std::string> hist;
@@ -3599,6 +3615,40 @@ void test_workarea_clamp_guard_and_fullscreen_hysteresis() {
     dedup.reset_for_explorer_restart();
     CHECK(!dedup.registered);
     CHECK(dedup.should_send_setpos(ABE_TOP, stacked_band));
+
+    // Multi-monitor AppBar targets: negative-origin secondary monitor (e.g.
+    // below primary at left=-9, top=1080) preserves exact virtual coordinates,
+    // filters invalid rects, deduplicates identical monitor rects, and detects
+    // strip/topology diffs cleanly.
+    const RECT neg_sec{-9, 1080, 2039, 2616};
+    const RECT neg_sec_band = winome::compute_appbar_top_band(
+        neg_sec, RECT{-9, 1080, 2039, 1112}, 32);
+    CHECK(neg_sec_band.left == -9 && neg_sec_band.top == 1080 &&
+          neg_sec_band.right == 2039 && neg_sec_band.bottom == 1112);
+    // Corrupt ABM_QUERYPOS reply snapping negative-origin secondary bar to
+    // primary origin (top=0 -> offset=-1080) sanitizes back to neg_sec.top.
+    const RECT neg_sec_clamped = winome::compute_appbar_top_band(
+        neg_sec, RECT{0, 0, 1920, 32}, 32);
+    CHECK(neg_sec_clamped.left == -9 && neg_sec_clamped.top == 1080 &&
+          neg_sec_clamped.right == 2039 && neg_sec_clamped.bottom == 1112);
+
+    const std::vector<winome::AppBarBandTarget> raw_targets = {
+        {mon, 32},
+        {RECT{0, 0, 0, 0}, 32},
+        {neg_sec, 0},
+        {neg_sec, 32},
+        {mon, 40},  // duplicate monitor rect -> filtered
+    };
+    const auto norm = winome::normalize_appbar_band_targets(raw_targets);
+    CHECK(norm.size() == 2);
+    CHECK(norm[0].monitor_rect.left == 0 && norm[0].strip_height == 32);
+    CHECK(norm[1].monitor_rect.left == -9 && norm[1].monitor_rect.top == 1080 &&
+          norm[1].strip_height == 32);
+    CHECK(winome::same_appbar_band_targets(
+        norm, {{mon, 32}, {neg_sec, 32}}));
+    CHECK(!winome::same_appbar_band_targets(
+        norm, {{mon, 32}, {neg_sec, 48}}));
+    CHECK(!winome::same_appbar_band_targets(norm, {{mon, 32}}));
   }
 
   // Self-hosted Shell_TrayWnd protocol helpers (WinRust tray.rs / tray_icon.rs).
@@ -5110,6 +5160,13 @@ void test_p1_p2_theming_accent_and_vd_abi() {
   CHECK(blue_css.find(".quick-menu-toggle") == std::string::npos);
   CHECK(blue_css.find(".quick-toggle-has-menu:checked .quick-toggle-separator") !=
         std::string::npos);
+  // Checked split-button separator must be an opaque accent-mixed rgb(...)
+  // matching st-mix(fg, accent, 30%), never a translucent rgba(...) that bleeds
+  // the dark popover background through as an unthemed gray seam.
+  CHECK(blue_css.find(
+            ".quick-toggle-has-menu:checked .quick-toggle-separator {\n"
+            "  background-color: rgb(95, 143, 203);\n}") != std::string::npos);
+  CHECK(blue_css.find("rgba(255, 255, 255, 0.30)") == std::string::npos);
   CHECK(blue_css.find(".quick-toggle-menu .header .icon.active") !=
         std::string::npos);
   CHECK(blue_css.find("@define-color winome_accent_color rgb(26, 95, 180);") !=
@@ -5144,6 +5201,9 @@ void test_p1_p2_theming_accent_and_vd_abi() {
   const std::string bright_css = winome_shell_build_accent_override_css(0xF6D32Du);
   CHECK(bright_css.find("rgb(246, 211, 45)") != std::string::npos);
   CHECK(bright_css.find("color: #1c1c1f;") != std::string::npos);
+  CHECK(bright_css.find(
+            ".quick-toggle-has-menu:checked .quick-toggle-separator {\n"
+            "  background-color: rgb(181, 156, 41);\n}") != std::string::npos);
 
   // Dark auto-colorized accents (#282055 / #5C1C18) are lifted in dark mode
   // while preserving hue so active pills & sliders stay clearly visible.
@@ -5419,13 +5479,32 @@ int main() {
   CHECK(winome::ws::next_multi_monitor_workspace_mode("unknown") ==
         "independent");
 
-  // Native taskbar ABM_SETSTATE guard (avoids Explorer's duplicate-AppBar popup).
+  // Native taskbar ABM_SETSTATE guard (avoids Explorer's duplicate-AppBar popup)
+  // and edge owner classification (distinguishes stale Explorer
+  // Shell_SecondaryTrayWnd slots from third-party auto-hide AppBars).
   CHECK(winome::should_send_taskbar_autohide_state(true, false, false));
   CHECK(!winome::should_send_taskbar_autohide_state(false, false, false));
   CHECK(!winome::should_send_taskbar_autohide_state(true, true, false));
   CHECK(!winome::should_send_taskbar_autohide_state(true, false, true));
   CHECK(!winome::should_send_taskbar_autohide_state(true, false, false, false, false));
   CHECK(!winome::should_send_taskbar_autohide_state(true, false, false, true, true));
+
+  CHECK(winome::classify_autohide_edge_owner(false, false, false) ==
+        winome::AutoHideEdgeOwnerKind::None);
+  CHECK(winome::classify_autohide_edge_owner(true, true, false) ==
+        winome::AutoHideEdgeOwnerKind::PrimaryTaskbar);
+  CHECK(winome::classify_autohide_edge_owner(true, false, true) ==
+        winome::AutoHideEdgeOwnerKind::ExplorerSecondaryTaskbar);
+  CHECK(winome::classify_autohide_edge_owner(true, false, false) ==
+        winome::AutoHideEdgeOwnerKind::ThirdPartyAppBar);
+  CHECK(winome::should_clear_stale_secondary_autohide_bar(
+      false, winome::AutoHideEdgeOwnerKind::ExplorerSecondaryTaskbar));
+  CHECK(!winome::should_clear_stale_secondary_autohide_bar(
+      true, winome::AutoHideEdgeOwnerKind::ExplorerSecondaryTaskbar));
+  CHECK(!winome::should_clear_stale_secondary_autohide_bar(
+      false, winome::AutoHideEdgeOwnerKind::ThirdPartyAppBar));
+  CHECK(!winome::should_clear_stale_secondary_autohide_bar(
+      false, winome::AutoHideEdgeOwnerKind::PrimaryTaskbar));
 
   // Overlay style hardening preserves non-frame bits and clears min/max/thickframe.
   const LONG_PTR stripped = winome::strip_overlay_minimize_styles(
@@ -7451,6 +7530,18 @@ int main() {
       // Completely off-screen workspace slot clips out cleanly.
       CHECK(!winome::clip_dwm_thumbnail_to_viewport(
           RECT{-1920, 0, -100, 1048}, RECT{0, 0, 1820, 1048}, 1920, 1048, &cdest, &csrc));
+
+      // Drag resilience: rebuilds defer whenever a slot press/drag is active,
+      // and mouse drags whose GTK gesture is cancelled while primary button is
+      // still physically held continue via VBlank cursor polling.
+      CHECK(!winome::should_defer_overview_rebuild_for_drag(false, -1));
+      CHECK(winome::should_defer_overview_rebuild_for_drag(false, 0));
+      CHECK(winome::should_defer_overview_rebuild_for_drag(true, 2));
+      CHECK(winome::should_continue_drag_via_button_poll(true, true, true, false));
+      CHECK(!winome::should_continue_drag_via_button_poll(false, true, true, false));
+      CHECK(!winome::should_continue_drag_via_button_poll(true, false, true, false));
+      CHECK(!winome::should_continue_drag_via_button_poll(true, true, false, false));
+      CHECK(!winome::should_continue_drag_via_button_poll(true, true, true, true));
     }
 
     // 7. Per-monitor Z-order fullscreen resolution (unfocused / pre-existing
@@ -10086,24 +10177,32 @@ int main() {
       CHECK(winome::resolve_desktop_touchscreen_gesture(
                 4, 4, 0.0, -140.0, POINT{1000, 700}, mon, 64, 150000, false) ==
             winome::DesktopTouchGestureAction::None);
-      // 1-finger bottom-edge swipe UP -> OpenOverview.
+      // 1-finger bottom-edge swipe UP -> OpenOverview (fires on lift so
+      // trailing pointer-up cannot collide with the new Overview).
       CHECK(winome::resolve_desktop_touchscreen_gesture(
-                1, 1, 5.0, -90.0, POINT{1024, 1520}, mon, 64, 180000, false) ==
+                1, 1, 5.0, -90.0, POINT{1024, 1520}, mon, 64, 180000, true) ==
             winome::DesktopTouchGestureAction::OpenOverview);
       // 1-finger mid-screen swipe UP must NOT open Overview.
       CHECK(winome::resolve_desktop_touchscreen_gesture(
-                1, 1, 0.0, -150.0, POINT{1024, 800}, mon, 64, 180000, false) ==
+                1, 1, 0.0, -150.0, POINT{1024, 800}, mon, 64, 180000, true) ==
             winome::DesktopTouchGestureAction::None);
-      // 1-finger top-edge swipe DOWN -> Left=Overview, Center=Calendar, Right=QuickSettings.
+      // 1-finger top-left corner inward diagonal swipe -> OpenOverview (live & lift).
       CHECK(winome::resolve_desktop_touchscreen_gesture(
-                1, 1, 4.0, 90.0, POINT{200, 16}, mon, 64, 180000, false) ==
+                1, 1, 80.0, 80.0, POINT{20, 20}, mon, 64, 180000, false) ==
             winome::DesktopTouchGestureAction::OpenOverview);
       CHECK(winome::resolve_desktop_touchscreen_gesture(
-                1, 1, 0.0, 90.0, POINT{1024, 20}, mon, 64, 180000, false) ==
-            winome::DesktopTouchGestureAction::OpenCalendar);
+                1, 0, 80.0, 80.0, POINT{20, 20}, mon, 64, 180000, true) ==
+            winome::DesktopTouchGestureAction::OpenOverview);
+      // Top-edge 3-way global pull-down gestures are removed -> None.
       CHECK(winome::resolve_desktop_touchscreen_gesture(
-                1, 1, -4.0, 90.0, POINT{1900, 20}, mon, 64, 180000, false) ==
-            winome::DesktopTouchGestureAction::OpenQuickSettings);
+                1, 0, 4.0, 90.0, POINT{200, 16}, mon, 64, 180000, true) ==
+            winome::DesktopTouchGestureAction::None);
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                1, 0, 0.0, 90.0, POINT{1024, 20}, mon, 64, 180000, true) ==
+            winome::DesktopTouchGestureAction::None);
+      CHECK(winome::resolve_desktop_touchscreen_gesture(
+                1, 0, -4.0, 90.0, POINT{1900, 20}, mon, 64, 180000, true) ==
+            winome::DesktopTouchGestureAction::None);
 
       // Overview 3-finger gestures: Up -> AppGrid, Down -> Dismiss / CloseAppGrid, L/R -> WS/Pages.
       CHECK(winome::resolve_overview_three_finger_swipe(0.0, -120.0, 2, false) ==
@@ -10260,6 +10359,1164 @@ int main() {
       CHECK(winome::should_costep_peer_overview_view(60.0, 60.0, 116667, 100000, 16667));
       CHECK(!winome::should_costep_peer_overview_view(60.0, 60.0, 99000, 100000, 16667));
       CHECK(!winome::should_costep_peer_overview_view(120.0, 60.0, 116667, 100000, 16667));
+    }
+
+    // 20. Item 35: Center/Tile original unscaled dimensions, multi-monitor
+    //     Span with negative origins / stacked layouts, and PaintDesktop
+    //     boundary sentinel pixel validation.
+    {
+      const double ratio = 32.0 / 1048.0;
+      // Pre-downscaled 2400x1600 -> 1620x1080 in Center mode must use original
+      // 2400x1600 dimensions so it covers 1920x1080 edge-to-edge without side gaps.
+      const auto center_scaled = winome::compute_workarea_wallpaper_draw_rect_for_fit(
+          0.0, 0.0, 1920.0, 1048.0, 1620.0, 1080.0, ratio,
+          winome::WallpaperFit::Center, 1920.0, 1080.0, nullptr, nullptr,
+          2400.0, 1600.0);
+      CHECK(center_scaled.needs_bg_fill && !center_scaled.repeat_tile);
+      CHECK(std::abs(center_scaled.w - 2400.0) < 0.1);
+      CHECK(std::abs(center_scaled.h - 1600.0) < 0.1);
+      CHECK(std::abs(center_scaled.x - (-240.0)) < 0.1);
+
+      // Pre-downscaled 2560x1440 -> 1280x720 in Tile mode must keep original
+      // 2560x1440 tile pitch (scaled proportionally to card size).
+      const auto tile_scaled = winome::compute_workarea_wallpaper_draw_rect_for_fit(
+          0.0, 0.0, 960.0, 524.0, 1280.0, 720.0, ratio,
+          winome::WallpaperFit::Tile, 1920.0, 1080.0, nullptr, nullptr,
+          2560.0, 1440.0);
+      CHECK(tile_scaled.repeat_tile && tile_scaled.needs_bg_fill);
+      CHECK(std::abs(tile_scaled.w - 1280.0) < 0.5);
+      CHECK(std::abs(tile_scaled.h - 720.0) < 0.5);
+
+      // Span mode: monitor placed to the LEFT of primary (negative origin) and
+      // stacked heterogeneous multi-monitor (1920x1080 over 2048x1536 at x=-9).
+      const RECT left_mon = {-1920, 0, 0, 1080};
+      const RECT dual_h_virt = {-1920, 0, 1920, 1080};
+      const auto span_left = winome::compute_workarea_wallpaper_draw_rect_for_fit(
+          0.0, 0.0, 1920.0, 1048.0, 3840.0, 1080.0, ratio,
+          winome::WallpaperFit::Span, 1920.0, 1080.0, &left_mon, &dual_h_virt);
+      CHECK(std::abs(span_left.x - 0.0) < 0.1);
+      CHECK(std::abs(span_left.w - 3840.0) < 0.1);
+      CHECK(std::abs(span_left.h - 1080.0) < 0.1);
+
+      const RECT bot_mon = {-9, 1080, 2039, 2616};
+      const RECT stacked_virt = {-9, 0, 2039, 2616};
+      const double bot_ratio = 48.0 / 1488.0;
+      const auto span_bot = winome::compute_workarea_wallpaper_draw_rect_for_fit(
+          0.0, 0.0, 2048.0, 1488.0, 2048.0, 2616.0, bot_ratio,
+          winome::WallpaperFit::Span, 2048.0, 1536.0, &bot_mon, &stacked_virt);
+      CHECK(std::abs(span_bot.x - 0.0) < 0.5);
+      CHECK(std::abs(span_bot.y - (-48.0 - 1080.0)) < 0.5);
+      CHECK(std::abs(span_bot.w - 2048.0) < 0.5);
+      CHECK(std::abs(span_bot.h - 2616.0) < 0.5);
+
+      // PaintDesktop boundary sentinel pixel validator: rejects left-edge
+      // unpainted strips (exact Win32k negative mon_rect.left bug) and all-zero
+      // locked-desktop captures while accepting genuine painted images.
+      constexpr uint32_t kSent = 0xA5FF00FFu;
+      std::vector<uint32_t> img(64u * 64u, 0xFF204060u);
+      CHECK(winome::validate_paint_desktop_capture(img.data(), 64, 64, kSent));
+      // Unpainted left strip (like DISPLAY2 left=-9) must be rejected.
+      auto bad_left = img;
+      for (int y = 0; y < 64; ++y)
+        bad_left[static_cast<size_t>(y) * 64u] = kSent;
+      CHECK(!winome::validate_paint_desktop_capture(bad_left.data(), 64, 64, kSent));
+      // Unpainted top edge must be rejected.
+      auto bad_top = img;
+      bad_top[10] = kSent;
+      CHECK(!winome::validate_paint_desktop_capture(bad_top.data(), 64, 64, kSent));
+      // All-zero locked desktop must be rejected.
+      std::vector<uint32_t> all_zero(64u * 64u, 0x00000000u);
+      CHECK(!winome::validate_paint_desktop_capture(all_zero.data(), 64, 64, kSent));
+    }
+
+    // 21. Item 16: Settings real-time system.status Pub/Sub panel routing and
+    //     WINOME_Shell_IPC `events.poll` change stream.
+    {
+      winome::settings::SystemStatusSyncState s0{};
+      const std::string base_json =
+          "{\"bat_ok\":true,\"bat_present\":true,\"bat_charging\":false,\"bat_pct\":80,"
+          "\"vol_ok\":true,\"vol\":0.5000,\"mute_ok\":true,\"muted\":false,"
+          "\"bright_ok\":true,\"bright\":0.7000,\"net_ok\":true,\"net_conn\":true,"
+          "\"bt_ok\":true,\"bt_present\":true,\"bt_enabled\":false,\"bt_name\":\"\","
+          "\"power_mode\":1,\"p_saver\":true,\"p_bal\":true,\"p_perf\":true,"
+          "\"theme_ok\":true,\"apps_dark\":true,\"sys_dark\":true,"
+          "\"night_ok\":true,\"night\":false,\"dnd_ok\":true,\"dnd\":false,"
+          "\"air_ok\":true,\"air\":false,"
+          "\"wifi\":{\"valid\":true,\"enabled\":true,\"connected\":true,\"ssid\":\"HomeWiFi\",\"signal\":90}}";
+      CHECK(winome::settings::parse_system_status_sync_state(base_json, &s0));
+      CHECK(s0.valid && s0.vol_pct == 50 && s0.bright_pct == 70 &&
+            s0.wifi_ssid == "HomeWiFi");
+      // First snapshot against invalid baseline must produce empty diff.
+      winome::settings::SystemStatusSyncState empty_s{};
+      CHECK(!winome::settings::diff_system_status_sync(empty_s, s0).any());
+
+      // Volume mute change targets ONLY Sound panel.
+      auto s_vol = s0;
+      s_vol.muted = true;
+      const auto d_vol = winome::settings::diff_system_status_sync(s0, s_vol);
+      CHECK(d_vol.any() && d_vol.affects_panel("sound") &&
+            !d_vol.affects_panel("wifi") && !d_vol.affects_panel("power"));
+
+      // Dark mode + DND + Bluetooth toggles target their exact respective panels.
+      auto s_multi = s0;
+      s_multi.apps_dark = false;
+      s_multi.dnd = true;
+      s_multi.bt_enabled = true;
+      s_multi.night = true;
+      const auto d_multi = winome::settings::diff_system_status_sync(s0, s_multi);
+      CHECK(d_multi.affects_panel("appearance"));
+      CHECK(d_multi.affects_panel("notifications"));
+      CHECK(d_multi.affects_panel("bluetooth"));
+      CHECK(d_multi.affects_panel("display"));
+      CHECK(!d_multi.affects_panel("sound"));
+      CHECK(!d_multi.affects_panel("wifi"));
+
+      // Shell IPC events.poll round-trip & cursor progression.
+      winome::ipc_clear_shell_events_for_test();
+      const uint64_t seq1 = winome::ipc_publish_shell_event("config.changed", "clock_show_date");
+      const uint64_t seq2 = winome::ipc_publish_shell_event("ui_slots.changed", "");
+      const uint64_t seq3 = winome::ipc_publish_shell_event("plugins.changed", "demo");
+      CHECK(seq1 == 1 && seq2 == 2 && seq3 == 3);
+
+      winome::IpcCallbacks cbs{};
+      const std::string r1 =
+          winome::ipc_dispatch_request_json("{\"cmd\":\"events.poll\",\"index\":0}", cbs);
+      winome::settings::ShellEventsPollResult pr1{};
+      CHECK(winome::settings::parse_shell_events_poll_json(r1, &pr1));
+      CHECK(pr1.latest_seq == 3 && pr1.config_rev == 1 &&
+            pr1.ui_slots_rev == 1 && pr1.plugins_rev == 1);
+      CHECK(pr1.config_changed && pr1.ui_slots_changed &&
+            pr1.plugins_changed && !pr1.theme_changed);
+
+      // Polling after latest_seq returns zero new events.
+      const std::string r2 =
+          winome::ipc_dispatch_request_json("{\"cmd\":\"events.poll\",\"index\":3}", cbs);
+      winome::settings::ShellEventsPollResult pr2{};
+      CHECK(winome::settings::parse_shell_events_poll_json(r2, &pr2));
+      CHECK(pr2.latest_seq == 3 && !pr2.any());
+      winome::ipc_clear_shell_events_for_test();
+    }
+
+    // 22. Item 8: AppFolderDialog source-icon zoom interpolation & drag sibling
+    //     nudge slot mapping (GNOME appDisplay.js / iconGrid.js).
+    {
+      const RECT dlg_rc{680, 260, 1240, 820};  // 560x560 centered at (960, 540)
+      // Open from top-left folder icon at (220, 200), size 100px:
+      const auto f0 = winome::compute_app_folder_zoom_frame(
+          0.0, true, true, 220.0, 200.0, 100.0, dlg_rc);
+      CHECK(f0.scale < 0.25 && f0.scale >= 0.18);
+      CHECK(std::abs(f0.opacity - 0.0) < 1e-4);
+      CHECK(std::abs(f0.bg_opacity - 1.0) < 1e-4);
+      CHECK(std::abs(f0.src_opacity - 1.0) < 1e-4);
+      CHECK(std::abs((f0.win_left + 280) - 220) <= 1);
+      CHECK(std::abs((f0.win_top + 280) - 200) <= 1);
+
+      // Midpoint (t=0.5): source icon already fully faded out (first half),
+      // dialog moved most of the way to center (EASE_OUT_EXPO).
+      const auto fmid = winome::compute_app_folder_zoom_frame(
+          0.5, true, true, 220.0, 200.0, 100.0, dlg_rc);
+      CHECK(fmid.scale > 0.85 && fmid.scale < 1.0);
+      CHECK(std::abs(fmid.src_opacity - 0.0) < 1e-4);
+      CHECK(fmid.win_left > f0.win_left && fmid.win_left < dlg_rc.left);
+
+      // End of open (t=1.0): exact dialog rect, full scale & dimmed backdrop.
+      const auto f1 = winome::compute_app_folder_zoom_frame(
+          1.0, true, true, 220.0, 200.0, 100.0, dlg_rc);
+      CHECK(std::abs(f1.scale - 1.0) < 1e-4);
+      CHECK(std::abs(f1.opacity - 1.0) < 1e-4);
+      CHECK(std::abs(f1.bg_opacity - 0.25) < 1e-4);
+      CHECK(f1.win_left == dlg_rc.left && f1.win_top == dlg_rc.top);
+
+      // Close (t=1.0): shrinks back to source icon center, restores backdrop & src.
+      const auto fc1 = winome::compute_app_folder_zoom_frame(
+          1.0, false, true, 220.0, 200.0, 100.0, dlg_rc);
+      CHECK(std::abs(fc1.scale - f0.scale) < 1e-4);
+      CHECK(std::abs(fc1.opacity - 0.0) < 1e-4);
+      CHECK(std::abs(fc1.bg_opacity - 1.0) < 1e-4);
+      CHECK(std::abs(fc1.src_opacity - 1.0) < 1e-4);
+      CHECK(std::abs((fc1.win_left + 280) - 220) <= 1);
+      CHECK(std::abs((fc1.win_top + 280) - 200) <= 1);
+
+      // Fallback without source bounds zooms cleanly in place from 0.72 -> 1.0.
+      const auto f_nosrc = winome::compute_app_folder_zoom_frame(
+          0.0, true, false, 0.0, 0.0, 0.0, dlg_rc);
+      CHECK(std::abs(f_nosrc.scale - 0.72) < 1e-4);
+      CHECK(f_nosrc.win_left == dlg_rc.left && f_nosrc.win_top == dlg_rc.top);
+
+      // Drag sibling nudge mapping:
+      // Same-page forward drag (src=1 -> insert=5 => eff_dst=4): slots 2,3,4 shift left by 1.
+      CHECK(winome::compute_app_grid_drag_nudge_slot(0, 1, 5, true) == 0);
+      CHECK(winome::compute_app_grid_drag_nudge_slot(1, 1, 5, true) == 1);
+      CHECK(winome::compute_app_grid_drag_nudge_slot(2, 1, 5, true) == 1);
+      CHECK(winome::compute_app_grid_drag_nudge_slot(4, 1, 5, true) == 3);
+      CHECK(winome::compute_app_grid_drag_nudge_slot(5, 1, 5, true) == 5);
+      // Same-page backward drag (src=4 -> insert=1): slots 1,2,3 shift right by 1.
+      CHECK(winome::compute_app_grid_drag_nudge_slot(0, 4, 1, true) == 0);
+      CHECK(winome::compute_app_grid_drag_nudge_slot(1, 4, 1, true) == 2);
+      CHECK(winome::compute_app_grid_drag_nudge_slot(3, 4, 1, true) == 4);
+      CHECK(winome::compute_app_grid_drag_nudge_slot(4, 4, 1, true) == 4);
+      // Cross-page / external Dash drag (insert=2): slots >= 2 shift right by 1.
+      CHECK(winome::compute_app_grid_drag_nudge_slot(1, -1, 2, false) == 1);
+      CHECK(winome::compute_app_grid_drag_nudge_slot(2, -1, 2, false) == 3);
+      CHECK(winome::compute_app_grid_drag_nudge_slot(5, -1, 2, false) == 6);
+
+      // Upstream GNOME iconGrid.js 20px divider leeway classifier:
+      CHECK(winome::classify_tile_drag_zone_with_leeway(15.0, 128.0, 20.0, false) ==
+            winome::AppGridDragZone::InsertBefore);
+      CHECK(winome::classify_tile_drag_zone_with_leeway(25.0, 128.0, 20.0, false) ==
+            winome::AppGridDragZone::OnIcon);
+      CHECK(winome::classify_tile_drag_zone_with_leeway(112.0, 128.0, 20.0, false) ==
+            winome::AppGridDragZone::InsertAfter);
+      // Dragging a folder splits 50/50 (no nested folders).
+      CHECK(winome::classify_tile_drag_zone_with_leeway(60.0, 128.0, 20.0, true) ==
+            winome::AppGridDragZone::InsertBefore);
+      CHECK(winome::classify_tile_drag_zone_with_leeway(68.0, 128.0, 20.0, true) ==
+            winome::AppGridDragZone::InsertAfter);
+
+      // Multi-page full cascade (GNOME IconGridLayout._relocateSurplusItems):
+      // 3 full pages of 3 items + 1 item on page 3; dragging item from page 3
+      // onto page 0 slot 1 cascades page 0 -> page 1 -> page 2 -> page 3!
+      winome::AppGridLayout cascade_l;
+      cascade_l.pages = {
+          {{false, "a0"}, {false, "a1"}, {false, "a2"}},
+          {{false, "b0"}, {false, "b1"}, {false, "b2"}},
+          {{false, "c0"}, {false, "c1"}, {false, "c2"}},
+          {{false, "d0"}},
+      };
+      CHECK(winome::app_grid_layout_move_slot(&cascade_l, 3, 0, 0, 1, 3));
+      CHECK(cascade_l.pages.size() == 4);
+      CHECK(cascade_l.pages[0].size() == 3 && cascade_l.pages[0][0].id == "a0" &&
+            cascade_l.pages[0][1].id == "d0" && cascade_l.pages[0][2].id == "a1");
+      CHECK(cascade_l.pages[1].size() == 3 && cascade_l.pages[1][0].id == "a2" &&
+            cascade_l.pages[1][1].id == "b0" && cascade_l.pages[1][2].id == "b1");
+      CHECK(cascade_l.pages[2].size() == 3 && cascade_l.pages[2][0].id == "b2" &&
+            cascade_l.pages[2][1].id == "c0" && cascade_l.pages[2][2].id == "c1");
+      CHECK(cascade_l.pages[3].size() == 1 && cascade_l.pages[3][0].id == "c2");
+
+      // Inserting an external app from Dash onto page 0 when all 3 pages are
+      // full creates page 3 automatically via recursive overflow cascade.
+      winome::AppGridLayout full_l;
+      full_l.pages = {
+          {{false, "p0_0"}, {false, "p0_1"}},
+          {{false, "p1_0"}, {false, "p1_1"}},
+          {{false, "p2_0"}, {false, "p2_1"}},
+      };
+      CHECK(winome::app_grid_layout_insert_external_app(&full_l, "dash_app", 0, 0, 2));
+      CHECK(full_l.pages.size() == 4);
+      CHECK(full_l.pages[0][0].id == "dash_app" && full_l.pages[0][1].id == "p0_0");
+      CHECK(full_l.pages[1][0].id == "p0_1" && full_l.pages[1][1].id == "p1_0");
+      CHECK(full_l.pages[2][0].id == "p1_1" && full_l.pages[2][1].id == "p2_0");
+      CHECK(full_l.pages[3].size() == 1 && full_l.pages[3][0].id == "p2_1");
+    }
+
+    // 23. Item 62 Stage 2: ShellLayerManager canonical L1..L6c Z-order arbiter,
+    //     minimal-op DeferWindowPos diffing, and ShellOverlayShowState pipeline.
+    {
+      using winome::ShellLayerBand;
+      using winome::ShellLayerCurrentState;
+      using winome::ShellLayerEntry;
+      using winome::ShellOverlayShowPhase;
+      using winome::ShellOverlayShowState;
+      namespace sub = winome::shell_layer_sub;
+
+      auto fake_hwnd = [](uintptr_t id) { return reinterpret_cast<HWND>(id); };
+      auto fake_mon = [](uintptr_t id) { return reinterpret_cast<HMONITOR>(id); };
+
+      const HMONITOR mon1 = fake_mon(0x1001);
+      const HMONITOR mon2 = fake_mon(0x1002);
+
+      const HWND h_ov1 = fake_hwnd(0x101);
+      const HWND h_live1 = fake_hwnd(0x102);
+      const HWND h_dcomp1 = fake_hwnd(0x103);
+      const HWND h_ov2 = fake_hwnd(0x104);
+      const HWND h_dcomp2 = fake_hwnd(0x105);
+      const HWND h_badges = fake_hwnd(0x106);
+      const HWND h_chrome = fake_hwnd(0x107);
+      const HWND h_folder = fake_hwnd(0x108);
+      const HWND h_panel1 = fake_hwnd(0x109);
+      const HWND h_mirror1 = fake_hwnd(0x10A);
+      const HWND h_panel2 = fake_hwnd(0x10B);
+      const HWND h_mirror2 = fake_hwnd(0x10C);
+      const HWND h_fade = fake_hwnd(0x10D);
+      const HWND h_pop_old = fake_hwnd(0x10E);
+      const HWND h_pop_new = fake_hwnd(0x10F);
+      const HWND h_notif = fake_hwnd(0x110);
+      const HWND h_osd = fake_hwnd(0x111);
+      const HWND h_run = fake_hwnd(0x112);
+      const HWND h_end_primary = fake_hwnd(0x113);
+      const HWND h_drag_ghost = fake_hwnd(0x114);
+      const HWND h_hidden = fake_hwnd(0x115);
+
+      std::vector<ShellLayerEntry> shuffled = {
+          {h_ov1, ShellLayerBand::L6c_OverviewMain, mon1, 0, 1, 1, true},
+          {h_badges, ShellLayerBand::L5_OverviewChrome, mon1, sub::kL5ThumbBadges, 0, 2, true},
+          {h_panel1, ShellLayerBand::L4b_PanelHost, mon1, 0, 2, 3, true},
+          {h_pop_old, ShellLayerBand::L3_InteractivePopover, mon1, sub::kL3Popover, 5, 4, true},
+          {h_notif, ShellLayerBand::L2_TransientFeedback, mon1, sub::kL2NotificationBanner, 9, 5, true},
+          {h_run, ShellLayerBand::L1_EmergencyModal, mon1, sub::kL1ModalDialog, 4, 6, true},
+          {h_mirror2, ShellLayerBand::L4a_PanelMirror, mon2, 0, 10, 7, true},
+          {h_dcomp2, ShellLayerBand::L6a_OverviewDComp, mon2, 0, 20, 8, true},
+          {h_hidden, ShellLayerBand::L1_EmergencyModal, mon1, 0, 99, 9, false},
+          {nullptr, ShellLayerBand::L1_EmergencyModal, mon1, 0, 99, 10, true},
+          {h_end_primary, ShellLayerBand::L1_EmergencyModal, mon1, sub::kL1EndSessionPrimary, 3, 11, true},
+          {h_osd, ShellLayerBand::L2_TransientFeedback, mon1, sub::kL2Osd, 1, 12, true},
+          {h_fade, ShellLayerBand::L3_InteractivePopover, mon1, sub::kL3FadeOverlay, 100, 13, true},
+          {h_pop_new, ShellLayerBand::L3_InteractivePopover, mon1, sub::kL3Popover, 12, 14, true},
+          {h_mirror1, ShellLayerBand::L4a_PanelMirror, mon1, 0, 2, 15, true},
+          {h_panel2, ShellLayerBand::L4b_PanelHost, mon2, 0, 10, 16, true},
+          {h_folder, ShellLayerBand::L5_OverviewChrome, mon1, sub::kL5FolderDialog, 0, 17, true},
+          {h_chrome, ShellLayerBand::L5_OverviewChrome, mon1, sub::kL5Chrome, 0, 18, true},
+          {h_dcomp1, ShellLayerBand::L6a_OverviewDComp, mon1, 0, 1, 19, true},
+          {h_live1, ShellLayerBand::L6b_OverviewLiveWallpaper, mon1, 0, 1, 20, true},
+          {h_ov2, ShellLayerBand::L6c_OverviewMain, mon2, 0, 20, 21, true},
+          {h_drag_ghost, ShellLayerBand::L1_EmergencyModal, mon1, sub::kL1DragGhost, 0, 22, true},
+          // Duplicate HWND should be ignored cleanly.
+          {h_osd, ShellLayerBand::L6c_OverviewMain, mon1, 0, 0, 23, true},
+      };
+
+      const auto sorted = winome::compute_shell_layer_zorder(shuffled);
+      const std::vector<HWND> expected = {
+          // L1: drag ghost > end-session primary > run-dialog
+          h_drag_ghost, h_end_primary, h_run,
+          // L2: OSD > notification banner
+          h_osd, h_notif,
+          // L3: newest popover > older popover > DComp fade overlay
+          h_pop_new, h_pop_old, h_fade,
+          // L4: monitor 2 (higher seq=10) mirror directly above panel2, then monitor 1
+          h_mirror2, h_panel2, h_mirror1, h_panel1,
+          // L5: folder > chrome > thumb badges
+          h_folder, h_chrome, h_badges,
+          // L6: monitor 2 (seq=20) dcomp > overview2, then monitor 1 dcomp > live > overview1
+          h_dcomp2, h_ov2, h_dcomp1, h_live1, h_ov1,
+      };
+      CHECK(sorted.size() == expected.size());
+      for (size_t i = 0; i < expected.size() && i < sorted.size(); ++i) {
+        CHECK(sorted[i].hwnd == expected[i]);
+      }
+
+      // Minimal-op diff: already ordered (even with L0 IME above chain[0]) => 0 ops!
+      const HWND h_ime_l0 = fake_hwnd(0x9001);
+      std::vector<ShellLayerEntry> small_chain = {
+          {h_panel1, ShellLayerBand::L4b_PanelHost, mon1, 0, 1, 1, true},
+          {h_dcomp1, ShellLayerBand::L6a_OverviewDComp, mon1, 0, 1, 2, true},
+          {h_ov1, ShellLayerBand::L6c_OverviewMain, mon1, 0, 1, 3, true},
+      };
+      std::vector<ShellLayerCurrentState> intact_states = {
+          {h_panel1, true, h_ime_l0},
+          {h_dcomp1, true, h_panel1},
+          {h_ov1, true, h_dcomp1},
+      };
+      CHECK(winome::compute_shell_layer_defer_ops(small_chain, intact_states).empty());
+
+      // Prefix intact, only tail drifted & not topmost => 1 op with prepromote=true.
+      std::vector<ShellLayerCurrentState> tail_drifted = {
+          {h_panel1, true, h_ime_l0},
+          {h_dcomp1, true, h_panel1},
+          {h_ov1, false, fake_hwnd(0x7777)},
+      };
+      const auto tail_ops =
+          winome::compute_shell_layer_defer_ops(small_chain, tail_drifted);
+      CHECK(tail_ops.size() == 1);
+      CHECK(tail_ops[0].hwnd == h_ov1 && tail_ops[0].insert_after == h_dcomp1 &&
+            tail_ops[0].needs_topmost_prepromote);
+
+      // Inversion (dcomp1 jumped above panel1) => full chain re-anchored from HWND_TOPMOST.
+      std::vector<ShellLayerCurrentState> inverted = {
+          {h_panel1, true, h_dcomp1},
+          {h_dcomp1, true, nullptr},
+          {h_ov1, true, h_panel1},
+      };
+      const auto inv_ops =
+          winome::compute_shell_layer_defer_ops(small_chain, inverted);
+      CHECK(inv_ops.size() == 3);
+      CHECK(inv_ops[0].hwnd == h_panel1 && inv_ops[0].insert_after == HWND_TOPMOST);
+      CHECK(inv_ops[1].hwnd == h_dcomp1 && inv_ops[1].insert_after == h_panel1);
+      CHECK(inv_ops[2].hwnd == h_ov1 && inv_ops[2].insert_after == h_dcomp1);
+
+      // Foreign tray popup above L4 panel is preserved when no L1..L3 is visible,
+      // but overridden to HWND_TOPMOST when an L2 OSD is at chain[0].
+      const HWND h_foreign = fake_hwnd(0x8888);
+      const auto foreign_ops = winome::compute_shell_layer_defer_ops(
+          small_chain, intact_states, h_foreign, false);
+      CHECK(foreign_ops.size() == 3);
+      CHECK(foreign_ops[0].hwnd == h_panel1 && foreign_ops[0].insert_after == h_foreign);
+
+      std::vector<ShellLayerEntry> with_osd = {
+          {h_osd, ShellLayerBand::L2_TransientFeedback, mon1, sub::kL2Osd, 1, 1, true},
+          {h_panel1, ShellLayerBand::L4b_PanelHost, mon1, 0, 1, 2, true},
+      };
+      std::vector<ShellLayerCurrentState> osd_states = {
+          {h_osd, false, nullptr},
+          {h_panel1, true, h_foreign},
+      };
+      const auto osd_ops = winome::compute_shell_layer_defer_ops(
+          with_osd, osd_states, h_foreign, false);
+      CHECK(osd_ops.size() == 2);
+      CHECK(osd_ops[0].hwnd == h_osd && osd_ops[0].insert_after == HWND_TOPMOST);
+
+      // Force reassert top re-commits even when internal relative order is intact.
+      const auto forced_ops = winome::compute_shell_layer_defer_ops(
+          small_chain, intact_states, nullptr, true);
+      CHECK(forced_ops.size() == 3);
+      CHECK(forced_ops[0].hwnd == h_panel1 && forced_ops[0].insert_after == HWND_TOPMOST);
+
+      // ShellOverlayShowState two-stage uncloak pipeline state machine.
+      ShellOverlayShowState st{};
+      CHECK(st.phase == ShellOverlayShowPhase::Idle && !st.cloaked);
+      const uint64_t g1 = st.begin_show();
+      CHECK(st.phase == ShellOverlayShowPhase::CloakedPrepaint && st.cloaked);
+      // Stale generation ignored:
+      CHECK(!st.on_frame_painted(g1 - 1));
+      CHECK(!st.on_geometry_committed(g1 - 1));
+      // Need BOTH frame paint AND geometry commit before revealing:
+      CHECK(!st.on_frame_painted(g1));
+      CHECK(st.on_geometry_committed(g1));
+      CHECK(st.complete_reveal(g1));
+      CHECK(st.phase == ShellOverlayShowPhase::Revealed && !st.cloaked);
+      // Canceling an already-revealed state reports was_cloaked=false:
+      CHECK(!st.cancel());
+      CHECK(st.phase == ShellOverlayShowPhase::Idle);
+
+      // Fallback timeout reveals even if after-paint never arrived:
+      const uint64_t g2 = st.begin_show();
+      CHECK(g2 > g1);
+      CHECK(st.on_fallback_timeout(g2));
+      CHECK(st.complete_reveal(g2));
+      CHECK(!st.on_fallback_timeout(g2));
+
+      // Early cancel while cloaked reports was_cloaked=true so caller uncloaks:
+      const uint64_t g3 = st.begin_show();
+      CHECK(st.cancel());
+      CHECK(!st.on_frame_painted(g3));
+      CHECK(!st.complete_reveal(g3));
+    }
+
+    // 24. Item 63: Secondary-monitor tray activation relocation candidate
+    //     picker & Shell_NotifyIconGetRect anchor preservation.
+    {
+      using winome::LaunchWatchCandidate;
+      auto fake_hwnd = [](uintptr_t id) { return reinterpret_cast<HWND>(id); };
+      const HWND h_init = fake_hwnd(0x501);
+      const HWND h_existing_other = fake_hwnd(0x502);
+      const HWND h_existing_app = fake_hwnd(0x503);
+      const HWND h_new_other = fake_hwnd(0x504);
+      const HWND h_new_app = fake_hwnd(0x505);
+
+      // Case A: Newly surfaced/restored window of preferred PID wins over other new windows.
+      std::vector<LaunchWatchCandidate> cands_a = {
+          {h_existing_other, 100, true, false},
+          {h_new_other, 200, false, true},
+          {h_new_app, 300, false, false},
+      };
+      CHECK(winome::pick_launched_window_candidate(cands_a, h_init, 300, true) ==
+            h_new_app);
+      // When preferred_pid is unknown (0), newly surfaced foreground wins.
+      CHECK(winome::pick_launched_window_candidate(cands_a, h_init, 0, true) ==
+            h_new_other);
+
+      // Case B: Existing baseline window of preferred PID raised to foreground
+      // (left-click tray icon when app window was behind others on primary monitor).
+      std::vector<LaunchWatchCandidate> cands_b = {
+          {h_existing_other, 100, true, false},
+          {h_existing_app, 300, true, true},
+      };
+      CHECK(winome::pick_launched_window_candidate(cands_b, h_init, 300, true) ==
+            h_existing_app);
+      // Right-click (allow_existing_foreground=false) must NOT yank existing window.
+      CHECK(winome::pick_launched_window_candidate(cands_b, h_init, 300, false) ==
+            nullptr);
+      // Unrelated PID taking foreground must NOT be yanked when preferred_pid is known.
+      CHECK(winome::pick_launched_window_candidate(cands_b, h_init, 999, true) ==
+            nullptr);
+      // Already-foreground window before click (hwnd == initial_fg) is not yanked.
+      CHECK(winome::pick_launched_window_candidate(cands_b, h_existing_app, 300, true) ==
+            nullptr);
+      // Unknown PID (UIA fallback) only matches existing foreground when gated by caller.
+      CHECK(winome::pick_launched_window_candidate(cands_b, h_init, 0, true, false) ==
+            nullptr);
+      CHECK(winome::pick_launched_window_candidate(cands_b, h_init, 0, true, true) ==
+            h_existing_app);
+
+      // Tray anchor rect preservation (secondary monitor widget rect & y==0 top edge).
+      const RECT sec_btn_rc{2500, 0, 2528, 32};
+      CHECK(!winome::should_update_tray_anchor_rect(true, sec_btn_rc, 2514, 16));
+      CHECK(!winome::should_update_tray_anchor_rect(true, sec_btn_rc, 2514, 0));
+      // Click outside previous anchor (e.g. switched monitors) updates anchor even if y==0!
+      CHECK(winome::should_update_tray_anchor_rect(true, sec_btn_rc, 1800, 0));
+      CHECK(winome::should_update_tray_anchor_rect(false, RECT{}, 0, 12));
+      CHECK(!winome::should_update_tray_anchor_rect(false, RECT{}, 0, 0));
+    }
+
+    // 25. Item 62 Stage 3: DComp 4-anchor hierarchy, ShellLayerBand contract
+    //     verifier (`audit_shell_layer_contract`), and `dev op zorder.snapshot`.
+    {
+      using winome::DCompRootLayerAnchor;
+      using winome::ShellLayerAuditWindow;
+      using winome::ShellLayerBand;
+      namespace sub = winome::shell_layer_sub;
+
+      const auto anchors = winome::dcomp_root_layer_anchor_order();
+      CHECK(anchors.size() == 4);
+      CHECK(anchors[0] == DCompRootLayerAnchor::AppGrid);
+      CHECK(anchors[1] == DCompRootLayerAnchor::Thumbs);
+      CHECK(anchors[2] == DCompRootLayerAnchor::Cards);
+      CHECK(anchors[3] == DCompRootLayerAnchor::Chrome);
+
+      auto fake_hwnd = [](uintptr_t id) { return reinterpret_cast<HWND>(id); };
+      auto fake_mon = [](uintptr_t id) { return reinterpret_cast<HMONITOR>(id); };
+      const HMONITOR m1 = fake_mon(0x2001);
+      const HMONITOR m2 = fake_mon(0x2002);
+
+      // Valid full L1..L6c layout across 2 monitors => contract_ok=true, 0 violations.
+      std::vector<ShellLayerAuditWindow> valid_obs = {
+          {fake_hwnd(0x601), ShellLayerBand::L1_EmergencyModal, m1, sub::kL1ModalDialog, 1, true, 0, "Modal", "Alt+F2"},
+          {fake_hwnd(0x602), ShellLayerBand::L2_TransientFeedback, m1, sub::kL2Osd, 1, true, 1, "OSD", ""},
+          {fake_hwnd(0x603), ShellLayerBand::L2_TransientFeedback, m1, sub::kL2NotificationBanner, 1, true, 2, "Toast", ""},
+          {fake_hwnd(0x604), ShellLayerBand::L3_InteractivePopover, m1, sub::kL3Popover, 1, true, 3, "Pop", ""},
+          {fake_hwnd(0x605), ShellLayerBand::L4a_PanelMirror, m1, 0, 1, true, 4, "Mirror", ""},
+          {fake_hwnd(0x606), ShellLayerBand::L4b_PanelHost, m1, 0, 1, true, 5, "Panel", ""},
+          {fake_hwnd(0x607), ShellLayerBand::L4a_PanelMirror, m2, 0, 1, true, 6, "Mirror2", ""},
+          {fake_hwnd(0x608), ShellLayerBand::L4b_PanelHost, m2, 0, 1, true, 7, "Panel2", ""},
+          {fake_hwnd(0x609), ShellLayerBand::L5_OverviewChrome, m1, sub::kL5Chrome, 1, true, 8, "Chrome", ""},
+          {fake_hwnd(0x60A), ShellLayerBand::L5_OverviewChrome, m1, sub::kL5Icon, 1, true, 9, "L5DComp", ""},
+          {fake_hwnd(0x60B), ShellLayerBand::L6a_OverviewDComp, m1, 0, 1, true, 10, "DComp", ""},
+          {fake_hwnd(0x60C), ShellLayerBand::L6b_OverviewLiveWallpaper, m1, 0, 1, true, 11, "Live", ""},
+          {fake_hwnd(0x60D), ShellLayerBand::L6c_OverviewMain, m1, 0, 1, true, 12, "Ov", ""},
+      };
+      const auto rep_ok = winome::audit_shell_layer_contract(valid_obs);
+      CHECK(rep_ok.contract_ok && rep_ok.violations.empty());
+      CHECK(rep_ok.windows.size() == valid_obs.size());
+
+      // Detect band_inversion (L6c Overview above L4b Panel), not_topmost,
+      // panel_mirror_below_host, overview_layer_inversion, and sub_order_inversion.
+      std::vector<ShellLayerAuditWindow> broken_obs = {
+          {fake_hwnd(0x701), ShellLayerBand::L6c_OverviewMain, m1, 0, 1, false, 1, "Ov", ""},
+          {fake_hwnd(0x702), ShellLayerBand::L6a_OverviewDComp, m1, 0, 1, true, 2, "DComp", ""},
+          {fake_hwnd(0x703), ShellLayerBand::L4b_PanelHost, m1, 0, 1, true, 3, "Panel", ""},
+          {fake_hwnd(0x704), ShellLayerBand::L4a_PanelMirror, m1, 0, 1, true, 4, "Mirror", ""},
+          {fake_hwnd(0x705), ShellLayerBand::L2_TransientFeedback, m1, sub::kL2NotificationBanner, 1, true, 5, "Toast", ""},
+          {fake_hwnd(0x706), ShellLayerBand::L2_TransientFeedback, m1, sub::kL2Osd, 1, true, 6, "OSD", ""},
+      };
+      const auto rep_bad = winome::audit_shell_layer_contract(broken_obs);
+      CHECK(!rep_bad.contract_ok);
+      auto has_code = [&](const char* code) {
+        for (const auto& v : rep_bad.violations) {
+          if (v.code == code)
+            return true;
+        }
+        return false;
+      };
+      CHECK(has_code("not_topmost"));
+      CHECK(has_code("band_inversion"));
+      CHECK(has_code("panel_mirror_below_host"));
+      CHECK(has_code("overview_layer_inversion"));
+      CHECK(has_code("sub_order_inversion"));
+
+      // dev.op zorder.snapshot end-to-end JSON contract check (requires developer_mode).
+      const winome::WinomeConfig cfg_before = winome::get_config();
+      winome::WinomeConfig cfg_dev = cfg_before;
+      cfg_dev.developer_mode = true;
+      winome::update_config(cfg_dev);
+      winome::DevOpRequest zreq{};
+      zreq.op = "zorder.snapshot";
+      const std::string zjson =
+          winome::dev_channel_exec_op(zreq, 0, false, "", nullptr);
+      CHECK(zjson.find("\"ok\":true") != std::string::npos);
+      CHECK(zjson.find("\"contract_ok\":true") != std::string::npos);
+      CHECK(zjson.find("\"dcomp_anchor_order\":[\"app_grid_layer\",\"thumbs_layer\",\"cards_layer\",\"chrome_layer\"]") !=
+            std::string::npos);
+      CHECK(winome::dev_channel_help_json().find("zorder.snapshot") !=
+            std::string::npos);
+      winome::update_config(cfg_before);
+    }
+
+    // 26. Item 26: Per-monitor whole-UI fractional DPI scaling, tablet/slate
+    //     mode multiplier, popover clamping, portrait App Grid, and one-click
+    //     per-monitor Windows display rotation math.
+    {
+      // Integer DPI (100% / 200%) => residual_scale == 1.0 (zero-transform fast path).
+      const auto s100 = winome::compute_monitor_ui_scale(96, 1, false);
+      CHECK(std::abs(s100.effective_scale - 1.0) < 1e-4 &&
+            std::abs(s100.residual_scale - 1.0) < 1e-4);
+      CHECK(winome::compute_fractional_panel_height_px(32, s100) == 32);
+
+      const auto s200 = winome::compute_monitor_ui_scale(192, 2, false);
+      CHECK(std::abs(s200.effective_scale - 2.0) < 1e-4 &&
+            std::abs(s200.residual_scale - 1.0) < 1e-4);
+      CHECK(winome::compute_fractional_panel_height_px(32, s200) == 64);
+
+      // Fractional DPI (125% / 150% / 175% / 250%) => exact whole-UI residual scale!
+      const auto s125 = winome::compute_monitor_ui_scale(120, 1, false);
+      CHECK(std::abs(s125.residual_scale - 1.25) < 1e-4);
+      CHECK(winome::compute_fractional_panel_height_px(32, s125) == 40);
+
+      const auto s150 = winome::compute_monitor_ui_scale(144, 1, false);
+      CHECK(std::abs(s150.residual_scale - 1.50) < 1e-4);
+      CHECK(winome::compute_fractional_panel_height_px(32, s150) == 48);
+
+      const auto s175 = winome::compute_monitor_ui_scale(168, 1, false);
+      CHECK(std::abs(s175.residual_scale - 1.75) < 1e-4);
+      CHECK(winome::compute_fractional_panel_height_px(32, s175) == 56);
+
+      const auto s250 = winome::compute_monitor_ui_scale(240, 2, false);
+      CHECK(std::abs(s250.effective_scale - 2.50) < 1e-4 &&
+            std::abs(s250.residual_scale - 1.25) < 1e-4);
+      CHECK(winome::compute_fractional_panel_height_px(32, s250) == 80);
+
+      // Tablet/slate mode applies whole-UI multiplier (1.20x) ONLY when touch
+      // digitizer is present AND either explicit Windows TabletMode==1 OR a
+      // hardware rotation sensor confirms genuine convertible slate mode
+      // (non-convertible laptops/desktops with AR_NOSENSOR + SM_CONVERTIBLESLATEMODE==0
+      // must keep exact 1.00x / 1.50x DPI baseline!).
+      CHECK(!winome::evaluate_tablet_slate_mode(0, NID_INTEGRATED_TOUCH, true,
+                                                false, false));
+      CHECK(winome::evaluate_tablet_slate_mode(0, NID_INTEGRATED_TOUCH, true,
+                                               false, true));
+      CHECK(winome::evaluate_tablet_slate_mode(1, NID_INTEGRATED_TOUCH, true,
+                                               true, false));
+      CHECK(!winome::evaluate_tablet_slate_mode(1, NID_INTEGRATED_TOUCH, true,
+                                                false, true));
+      CHECK(!winome::evaluate_tablet_slate_mode(0, 0, true, true, true));
+      CHECK(!winome::evaluate_tablet_slate_mode(0, NID_INTEGRATED_TOUCH, false,
+                                                true, true));
+
+      const auto s150_tab = winome::compute_monitor_ui_scale(144, 1, true);
+      CHECK(std::abs(s150_tab.effective_scale - 1.80) < 1e-4 &&
+            std::abs(s150_tab.residual_scale - 1.80) < 1e-4);
+      CHECK(winome::compute_fractional_panel_height_px(32, s150_tab) == 58);
+
+      // Popover clamping on narrow portrait display (768x1366).
+      const RECT portrait_mon{0, 0, 768, 1366};
+      CHECK(winome::classify_monitor_orientation(portrait_mon) ==
+            winome::MonitorOrientation::Portrait);
+      CHECK(winome::classify_monitor_orientation(RECT{0, 0, 1920, 1080}) ==
+            winome::MonitorOrientation::Landscape);
+      int cw = 0, ch = 0;
+      winome::clamp_popover_size_to_monitor(900, 1400, portrait_mon, 48, 8, &cw, &ch);
+      CHECK(cw == 752 && ch == 1302);
+
+      // Portrait & high-DPI scaled App Grid dimensions:
+      // - Portrait 1080x1400 => vertical 4x6 (24/page)
+      // - Tall square-ish high-DPI portrait band (1536x2048 @ 150% => ~992x827) => 5x4
+      // - Wide short high-DPI landscape band (1920x1080 @ 150% => ~1248x370) => 6x3
+      // - Standard desktop 1600x900 => 6x4 (24/page)
+      const auto pdim = winome::compute_app_grid_dimensions(1080, 1400);
+      CHECK(pdim.cols == 4 && pdim.rows == 6 && pdim.page_size == 24);
+      const auto hidpi_port = winome::compute_app_grid_dimensions(992, 827);
+      CHECK(hidpi_port.cols == 5 && hidpi_port.rows == 4 &&
+            hidpi_port.page_size == 20);
+      const auto hidpi_land = winome::compute_app_grid_dimensions(1248, 370);
+      CHECK(hidpi_land.cols == 6 && hidpi_land.rows == 3 &&
+            hidpi_land.page_size == 18);
+      const auto ldim = winome::compute_app_grid_dimensions(1600, 900);
+      CHECK(ldim.cols == 6 && ldim.rows == 4 && ldim.page_size == 24);
+
+      // One-click per-monitor Windows display rotation math (ChangeDisplaySettingsExW).
+      using winome::DisplayRotation;
+      CHECK(winome::next_display_rotation_clockwise(DisplayRotation::Deg0) ==
+            DisplayRotation::Deg90);
+      CHECK(winome::next_display_rotation_clockwise(DisplayRotation::Deg90) ==
+            DisplayRotation::Deg180);
+      CHECK(winome::next_display_rotation_clockwise(DisplayRotation::Deg180) ==
+            DisplayRotation::Deg270);
+      CHECK(winome::next_display_rotation_clockwise(DisplayRotation::Deg270) ==
+            DisplayRotation::Deg0);
+
+      DWORD rw = 0, rh = 0;
+      winome::compute_rotated_display_mode(
+          1920, 1080, DisplayRotation::Deg0, DisplayRotation::Deg90, &rw, &rh);
+      CHECK(rw == 1080 && rh == 1920);
+      winome::compute_rotated_display_mode(
+          1920, 1080, DisplayRotation::Deg0, DisplayRotation::Deg180, &rw, &rh);
+      CHECK(rw == 1920 && rh == 1080);
+      winome::compute_rotated_display_mode(
+          1080, 1920, DisplayRotation::Deg90, DisplayRotation::Deg270, &rw, &rh);
+      CHECK(rw == 1080 && rh == 1920);
+      winome::compute_rotated_display_mode(
+          1080, 1920, DisplayRotation::Deg90, DisplayRotation::Deg0, &rw, &rh);
+      CHECK(rw == 1920 && rh == 1080);
+    }
+
+    // 27. Item 59: 1:1 continuous SwipeTracker physics, velocity-matched
+    //     critically-damped spring, reversal-aware 80ms history, asymmetric
+    //     App Grid entry guard, rubberband overscroll, and TouchGestureSetting.
+    {
+      // SwipeEventHistory: 80ms sliding window & reversal truncation.
+      winome::SwipeEventHistory hist;
+      hist.append(100.0, 0.0);
+      hist.append(130.0, 30.0);
+      hist.append(160.0, 30.0);
+      CHECK(std::abs(hist.calculate_velocity() - 1.0) < 1e-4);
+      // Old sample at t=100 trimmed when t=200 arrives (cutoff = 120).
+      hist.append(200.0, 40.0);
+      CHECK(hist.size() == 3);
+      // Mid-gesture reversal: pulling back >=12px drops stale forward samples
+      // so cancel velocity immediately reflects the downward abort!
+      hist.append(215.0, -18.0);
+      hist.append(230.0, -24.0);
+      CHECK(hist.calculate_velocity() < -1.0);
+
+      // CriticallyDampedSpring: exact C1 continuity at t=0, smooth settle <= 0.45s.
+      {
+        winome::CriticallyDampedSpring sp;
+        sp.start(0.35, 0.0, -2.5, 24.0, true, 0.0, 2.0);
+        CHECK(std::abs(sp.sample(0.0) - 0.35) < 1e-6);
+        CHECK(std::abs(sp.velocity(0.0) - (-2.5)) < 1e-5);
+        CHECK(sp.sample(0.08) < 0.15 && sp.sample(0.08) >= 0.0);
+        CHECK(sp.is_settled(0.30));
+
+        // Upward release at 0.35 snapping back to 0.0 stays C1 continuous
+        // (brief gentle deceleration before turning back smoothly).
+        sp.start(0.35, 0.0, 1.5, 24.0, true, 0.0, 2.0);
+        CHECK(std::abs(sp.sample(0.0) - 0.35) < 1e-6);
+        CHECK(std::abs(sp.velocity(0.0) - 1.5) < 1e-5);
+        CHECK(sp.sample(0.15) < 0.10);
+        CHECK(sp.is_settled(0.35));
+      }
+
+      // Asymmetric App Grid guard (1.0 -> 2.0): prevents accidental App Grid entry
+      // on light nudges while keeping 1.0 -> 0.0 dismiss effortless.
+      {
+        winome::SwipeTrackerEngine ag;
+        // Light upward flick (p=1.15, v=0.50) => rejected back to 1.0!
+        CHECK(ag.confirm_swipe(300.0, {0.0, 1.0, 2.0}, 1.0, 1.0, false, 100.0, true));
+        ag.update(130.0, 25.0);
+        ag.update(160.0, 20.0);
+        const auto res_light = ag.end(165.0, false, false);
+        CHECK(res_light.valid && std::abs(res_light.end_progress - 1.0) < 1e-4);
+
+        // Intentional upward flick (p=1.28, v=1.40 >= 0.85) => commits to 2.0!
+        CHECK(ag.confirm_swipe(300.0, {0.0, 1.0, 2.0}, 1.0, 1.0, false, 200.0, true));
+        ag.update(230.0, 42.0);
+        ag.update(260.0, 42.0);
+        const auto res_strong = ag.end(265.0, false, false);
+        CHECK(res_strong.valid && std::abs(res_strong.end_progress - 2.0) < 1e-4);
+
+        // Slow drag past 58% (p=1.60) => commits to 2.0; at 52% (p=1.52) => snaps back to 1.0.
+        CHECK(ag.confirm_swipe(300.0, {0.0, 1.0, 2.0}, 1.0, 1.0, false, 300.0, true));
+        ag.update(600.0, 78.0);
+        ag.update(900.0, 78.0);
+        const auto res_half = ag.end(920.0, false, false);
+        CHECK(res_half.valid && std::abs(res_half.end_progress - 1.0) < 1e-4);
+
+        CHECK(ag.confirm_swipe(300.0, {0.0, 1.0, 2.0}, 1.0, 1.0, false, 1000.0, true));
+        ag.update(1300.0, 90.0);
+        ag.update(1600.0, 90.0);
+        const auto res_past = ag.end(1620.0, false, false);
+        CHECK(res_past.valid && std::abs(res_past.end_progress - 2.0) < 1e-4);
+
+        // Dismiss downward (1.0 -> 0.0) stays light & responsive (v = -0.6).
+        CHECK(ag.confirm_swipe(300.0, {0.0, 1.0, 2.0}, 1.0, 1.0, false, 2000.0, true));
+        ag.update(2030.0, -18.0);
+        ag.update(2060.0, -18.0);
+        const auto res_down = ag.end(2065.0, false, false);
+        CHECK(res_down.valid && std::abs(res_down.end_progress - 0.0) < 1e-4);
+      }
+
+      // TouchGestureSetting evaluator: missing or non-zero => system gestures ON; 0 => OFF.
+      CHECK(winome::evaluate_windows_touch_gesture_setting(false, 0u) == true);
+      CHECK(winome::evaluate_windows_touch_gesture_setting(true, 1u) == true);
+      CHECK(winome::evaluate_windows_touch_gesture_setting(true, 0u) == false);
+
+      // SwipeAxisLock: holds None below threshold, locks cleanly to dominant axis.
+      winome::SwipeAxisLock lock;
+      CHECK(lock.feed(6.0, 4.0, 16.0) == winome::SwipeOrientation::None);
+      CHECK(lock.feed(14.0, 5.0, 16.0) == winome::SwipeOrientation::Horizontal);
+      CHECK(lock.feed(0.0, 80.0, 16.0) == winome::SwipeOrientation::Horizontal);
+      lock.reset();
+      CHECK(lock.feed(3.0, -20.0, 16.0) == winome::SwipeOrientation::Vertical);
+
+      // Rubberband damping: pass-through inside [lo, hi], asymptotic outside.
+      CHECK(std::abs(winome::apply_swipe_rubberband(0.5, 0.0, 2.0, 0.2) - 0.5) < 1e-6);
+      const double rb_lo = winome::apply_swipe_rubberband(-0.5, 0.0, 2.0, 0.2);
+      CHECK(rb_lo < 0.0 && rb_lo > -0.2);
+      const double rb_hi = winome::apply_swipe_rubberband(3.0, 0.0, 2.0, 0.2);
+      CHECK(rb_hi > 2.0 && rb_hi < 2.2);
+
+      // SwipeTrackerEngine: slow drag past 50% snaps forward crisply (<= 240ms,
+      // even when releasing with tiny positive velocity); < 50% snaps back.
+      winome::SwipeTrackerEngine eng;
+      CHECK(eng.confirm_swipe(300.0, {0.0, 1.0, 2.0}, 1.0, 1.0, true, 1000.0));
+      // Slow pull +180px over 600ms (v = 0.15 < 0.3 threshold) => 1.6 => snaps to 2.0.
+      eng.update(1300.0, 90.0);
+      eng.update(1600.0, 90.0);
+      CHECK(std::abs(eng.progress() - 1.6) < 1e-4);
+      const auto res_slow_fwd = eng.end(1620.0, false, false);
+      CHECK(res_slow_fwd.valid && std::abs(res_slow_fwd.end_progress - 2.0) < 1e-4);
+      CHECK(res_slow_fwd.duration_ms >= 80 && res_slow_fwd.duration_ms <= 240);
+
+      // Tiny positive release velocity (0.04 px/ms) must floor to base velocity
+      // instead of inflating settle duration to max.
+      CHECK(eng.confirm_swipe(700.0, {0.0, 1.0, 2.0}, 0.0, 0.0, false, 1700.0));
+      eng.update(1800.0, 420.0);
+      eng.update(1900.0, 4.0);
+      const auto res_slow_tiny_v = eng.end(1910.0, false, false);
+      CHECK(res_slow_tiny_v.valid &&
+            std::abs(res_slow_tiny_v.end_progress - 1.0) < 1e-4 &&
+            res_slow_tiny_v.duration_ms <= 190);
+
+      // Slow pull +90px (progress 1.3) => snaps back to 1.0.
+      CHECK(eng.confirm_swipe(300.0, {0.0, 1.0, 2.0}, 1.0, 1.0, true, 2000.0));
+      eng.update(2400.0, 45.0);
+      eng.update(2800.0, 45.0);
+      const auto res_slow_back = eng.end(2820.0, false, false);
+      CHECK(res_slow_back.valid && std::abs(res_slow_back.end_progress - 1.0) < 1e-4);
+
+      // Fast flick from Desktop (0.0) with allow_long_swipes=false MUST stop at
+      // WINDOW_PICKER (1.0) and never overshoot directly into APP_GRID (2.0).
+      CHECK(eng.confirm_swipe(300.0, {0.0, 1.0, 2.0}, 0.0, 0.0, false, 2900.0));
+      eng.update(2915.0, 120.0);
+      eng.update(2930.0, 120.0);
+      const auto res_fast_desktop = eng.end(2935.0, false, false);
+      CHECK(res_fast_desktop.valid &&
+            std::abs(res_fast_desktop.end_progress - 1.0) < 1e-4);
+
+      // Fast flick +60px in 40ms (v = 1.5 px/ms > 0.3) from Picker => commits to 2.0!
+      CHECK(eng.confirm_swipe(300.0, {0.0, 1.0, 2.0}, 1.0, 1.0, false, 3000.0));
+      eng.update(3020.0, 30.0);
+      eng.update(3040.0, 30.0);
+      const auto res_flick = eng.end(3045.0, false, false);
+      CHECK(res_flick.valid && std::abs(res_flick.end_progress - 2.0) < 1e-4);
+
+      // Cancelled swipe ALWAYS returns cancel_progress regardless of position.
+      CHECK(eng.confirm_swipe(300.0, {0.0, 1.0, 2.0}, 0.0, 0.0, true, 4000.0));
+      eng.update(4050.0, 240.0);
+      const auto res_cancel = eng.end(4060.0, false, true);
+      CHECK(res_cancel.valid && std::abs(res_cancel.end_progress - 0.0) < 1e-4);
+
+      // Single-step bounds (!allow_long_swipes): starting at 1.0 clamps to [0.0, 2.0];
+      // starting at 0.0 on {0, 1, 2, 3} clamps to [0.0, 1.0].
+      CHECK(eng.confirm_swipe(200.0, {0.0, 1.0, 2.0, 3.0}, 0.0, 0.0, false, 5000.0));
+      eng.update(5050.0, 500.0);
+      CHECK(std::abs(eng.progress() - 1.0) < 1e-4);
+      CHECK(eng.visual_progress(0.18) > 1.0 && eng.visual_progress(0.18) < 1.18);
+      eng.reset();
+
+      // TouchpadGestureTracker continuous streaming: 3-finger swipe emits
+      // Begin -> Update -> End; 4-finger contact mid-swipe emits Cancel.
+      winome::TouchpadGestureTracker tp;
+      const auto allow_all = winome::TouchpadGestureAllow::from_slide_setting(true, 2u);
+      auto make3 = [](float cx, float cy) {
+        return std::vector<winome::TouchpadContact>{
+            {cx - 0.05f, cy}, {cx, cy}, {cx + 0.05f, cy}};
+      };
+      auto ev = tp.feed_continuous_frame(make3(0.50f, 0.60f), 100.0, allow_all, false);
+      CHECK(ev.phase == winome::TouchpadSwipePhase::None);
+      ev = tp.feed_continuous_frame(make3(0.50f, 0.54f), 120.0, allow_all, false);
+      CHECK(ev.phase == winome::TouchpadSwipePhase::Begin &&
+            ev.orientation == winome::SwipeOrientation::Vertical &&
+            ev.delta > 0.0);
+      ev = tp.feed_continuous_frame(make3(0.50f, 0.44f), 140.0, allow_all, true);
+      CHECK(ev.phase == winome::TouchpadSwipePhase::Update && ev.delta > 0.0);
+      ev = tp.feed_continuous_frame({}, 160.0, allow_all, true);
+      CHECK(ev.phase == winome::TouchpadSwipePhase::End &&
+            ev.orientation == winome::SwipeOrientation::Vertical);
+
+      // 4 fingers joining mid-swipe cancels cleanly for Windows native gesture.
+      tp.feed_continuous_frame(make3(0.50f, 0.50f), 200.0, allow_all, true);
+      ev = tp.feed_continuous_frame(make3(0.42f, 0.50f), 220.0, allow_all, true);
+      CHECK(ev.phase == winome::TouchpadSwipePhase::Begin &&
+            ev.orientation == winome::SwipeOrientation::Horizontal);
+      std::vector<winome::TouchpadContact> four = make3(0.40f, 0.50f);
+      four.push_back({0.60f, 0.50f});
+      ev = tp.feed_continuous_frame(four, 230.0, allow_all, true);
+      CHECK(ev.phase == winome::TouchpadSwipePhase::Cancel);
+
+      // Rotated Raw HID touchscreen coordinate mapping (DMDO_DEFAULT/90/180/270):
+      // On a DMDO_270 portrait touchscreen (1536x2048), increasing native raw_x
+      // (0.2 -> 0.8) at constant raw_y=0.5 must map to vertical UP (dy < 0, dx == 0).
+      {
+        const RECT port_mon{-9, 1080, 1527, 3128};
+        const POINT p0 = winome::map_hid_touch_to_screen_pt(
+            200, 0, 1000, 500, 0, 1000, port_mon, DMDO_270);
+        const POINT p1 = winome::map_hid_touch_to_screen_pt(
+            800, 0, 1000, 500, 0, 1000, port_mon, DMDO_270);
+        CHECK(p1.x == p0.x && (p1.y - p0.y) < -1000);
+
+        const POINT r90 = winome::map_hid_touch_to_screen_pt(
+            1000, 0, 1000, 0, 0, 1000, port_mon, DMDO_90);
+        CHECK(r90.x == port_mon.right && r90.y == port_mon.bottom);
+
+        const POINT r180 = winome::map_hid_touch_to_screen_pt(
+            0, 0, 1000, 0, 0, 1000, port_mon, DMDO_180);
+        CHECK(r180.x == port_mon.right && r180.y == port_mon.bottom);
+
+        const POINT r0 = winome::map_hid_touch_to_screen_pt(
+            0, 0, 1000, 0, 0, 1000, port_mon, DMDO_DEFAULT);
+        CHECK(r0.x == port_mon.left && r0.y == port_mon.top);
+      }
+
+      // 28. Full-screen edge/bezel touch gestures, native edge-popup
+      //     classifier, and extended OverviewWindowStamp live-sync checks.
+      {
+        // Edge-popup classifier: suppresses Start, Search, Widgets, Action/
+        // Quick Settings, Overflow, Task View while preserving Cast/Project
+        // and regular applications.
+        CHECK(winome::is_native_edge_popup_process_or_class(
+            L"StartMenuExperienceHost.exe", L"Windows.UI.Core.CoreWindow",
+            L"Start"));
+        CHECK(winome::is_native_edge_popup_process_or_class(
+            L"StartMenuExperienceHost.exe", L"Windows.UI.Core.CoreWindow",
+            L"\x5F00\x59CB"));
+        CHECK(winome::is_native_edge_popup_process_or_class(
+            L"Widgets.exe", L"WinUIDesktopWin32WindowClass", L"Widgets"));
+        CHECK(winome::is_native_edge_popup_process_or_class(
+            L"SearchHost.exe", L"Windows.UI.Core.CoreWindow", L"Search"));
+        CHECK(winome::is_native_edge_popup_process_or_class(
+            L"ShellExperienceHost.exe", L"Windows.UI.Core.CoreWindow",
+            L"Quick settings"));
+        CHECK(winome::is_native_edge_popup_process_or_class(
+            L"explorer.exe", L"TopLevelWindowForOverflowXamlIsland", L""));
+        CHECK(!winome::is_native_edge_popup_process_or_class(
+            L"ShellExperienceHost.exe", L"Windows.UI.Core.CoreWindow",
+            L"Project"));
+        CHECK(!winome::is_native_edge_popup_process_or_class(
+            L"ShellExperienceHost.exe", L"Windows.UI.Core.CoreWindow",
+            L"Cast"));
+        CHECK(!winome::is_native_edge_popup_process_or_class(
+            L"notepad.exe", L"Notepad", L"Untitled - Notepad"));
+
+        // Screen edge zone classification & full-screen desktop/overview swipes.
+        const RECT mon{0, 0, 1920, 1080};
+        CHECK(winome::classify_screen_edge_zone(POINT{960, 1070}, mon, 32) ==
+              winome::ScreenEdgeZone::Bottom);
+        CHECK(winome::classify_screen_edge_zone(POINT{960, 10}, mon, 32) ==
+              winome::ScreenEdgeZone::Top);
+        CHECK(winome::classify_screen_edge_zone(POINT{10, 540}, mon, 32) ==
+              winome::ScreenEdgeZone::Left);
+        CHECK(winome::classify_screen_edge_zone(POINT{1910, 540}, mon, 32) ==
+              winome::ScreenEdgeZone::Right);
+        CHECK(winome::classify_screen_edge_zone(POINT{960, 540}, mon, 32) ==
+              winome::ScreenEdgeZone::None);
+
+        // Top-left corner inward swipe -> OpenOverview; pure vertical/horizontal
+        // drags from top-left or any top/left/right global edge swipe -> None.
+        CHECK(winome::is_in_top_left_corner_zone(POINT{18, 18}, mon, 32));
+        CHECK(!winome::is_in_top_left_corner_zone(POINT{300, 18}, mon, 32));
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 1, 55.0, 55.0, POINT{12, 12}, mon, 32, 180000, false) ==
+              winome::DesktopTouchGestureAction::OpenOverview);
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, 55.0, 55.0, POINT{12, 12}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::OpenOverview);
+        // Pure downward or pure rightward drag from top-left does not misfire.
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, 4.0, 90.0, POINT{12, 12}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::None);
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, 90.0, 4.0, POINT{12, 12}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::None);
+        // Top-edge global pull-down gestures are removed.
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, 0.0, 90.0, POINT{960, 12}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::None);
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, 0.0, 90.0, POINT{1800, 12}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::None);
+        // Bottom edge horizontal swipe (on lift) -> workspace switch; upward -> Overview.
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, -90.0, -5.0, POINT{960, 1072}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::WorkspaceNext);
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, 90.0, -4.0, POINT{960, 1072}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::WorkspacePrev);
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, 0.0, -90.0, POINT{960, 1072}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::OpenOverview);
+        // Global left/right edge forward/back swipes are removed -> None.
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, 85.0, 5.0, POINT{8, 540}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::None);
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, -85.0, 5.0, POINT{1912, 540}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::None);
+        // Interior 1-finger swipe never misfires.
+        CHECK(winome::resolve_desktop_touchscreen_gesture(
+                  1, 0, 120.0, 0.0, POINT{300, 540}, mon, 32, 180000, true) ==
+              winome::DesktopTouchGestureAction::None);
+
+        // Overview-open side-edge Back remains; top-edge popovers are removed.
+        CHECK(winome::resolve_overview_edge_swipe(
+                  POINT{8, 540}, 85.0, 4.0, mon, 32, 180000) ==
+              winome::OverviewEdgeSwipeAction::BackOrDismiss);
+        CHECK(winome::resolve_overview_edge_swipe(
+                  POINT{1912, 540}, -85.0, 4.0, mon, 32, 180000) ==
+              winome::OverviewEdgeSwipeAction::BackOrDismiss);
+        CHECK(winome::resolve_overview_edge_swipe(
+                  POINT{1600, 12}, 2.0, 85.0, mon, 32, 180000) ==
+              winome::OverviewEdgeSwipeAction::None);
+
+        // Multi-monitor Overview close activation rule: the foreground closing
+        // view MUST claim & activate cross-monitor pending targets BEFORE hiding
+        // its HWND so Win32 never reverts focus to the pre-Overview window.
+        CHECK(!winome::should_take_pending_activate_on_hide(
+            false, true, true, false, false));
+        CHECK(winome::should_take_pending_activate_on_hide(
+            true, true, false, true, true));
+        CHECK(winome::should_take_pending_activate_on_hide(
+            true, false, true, true, true));
+        CHECK(!winome::should_take_pending_activate_on_hide(
+            true, false, false, true, true));
+        CHECK(winome::should_take_pending_activate_on_hide(
+            true, false, false, false, false));
+
+        // Extended OverviewWindowStamp: detects maximize, frame_style,
+        // workspace, and >2px geometry changes for live non-linked monitor sync.
+        HWND fake_w = reinterpret_cast<HWND>(static_cast<uintptr_t>(0x1234));
+        HMONITOR fake_m =
+            reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x5678));
+        winome::OverviewWindowStamp s1{fake_w, fake_m, false, 0, false,
+                                       WS_CAPTION | WS_THICKFRAME, 0,
+                                       RECT{100, 100, 900, 700}};
+        winome::OverviewWindowStamp s2 = s1;
+        s2.frame_rect.right += 2;  // within 2px tolerance -> unchanged
+        CHECK(!winome::overview_window_stamps_changed({s1}, {s2}));
+        s2.frame_rect.right += 40;  // resized -> changed
+        CHECK(winome::overview_window_stamps_changed({s1}, {s2}));
+        s2 = s1;
+        s2.maximized = true;
+        CHECK(winome::overview_window_stamps_changed({s1}, {s2}));
+        s2 = s1;
+        s2.frame_style = WS_POPUP;  // borderless toggle -> changed
+        CHECK(winome::overview_window_stamps_changed({s1}, {s2}));
+        s2 = s1;
+        s2.workspace = 1;  // workspace move -> changed
+        CHECK(winome::overview_window_stamps_changed({s1}, {s2}));
+        // Minimized windows ignore offscreen iconic coords.
+        winome::OverviewWindowStamp sm1{fake_w, fake_m, true, 0, false, 0, 0,
+                                        RECT{-32000, -32000, -31800, -31970}};
+        winome::OverviewWindowStamp sm2 = sm1;
+        sm2.frame_rect = RECT{-32000, -32000, -31700, -31950};
+        CHECK(!winome::overview_window_stamps_changed({sm1}, {sm2}));
+      }
+
+      // 29. Timestamp-build one-click dev rebuild helpers & optional Win11
+      //     top-center Snap Layouts drag bar preservation + config toggle.
+      {
+        CHECK(winome::is_timestamp_build_version("20261227-222704"));
+        CHECK(winome::is_timestamp_build_version("20261227.222704"));
+        CHECK(winome::is_timestamp_build_version(" 20261227-222704 "));
+        CHECK(!winome::is_timestamp_build_version("0.6.3"));
+        CHECK(!winome::is_timestamp_build_version("1.0.0-rc1"));
+        CHECK(!winome::is_timestamp_build_version(""));
+        CHECK(!winome::is_timestamp_build_version(nullptr));
+
+        CHECK(winome::infer_dev_build_scheme_from_path(
+                  L"E:\\GTK of Windows GNOME\\build\\bin\\winome.exe") == "test");
+        CHECK(winome::infer_dev_build_scheme_from_path(
+                  L"E:\\GTK of Windows GNOME\\build-release\\bin\\winome.exe") ==
+              "release");
+        CHECK(winome::infer_dev_build_scheme_from_path(
+                  L"E:\\GTK of Windows GNOME\\dist\\WINOME-portable\\winome.exe") ==
+              "release");
+        CHECK(winome::infer_dev_build_scheme_from_path(
+                  L"E:\\GTK of Windows GNOME\\build-debug\\bin\\winome.exe") ==
+              "debug");
+        CHECK(winome::win_path_to_msys_posix(L"E:\\GTK of Windows GNOME") ==
+              L"/e/GTK of Windows GNOME");
+
+        // Win11 Top Snap Layouts bar geometry (collapsed pill & expanded grid).
+        const RECT mon{0, 0, 1920, 1080};
+        const RECT snap_pill{860, 0, 1060, 36};
+        const RECT snap_expanded{560, 8, 1360, 188};
+        const RECT hw_osd_bottom{860, 960, 1060, 1016};
+        const RECT qs_flyout{1520, 560, 1900, 1020};
+        CHECK(winome::is_top_snap_layout_bar_rect(snap_pill, mon));
+        CHECK(winome::is_top_snap_layout_bar_rect(snap_expanded, mon));
+        CHECK(!winome::is_top_snap_layout_bar_rect(hw_osd_bottom, mon));
+        CHECK(!winome::is_top_snap_layout_bar_rect(qs_flyout, mon));
+
+        CHECK(winome::should_preserve_xaml_island_rect(snap_pill, mon, true));
+        CHECK(winome::should_preserve_xaml_island_rect(snap_expanded, mon, true));
+        CHECK(!winome::should_preserve_xaml_island_rect(snap_pill, mon, false));
+        CHECK(!winome::should_preserve_xaml_island_rect(snap_expanded, mon, false));
+        CHECK(!winome::should_preserve_xaml_island_rect(hw_osd_bottom, mon, true));
+        CHECK(!winome::should_preserve_xaml_island_rect(qs_flyout, mon, true));
+
+        // Config round-trip for allow_windows_snap_bar & unified animation policy.
+        winome::WinomeConfig cfg;
+        CHECK(cfg.allow_windows_snap_bar == true);
+        CHECK(cfg.animations_enabled == true);
+        CHECK(cfg.animation_speed_percent == 100);
+        cfg.allow_windows_snap_bar = false;
+        cfg.animations_enabled = false;
+        cfg.animation_speed_percent = 200;
+        const std::string dumped = winome::serialize_config(cfg, false);
+        winome::WinomeConfig parsed;
+        CHECK(winome::parse_config(dumped, &parsed));
+        CHECK(parsed.allow_windows_snap_bar == false);
+        CHECK(parsed.animations_enabled == false);
+        CHECK(parsed.animation_speed_percent == 200);
+      }
+
+      // 30. Unified AnimPolicy, RetargetableSpring, VBlankSwipeSmoother,
+      //     and App Grid touch tile-motion classifier.
+      {
+        const auto p_off = winome::AnimPolicy::make(false, 100);
+        CHECK(p_off.scale_duration_ms(250) == 0u);
+        CHECK(p_off.scale_duration_ms_signed(250) == 0);
+        CHECK(p_off.scale_spring_max_time_sec() == 0.0);
+
+        const auto p_fast = winome::AnimPolicy::make(true, 200);
+        CHECK(p_fast.scale_duration_ms(250) == 125u);
+        CHECK(p_fast.scale_spring_omega(18.0) > 35.0);
+
+        const auto p_slow = winome::AnimPolicy::make(true, 50);
+        CHECK(p_slow.scale_duration_ms(250) == 500u);
+        CHECK(p_slow.scale_spring_omega(18.0) < 10.0);
+
+        // RetargetableSpring: disabled policy snaps immediately.
+        winome::RetargetableSpring sp;
+        CHECK(!sp.start(0.0, 2.0, 1.5, 1000000, p_off));
+        CHECK(!sp.active());
+        CHECK(std::fabs(sp.last_value() - 2.0) < 1e-6);
+
+        // Enabled policy: mid-flight retarget inherits exact C1 position & velocity.
+        const auto p_norm = winome::AnimPolicy::make(true, 100);
+        CHECK(sp.start(0.0, 1.0, 0.0, 1000000, p_norm));
+        double v1 = 0.0, vel1 = 0.0;
+        CHECK(sp.tick(1060000, &v1, &vel1));  // 60ms in
+        CHECK(v1 > 0.15 && v1 < 0.95);
+        CHECK(vel1 > 0.5);
+        // Retarget onward to workspace 2: starts at v1 with positive inherited velocity.
+        CHECK(sp.retarget(2.0, 1060000, p_norm));
+        CHECK(std::fabs(sp.last_value() - v1) < 1e-4);
+        CHECK(sp.last_velocity() > 0.5);
+        double v_end = 0.0;
+        CHECK(!sp.tick(1600000, &v_end));  // settled past max_time
+        CHECK(std::fabs(v_end - 2.0) < 1e-6);
+
+        // VBlankSwipeSmoother: snaps first frame, smooths updates, ignores noise.
+        winome::VBlankSwipeSmoother sm;
+        double vis = 0.0;
+        CHECK(sm.step(0.50, true, &vis));
+        CHECK(std::fabs(vis - 0.50) < 1e-6);
+        CHECK(!sm.step(0.5002, false, &vis));  // below deadband
+        CHECK(sm.step(0.80, true, &vis));
+        CHECK(vis > 0.65 && vis < 0.80);
+
+        // App Grid touch vs mouse tile motion classifier:
+        // Mouse drags immediately past threshold.
+        CHECK(winome::classify_app_grid_tile_motion(false, true, false, 12.0,
+                                                    0.0, 8.0) ==
+              winome::AppGridTouchIntent::TileDrag);
+        // Touch on multi-page grid BEFORE 280ms long-press -> horizontal PageSwipe!
+        CHECK(winome::classify_app_grid_tile_motion(true, true, false, -14.0,
+                                                    3.0, 8.0) ==
+              winome::AppGridTouchIntent::PageSwipe);
+        // Touch vertical brush before long-press -> CancelPress (no accidental drag).
+        CHECK(winome::classify_app_grid_tile_motion(true, true, false, 2.0,
+                                                    15.0, 8.0) ==
+              winome::AppGridTouchIntent::CancelPress);
+        // Touch AFTER 280ms long-press armed -> TileDrag!
+        CHECK(winome::classify_app_grid_tile_motion(true, true, true, 12.0,
+                                                    2.0, 8.0) ==
+              winome::AppGridTouchIntent::TileDrag);
+        // Touch on single-page grid before long-press -> CancelPress (no swipe pages).
+        CHECK(winome::classify_app_grid_tile_motion(true, false, false, 14.0,
+                                                    1.0, 8.0) ==
+              winome::AppGridTouchIntent::CancelPress);
+      }
     }
   }
 

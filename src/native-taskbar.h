@@ -14,6 +14,42 @@
 
 namespace winome {
 
+// Pure helper: classifies the HWND returned by ABM_GETAUTOHIDEBAR /
+// ABM_GETAUTOHIDEBAREX for a monitor edge. Explorer's own secondary taskbar
+// (Shell_SecondaryTrayWnd, same Explorer PID) must NOT be misclassified as a
+// third-party auto-hide AppBar, because on Windows 11 multi-monitor Explorer
+// can retain a stale Shell_SecondaryTrayWnd auto-hide slot even while global
+// ABS_AUTOHIDE == 0.
+enum class AutoHideEdgeOwnerKind {
+  None,
+  PrimaryTaskbar,
+  ExplorerSecondaryTaskbar,
+  ThirdPartyAppBar,
+};
+
+inline AutoHideEdgeOwnerKind classify_autohide_edge_owner(
+    bool has_live_owner,
+    bool is_primary_taskbar,
+    bool is_explorer_secondary_taskbar) {
+  if (!has_live_owner)
+    return AutoHideEdgeOwnerKind::None;
+  if (is_primary_taskbar)
+    return AutoHideEdgeOwnerKind::PrimaryTaskbar;
+  if (is_explorer_secondary_taskbar)
+    return AutoHideEdgeOwnerKind::ExplorerSecondaryTaskbar;
+  return AutoHideEdgeOwnerKind::ThirdPartyAppBar;
+}
+
+// Pure helper: returns true when a stale Explorer Shell_SecondaryTrayWnd
+// auto-hide bar slot should be unregistered via ABM_SETAUTOHIDEBAREX(FALSE)
+// because Explorer is currently NOT in global auto-hide mode.
+inline bool should_clear_stale_secondary_autohide_bar(
+    bool taskbar_is_autohide,
+    AutoHideEdgeOwnerKind owner_kind) {
+  return !taskbar_is_autohide &&
+         owner_kind == AutoHideEdgeOwnerKind::ExplorerSecondaryTaskbar;
+}
+
 // Pure helper: ABM_SETSTATE(ABS_AUTOHIDE) is global to the shell taskbar, so
 // only the primary Shell_TrayWnd should ever send it, and only when Explorer
 // actually responded (not timed out through TrayHost), we have not already
@@ -220,6 +256,10 @@ class NativeTaskbar {
   static void on_uncloaked(HWND hwnd);
   static bool is_cloak_fallback_active();
   static bool is_rehide_contending();
+  // Monotonically incremented whenever ABM_SETSTATE(ABS_AUTOHIDE) succeeds so
+  // workarea guards can immediately clear earlier startup backoff / edge
+  // preservation and reclaim the freed taskbar space on all monitors.
+  static uint64_t autohide_applied_epoch();
 
  private:
   static std::vector<HWND> find_taskbars(HWND* out_primary = nullptr);
@@ -238,6 +278,7 @@ class NativeTaskbar {
   static inline std::atomic_bool cloak_fallback_active_{false};
   static inline std::atomic_int burst_passes_pending_{0};
   static inline std::atomic<DWORD> autohide_applied_pid_{0};
+  static inline std::atomic<uint64_t> autohide_applied_epoch_{0};
 
   // Keeper thread lifecycle: the thread waits on stop_event_ and rehide_event_,
   // waking immediately on async re-hide requests or every kRehideIntervalMs to

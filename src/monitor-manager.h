@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "appbar-worker.h"
+
 #include <gtk/gtk.h>
 #include <windows.h>
 
@@ -273,12 +275,89 @@ inline RECT compute_launched_window_rect(const RECT& src_rect,
   return out;
 }
 
+// Pure decision struct and helper for multi-monitor launch & tray-activation
+// window relocation (#63).
+struct LaunchWatchCandidate {
+  HWND hwnd = nullptr;
+  DWORD pid = 0;
+  bool in_baseline = false;
+  bool is_foreground = false;
+};
+
+// Choose which manageable window (if any) should be relocated to the target
+// monitor:
+//   1. Always prefer newly visible / freshly restored windows (!in_baseline),
+//      prioritizing foreground + preferred_pid matches.
+//   2. When @allow_existing_foreground is true (e.g. left-clicking a tray icon
+//      whose main window was already visible on another monitor), also accept
+//      an existing window that just took foreground (hwnd != initial_foreground)
+//      if it belongs to @preferred_pid — or (when preferred_pid == 0 and
+//      @allow_unknown_pid_existing is true) during the brief post-click window
+//      while the cursor remains on the target monitor.
+inline HWND pick_launched_window_candidate(
+    const std::vector<LaunchWatchCandidate>& visible_windows,
+    HWND initial_foreground,
+    DWORD preferred_pid,
+    bool allow_existing_foreground,
+    bool allow_unknown_pid_existing = false) {
+  HWND best_new_fg_pid = nullptr;
+  HWND best_new_pid = nullptr;
+  HWND best_new_fg = nullptr;
+  HWND best_new_any = nullptr;
+
+  for (const auto& c : visible_windows) {
+    if (c.hwnd == nullptr || c.in_baseline)
+      continue;
+    const bool pid_match = (preferred_pid != 0 && c.pid == preferred_pid);
+    if (c.is_foreground && pid_match && best_new_fg_pid == nullptr)
+      best_new_fg_pid = c.hwnd;
+    else if (pid_match && best_new_pid == nullptr)
+      best_new_pid = c.hwnd;
+    else if (c.is_foreground && best_new_fg == nullptr)
+      best_new_fg = c.hwnd;
+    else if (best_new_any == nullptr)
+      best_new_any = c.hwnd;
+  }
+
+  if (best_new_fg_pid != nullptr)
+    return best_new_fg_pid;
+  if (best_new_pid != nullptr)
+    return best_new_pid;
+  if (best_new_fg != nullptr)
+    return best_new_fg;
+  if (best_new_any != nullptr)
+    return best_new_any;
+
+  if (!allow_existing_foreground)
+    return nullptr;
+
+  for (const auto& c : visible_windows) {
+    if (c.hwnd == nullptr || !c.is_foreground || c.hwnd == initial_foreground)
+      continue;
+    if (preferred_pid != 0) {
+      if (c.pid == preferred_pid)
+        return c.hwnd;
+    } else if (allow_unknown_pid_existing) {
+      return c.hwnd;
+    }
+  }
+  return nullptr;
+}
+
 // Resolve the HMONITOR containing @widget (falls back to active monitor).
 HMONITOR monitor_manager_monitor_for_widget(GtkWidget* widget);
 
 // Watch briefly for a newly opened app window and relocate it to @target_monitor
 // if the OS/app placed its initial window on another display.
 void watch_launched_window_for_monitor(HMONITOR target_monitor);
+
+// Extended monitor relocation watch for tray / background-app activations (#63):
+// handles hidden->shown, minimized->restored, and (when @allow_existing_foreground
+// is true) already-visible windows raised to foreground from another monitor.
+void watch_window_activation_for_monitor(HMONITOR target_monitor,
+                                         DWORD preferred_pid = 0,
+                                         bool allow_existing_foreground = false,
+                                         int timeout_ms = 5000);
 
 // Start display/DPI/wallpaper/session watcher and secondary panels.
 void monitor_manager_init(HWND primary_panel_hwnd,
@@ -288,7 +367,13 @@ void monitor_manager_init(HWND primary_panel_hwnd,
 void monitor_manager_sync();
 
 // Reserve top-panel work area on all active visible secondary panel monitors.
-void monitor_manager_apply_secondary_workareas();
+// If any secondary monitor deferred due to rehide contention or backoff,
+// writes the earliest retry delay (ms) to @out_retry_delay_ms when non-null.
+void monitor_manager_apply_secondary_workareas(int* out_retry_delay_ms = nullptr);
+
+// Active secondary monitor top-bar AppBar reservation targets (empty when
+// multi_monitor_panels is disabled or no secondary monitors exist).
+std::vector<AppBarBandTarget> monitor_manager_secondary_appbar_targets();
 
 // Returns true when any active visible secondary monitor's rcWork differs from
 // its expected top-panel reserved strip.
@@ -299,6 +384,70 @@ UINT monitor_manager_dpi_for_monitor(HMONITOR mon);
 
 // Resolve physical pixel height for a top panel on @mon given @logical_h.
 int monitor_manager_panel_physical_height(HMONITOR mon, int logical_h);
+
+// Windows display orientation matching DMDO_DEFAULT / DMDO_90 / DMDO_180 / DMDO_270 (#26).
+enum class DisplayRotation : uint32_t {
+  Deg0 = 0,
+  Deg90 = 1,
+  Deg180 = 2,
+  Deg270 = 3,
+};
+
+inline bool is_portrait_display_rotation(DisplayRotation rot) {
+  return rot == DisplayRotation::Deg90 || rot == DisplayRotation::Deg270;
+}
+
+inline DisplayRotation next_display_rotation_clockwise(DisplayRotation cur) {
+  switch (cur) {
+    case DisplayRotation::Deg0:
+      return DisplayRotation::Deg90;
+    case DisplayRotation::Deg90:
+      return DisplayRotation::Deg180;
+    case DisplayRotation::Deg180:
+      return DisplayRotation::Deg270;
+    case DisplayRotation::Deg270:
+      return DisplayRotation::Deg0;
+  }
+  return DisplayRotation::Deg0;
+}
+
+// Pure Win32 ChangeDisplaySettingsExW dimension helper: swaps dmPelsWidth and
+// dmPelsHeight whenever crossing between landscape (0/180) and portrait (90/270).
+inline void compute_rotated_display_mode(DWORD cur_w,
+                                         DWORD cur_h,
+                                         DisplayRotation cur_rot,
+                                         DisplayRotation target_rot,
+                                         DWORD* out_w,
+                                         DWORD* out_h) {
+  const bool swap =
+      (is_portrait_display_rotation(cur_rot) !=
+       is_portrait_display_rotation(target_rot));
+  if (out_w != nullptr)
+    *out_w = swap ? cur_h : cur_w;
+  if (out_h != nullptr)
+    *out_h = swap ? cur_w : cur_h;
+}
+
+inline const char* display_rotation_label(DisplayRotation rot, bool zh) {
+  switch (rot) {
+    case DisplayRotation::Deg0:
+      return zh ? "横向" : "Landscape";
+    case DisplayRotation::Deg90:
+      return zh ? "竖向 (90°)" : "Portrait (90°)";
+    case DisplayRotation::Deg180:
+      return zh ? "横向翻转" : "Landscape (180°)";
+    case DisplayRotation::Deg270:
+      return zh ? "竖向 (270°)" : "Portrait (270°)";
+  }
+  return zh ? "横向" : "Landscape";
+}
+
+// Query or switch the live Windows display orientation for @mon (one-click
+// per-monitor rotation via ChangeDisplaySettingsExW, #26).
+DisplayRotation monitor_manager_get_display_rotation(HMONITOR mon);
+bool monitor_manager_set_display_rotation(HMONITOR mon,
+                                          DisplayRotation target_rot);
+bool monitor_manager_rotate_display_clockwise(HMONITOR mon);
 
 // Reset per-secondary-monitor workarea backoff guards on topology/Explorer reset.
 void monitor_manager_reset_secondary_workarea_guards();

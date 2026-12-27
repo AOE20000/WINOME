@@ -7,6 +7,7 @@
 
 #include "dcomp-wallpaper-layer.h"
 #include "host-utils.h"
+#include "shell-layer-manager.h"
 #include "overview-layout.h"
 
 #include <d3d11.h>
@@ -426,6 +427,8 @@ struct DCompSharedDevice {
                                             bool repeat_tile,
                                             int tile_w,
                                             int tile_h,
+                                            int source_w,
+                                            int source_h,
                                             int* out_w,
                                             int* out_h) {
     if (cs == nullptr || dcomp_dev == nullptr)
@@ -435,6 +438,8 @@ struct DCompSharedDevice {
     if (sw <= 0 || sh <= 0)
       return nullptr;
 
+    const int eff_src_w = (source_w > 0) ? source_w : sw;
+    const int eff_src_h = (source_h > 0) ? source_h : sh;
     const int dst_w = repeat_tile ? std::max(tile_w, sw) : sw;
     const int dst_h = repeat_tile ? std::max(tile_h, sh) : sh;
     uint64_t cache_key = key;
@@ -443,7 +448,9 @@ struct DCompSharedDevice {
     if (repeat_tile) {
       cache_key ^= 0x54494C4500000000ULL ^
                    (static_cast<uint64_t>(dst_w) << 16) ^
-                   static_cast<uint64_t>(dst_h);
+                   static_cast<uint64_t>(dst_h) ^
+                   (static_cast<uint64_t>(eff_src_w) << 40) ^
+                   (static_cast<uint64_t>(eff_src_h) << 24);
     }
 
     auto it = wallpaper_cache.find(cache_key);
@@ -486,7 +493,16 @@ struct DCompSharedDevice {
           cairo_surface_status(tiled) == CAIRO_STATUS_SUCCESS) {
         cairo_t* cr = cairo_create(tiled);
         cairo_set_source_surface(cr, cs, 0.0, 0.0);
-        cairo_pattern_set_extend(cairo_get_source(cr), CAIRO_EXTEND_REPEAT);
+        cairo_pattern_t* pat = cairo_get_source(cr);
+        if (eff_src_w != sw || eff_src_h != sh) {
+          cairo_matrix_t mat;
+          cairo_matrix_init_scale(
+              &mat, static_cast<double>(sw) / static_cast<double>(eff_src_w),
+              static_cast<double>(sh) / static_cast<double>(eff_src_h));
+          cairo_pattern_set_matrix(pat, &mat);
+          cairo_pattern_set_filter(pat, CAIRO_FILTER_BILINEAR);
+        }
+        cairo_pattern_set_extend(pat, CAIRO_EXTEND_REPEAT);
         cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
         cairo_paint(cr);
         cairo_destroy(cr);
@@ -732,19 +748,14 @@ struct DCompWallpaperLayer::Impl {
   IDCompositionTarget* target = nullptr;
   IDCompositionVisual* root_visual = nullptr;
   IDCompositionEffectGroup* root_effect = nullptr;
-  // Permanent bottom-to-top Z-order containers under root_visual:
+  // Permanent bottom-to-top Z-order containers under root_visual (#62 Stage 3):
   //   ag_layer (App Grid) < th_layer (Workspace Thumbnails) < cards_layer
-  //   (Workspace Cards + Shadows). Guarantees App Grid can never appear above
-  //   workspace thumbnails or workspace cards regardless of attach order.
+  //   (Workspace Cards + Shadows) < chrome_layer (reserved top anchor).
+  // Guarantees visual ordering can never invert regardless of attach order.
   IDCompositionVisual* ag_layer = nullptr;
   IDCompositionVisual* th_layer = nullptr;
   IDCompositionVisual* cards_layer = nullptr;
-  IDCompositionRectangleClip* cards_clip = nullptr;
-  bool cards_clip_active = false;
-  float cards_clip_l = 0.0f;
-  float cards_clip_t = 0.0f;
-  float cards_clip_r = 0.0f;
-  float cards_clip_b = 0.0f;
+  IDCompositionVisual* chrome_layer = nullptr;
   std::vector<CardVisualSlot> slots;
 
   // Dedicated reusable GPU surface for Stage A live wallpaper frames.
@@ -841,12 +852,7 @@ struct DCompWallpaperLayer::Impl {
     live_w = 0;
     live_h = 0;
     live_seq = 0;
-    safe_release(cards_clip);
-    cards_clip_active = false;
-    cards_clip_l = 0.0f;
-    cards_clip_t = 0.0f;
-    cards_clip_r = 0.0f;
-    cards_clip_b = 0.0f;
+    safe_release(chrome_layer);
     safe_release(cards_layer);
     safe_release(th_layer);
     safe_release(ag_layer);
@@ -884,6 +890,24 @@ struct DCompWallpaperLayer::Impl {
       }
     }
     return live_hwnd != nullptr;
+  }
+
+  void sync_live_hwnd_cloak_to_parent() {
+    if (live_hwnd == nullptr || hwnd == nullptr)
+      return;
+    DWORD parent_cloaked = 0;
+    DWORD live_cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &parent_cloaked,
+                                        sizeof(parent_cloaked))) &&
+        SUCCEEDED(DwmGetWindowAttribute(live_hwnd, DWMWA_CLOAKED, &live_cloaked,
+                                        sizeof(live_cloaked)))) {
+      const bool parent_app_cloaked = (parent_cloaked & 0x1u) != 0;
+      const bool live_app_cloaked = (live_cloaked & 0x1u) != 0;
+      if (parent_app_cloaked != live_app_cloaked) {
+        BOOL c = parent_app_cloaked ? TRUE : FALSE;
+        DwmSetWindowAttribute(live_hwnd, DWMWA_CLOAK, &c, sizeof(c));
+      }
+    }
   }
 
   void clear_live_dwm_thumbs() {
@@ -1002,7 +1026,8 @@ bool DCompWallpaperLayer::ensure_created(const RECT& mon_rect) {
       FAILED(sd.dcomp_dev->CreateEffectGroup(&impl_->root_effect)) ||
       FAILED(sd.dcomp_dev->CreateVisual(&impl_->ag_layer)) ||
       FAILED(sd.dcomp_dev->CreateVisual(&impl_->th_layer)) ||
-      FAILED(sd.dcomp_dev->CreateVisual(&impl_->cards_layer))) {
+      FAILED(sd.dcomp_dev->CreateVisual(&impl_->cards_layer)) ||
+      FAILED(sd.dcomp_dev->CreateVisual(&impl_->chrome_layer))) {
     impl_->destroy_all();
     return false;
   }
@@ -1014,6 +1039,7 @@ bool DCompWallpaperLayer::ensure_created(const RECT& mon_rect) {
   impl_->root_visual->AddVisual(impl_->ag_layer, TRUE, nullptr);
   impl_->root_visual->AddVisual(impl_->th_layer, TRUE, impl_->ag_layer);
   impl_->root_visual->AddVisual(impl_->cards_layer, TRUE, impl_->th_layer);
+  impl_->root_visual->AddVisual(impl_->chrome_layer, TRUE, impl_->cards_layer);
   impl_->root_effect->SetOpacity(impl_->opacity);
   if (impl_->opacity < 0.999f) {
     impl_->root_visual->SetEffect(impl_->root_effect);
@@ -1066,17 +1092,20 @@ void DCompWallpaperLayer::set_visible(bool visible, HWND insert_after) {
       const bool cur_live_vis = (IsWindowVisible(impl_->live_hwnd) != FALSE);
       if (want_live_vis != cur_live_vis) {
         if (want_live_vis) {
+          impl_->sync_live_hwnd_cloak_to_parent();
           SetWindowPos(impl_->live_hwnd, impl_->hwnd, 0, 0, 0, 0,
                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
                            SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
         } else {
           ShowWindow(impl_->live_hwnd, SW_HIDE);
         }
-      } else if (want_live_vis &&
-                 GetWindow(impl_->live_hwnd, GW_HWNDPREV) != impl_->hwnd) {
-        SetWindowPos(impl_->live_hwnd, impl_->hwnd, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
-                         SWP_NOOWNERZORDER);
+      } else if (want_live_vis) {
+        impl_->sync_live_hwnd_cloak_to_parent();
+        if (GetWindow(impl_->live_hwnd, GW_HWNDPREV) != impl_->hwnd) {
+          SetWindowPos(impl_->live_hwnd, impl_->hwnd, 0, 0, 0, 0,
+                       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                           SWP_NOOWNERZORDER);
+        }
       }
     }
     return;
@@ -1091,14 +1120,40 @@ void DCompWallpaperLayer::set_visible(bool visible, HWND insert_after) {
       ShowWindow(impl_->hwnd, SW_SHOWNA);
     }
     if (impl_->live_hwnd != nullptr && impl_->live_dwm_active) {
+      impl_->sync_live_hwnd_cloak_to_parent();
       SetWindowPos(impl_->live_hwnd, impl_->hwnd, 0, 0, 0, 0,
                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
                        SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
     }
   } else {
-    ShowWindow(impl_->hwnd, SW_HIDE);
-    if (impl_->live_hwnd != nullptr)
-      ShowWindow(impl_->live_hwnd, SW_HIDE);
+    // Hide live_hwnd BEFORE (or atomically with) hwnd (dcomp_hwnd): dcomp_hwnd
+    // hosts all app window DWM thumbnails while live_hwnd sits directly below
+    // it as a WS_EX_TOPMOST fullscreen live wallpaper. Hiding dcomp_hwnd first
+    // would expose live_hwnd's fullscreen wallpaper on top of all desktop
+    // windows for 1 frame whenever a DWM VBlank lands between the two calls.
+    constexpr UINT kHideFlags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE |
+                                SWP_NOZORDER | SWP_NOACTIVATE |
+                                SWP_NOOWNERZORDER;
+    const bool hide_live =
+        (impl_->live_hwnd != nullptr && IsWindowVisible(impl_->live_hwnd));
+    const bool hide_main = (IsWindowVisible(impl_->hwnd) != FALSE);
+    if (hide_live && hide_main) {
+      HDWP hdwp = BeginDeferWindowPos(2);
+      if (hdwp != nullptr)
+        hdwp = DeferWindowPos(hdwp, impl_->live_hwnd, nullptr, 0, 0, 0, 0,
+                              kHideFlags);
+      if (hdwp != nullptr)
+        hdwp = DeferWindowPos(hdwp, impl_->hwnd, nullptr, 0, 0, 0, 0,
+                              kHideFlags);
+      if (hdwp == nullptr || !EndDeferWindowPos(hdwp)) {
+        ShowWindow(impl_->live_hwnd, SW_HIDE);
+        ShowWindow(impl_->hwnd, SW_HIDE);
+      }
+    } else {
+      if (impl_->live_hwnd != nullptr)
+        ShowWindow(impl_->live_hwnd, SW_HIDE);
+      ShowWindow(impl_->hwnd, SW_HIDE);
+    }
   }
 }
 
@@ -1371,8 +1426,7 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
     bool using_live_dwm = false;
     if (card.live_dwm_hwnd != nullptr && IsWindow(card.live_dwm_hwnd) &&
         impl_->ensure_live_hwnd()) {
-      if (slot.live_thumb == nullptr ||
-          slot.live_thumb_source != card.live_dwm_hwnd) {
+      auto register_live_thumb = [&]() {
         slot.unregister_live_thumb();
         HTHUMBNAIL th = nullptr;
         if (SUCCEEDED(DwmRegisterThumbnail(impl_->live_hwnd, card.live_dwm_hwnd,
@@ -1386,6 +1440,25 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
             slot.live_thumb_src_size = sz;
           } else {
             DwmUnregisterThumbnail(th);
+          }
+        }
+      };
+      if (slot.live_thumb == nullptr ||
+          slot.live_thumb_source != card.live_dwm_hwnd) {
+        register_live_thumb();
+      } else {
+        // Refresh source size if the host window resized (e.g. display rotation)
+        // or the engine recreated its swapchain/surface.
+        const LONG hw = card.live_dwm_host_rect.right - card.live_dwm_host_rect.left;
+        const LONG hh = card.live_dwm_host_rect.bottom - card.live_dwm_host_rect.top;
+        if ((hw > 0 && std::abs(hw - slot.live_thumb_src_size.cx) > 2) ||
+            (hh > 0 && std::abs(hh - slot.live_thumb_src_size.cy) > 2)) {
+          SIZE sz{};
+          if (SUCCEEDED(DwmQueryThumbnailSourceSize(slot.live_thumb, &sz)) &&
+              sz.cx > 0 && sz.cy > 0) {
+            slot.live_thumb_src_size = sz;
+          } else {
+            register_live_thumb();
           }
         }
       }
@@ -1406,6 +1479,7 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
         const bool on_screen = clip_dwm_thumbnail_to_viewport(
             dst_rc, wa_src, mon_w, mon_h, &eff_dest, &eff_src);
         const bool want_vis = (on_screen && live_op > 0);
+        bool thumb_ok = true;
         if (!slot.live_thumb_visible && !want_vis) {
           // Off-screen or invisible: skip redundant DWM call.
         } else if (!slot.live_thumb_visible || !want_vis ||
@@ -1421,14 +1495,38 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
           p.rcDestination = eff_dest;
           p.rcSource = eff_src;
           p.fSourceClientAreaOnly = FALSE;
-          DwmUpdateThumbnailProperties(slot.live_thumb, &p);
-          slot.live_thumb_visible = want_vis;
-          slot.live_thumb_last_dest = eff_dest;
-          slot.live_thumb_last_src = eff_src;
-          slot.live_thumb_last_opacity = live_op;
+          HRESULT hr_upd = DwmUpdateThumbnailProperties(slot.live_thumb, &p);
+          if (FAILED(hr_upd)) {
+            // Live engine HWND recreated or lost thumbnail: retry once; if it
+            // still fails, fall back cleanly to static wallpaper instead of
+            // detaching bg/img visuals and showing a black screen.
+            register_live_thumb();
+            if (slot.live_thumb != nullptr) {
+              hr_upd = DwmUpdateThumbnailProperties(slot.live_thumb, &p);
+            }
+          }
+          if (SUCCEEDED(hr_upd) && slot.live_thumb != nullptr) {
+            slot.live_thumb_visible = want_vis;
+            slot.live_thumb_last_dest = eff_dest;
+            slot.live_thumb_last_src = eff_src;
+            slot.live_thumb_last_opacity = live_op;
+          } else {
+            slot.unregister_live_thumb();
+            thumb_ok = false;
+          }
         }
-        using_live_dwm = true;
-        any_live_dwm = true;
+        if (thumb_ok) {
+          using_live_dwm = true;
+          any_live_dwm = true;
+        }
+      }
+      if (using_live_dwm) {
+        const RECT dst_rc{
+            static_cast<LONG>(std::lround(card.left)),
+            static_cast<LONG>(std::lround(card.top)),
+            static_cast<LONG>(std::lround(card.right)),
+            static_cast<LONG>(std::lround(card.bottom)),
+        };
 
         // Keep clip_visual aligned to the exact integer card rect so antialiased
         // corner masks & optional highlight borders align seamlessly with DWM.
@@ -1572,6 +1670,7 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
       } else if (card.cairo_surface != nullptr) {
         img_surf = sd.get_or_upload_cairo(card.surface_key, card.cairo_surface,
                                           card.repeat_tile, mon_w, mon_h,
+                                          card.source_w, card.source_h,
                                           &tex_w, &tex_h);
         if (card.repeat_tile && img_surf != nullptr) {
           draw_x = card.left;
@@ -1679,17 +1778,20 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
     const bool cur_live_vis = (IsWindowVisible(impl_->live_hwnd) != FALSE);
     if (want_live_vis != cur_live_vis) {
       if (want_live_vis) {
+        impl_->sync_live_hwnd_cloak_to_parent();
         SetWindowPos(impl_->live_hwnd, impl_->hwnd, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
                          SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
       } else {
         ShowWindow(impl_->live_hwnd, SW_HIDE);
       }
-    } else if (want_live_vis &&
-               GetWindow(impl_->live_hwnd, GW_HWNDPREV) != impl_->hwnd) {
-      SetWindowPos(impl_->live_hwnd, impl_->hwnd, 0, 0, 0, 0,
-                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
-                       SWP_NOOWNERZORDER);
+    } else if (want_live_vis) {
+      impl_->sync_live_hwnd_cloak_to_parent();
+      if (GetWindow(impl_->live_hwnd, GW_HWNDPREV) != impl_->hwnd) {
+        SetWindowPos(impl_->live_hwnd, impl_->hwnd, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
+                         SWP_NOOWNERZORDER);
+      }
     }
   }
 
@@ -1701,63 +1803,6 @@ bool DCompWallpaperLayer::update_cards(const std::vector<DCompCardDesc>& cards,
     }
   }
   return true;
-}
-
-void DCompWallpaperLayer::set_cards_clip_rect(float left,
-                                              float top,
-                                              float right,
-                                              float bottom,
-                                              bool commit) {
-  if (impl_ == nullptr || impl_->cards_layer == nullptr)
-    return;
-  if (right <= left + 0.5f || bottom <= top + 0.5f) {
-    clear_cards_clip_rect(commit);
-    return;
-  }
-  auto& sd = shared_device();
-  if (!sd.ensure_ready() || sd.dcomp_dev == nullptr)
-    return;
-  if (impl_->cards_clip == nullptr) {
-    if (FAILED(sd.dcomp_dev->CreateRectangleClip(&impl_->cards_clip)) ||
-        impl_->cards_clip == nullptr) {
-      return;
-    }
-  }
-  const bool changed = !impl_->cards_clip_active ||
-                       std::abs(impl_->cards_clip_l - left) > 0.25f ||
-                       std::abs(impl_->cards_clip_t - top) > 0.25f ||
-                       std::abs(impl_->cards_clip_r - right) > 0.25f ||
-                       std::abs(impl_->cards_clip_b - bottom) > 0.25f;
-  if (!changed)
-    return;
-  impl_->cards_clip->SetLeft(left);
-  impl_->cards_clip->SetTop(top);
-  impl_->cards_clip->SetRight(right);
-  impl_->cards_clip->SetBottom(bottom);
-  if (!impl_->cards_clip_active) {
-    impl_->cards_layer->SetClip(impl_->cards_clip);
-    impl_->cards_clip_active = true;
-  }
-  impl_->cards_clip_l = left;
-  impl_->cards_clip_t = top;
-  impl_->cards_clip_r = right;
-  impl_->cards_clip_b = bottom;
-  if (commit)
-    sd.dcomp_dev->Commit();
-}
-
-void DCompWallpaperLayer::clear_cards_clip_rect(bool commit) {
-  if (impl_ == nullptr || impl_->cards_layer == nullptr ||
-      !impl_->cards_clip_active) {
-    return;
-  }
-  impl_->cards_layer->SetClip(static_cast<IDCompositionClip*>(nullptr));
-  impl_->cards_clip_active = false;
-  if (commit) {
-    auto& sd = shared_device();
-    if (sd.dcomp_dev != nullptr)
-      sd.dcomp_dev->Commit();
-  }
 }
 
 bool DCompWallpaperLayer::preupload_app_grid_overlay(
@@ -2081,6 +2126,12 @@ bool DCompWallpaperLayer::has_live_dwm_wallpaper() const {
          impl_->live_hwnd != nullptr;
 }
 
+bool DCompWallpaperLayer::has_all_anchor_layers() const {
+  return impl_ != nullptr && impl_->root_visual != nullptr &&
+         impl_->ag_layer != nullptr && impl_->th_layer != nullptr &&
+         impl_->cards_layer != nullptr && impl_->chrome_layer != nullptr;
+}
+
 void DCompWallpaperLayer::clear_live_dwm_wallpaper() {
   if (impl_ != nullptr)
     impl_->clear_live_dwm_thumbs();
@@ -2228,9 +2279,15 @@ bool DCompFadeOverlay::show_surface(cairo_surface_t* cairo_surface,
     return false;
   }
 
-  SetWindowPos(impl_->hwnd, insert_after != nullptr ? insert_after : HWND_TOPMOST,
-               screen_rect.left, screen_rect.top, w, h,
-               SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+  if (insert_after == nullptr || insert_after == HWND_TOPMOST) {
+    ShellLayerManager::instance().place_and_commit(
+        impl_->hwnd, ShellLayerBand::L3_InteractivePopover, nullptr,
+        &screen_rect, /*show_window=*/true, /*activate=*/false,
+        shell_layer_sub::kL3FadeOverlay, /*bump_activation=*/false);
+  } else {
+    SetWindowPos(impl_->hwnd, insert_after, screen_rect.left, screen_rect.top,
+                 w, h, SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+  }
   impl_->visible = true;
   return true;
 }
@@ -2258,18 +2315,383 @@ bool DCompFadeOverlay::set_opacity(float opacity) {
 void DCompFadeOverlay::hide() {
   if (impl_ == nullptr || !impl_->visible)
     return;
-  if (impl_->hwnd != nullptr && IsWindow(impl_->hwnd))
-    ShowWindow(impl_->hwnd, SW_HIDE);
+  if (impl_->hwnd != nullptr) {
+    ShellLayerManager::instance().unregister_window(impl_->hwnd);
+    if (IsWindow(impl_->hwnd))
+      ShowWindow(impl_->hwnd, SW_HIDE);
+  }
   impl_->visible = false;
 }
 
 void DCompFadeOverlay::destroy() {
-  if (impl_ != nullptr)
+  if (impl_ != nullptr) {
+    if (impl_->hwnd != nullptr)
+      ShellLayerManager::instance().unregister_window(impl_->hwnd);
     impl_->destroy_all();
+  }
 }
 
 bool DCompFadeOverlay::is_visible() const {
   return impl_ != nullptr && impl_->visible;
+}
+
+// ---------------------------------------------------------------------------
+// DCompOverviewChromeHost (#62 Stage 3: unified L5 lightweight GPU chrome host)
+// ---------------------------------------------------------------------------
+
+struct DCompOverviewChromeHost::Impl {
+  static constexpr size_t kSlotCount =
+      static_cast<size_t>(DCompOverviewChromeHost::Slot::Count);
+
+  struct SlotState {
+    IDCompositionVisual* visual = nullptr;
+    IDCompositionEffectGroup* effect = nullptr;
+    IDCompositionSurface* surface = nullptr;
+    int surf_w = 0;
+    int surf_h = 0;
+    RECT screen_rect{};
+    float last_alpha = -1.0f;
+    bool visible = false;
+    bool attached = false;
+    bool effect_attached = false;
+
+    void release_dcomp() {
+      safe_release(surface);
+      safe_release(effect);
+      safe_release(visual);
+      surf_w = 0;
+      surf_h = 0;
+      last_alpha = -1.0f;
+      visible = false;
+      attached = false;
+      effect_attached = false;
+      screen_rect = RECT{};
+    }
+  };
+
+  HWND hwnd = nullptr;
+  RECT bounds{};
+  bool hwnd_visible = false;
+  IDCompositionTarget* target = nullptr;
+  IDCompositionVisual* root_visual = nullptr;
+  SlotState slots[kSlotCount]{};
+
+  bool ensure_host() {
+    auto& sd = shared_device();
+    if (!sd.ensure_ready() || sd.dcomp_dev == nullptr ||
+        !ensure_layer_window_class()) {
+      return false;
+    }
+    if (hwnd == nullptr || !IsWindow(hwnd)) {
+      hwnd = CreateWindowExW(
+          WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW |
+              WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+          kDCompLayerClassName, L"WINOME L5 Chrome Overlay", WS_POPUP,
+          0, 0, 1, 1, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+      if (hwnd == nullptr)
+        return false;
+      BOOL no_peek = TRUE;
+      DwmSetWindowAttribute(hwnd, DWMWA_EXCLUDED_FROM_PEEK, &no_peek,
+                            sizeof(no_peek));
+    }
+    if (target == nullptr || root_visual == nullptr) {
+      release_dcomp();
+      if (FAILED(sd.dcomp_dev->CreateTargetForHwnd(hwnd, TRUE, &target)) ||
+          FAILED(sd.dcomp_dev->CreateVisual(&root_visual))) {
+        release_dcomp();
+        return false;
+      }
+      for (size_t i = 0; i < kSlotCount; ++i) {
+        if (FAILED(sd.dcomp_dev->CreateVisual(&slots[i].visual)) ||
+            FAILED(sd.dcomp_dev->CreateEffectGroup(&slots[i].effect))) {
+          release_dcomp();
+          return false;
+        }
+        slots[i].visual->SetBitmapInterpolationMode(
+            DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR);
+        IDCompositionVisual2* v2 = nullptr;
+        if (SUCCEEDED(slots[i].visual->QueryInterface(
+                __uuidof(IDCompositionVisual2),
+                reinterpret_cast<void**>(&v2))) &&
+            v2 != nullptr) {
+          v2->SetOpacityMode(DCOMPOSITION_OPACITY_MODE_MULTIPLY);
+          v2->Release();
+        }
+      }
+      target->SetRoot(root_visual);
+    }
+    return true;
+  }
+
+  void sync_layout_and_commit(bool allow_layer_commit) {
+    if (target == nullptr || root_visual == nullptr || hwnd == nullptr ||
+        !IsWindow(hwnd)) {
+      return;
+    }
+    auto& sd = shared_device();
+    if (sd.dcomp_dev == nullptr)
+      return;
+
+    bool any_vis = false;
+    RECT u{};
+    for (size_t i = 0; i < kSlotCount; ++i) {
+      if (!slots[i].visible || slots[i].surface == nullptr ||
+          slots[i].screen_rect.right <= slots[i].screen_rect.left ||
+          slots[i].screen_rect.bottom <= slots[i].screen_rect.top) {
+        continue;
+      }
+      if (!any_vis) {
+        u = slots[i].screen_rect;
+        any_vis = true;
+      } else {
+        u.left = std::min(u.left, slots[i].screen_rect.left);
+        u.top = std::min(u.top, slots[i].screen_rect.top);
+        u.right = std::max(u.right, slots[i].screen_rect.right);
+        u.bottom = std::max(u.bottom, slots[i].screen_rect.bottom);
+      }
+    }
+
+    if (!any_vis) {
+      for (size_t i = 0; i < kSlotCount; ++i) {
+        if (slots[i].attached && slots[i].visual != nullptr) {
+          root_visual->RemoveVisual(slots[i].visual);
+          slots[i].attached = false;
+        }
+      }
+      sd.dcomp_dev->Commit();
+      if (hwnd_visible) {
+        ShowWindow(hwnd, SW_HIDE);
+        hwnd_visible = false;
+      }
+      return;
+    }
+
+    // Re-attach visible visuals in strict bottom-to-top slot order:
+    // ThumbBadges (0) < DashLabel (1) < Caption (2) < Icon (3).
+    IDCompositionVisual* prev_vis = nullptr;
+    for (size_t i = 0; i < kSlotCount; ++i) {
+      auto& s = slots[i];
+      const bool want = s.visible && s.surface != nullptr &&
+                        s.screen_rect.right > s.screen_rect.left &&
+                        s.screen_rect.bottom > s.screen_rect.top;
+      if (!want) {
+        if (s.attached && s.visual != nullptr) {
+          root_visual->RemoveVisual(s.visual);
+          s.attached = false;
+        }
+        continue;
+      }
+      if (!s.attached) {
+        if (prev_vis == nullptr)
+          root_visual->AddVisual(s.visual, TRUE, nullptr);
+        else
+          root_visual->AddVisual(s.visual, TRUE, prev_vis);
+        s.attached = true;
+      }
+      const float ox = static_cast<float>(s.screen_rect.left - u.left);
+      const float oy = static_cast<float>(s.screen_rect.top - u.top);
+      const float sx = (s.surf_w > 0)
+                           ? static_cast<float>(s.screen_rect.right - s.screen_rect.left) /
+                                 static_cast<float>(s.surf_w)
+                           : 1.0f;
+      const float sy = (s.surf_h > 0)
+                           ? static_cast<float>(s.screen_rect.bottom - s.screen_rect.top) /
+                                 static_cast<float>(s.surf_h)
+                           : 1.0f;
+      const D2D_MATRIX_3X2_F mat = {sx, 0.0f, 0.0f, sy, ox, oy};
+      s.visual->SetTransform(mat);
+      prev_vis = s.visual;
+    }
+
+    sd.dcomp_dev->Commit();
+
+    const bool bounds_changed = !EqualRect(&bounds, &u);
+    const bool need_show = !hwnd_visible || !IsWindowVisible(hwnd);
+    bounds = u;
+    if (allow_layer_commit && need_show) {
+      HMONITOR mon = MonitorFromRect(&u, MONITOR_DEFAULTTONEAREST);
+      ShellLayerManager::instance().place_and_commit(
+          hwnd, ShellLayerBand::L5_OverviewChrome, mon, &u,
+          /*show_window=*/true, /*activate=*/false,
+          shell_layer_sub::kL5Icon, /*bump_activation=*/false);
+      hwnd_visible = true;
+    } else if (bounds_changed || need_show) {
+      UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+      if (need_show)
+        flags |= SWP_SHOWWINDOW;
+      SetWindowPos(hwnd, nullptr, u.left, u.top, u.right - u.left,
+                   u.bottom - u.top, flags);
+      hwnd_visible = true;
+    }
+  }
+
+  void release_dcomp() {
+    for (size_t i = 0; i < kSlotCount; ++i)
+      slots[i].release_dcomp();
+    safe_release(root_visual);
+    safe_release(target);
+  }
+
+  void destroy_all() {
+    release_dcomp();
+    if (hwnd != nullptr) {
+      ShellLayerManager::instance().unregister_window(hwnd);
+      if (IsWindow(hwnd))
+        DestroyWindow(hwnd);
+      hwnd = nullptr;
+    }
+    hwnd_visible = false;
+    bounds = RECT{};
+  }
+};
+
+DCompOverviewChromeHost::DCompOverviewChromeHost() : impl_(new Impl()) {}
+
+DCompOverviewChromeHost::~DCompOverviewChromeHost() {
+  if (impl_ != nullptr) {
+    impl_->destroy_all();
+    delete impl_;
+    impl_ = nullptr;
+  }
+}
+
+bool DCompOverviewChromeHost::set_slot_surface(Slot slot,
+                                               cairo_surface_t* cairo_surface) {
+  if (impl_ == nullptr || cairo_surface == nullptr)
+    return false;
+  const size_t idx = static_cast<size_t>(slot);
+  if (idx >= Impl::kSlotCount)
+    return false;
+  const int sw = cairo_image_surface_get_width(cairo_surface);
+  const int sh = cairo_image_surface_get_height(cairo_surface);
+  const int stride = cairo_image_surface_get_stride(cairo_surface);
+  const uint8_t* data = cairo_image_surface_get_data(cairo_surface);
+  if (sw <= 0 || sh <= 0 || stride <= 0 || data == nullptr)
+    return false;
+  if (!impl_->ensure_host())
+    return false;
+
+  auto& sd = shared_device();
+  auto& s = impl_->slots[idx];
+  if (s.surface == nullptr || s.surf_w != sw || s.surf_h != sh) {
+    safe_release(s.surface);
+    s.surf_w = 0;
+    s.surf_h = 0;
+    HRESULT hr = sd.dcomp_dev->CreateSurface(
+        static_cast<UINT>(sw), static_cast<UINT>(sh),
+        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED, &s.surface);
+    if (FAILED(hr) || s.surface == nullptr)
+      return false;
+    s.surf_w = sw;
+    s.surf_h = sh;
+    s.visual->SetContent(s.surface);
+  }
+  cairo_surface_flush(cairo_surface);
+  return sd.upload_bgrx_to_surface(s.surface, data, sw, sh, stride);
+}
+
+bool DCompOverviewChromeHost::show_slot(Slot slot,
+                                        int screen_x,
+                                        int screen_y,
+                                        int phys_w,
+                                        int phys_h,
+                                        float opacity) {
+  if (impl_ == nullptr || phys_w <= 0 || phys_h <= 0)
+    return false;
+  const size_t idx = static_cast<size_t>(slot);
+  if (idx >= Impl::kSlotCount || !impl_->ensure_host())
+    return false;
+  auto& s = impl_->slots[idx];
+  if (s.surface == nullptr)
+    return false;
+
+  const RECT next_rc{screen_x, screen_y, screen_x + phys_w, screen_y + phys_h};
+  const float alpha = std::clamp(opacity, 0.0f, 1.0f);
+  const bool was_vis = s.visible;
+  const bool rect_same = was_vis && (EqualRect(&s.screen_rect, &next_rc) != FALSE);
+  const bool alpha_same = was_vis && (std::fabs(s.last_alpha - alpha) <= 0.002f);
+  if (rect_same && alpha_same && impl_->hwnd_visible)
+    return true;
+
+  s.screen_rect = next_rc;
+  s.visible = true;
+  if (alpha >= 0.996f) {
+    if (s.effect_attached) {
+      s.visual->SetEffect(nullptr);
+      s.effect_attached = false;
+    }
+    s.last_alpha = 1.0f;
+  } else {
+    s.effect->SetOpacity(alpha);
+    s.last_alpha = alpha;
+    if (!s.effect_attached) {
+      s.visual->SetEffect(s.effect);
+      s.effect_attached = true;
+    }
+  }
+  impl_->sync_layout_and_commit(/*allow_layer_commit=*/!was_vis);
+  return true;
+}
+
+void DCompOverviewChromeHost::hide_slot(Slot slot) {
+  if (impl_ == nullptr)
+    return;
+  const size_t idx = static_cast<size_t>(slot);
+  if (idx >= Impl::kSlotCount || !impl_->slots[idx].visible)
+    return;
+  impl_->slots[idx].visible = false;
+  impl_->slots[idx].screen_rect = RECT{};
+  impl_->sync_layout_and_commit(/*allow_layer_commit=*/false);
+}
+
+void DCompOverviewChromeHost::hide_all() {
+  if (impl_ == nullptr)
+    return;
+  bool any = false;
+  for (size_t i = 0; i < Impl::kSlotCount; ++i) {
+    if (impl_->slots[i].visible) {
+      impl_->slots[i].visible = false;
+      impl_->slots[i].screen_rect = RECT{};
+      any = true;
+    }
+  }
+  if (any || impl_->hwnd_visible)
+    impl_->sync_layout_and_commit(/*allow_layer_commit=*/false);
+}
+
+bool DCompOverviewChromeHost::is_slot_visible(Slot slot) const {
+  if (impl_ == nullptr)
+    return false;
+  const size_t idx = static_cast<size_t>(slot);
+  return idx < Impl::kSlotCount && impl_->slots[idx].visible;
+}
+
+bool DCompOverviewChromeHost::any_visible() const {
+  if (impl_ == nullptr)
+    return false;
+  for (size_t i = 0; i < Impl::kSlotCount; ++i) {
+    if (impl_->slots[i].visible)
+      return true;
+  }
+  return false;
+}
+
+RECT DCompOverviewChromeHost::slot_screen_rect(Slot slot) const {
+  if (impl_ == nullptr)
+    return RECT{};
+  const size_t idx = static_cast<size_t>(slot);
+  if (idx >= Impl::kSlotCount || !impl_->slots[idx].visible)
+    return RECT{};
+  return impl_->slots[idx].screen_rect;
+}
+
+HWND DCompOverviewChromeHost::hwnd() const {
+  return impl_ != nullptr ? impl_->hwnd : nullptr;
+}
+
+void DCompOverviewChromeHost::destroy() {
+  if (impl_ != nullptr)
+    impl_->destroy_all();
 }
 
 void dcomp_wallpaper_clear_surface_cache() {

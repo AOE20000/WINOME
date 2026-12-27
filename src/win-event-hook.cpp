@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 
+#include "config.h"
 #include "native-taskbar.h"
 #include "system-worker-proxy.h"
 
@@ -38,6 +39,7 @@ constexpr int kOffscreenParkX = -32000;
 constexpr int kOffscreenParkY = -32000;
 
 std::atomic<DWORD> g_explorer_pid{0};
+std::atomic<bool> g_allow_snap_layouts_bar{true};
 std::atomic<HWND> g_hw_osd_hwnd{nullptr};
 std::atomic<HWND> g_hw_osd_candidate_hwnd{nullptr};
 std::atomic<HWND> g_hw_osd_rgn_hwnd{nullptr};
@@ -52,31 +54,34 @@ std::wstring window_title(HWND hwnd) {
   return std::wstring(buffer, static_cast<size_t>(len > 0 ? len : 0));
 }
 
-// Returns true if the executable image backing @hwnd is named @name.
-bool belongs_to_process(HWND hwnd, const wchar_t* name) {
+// Returns the executable basename (e.g. "StartMenuExperienceHost.exe") for @hwnd.
+std::wstring process_basename_for_hwnd(HWND hwnd) {
   DWORD pid = 0;
   GetWindowThreadProcessId(hwnd, &pid);
   if (pid == 0)
-    return false;
+    return {};
 
   HANDLE process =
       OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
   if (process == nullptr)
-    return false;
+    return {};
 
   wchar_t path[kPathBuffer] = {0};
   DWORD path_len = kPathBuffer;
   bool ok = QueryFullProcessImageNameW(process, 0, path, &path_len) != 0;
   CloseHandle(process);
   if (!ok)
-    return false;
+    return {};
 
   std::wstring full(path);
   size_t sep = full.find_last_of(L'\\');
-  std::wstring base = (sep != std::wstring::npos)
-                          ? full.substr(sep + 1)
-                          : full;
-  return _wcsicmp(base.c_str(), name) == 0;
+  return (sep != std::wstring::npos) ? full.substr(sep + 1) : full;
+}
+
+// Returns true if the executable image backing @hwnd is named @name.
+bool belongs_to_process(HWND hwnd, const wchar_t* name) {
+  const std::wstring base = process_basename_for_hwnd(hwnd);
+  return !base.empty() && _wcsicmp(base.c_str(), name) == 0;
 }
 
 // Fast cached explorer.exe PID check to avoid OpenProcess +
@@ -114,8 +119,21 @@ bool belongs_to_explorer_fast(HWND hwnd) {
   return false;
 }
 
-// True when @hwnd is a fullscreen Alt-Tab/Task View switcher OR a half-screen
-// Snap Assist overlay (Win+Left/Right) that must NOT be suppressed like small
+bool is_top_snap_layout_bar_window(HWND hwnd) {
+  RECT r{};
+  if (!GetWindowRect(hwnd, &r) || is_offscreen_parked_rect(r))
+    return false;
+  HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO mi{};
+  mi.cbSize = sizeof(mi);
+  if (mon == nullptr || !GetMonitorInfoW(mon, &mi))
+    return false;
+  return is_top_snap_layout_bar_rect(r, mi.rcMonitor);
+}
+
+// True when @hwnd is a fullscreen Alt-Tab/Task View switcher, a half-screen
+// Snap Assist overlay (Win+Left/Right), or (when enabled in Settings) Windows
+// 11's top-center Snap Layouts bar that must NOT be suppressed like small
 // Explorer volume/brightness/notification flyouts.
 bool should_preserve_xaml_island(HWND hwnd) {
   RECT r;
@@ -130,7 +148,33 @@ bool should_preserve_xaml_island(HWND hwnd) {
   if (!GetMonitorInfoW(mon, &mi))
     return false;
 
-  return should_preserve_xaml_island_rect(r, mi.rcMonitor);
+  return should_preserve_xaml_island_rect(
+      r, mi.rcMonitor, g_allow_snap_layouts_bar.load(std::memory_order_acquire));
+}
+
+// Release any speculative 0x0 candidate cloak / region when a tracked XAML
+// island resolves to a preserved system overlay (such as Top Snap Layouts).
+void uncloak_preserved_xaml_island(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+  HWND cand = hwnd;
+  g_hw_osd_candidate_hwnd.compare_exchange_strong(cand, nullptr,
+                                                  std::memory_order_acq_rel);
+  HWND tracked = hwnd;
+  g_hw_osd_hwnd.compare_exchange_strong(tracked, nullptr,
+                                        std::memory_order_acq_rel);
+  HWND rgn_owner = hwnd;
+  if (g_hw_osd_rgn_hwnd.compare_exchange_strong(rgn_owner, nullptr,
+                                                std::memory_order_acq_rel)) {
+    SetWindowRgn(hwnd, nullptr, FALSE);
+  }
+  DWORD cloaked = 0;
+  if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked,
+                                      sizeof(cloaked))) &&
+      (cloaked & 0x1u) != 0) {
+    BOOL uncloak = FALSE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+  }
 }
 
 bool is_hardware_osd_window_rect(HWND hwnd, RECT* out_rect = nullptr) {
@@ -359,6 +403,9 @@ std::atomic<bool> g_session_locked{false};
 std::atomic<uint64_t> g_allow_native_flyout_until_tick{0};
 std::atomic<uint64_t> g_suppress_taskview_until_tick{0};
 std::atomic<HWND> g_cloaked_taskview_hwnd{nullptr};
+std::atomic<uint64_t> g_suppress_edge_popups_until_tick{0};
+constexpr size_t kMaxCloakedEdgePopups = 8;
+std::atomic<HWND> g_cloaked_edge_popups[kMaxCloakedEdgePopups]{};
 
 bool is_native_flyout_window_active() {
   return GetTickCount64() <
@@ -368,6 +415,80 @@ bool is_native_flyout_window_active() {
 bool is_taskview_suppression_active() {
   return GetTickCount64() <
          g_suppress_taskview_until_tick.load(std::memory_order_acquire);
+}
+
+bool is_edge_shell_suppression_active() {
+  return GetTickCount64() <
+         g_suppress_edge_popups_until_tick.load(std::memory_order_acquire);
+}
+
+void remember_cloaked_edge_popup(HWND hwnd) {
+  if (hwnd == nullptr)
+    return;
+  for (size_t i = 0; i < kMaxCloakedEdgePopups; ++i) {
+    if (g_cloaked_edge_popups[i].load(std::memory_order_acquire) == hwnd)
+      return;
+  }
+  for (size_t i = 0; i < kMaxCloakedEdgePopups; ++i) {
+    HWND cur = g_cloaked_edge_popups[i].load(std::memory_order_acquire);
+    if (cur == nullptr || !IsWindow(cur)) {
+      if (g_cloaked_edge_popups[i].compare_exchange_strong(
+              cur, hwnd, std::memory_order_acq_rel)) {
+        return;
+      }
+    }
+  }
+  HWND displaced =
+      g_cloaked_edge_popups[0].exchange(hwnd, std::memory_order_acq_rel);
+  if (displaced != nullptr && displaced != hwnd && IsWindow(displaced)) {
+    BOOL uncloak = FALSE;
+    DwmSetWindowAttribute(displaced, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+  }
+}
+
+void suppress_native_edge_popup_hwnd(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+  BOOL cloak = TRUE;
+  DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+  remember_cloaked_edge_popup(hwnd);
+  PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+  PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
+  ShowWindowAsync(hwnd, SW_HIDE);
+}
+
+bool maybe_suppress_native_edge_popup(HWND hwnd, const wchar_t* cls) {
+  if (!is_edge_shell_suppression_active() || is_native_flyout_window_active())
+    return false;
+  if (wcscmp(cls, kTaskbarClass) == 0 ||
+      wcscmp(cls, kSecondaryTaskbarClass) == 0) {
+    NativeTaskbar::rehide_now(hwnd);
+    return true;
+  }
+  if (wcscmp(cls, L"Windows.UI.Core.CoreWindow") != 0 &&
+      wcscmp(cls, kXamlIslandClass) != 0 &&
+      wcscmp(cls, L"WinUIDesktopWin32WindowClass") != 0 &&
+      wcscmp(cls, L"ApplicationFrameWindow") != 0 &&
+      wcscmp(cls, L"MultitaskingViewFrame") != 0 &&
+      wcscmp(cls, L"TopLevelWindowForOverflowXamlIsland") != 0 &&
+      wcscmp(cls, L"NotifyIconOverflowWindow") != 0) {
+    return false;
+  }
+  const std::wstring title = window_title(hwnd);
+  const std::wstring exe = process_basename_for_hwnd(hwnd);
+  if (is_native_edge_popup_process_or_class(exe.c_str(), cls, title.c_str())) {
+    suppress_native_edge_popup_hwnd(hwnd);
+    return true;
+  }
+  if (wcscmp(cls, kXamlIslandClass) == 0 && belongs_to_explorer_fast(hwnd)) {
+    if (g_allow_snap_layouts_bar.load(std::memory_order_acquire) &&
+        is_top_snap_layout_bar_window(hwnd)) {
+      return false;
+    }
+    suppress_native_edge_popup_hwnd(hwnd);
+    return true;
+  }
+  return false;
 }
 
 void dismiss_native_taskview_hwnd(HWND hwnd) {
@@ -477,6 +598,19 @@ void on_window_event(DWORD event, HWND hwnd) {
 
   const bool allow_flyout = is_native_flyout_window_active();
 
+  if (event == EVENT_SYSTEM_FOREGROUND) {
+    if (maybe_suppress_native_edge_popup(hwnd, cls))
+      return;
+    if (is_taskview_suppression_active() &&
+        (wcscmp(cls, L"MultitaskingViewFrame") == 0 ||
+         (wcscmp(cls, kXamlIslandClass) == 0 &&
+          belongs_to_explorer_fast(hwnd) &&
+          should_preserve_xaml_island(hwnd)))) {
+      dismiss_native_taskview_hwnd(hwnd);
+    }
+    return;
+  }
+
   switch (event) {
     case EVENT_OBJECT_UNCLOAKED: {
       if (wcscmp(cls, kTaskbarClass) == 0 ||
@@ -485,6 +619,8 @@ void on_window_event(DWORD event, HWND hwnd) {
         NativeTaskbar::on_uncloaked(hwnd);
         break;
       }
+      if (maybe_suppress_native_edge_popup(hwnd, cls))
+        break;
       // Only suppress native notification / Action Center CoreWindows from
       // ShellExperienceHost.exe — never kill Win+K Cast / Win+P Project or
       // user-invoked native flyouts.
@@ -503,8 +639,14 @@ void on_window_event(DWORD event, HWND hwnd) {
           (wcscmp(cls, L"MultitaskingViewFrame") == 0 ||
            (wcscmp(cls, kXamlIslandClass) == 0 &&
             belongs_to_explorer_fast(hwnd) &&
-            should_preserve_xaml_island(hwnd)))) {
+            should_preserve_xaml_island(hwnd) &&
+            !is_top_snap_layout_bar_window(hwnd)))) {
         dismiss_native_taskview_hwnd(hwnd);
+        break;
+      }
+      if (wcscmp(cls, kXamlIslandClass) == 0 &&
+          should_preserve_xaml_island(hwnd)) {
+        uncloak_preserved_xaml_island(hwnd);
         break;
       }
       // Win11 singleton hardware volume/brightness OSD reappears via uncloak
@@ -558,12 +700,21 @@ void on_window_event(DWORD event, HWND hwnd) {
         break;
       }
 
+      if (maybe_suppress_native_edge_popup(hwnd, cls))
+        break;
+
       if (is_taskview_suppression_active() &&
           (wcscmp(cls, L"MultitaskingViewFrame") == 0 ||
            (wcscmp(cls, kXamlIslandClass) == 0 &&
             belongs_to_explorer_fast(hwnd) &&
-            should_preserve_xaml_island(hwnd)))) {
+            should_preserve_xaml_island(hwnd) &&
+            !is_top_snap_layout_bar_window(hwnd)))) {
         dismiss_native_taskview_hwnd(hwnd);
+        break;
+      }
+      if (wcscmp(cls, kXamlIslandClass) == 0 &&
+          should_preserve_xaml_island(hwnd)) {
+        uncloak_preserved_xaml_island(hwnd);
         break;
       }
 
@@ -616,6 +767,11 @@ void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
   if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF || hwnd == nullptr)
     return;
 
+  if (event == EVENT_SYSTEM_FOREGROUND) {
+    if (!is_edge_shell_suppression_active() && !is_taskview_suppression_active())
+      return;
+  }
+
   // Ultra-fast early exit for LOCATIONCHANGE: only tracked Explorer taskbars
   // (catches Win11 Explorer sliding an already-visible taskbar back onscreen
   // on wallpaper/theme changes), tracked hardware OSD, or newly created
@@ -658,6 +814,9 @@ void hook_thread_main() {
                       win_event_proc, 0, 0,
                       WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
       SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
+                      nullptr, win_event_proc, 0, 0,
+                      WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+      SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                       nullptr, win_event_proc, 0, 0,
                       WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
   };
@@ -708,7 +867,20 @@ void hook_thread_main() {
   g_hook_tid.store(0, std::memory_order_release);
 }
 
+void on_win_event_hook_config_changed(void*) {
+  win_event_hook_set_allow_snap_layouts_bar(
+      get_config().allow_windows_snap_bar);
+}
+
 }  // namespace
+
+void win_event_hook_set_allow_snap_layouts_bar(bool allow) {
+  g_allow_snap_layouts_bar.store(allow, std::memory_order_release);
+}
+
+bool win_event_hook_get_allow_snap_layouts_bar() {
+  return g_allow_snap_layouts_bar.load(std::memory_order_acquire);
+}
 
 void win_event_hook_set_session_locked(bool locked) {
   g_session_locked.store(locked, std::memory_order_release);
@@ -749,6 +921,32 @@ void win_event_hook_uncloak_suppressed_taskview() {
   }
 }
 
+void win_event_hook_suppress_edge_shell_popups(DWORD duration_ms) {
+  const uint64_t until = GetTickCount64() + static_cast<uint64_t>(duration_ms);
+  uint64_t prev =
+      g_suppress_edge_popups_until_tick.load(std::memory_order_relaxed);
+  while (until > prev &&
+         !g_suppress_edge_popups_until_tick.compare_exchange_weak(
+             prev, until, std::memory_order_release,
+             std::memory_order_relaxed)) {
+  }
+}
+
+bool win_event_hook_is_edge_shell_suppressed() {
+  return is_edge_shell_suppression_active();
+}
+
+void win_event_hook_uncloak_suppressed_edge_popups() {
+  for (size_t i = 0; i < kMaxCloakedEdgePopups; ++i) {
+    HWND h =
+        g_cloaked_edge_popups[i].exchange(nullptr, std::memory_order_acq_rel);
+    if (h != nullptr && IsWindow(h)) {
+      BOOL uncloak = FALSE;
+      DwmSetWindowAttribute(h, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+    }
+  }
+}
+
 void win_event_hook_suppress_hardware_osd_burst() {
   if (g_session_locked.load(std::memory_order_acquire))
     return;
@@ -758,12 +956,16 @@ void win_event_hook_suppress_hardware_osd_burst() {
 }
 
 void start_win_event_hook() {
+  win_event_hook_set_allow_snap_layouts_bar(
+      get_config().allow_windows_snap_bar);
+  add_config_listener(on_win_event_hook_config_changed, nullptr);
   if (!g_hook_thread.joinable())
     g_hook_thread = std::thread(hook_thread_main);
 }
 
 void restore_suppressed_shell_windows() {
   win_event_hook_uncloak_suppressed_taskview();
+  win_event_hook_uncloak_suppressed_edge_popups();
   EnumWindows(restore_xaml_top_proc, 0);
   g_hw_osd_hwnd.store(nullptr, std::memory_order_release);
   g_hw_osd_candidate_hwnd.store(nullptr, std::memory_order_release);
@@ -774,6 +976,7 @@ void restore_suppressed_shell_windows() {
 }
 
 void stop_win_event_hook() {
+  remove_config_listener(on_win_event_hook_config_changed, nullptr);
   DWORD tid = g_hook_tid.exchange(0, std::memory_order_acq_rel);
   if (tid != 0)
     PostThreadMessageW(tid, WM_QUIT, 0, 0);

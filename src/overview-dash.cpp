@@ -22,9 +22,11 @@
 #include "overview-secondary.h"
 #include "overview-trigger.h"
 #include "plugin-host.h"
+#include "shell-layer-manager.h"
 #include "shell-panel.h"
 #include "st-engine.h"
 #include "system-status.h"
+#include "ui-scale.h"
 #include "virtual-desktop.h"
 #include "workspace-manager.h"
 
@@ -491,7 +493,9 @@ dash_monitor_logical_width (HMONITOR monitor, int scale)
   }
   if (mw <= 0)
     mw = GetSystemMetrics (SM_CXSCREEN);
-  return mw > 0 ? std::max (mw / safe_scale, 1) : 0;
+  const MonitorUiScale ms = ui_scale_for_monitor (monitor, safe_scale);
+  const double eff = std::max (ms.effective_scale, 1.0);
+  return mw > 0 ? std::max (static_cast<int> (std::floor (mw / eff)), 1) : 0;
 }
 
 void
@@ -1036,9 +1040,10 @@ promote_dash_popover_hwnd_topmost (GtkWidget *popover)
     LONG_PTR ex = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
     if ((ex & WS_EX_TOPMOST) == 0)
       SetWindowLongPtrW (hwnd, GWL_EXSTYLE, ex | WS_EX_TOPMOST);
-    SetWindowPos (hwnd, HWND_TOPMOST, 0, 0, 0, 0,
-                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE |
-                      SWP_NOOWNERZORDER);
+    ShellLayerManager::instance ().place_and_commit (
+        hwnd, ShellLayerBand::L3_InteractivePopover, nullptr, nullptr,
+        /*show_window=*/false, /*activate=*/false, shell_layer_sub::kL3Popover,
+        /*bump_activation=*/true);
   }
 }
 

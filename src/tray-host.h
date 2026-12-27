@@ -386,9 +386,31 @@ bool tray_host_is_window_skipped(HWND hwnd);
 // TrayNotifyWnd child mirror its screen rectangle for accurate menu anchoring.
 void tray_host_set_panel_hwnd(HWND primary_panel_hwnd);
 
+// Pure helper (#63): decide whether tray_host_activate_item() should overwrite
+// st->anchor_rect with a fallback box around (screen_x, screen_y). Preserves an
+// exact widget anchor rect already set on the clicked monitor when it contains
+// the click point, while handling top/left edges where one coordinate is 0.
+inline bool should_update_tray_anchor_rect(bool has_existing,
+                                           const RECT& existing,
+                                           int screen_x,
+                                           int screen_y) {
+  if (screen_x == 0 && screen_y == 0)
+    return false;
+  if (has_existing && existing.right > existing.left &&
+      existing.bottom > existing.top &&
+      screen_x >= existing.left && screen_x <= existing.right &&
+      screen_y >= existing.top && screen_y <= existing.bottom) {
+    return false;
+  }
+  return true;
+}
+
 // Update the preferred screen rectangle returned to Shell_NotifyIconGetRect
 // (e.g. the clicked tray icon tile or top-bar tray anchor).
 void tray_host_set_anchor_rect(const RECT& screen_rect);
+
+// Resolve the owner PID for a self-hosted tray icon ID (0 if unknown).
+DWORD tray_host_item_pid(uint64_t id);
 
 // Returns true when a TaskbarCreated broadcast arrived shortly after our own
 // TrayHost::announce(), so main.cpp does not mistake it for an Explorer crash.

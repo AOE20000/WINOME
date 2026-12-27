@@ -35,6 +35,15 @@ namespace winome {
 namespace {
 
 constexpr size_t kMaxIpcPayloadBytes = 262144;
+constexpr size_t kMaxShellEventRing = 64;
+
+std::mutex g_shell_event_mu;
+std::vector<ShellIpcEvent> g_shell_events;
+std::atomic<uint64_t> g_shell_event_seq{0};
+std::atomic<uint64_t> g_shell_config_rev{0};
+std::atomic<uint64_t> g_shell_plugins_rev{0};
+std::atomic<uint64_t> g_shell_ui_slots_rev{0};
+std::atomic<uint64_t> g_shell_theme_rev{0};
 
 void append_json_escaped(const std::string& s, std::string* out) {
   out->push_back('"');
@@ -1106,6 +1115,8 @@ bool apply_config_kv_default(const std::string& key, const std::string& val) {
     ok = parse_bool_str(&cfg.show_ime_indicator);
   else if (key == "touch_gestures_enabled")
     ok = parse_bool_str(&cfg.touch_gestures_enabled);
+  else if (key == "allow_windows_snap_bar")
+    ok = parse_bool_str(&cfg.allow_windows_snap_bar);
   else if (key == "game_quiet_mode")
     ok = parse_bool_str(&cfg.game_quiet_mode);
   else if (key == "hot_corner_cooldown_ms") {
@@ -1264,6 +1275,44 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
   if (req.cmd == "status") {
     return build_status_json(cbs);
   }
+  if (req.cmd == "events.poll") {
+    const uint64_t after_seq =
+        req.index > 0 ? static_cast<uint64_t>(req.index) : 0;
+    const size_t limit =
+        req.count > 0 ? static_cast<size_t>(std::min(req.count, 64)) : 32;
+    const uint64_t latest = ipc_shell_event_latest_seq();
+    const auto evs = ipc_get_shell_events_since(after_seq, limit);
+    char hdr[256];
+    std::snprintf(
+        hdr, sizeof(hdr),
+        "{\"ok\":true,\"result\":{\"seq\":%llu,\"config_rev\":%llu,"
+        "\"plugins_rev\":%llu,\"ui_slots_rev\":%llu,\"theme_rev\":%llu,"
+        "\"events\":[",
+        static_cast<unsigned long long>(latest),
+        static_cast<unsigned long long>(
+            g_shell_config_rev.load(std::memory_order_acquire)),
+        static_cast<unsigned long long>(
+            g_shell_plugins_rev.load(std::memory_order_acquire)),
+        static_cast<unsigned long long>(
+            g_shell_ui_slots_rev.load(std::memory_order_acquire)),
+        static_cast<unsigned long long>(
+            g_shell_theme_rev.load(std::memory_order_acquire)));
+    std::string out(hdr);
+    for (size_t i = 0; i < evs.size(); ++i) {
+      if (i > 0)
+        out.push_back(',');
+      char sbuf[48];
+      std::snprintf(sbuf, sizeof(sbuf), "{\"seq\":%llu,\"topic\":",
+                    static_cast<unsigned long long>(evs[i].seq));
+      out += sbuf;
+      append_json_escaped(evs[i].topic, &out);
+      out += ",\"detail\":";
+      append_json_escaped(evs[i].detail, &out);
+      out.push_back('}');
+    }
+    out += "]}}";
+    return out;
+  }
   if (req.cmd == "logs.tail") {
     const uint64_t after_seq =
         req.index > 0 ? static_cast<uint64_t>(req.index) : 0;
@@ -1382,6 +1431,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
     if (!caller_can_admin_settings)
       return json_error("privileged_admin_denied: requires elevated client or WINOME Settings");
     const bool ok = cbs.theme_reload ? cbs.theme_reload() : false;
+    if (ok)
+      ipc_publish_shell_event("theme.changed");
     return ok ? "{\"ok\":true}" : json_error("theme reload unavailable");
   }
   if (req.cmd == "diagnostics.export") {
@@ -1476,6 +1527,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
     std::string err;
     const bool ok =
         cbs.plugin_action ? cbs.plugin_action(op, req.name, &err) : false;
+    if (ok)
+      ipc_publish_shell_event("plugins.changed", req.name);
     return ok ? "{\"ok\":true}"
               : json_error(err.empty() ? "plugin action unavailable" : err);
   }
@@ -1597,6 +1650,8 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
     }
     const bool ok = cbs.config_set ? cbs.config_set(req.name, req.value)
                                    : apply_config_kv_default(req.name, req.value);
+    if (ok)
+      ipc_publish_shell_event("config.changed", req.name);
     return ok ? "{\"ok\":true}" : json_error("invalid config key or value");
   }
   if (req.cmd == "config.reload") {
@@ -1606,6 +1661,7 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
       cbs.config_reload();
     else
       reload_config();
+    ipc_publish_shell_event("config.changed", "reload");
     return "{\"ok\":true}";
   }
   if (req.cmd == "desktop.list") {
@@ -2119,6 +2175,66 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
   }
 
   return json_error("unknown command");
+}
+
+uint64_t ipc_publish_shell_event(const std::string& topic,
+                                 const std::string& detail) {
+  if (topic.empty())
+    return ipc_shell_event_latest_seq();
+  const uint64_t seq =
+      g_shell_event_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
+  if (topic == "config.changed")
+    g_shell_config_rev.fetch_add(1, std::memory_order_acq_rel);
+  else if (topic == "plugins.changed")
+    g_shell_plugins_rev.fetch_add(1, std::memory_order_acq_rel);
+  else if (topic == "ui_slots.changed")
+    g_shell_ui_slots_rev.fetch_add(1, std::memory_order_acq_rel);
+  else if (topic == "theme.changed")
+    g_shell_theme_rev.fetch_add(1, std::memory_order_acq_rel);
+
+  {
+    std::lock_guard<std::mutex> lk(g_shell_event_mu);
+    if (g_shell_events.size() >= kMaxShellEventRing)
+      g_shell_events.erase(g_shell_events.begin());
+    g_shell_events.push_back(ShellIpcEvent{seq, topic, detail});
+  }
+
+  // Non-blocking push wake to any running winome-settings.exe instance
+  // (High-IL -> Medium-IL PostMessageW is allowed by UIPI and never stalls).
+  if (HWND settings_hwnd =
+          FindWindowW(kSettingsSingleInstanceClassName, nullptr)) {
+    PostMessageW(settings_hwnd, kShellSettingsEventMsg,
+                 static_cast<WPARAM>(seq), 0);
+  }
+  return seq;
+}
+
+uint64_t ipc_shell_event_latest_seq() {
+  return g_shell_event_seq.load(std::memory_order_acquire);
+}
+
+std::vector<ShellIpcEvent> ipc_get_shell_events_since(uint64_t after_seq,
+                                                      size_t limit) {
+  std::vector<ShellIpcEvent> out;
+  std::lock_guard<std::mutex> lk(g_shell_event_mu);
+  for (const auto& ev : g_shell_events) {
+    if (ev.seq <= after_seq)
+      continue;
+    out.push_back(ev);
+    if (limit > 0 && out.size() >= limit)
+      break;
+  }
+  return out;
+}
+
+void ipc_clear_shell_events_for_test() {
+  std::lock_guard<std::mutex> lk(g_shell_event_mu);
+  g_shell_events.clear();
+  g_shell_event_seq.store(0, std::memory_order_release);
+  g_shell_config_rev.store(0, std::memory_order_release);
+  g_shell_plugins_rev.store(0, std::memory_order_release);
+  g_shell_ui_slots_rev.store(0, std::memory_order_release);
+  g_shell_theme_rev.store(0, std::memory_order_release);
 }
 
 bool ipc_server_start(const IpcCallbacks& cbs) {

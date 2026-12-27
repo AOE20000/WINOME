@@ -19,7 +19,9 @@
 #include "host-utils.h"
 #include "monitor-manager.h"
 #include "overview.h"
+#include "shell-layer-manager.h"
 #include "st-engine.h"
+#include "ui-scale.h"
 #include "system-worker-proxy.h"
 #include "virtual-desktop.h"
 #include "win-event-hook.h"
@@ -181,6 +183,7 @@ osd_metrics ()
 }
 
 GtkWidget* g_window = nullptr;
+GtkWidget* g_osd_scale_bin = nullptr;
 GtkWidget* g_bg_area = nullptr;
 GtkWidget* g_media_box = nullptr;
 GtkWidget* g_icon_image = nullptr;
@@ -559,11 +562,15 @@ osd_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
         wp->y = g_want_rect.top;
         wp->cx = want_w;
         wp->cy = want_h;
-        wp->hwndInsertAfter = HWND_TOPMOST;
-        wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+        wp->flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+        if (!ShellLayerManager::instance ().is_committing ()) {
+          wp->hwndInsertAfter = HWND_TOPMOST;
+          wp->flags &= ~SWP_NOZORDER;
+        }
       }
     }
   } else if (msg == WM_NCDESTROY) {
+    ShellLayerManager::instance ().unregister_window (hwnd);
     RemovePropW (hwnd, kOsdOrigProcProp);
     if (orig != nullptr) {
       if (GetWindowLongPtrW (hwnd, GWLP_WNDPROC) ==
@@ -646,18 +653,28 @@ osd_present (bool ensure_visible = true)
     return;
 
   const UnifiedOsdMetrics& m = osd_metrics ();
+  HMONITOR mon = g_osd_monitor != nullptr
+                     ? g_osd_monitor
+                     : monitor_manager_active_monitor ();
+  const double resid =
+      (g_osd_scale_bin != nullptr)
+          ? winome_ui_scale_bin_sync_for_monitor (g_osd_scale_bin, mon)
+          : 1.0;
+
   int w = 1;
   int h = 1;
   measure_active_mode_size (&w, &h);
+  const int sw = std::max (1, static_cast<int> (std::ceil (w * resid)));
+  const int sh = std::max (1, static_cast<int> (std::ceil (h * resid)));
 
-  if (w != g_last_w || h != g_last_h) {
+  if (sw != g_last_w || sh != g_last_h) {
     gtk_widget_set_size_request (g_bg_area, w, h);
     if (g_ws_area != nullptr)
       gtk_widget_set_size_request (g_ws_area, w, h);
-    gtk_window_set_default_size (GTK_WINDOW (g_window), w, h);
+    gtk_window_set_default_size (GTK_WINDOW (g_window), sw, sh);
     gtk_widget_queue_resize (g_window);
-    g_last_w = w;
-    g_last_h = h;
+    g_last_w = sw;
+    g_last_h = sh;
   }
 
   if (!gtk_widget_get_realized (g_window))
@@ -665,9 +682,6 @@ osd_present (bool ensure_visible = true)
   if (g_hwnd == nullptr || !IsWindow (g_hwnd))
     return;
 
-  HMONITOR mon = g_osd_monitor != nullptr
-                     ? g_osd_monitor
-                     : monitor_manager_active_monitor ();
   MONITORINFO mi{};
   mi.cbSize = sizeof (mi);
   if (mon == nullptr || !GetMonitorInfoW (mon, &mi))
@@ -675,7 +689,7 @@ osd_present (bool ensure_visible = true)
 
   const int scale = std::max (1, gtk_widget_get_scale_factor (g_window));
   const RECT want = compute_osd_hwnd_rect (
-      mi.rcMonitor, w, h, m.margin_bottom, kShadowPad, scale);
+      mi.rcMonitor, sw, sh, m.margin_bottom * resid, kShadowPad * resid, scale);
   g_want_rect = want;
 
   // Never block the GTK main thread with synchronous VD COM calls: pin once
@@ -698,11 +712,13 @@ osd_present (bool ensure_visible = true)
             if (g_window != nullptr && gtk_widget_get_visible (g_window) &&
                 g_mode != OsdMode::None && g_hwnd != nullptr &&
                 IsWindow (g_hwnd)) {
-              SetWindowPos (g_hwnd, HWND_TOPMOST, g_want_rect.left,
-                            g_want_rect.top,
-                            g_want_rect.right - g_want_rect.left,
-                            g_want_rect.bottom - g_want_rect.top,
-                            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+              HMONITOR retry_mon = g_osd_monitor != nullptr
+                                       ? g_osd_monitor
+                                       : monitor_manager_active_monitor ();
+              ShellLayerManager::instance ().place_and_commit (
+                  g_hwnd, ShellLayerBand::L2_TransientFeedback, retry_mon,
+                  &g_want_rect, /*show_window=*/true, /*activate=*/false,
+                  shell_layer_sub::kL2Osd, /*bump_activation=*/true);
               sync_visual_opacity ();
             }
             return G_SOURCE_REMOVE;
@@ -711,9 +727,8 @@ osd_present (bool ensure_visible = true)
     }
   }
 
-  // Ensure WS_EX_TOPMOST is intact before promoting above Overview / Admin
-  // windows. Always issue SetWindowPos(HWND_TOPMOST) when presenting so the
-  // unified OSD can never remain buried behind an elevated window or Overview.
+  // Ensure WS_EX_TOPMOST is intact before promoting into L2 via
+  // ShellLayerManager (above Overview & panels, below L1 emergency modals).
   LONG_PTR ex = GetWindowLongPtrW (g_hwnd, GWL_EXSTYLE);
   if ((ex & WS_EX_TOPMOST) == 0) {
     SetWindowLongPtrW (g_hwnd, GWL_EXSTYLE,
@@ -726,11 +741,10 @@ osd_present (bool ensure_visible = true)
   const bool has_cur = GetWindowRect (g_hwnd, &cur_rect) != FALSE;
   const bool need_show = ensure_visible && !IsWindowVisible (g_hwnd);
   if (ensure_visible || !has_cur || !EqualRect (&cur_rect, &want) || need_show) {
-    UINT flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-    if (ensure_visible)
-      flags |= SWP_SHOWWINDOW;
-    SetWindowPos (g_hwnd, HWND_TOPMOST, want.left, want.top,
-                  want.right - want.left, want.bottom - want.top, flags);
+    ShellLayerManager::instance ().place_and_commit (
+        g_hwnd, ShellLayerBand::L2_TransientFeedback, mon, &want,
+        ensure_visible, /*activate=*/false, shell_layer_sub::kL2Osd,
+        /*bump_activation=*/ensure_visible);
   }
 }
 
@@ -936,7 +950,8 @@ osd_init ()
   gtk_widget_set_visible (g_ws_area, FALSE);
   gtk_overlay_add_overlay (GTK_OVERLAY (overlay), g_ws_area);
 
-  gtk_window_set_child (GTK_WINDOW (g_window), overlay);
+  g_osd_scale_bin = winome_ui_scale_bin_new (overlay);
+  gtk_window_set_child (GTK_WINDOW (g_window), g_osd_scale_bin);
 
   // Seed initial workspace index if the VD snapshot is already ready so the
   // very first switch is never swallowed as an initial sync event.

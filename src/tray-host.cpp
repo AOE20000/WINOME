@@ -1490,6 +1490,30 @@ std::vector<TrayIconEntry> tray_host_get_items() {
   return out;
 }
 
+DWORD tray_host_item_pid(uint64_t id) {
+  std::shared_ptr<TrayHostState> st;
+  {
+    std::lock_guard<std::mutex> lk(g_host_mu);
+    st = g_host_state;
+  }
+  if (st == nullptr || (id & kExplorerFallbackTrayIdBit) != 0)
+    return 0;
+
+  HWND target = nullptr;
+  {
+    std::lock_guard<std::mutex> lk(st->data_mu);
+    for (const auto& ic : st->icons) {
+      if (ic.id == id) {
+        target = ic.hwnd;
+        break;
+      }
+    }
+  }
+  if (target == nullptr || !IsWindow(target))
+    return 0;
+  return window_pid_local(target);
+}
+
 bool tray_host_prepare_foreground(uint64_t id) {
   std::shared_ptr<TrayHostState> st;
   {
@@ -1557,7 +1581,9 @@ bool tray_host_activate_item(uint64_t id,
         break;
       }
     }
-    if (target != nullptr && screen_x != 0 && screen_y != 0) {
+    if (target != nullptr &&
+        should_update_tray_anchor_rect(st->has_anchor_rect, st->anchor_rect,
+                                       screen_x, screen_y)) {
       st->anchor_rect =
           RECT{screen_x - 12, screen_y - 12, screen_x + 12, screen_y + 12};
       st->has_anchor_rect = true;

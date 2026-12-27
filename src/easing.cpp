@@ -4,6 +4,9 @@
 
 #include "easing.h"
 
+#include "anim-driver.h"
+#include "config.h"
+
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -256,10 +259,23 @@ tween_property (GtkWidget *widget, const TweenTarget &target,
     g_object_set_data (G_OBJECT (widget), key, nullptr);
   }
 
+  const WinomeConfig &cfg = get_config ();
+  const AnimPolicy policy =
+      AnimPolicy::make (cfg.animations_enabled, cfg.animation_speed_percent);
+  const int eff_ms = policy.scale_duration_ms_signed (duration_ms);
+  if (eff_ms <= 0) {
+    g_object_ref (widget);
+    apply_value (widget, target, target.to);
+    if (on_complete)
+      on_complete ();
+    g_object_unref (widget);
+    return;
+  }
+
   auto *st = new TweenState ();
   st->widget = widget;
   st->target = target;
-  st->duration_us = duration_ms * 1000;
+  st->duration_us = eff_ms * 1000;
   st->ease = ease;
   st->on_complete = std::move (on_complete);
 
