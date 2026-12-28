@@ -3,6 +3,8 @@
 
 #include "crash-dialog.h"
 #include "diagnostics-export.h"
+#include "json-lite.h"
+#include "win32-string.h"
 
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -33,28 +35,7 @@ enum CtrlId : int {
 };
 
 void append_json_escaped(const std::string& s, std::string* out) {
-  out->push_back('"');
-  for (unsigned char ch : s) {
-    switch (ch) {
-      case '"':  *out += "\\\""; break;
-      case '\\': *out += "\\\\"; break;
-      case '\b': *out += "\\b"; break;
-      case '\f': *out += "\\f"; break;
-      case '\n': *out += "\\n"; break;
-      case '\r': *out += "\\r"; break;
-      case '\t': *out += "\\t"; break;
-      default:
-        if (ch < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
-          *out += buf;
-        } else {
-          out->push_back(static_cast<char>(ch));
-        }
-        break;
-    }
-  }
-  out->push_back('"');
+  winome::append_json_quoted(s, out);
 }
 
 void skip_ws(const std::string& s, size_t* pos) {
@@ -185,19 +166,6 @@ void write_json_escaped_cstr(const char* src, char* dst, size_t cap, size_t* idx
     }
   }
   dst[(*idx)++] = '"';
-}
-
-std::wstring utf8_to_wide(const std::string& utf8) {
-  if (utf8.empty())
-    return {};
-  int need = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
-                                 static_cast<int>(utf8.size()), nullptr, 0);
-  if (need <= 0)
-    return {};
-  std::wstring out(static_cast<size_t>(need), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
-                      static_cast<int>(utf8.size()), out.data(), need);
-  return out;
 }
 
 std::string to_crlf_preview(const std::string& s) {

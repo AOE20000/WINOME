@@ -9,6 +9,7 @@
 #include "tray-host.h"
 #include "touchpad-gestures.h"
 #include "background-apps.h"
+#include "cairo-utils.h"
 #include "config.h"
 #include "crash-dialog.h"
 #include "debug-runtime.h"
@@ -21,7 +22,9 @@
 #include "host-utils.h"
 #include "hot-corner.h"
 #include "i18n.h"
+#include "json-lite.h"
 #include "jump-list.h"
+#include "win32-string.h"
 #include "winome-i18n.h"
 #include "live-wallpaper.h"
 #include "osd-window.h"
@@ -954,7 +957,14 @@ void test_app_grid_and_running_window_matching() {
       g_object_ref_sink(grid);
       CHECK(gtk_widget_get_halign(grid) == GTK_ALIGN_FILL);
       CHECK(gtk_widget_get_valign(grid) == GTK_ALIGN_FILL);
-      CHECK(gtk_widget_get_overflow(grid) == GTK_OVERFLOW_HIDDEN);
+      // App Grid stays unclipped so dragged app ghosts & hovered labels never
+      // clip against Dash or Overview siblings (page slides clip inside pager).
+      CHECK(gtk_widget_get_overflow(grid) == GTK_OVERFLOW_VISIBLE);
+      GtkWidget* drag_root = gtk_fixed_new();
+      g_object_ref_sink(drag_root);
+      winome::app_grid_set_drag_overlay_root(grid, drag_root);
+      winome::app_grid_set_drag_overlay_root(grid, nullptr);
+      g_object_unref(drag_root);
       winome::app_grid_set_query(grid, "");
       winome::app_grid_rebuild(grid, 1320, 670);
       winome::app_grid_set_transition_opacity(grid, true, 0.35);
@@ -11803,6 +11813,103 @@ int main() {
         // spandrel masks) while static cards keep shadow_root BELOW clip_visual.
         CHECK(winome::dcomp_card_shadow_above_clip(true));
         CHECK(!winome::dcomp_card_shadow_above_clip(false));
+
+        // L. Shared low-level utility headers (Item #64):
+        // win32-string.h, json-lite.h, cairo-utils.h
+        {
+          CHECK(winome::wide_to_utf8(static_cast<const wchar_t*>(nullptr)).empty());
+          CHECK(winome::wide_to_utf8(L"").empty());
+          CHECK(winome::wide_to_utf8(std::wstring()).empty());
+          CHECK(winome::utf8_to_wide(static_cast<const char*>(nullptr)).empty());
+          CHECK(winome::utf8_to_wide("").empty());
+          CHECK(winome::utf8_to_wide(std::string()).empty());
+
+          const std::wstring wsample = L"WINOME \u6982\u89c8 2026";
+          const std::string u8 = winome::wide_to_utf8(wsample);
+          CHECK(!u8.empty());
+          CHECK(winome::utf8_to_wide(u8) == wsample);
+          CHECK(winome::wide_to_utf8(wsample.c_str(), 6) == "WINOME");
+          CHECK(winome::utf8_to_wide("hello world", 5) == L"hello");
+
+          CHECK(winome::json_escape_raw("a\"b\\c\n\r\t\b\f") ==
+                "a\\\"b\\\\c\\n\\r\\t\\b\\f");
+          CHECK(winome::json_quote("hi\"\\") == "\"hi\\\"\\\\\"");
+          std::string ctrl;
+          ctrl.push_back('\x01');
+          ctrl.push_back('\x1f');
+          CHECK(winome::json_escape_raw(ctrl) == "\\u0001\\u001f");
+          std::string buf = "k:";
+          winome::append_json_quoted("v\n", &buf);
+          CHECK(buf == "k:\"v\\n\"");
+
+          cairo_surface_t* surf =
+              cairo_image_surface_create(CAIRO_FORMAT_ARGB32, 32, 20);
+          cairo_t* cr = cairo_create(surf);
+          winome::cairo_add_rounded_rect(cr, 2.0, 2.0, 28.0, 16.0, 8.0);
+          double x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = 0.0;
+          cairo_path_extents(cr, &x1, &y1, &x2, &y2);
+          CHECK(std::fabs(x1 - 2.0) < 0.05 && std::fabs(y1 - 2.0) < 0.05);
+          CHECK(std::fabs(x2 - 30.0) < 0.05 && std::fabs(y2 - 18.0) < 0.05);
+          cairo_new_path(cr);
+          winome::cairo_add_rounded_rect_corners(
+              cr, 1.0, 1.0, 20.0, 10.0, 4.0, 0.0, 4.0, 0.0);
+          cairo_path_extents(cr, &x1, &y1, &x2, &y2);
+          CHECK(std::fabs(x1 - 1.0) < 0.05 && std::fabs(y1 - 1.0) < 0.05);
+          CHECK(std::fabs(x2 - 21.0) < 0.05 && std::fabs(y2 - 11.0) < 0.05);
+          cairo_destroy(cr);
+          cairo_surface_destroy(surf);
+        }
+
+        // M. Start Menu & UWP immersive shell window restore policy:
+        {
+          CHECK(winome::is_uwp_shell_flyout_process(L"StartMenuExperienceHost.exe"));
+          CHECK(winome::is_uwp_shell_flyout_process(L"startmenuexperiencehost.exe"));
+          CHECK(winome::is_uwp_shell_flyout_process(L"SearchHost.exe"));
+          CHECK(winome::is_uwp_shell_flyout_process(L"ShellExperienceHost.exe"));
+          CHECK(winome::is_uwp_shell_flyout_process(L"Widgets.exe"));
+          CHECK(!winome::is_uwp_shell_flyout_process(L"notepad.exe"));
+          CHECK(!winome::is_uwp_shell_flyout_process(nullptr));
+
+          // Start Menu CoreWindow left SW_HIDE while DWM_CLOAKED_SHELL (0x2):
+          // silently restore WS_VISIBLE with zero flash.
+          const auto p_start_hidden =
+              winome::compute_uwp_shell_window_restore_plan(
+                  true, true, false, 0x2u, false, 1920, 1032);
+          CHECK(!p_start_hidden.clear_app_cloak);
+          CHECK(!p_start_hidden.clear_empty_region);
+          CHECK(p_start_hidden.restore_ws_visible);
+
+          // Start Menu CoreWindow left DWM_CLOAKED_APP | SHELL (0x3) while visible:
+          // clear APP cloak regardless of WS_VISIBLE.
+          const auto p_start_cloaked =
+              winome::compute_uwp_shell_window_restore_plan(
+                  true, true, true, 0x3u, true, 1920, 1032);
+          CHECK(p_start_cloaked.clear_app_cloak);
+          CHECK(p_start_cloaked.clear_empty_region);
+          CHECK(!p_start_cloaked.restore_ws_visible);
+
+          // Never force WS_VISIBLE when DWM_CLOAKED_SHELL (0x2) is NOT set
+          // (avoids popping Start Menu open visibly on exit).
+          const auto p_uncloaked_hidden =
+              winome::compute_uwp_shell_window_restore_plan(
+                  true, true, false, 0x1u, false, 1920, 1032);
+          CHECK(p_uncloaked_hidden.clear_app_cloak);
+          CHECK(!p_uncloaked_hidden.restore_ws_visible);
+
+          // Ignore 1x1 dummy CoreWindow hosts (e.g. Windows Shell Experience Host 1x1).
+          const auto p_dummy =
+              winome::compute_uwp_shell_window_restore_plan(
+                  true, true, false, 0x2u, false, 1, 1);
+          CHECK(!p_dummy.restore_ws_visible);
+
+          // Non-shell processes are never touched.
+          const auto p_other =
+              winome::compute_uwp_shell_window_restore_plan(
+                  false, true, false, 0x3u, true, 1920, 1080);
+          CHECK(!p_other.clear_app_cloak);
+          CHECK(!p_other.clear_empty_region);
+          CHECK(!p_other.restore_ws_visible);
+        }
       }
     }
   }

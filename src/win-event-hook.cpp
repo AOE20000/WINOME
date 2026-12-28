@@ -7,6 +7,7 @@
 
 #include <windows.h>
 #include <dwmapi.h>
+#include <glib.h>
 #include <psapi.h>
 
 #include <atomic>
@@ -17,6 +18,7 @@
 #include "config.h"
 #include "native-taskbar.h"
 #include "system-worker-proxy.h"
+#include "win32-string.h"
 
 namespace winome {
 
@@ -420,15 +422,37 @@ bool is_hardware_osd_window_rect(HWND hwnd, RECT* out_rect = nullptr) {
   return is_hardware_osd_flyout_rect(r, mi.rcMonitor);
 }
 
+void remember_cloaked_edge_popup(HWND hwnd);
+
 // Synchronously cloak via DWM (instant, does not wait for Explorer's message
 // queue) and hide top-level shell flyout @hwnd WITHOUT hiding its child XAML
-// Islands hosts (DesktopWindowContentBridge / InputSite). Explorer only calls
-// ShowWindow(top, SW_SHOW) when re-displaying its singleton volume/brightness
-// flyout and never re-shows hidden child bridges, so hiding child hosts would
-// leave the native Win11 flyout permanently invisible after WINOME exits.
+// Islands hosts (DesktopWindowContentBridge / InputSite) and WITHOUT ever
+// calling SW_HIDE on an AppContainer Windows.UI.Core.CoreWindow (stripping
+// WS_VISIBLE from StartMenuExperienceHost / SearchHost / ShellExperienceHost
+// CoreWindows prevents Windows from showing them again when it uncloaks
+// DWM_CLOAKED_SHELL).
 void suppress_window(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
   BOOL cloak = TRUE;
   DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+  wchar_t cls[kClassBuffer] = {0};
+  const bool is_core = (GetClassNameW(hwnd, cls, kClassBuffer) > 0 &&
+                        wcscmp(cls, kNotificationCenterClass) == 0);
+  if (is_core) {
+    remember_cloaked_edge_popup(hwnd);
+    const std::wstring title = window_title(hwnd);
+    // Dismiss interactive Action Center / Quick Settings flyouts cleanly via
+    // ESC while leaving passive toast banners cloaked without stripping
+    // WS_VISIBLE.
+    if (title.find(L"New notification") == std::wstring::npos &&
+        title.find(L"新通知") == std::wstring::npos &&
+        title.find(L"ToastNotification") == std::wstring::npos) {
+      PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+      PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
+    }
+    return;
+  }
   ShowWindowAsync(hwnd, SW_HIDE);
 }
 
@@ -620,12 +644,94 @@ BOOL CALLBACK restore_xaml_top_proc(HWND hwnd, LPARAM /*lparam*/) {
     // no stale flyout flashes on exit.
     EnumChildWindows(hwnd, restore_xaml_child_proc, 0);
   } else if (wcscmp(cls, kNotificationCenterClass) == 0 &&
-             !IsWindowVisible(hwnd) &&
              belongs_to_process(hwnd, kShellExperienceHost)) {
-    BOOL cloak = FALSE;
-    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked,
+                                        sizeof(cloaked))) &&
+        (cloaked & 0x1u) != 0) {
+      BOOL cloak = FALSE;
+      DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    }
   }
   return TRUE;
+}
+
+// EnumWindows() skips higher-ZBID immersive shell windows (ZBID_IMMERSIVE_*)
+// such as StartMenuExperienceHost.exe, SearchHost.exe, and
+// ShellExperienceHost.exe CoreWindows. Walk them explicitly via FindWindowExW
+// on exit / watchdog recovery so Start Menu, Search, Quick Settings, and
+// Notifications are never left DWM_CLOAKED_APP or SW_HIDE after WINOME exits.
+void restore_immersive_shell_windows() {
+  const wchar_t* kImmersiveClasses[] = {
+      L"Windows.UI.Core.CoreWindow",
+      L"XamlExplorerHostIslandWindow",
+      L"WinUIDesktopWin32WindowClass",
+      L"ApplicationFrameWindow",
+      L"MultitaskingViewFrame",
+  };
+  for (const wchar_t* target_cls : kImmersiveClasses) {
+    HWND cur = nullptr;
+    int guard = 0;
+    while ((cur = FindWindowExW(nullptr, cur, target_cls, nullptr)) != nullptr &&
+           guard++ < 2048) {
+      if (!IsWindow(cur))
+        continue;
+      if (wcscmp(target_cls, kXamlIslandClass) == 0) {
+        restore_xaml_top_proc(cur, 0);
+        continue;
+      }
+      if (wcscmp(target_cls, L"MultitaskingViewFrame") == 0) {
+        DWORD cloaked = 0;
+        if (SUCCEEDED(DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked,
+                                            sizeof(cloaked))) &&
+            (cloaked & 0x1u) != 0) {
+          BOOL uncloak = FALSE;
+          DwmSetWindowAttribute(cur, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+        }
+        continue;
+      }
+      const std::wstring exe = process_basename_for_hwnd(cur);
+      const bool is_shell_flyout = is_uwp_shell_flyout_process(exe.c_str());
+      if (!is_shell_flyout)
+        continue;
+
+      DWORD cloaked = 0;
+      (void)DwmGetWindowAttribute(cur, DWMWA_CLOAKED, &cloaked, sizeof(cloaked));
+      const bool vis = IsWindowVisible(cur) != FALSE;
+      RECT rgn_box{};
+      const bool has_empty_rgn = (GetWindowRgnBox(cur, &rgn_box) == NULLREGION);
+      RECT rc{};
+      const bool got_rc = GetWindowRect(cur, &rc) != FALSE;
+      const int rw = got_rc ? (rc.right - rc.left) : 0;
+      const int rh = got_rc ? (rc.bottom - rc.top) : 0;
+      const bool is_core = (wcscmp(target_cls, kNotificationCenterClass) == 0);
+
+      const UwpShellWindowRestorePlan plan =
+          compute_uwp_shell_window_restore_plan(
+              is_shell_flyout, is_core, vis, cloaked, has_empty_rgn, rw, rh);
+      if (plan.clear_empty_region)
+        SetWindowRgn(cur, nullptr, FALSE);
+      if (plan.clear_app_cloak) {
+        BOOL uncloak = FALSE;
+        DwmSetWindowAttribute(cur, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+      }
+      if (plan.restore_ws_visible)
+        ShowWindowAsync(cur, SW_SHOWNOACTIVATE);
+      EnumChildWindows(cur, restore_xaml_child_proc, 0);
+
+      if (plan.clear_app_cloak || plan.clear_empty_region ||
+          plan.restore_ws_visible) {
+        g_print("[shell-restore] restored UWP shell hwnd=%p exe=%s "
+                "clear_cloak=%d clear_rgn=%d restore_vis=%d "
+                "(was vis=%d cloaked=0x%lx rect=%dx%d)\n",
+                static_cast<void*>(cur), wide_to_utf8(exe).c_str(),
+                plan.clear_app_cloak ? 1 : 0,
+                plan.clear_empty_region ? 1 : 0,
+                plan.restore_ws_visible ? 1 : 0,
+                vis ? 1 : 0, static_cast<unsigned long>(cloaked), rw, rh);
+      }
+    }
+  }
 }
 
 std::atomic<bool> g_session_locked{false};
@@ -675,7 +781,8 @@ void remember_cloaked_edge_popup(HWND hwnd) {
   }
 }
 
-void suppress_native_edge_popup_hwnd(HWND hwnd, bool is_core_window = false) {
+void suppress_native_edge_popup_hwnd(HWND hwnd,
+                                     bool avoid_sw_hide = false) {
   if (hwnd == nullptr || !IsWindow(hwnd))
     return;
   BOOL cloak = TRUE;
@@ -684,9 +791,10 @@ void suppress_native_edge_popup_hwnd(HWND hwnd, bool is_core_window = false) {
   PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
   PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
   // Never call ShowWindowAsync(SW_HIDE) on an AppContainer
-  // Windows.UI.Core.CoreWindow: hiding it prevents UWP from processing
-  // VK_ESCAPE while leaving it permanently stuck as GetForegroundWindow().
-  if (!is_core_window)
+  // Windows.UI.Core.CoreWindow or UWP shell flyout host (Start Menu / Search /
+  // Quick Settings / Widgets): stripping WS_VISIBLE prevents Windows from
+  // showing the Start Menu again when it uncloaks DWM_CLOAKED_SHELL.
+  if (!avoid_sw_hide)
     ShowWindowAsync(hwnd, SW_HIDE);
 }
 
@@ -710,8 +818,10 @@ bool maybe_suppress_native_edge_popup(HWND hwnd, const wchar_t* cls) {
   const std::wstring title = window_title(hwnd);
   const std::wstring exe = process_basename_for_hwnd(hwnd);
   if (is_native_edge_popup_process_or_class(exe.c_str(), cls, title.c_str())) {
-    const bool is_core = (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0);
-    suppress_native_edge_popup_hwnd(hwnd, is_core);
+    const bool avoid_hide =
+        (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) ||
+        is_uwp_shell_flyout_process(exe.c_str());
+    suppress_native_edge_popup_hwnd(hwnd, avoid_hide);
     return true;
   }
   if (wcscmp(cls, kXamlIslandClass) == 0 && belongs_to_explorer_fast(hwnd)) {
@@ -1146,6 +1256,10 @@ bool win_event_hook_is_edge_shell_suppressed() {
   return is_edge_shell_suppression_active();
 }
 
+void win_event_hook_remember_cloaked_edge_popup(HWND hwnd) {
+  remember_cloaked_edge_popup(hwnd);
+}
+
 void win_event_hook_uncloak_suppressed_edge_popups() {
   for (size_t i = 0; i < kMaxCloakedEdgePopups; ++i) {
     HWND h =
@@ -1185,6 +1299,7 @@ void restore_suppressed_shell_windows() {
   win_event_hook_uncloak_suppressed_edge_popups();
   restore_suppressed_snap_bar_windows();
   EnumWindows(restore_xaml_top_proc, 0);
+  restore_immersive_shell_windows();
   g_hw_osd_hwnd.store(nullptr, std::memory_order_release);
   g_hw_osd_rgn_hwnd.store(nullptr, std::memory_order_release);
   for (size_t i = 0; i < kMaxWatchedXamls; ++i)

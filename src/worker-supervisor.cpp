@@ -2,6 +2,7 @@
 // Copyright (C) 2026 WINOME contributors
 
 #include "worker-supervisor.h"
+#include "win32-string.h"
 
 #include <algorithm>
 #include <chrono>
@@ -15,19 +16,6 @@ int64_t steady_now_ms() {
   return std::chrono::duration_cast<std::chrono::milliseconds>(
              std::chrono::steady_clock::now().time_since_epoch())
       .count();
-}
-
-std::wstring utf8_to_wide(const std::string& s) {
-  if (s.empty())
-    return {};
-  int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
-                              nullptr, 0);
-  if (n <= 0)
-    return {};
-  std::wstring out(static_cast<size_t>(n), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()),
-                      &out[0], n);
-  return out;
 }
 
 bool file_exists_w(const std::wstring& path) {

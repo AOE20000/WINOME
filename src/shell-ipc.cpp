@@ -9,6 +9,7 @@
 #include "config.h"
 #include "debug-runtime.h"
 #include "dev-modules.h"
+#include "json-lite.h"
 #include "perf-metrics.h"
 #include "plugin-host.h"
 #include "run-dialog.h"
@@ -46,28 +47,7 @@ std::atomic<uint64_t> g_shell_ui_slots_rev{0};
 std::atomic<uint64_t> g_shell_theme_rev{0};
 
 void append_json_escaped(const std::string& s, std::string* out) {
-  out->push_back('"');
-  for (unsigned char ch : s) {
-    switch (ch) {
-      case '"':  *out += "\\\""; break;
-      case '\\': *out += "\\\\"; break;
-      case '\b': *out += "\\b"; break;
-      case '\f': *out += "\\f"; break;
-      case '\n': *out += "\\n"; break;
-      case '\r': *out += "\\r"; break;
-      case '\t': *out += "\\t"; break;
-      default:
-        if (ch < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
-          *out += buf;
-        } else {
-          out->push_back(static_cast<char>(ch));
-        }
-        break;
-    }
-  }
-  out->push_back('"');
+  winome::append_json_quoted(s, out);
 }
 
 void skip_ws(const std::string& s, size_t* pos) {

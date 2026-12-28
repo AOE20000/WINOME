@@ -10,6 +10,7 @@
 #include "dev-modules.h"
 #include "host-utils.h"
 #include "i18n.h"
+#include "json-lite.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -80,28 +81,7 @@ std::string sanitize_utf8(const std::string& s) {
 }
 
 void append_json_escaped(const std::string& s, std::string* out) {
-  out->push_back('"');
-  for (unsigned char ch : s) {
-    switch (ch) {
-      case '"':  *out += "\\\""; break;
-      case '\\': *out += "\\\\"; break;
-      case '\b': *out += "\\b"; break;
-      case '\f': *out += "\\f"; break;
-      case '\n': *out += "\\n"; break;
-      case '\r': *out += "\\r"; break;
-      case '\t': *out += "\\t"; break;
-      default:
-        if (ch < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
-          *out += buf;
-        } else {
-          out->push_back(static_cast<char>(ch));
-        }
-        break;
-    }
-  }
-  out->push_back('"');
+  winome::append_json_quoted(s, out);
 }
 
 void skip_ws(const std::string& s, size_t* pos) {

@@ -3,7 +3,9 @@
 
 #include "debug-runtime.h"
 
+#include "json-lite.h"
 #include "virtual-desktop.h"
+#include "win32-string.h"
 
 #include <dwmapi.h>
 #include <glib.h>
@@ -44,28 +46,7 @@ DebugStore& dstore() {
 }
 
 void append_json_escaped(const std::string& s, std::string* out) {
-  out->push_back('"');
-  for (unsigned char ch : s) {
-    switch (ch) {
-      case '"':  *out += "\\\""; break;
-      case '\\': *out += "\\\\"; break;
-      case '\b': *out += "\\b"; break;
-      case '\f': *out += "\\f"; break;
-      case '\n': *out += "\\n"; break;
-      case '\r': *out += "\\r"; break;
-      case '\t': *out += "\\t"; break;
-      default:
-        if (ch < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
-          *out += buf;
-        } else {
-          out->push_back(static_cast<char>(ch));
-        }
-        break;
-    }
-  }
-  out->push_back('"');
+  winome::append_json_quoted(s, out);
 }
 
 void push_line_locked(DebugStore& s, const char* explicit_tag, std::string line) {
@@ -226,17 +207,6 @@ void glib_printerr_tee(const gchar* text) {
     std::lock_guard<std::mutex> lock(s.mu);
     flush_partial_locked(s, &s.pending_stderr, stderr, text, nullptr);
   }
-}
-
-std::string wide_to_utf8(const wchar_t* w) {
-  if (w == nullptr || w[0] == L'\0')
-    return {};
-  int need = WideCharToMultiByte(CP_UTF8, 0, w, -1, nullptr, 0, nullptr, nullptr);
-  if (need <= 1)
-    return {};
-  std::string out(static_cast<size_t>(need - 1), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w, -1, out.data(), need, nullptr, nullptr);
-  return out;
 }
 
 struct EnumWinCtx {

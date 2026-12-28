@@ -23,6 +23,7 @@
 #include "notifications.h"
 #include "overview-secondary.h"
 #include "plugin-host.h"
+#include "shell-context-menu.h"
 #include "shell-layer-manager.h"
 #include "st-engine.h"
 #include "swipe-tracker.h"
@@ -637,6 +638,15 @@ winome_app_grid_pager_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
   const bool moving =
       (self->anim_tick_id != 0 || self->swipe_tick_id != 0 ||
        std::fabs (self->pos - std::round (self->pos)) >= 0.002);
+  if (moving) {
+    // Clip horizontally while sliding between pages, keeping generous vertical
+    // headroom so hovered labels/tiles never clip at top or bottom.
+    const float pw = static_cast<float> (gtk_widget_get_width (widget));
+    const float ph = static_cast<float> (gtk_widget_get_height (widget));
+    graphene_rect_t clip_rc =
+        GRAPHENE_RECT_INIT (0.0f, -96.0f, std::max (pw, 1.0f), ph + 192.0f);
+    gtk_snapshot_push_clip (snapshot, &clip_rc);
+  }
   for (size_t i = 0; i < self->pages->size (); ++i) {
     GtkWidget *pg = (*self->pages)[i];
     if (pg == nullptr || !gtk_widget_get_child_visible (pg))
@@ -654,6 +664,8 @@ winome_app_grid_pager_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
     if (alpha < 0.995f)
       gtk_snapshot_pop (snapshot);
   }
+  if (moving)
+    gtk_snapshot_pop (snapshot);
 }
 
 gboolean
@@ -1214,6 +1226,7 @@ struct MainDragState {
   int pre_drag_page = 0;
   GtkWidget *src_tile = nullptr;
   GtkWidget *ghost = nullptr;
+  GtkWidget *ghost_host = nullptr;
   int ghost_size = 56;
   GtkWidget *drop_tile = nullptr;
   GtkWidget *folder_preview_tile = nullptr;
@@ -1279,6 +1292,7 @@ struct WinomeAppGrid {
   GtkWidget *prev_hint = nullptr;
   GtkWidget *next_hint = nullptr;
   GtkWidget *drag_layer = nullptr;
+  GtkWidget *drag_root_fixed = nullptr;
   GtkWidget *drop_indicator = nullptr;
   GtkWidget *center_box = nullptr;
   GtkWidget *pages_stack = nullptr;
@@ -1719,65 +1733,13 @@ GtkWidget *
 make_menu_button (const char *text, GCallback cb, gpointer data,
                   bool ellipsize = false)
 {
-  GtkWidget *btn = gtk_button_new ();
-  gtk_widget_add_css_class (btn, "popup-menu-item");
-  gtk_widget_set_hexpand (btn, TRUE);
-  GtkWidget *lbl = gtk_label_new (text);
-  gtk_label_set_xalign (GTK_LABEL (lbl), 0.0f);
-  if (ellipsize) {
-    gtk_label_set_ellipsize (GTK_LABEL (lbl), PANGO_ELLIPSIZE_END);
-    gtk_label_set_max_width_chars (GTK_LABEL (lbl), 28);
-  }
-  gtk_button_set_child (GTK_BUTTON (btn), lbl);
-  g_signal_connect (btn, "clicked", cb, data);
-  return btn;
+  return make_context_menu_item (text, cb, data, ellipsize, 28);
 }
 
 GtkWidget *
 make_menu_separator (void)
 {
-  GtkWidget *sep = gtk_separator_new (GTK_ORIENTATION_HORIZONTAL);
-  gtk_widget_add_css_class (sep, "popup-separator-menu-item-separator");
-  gtk_widget_set_margin_top (sep, 4);
-  gtk_widget_set_margin_bottom (sep, 4);
-  return sep;
-}
-
-void
-promote_popover_hwnd_topmost (GtkWidget *popover)
-{
-  if (popover == nullptr)
-    return;
-  GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (popover));
-  if (surf == nullptr)
-    return;
-  HWND hwnd = static_cast<HWND> (gdk_win32_surface_get_handle (surf));
-  if (hwnd == nullptr || !IsWindow (hwnd))
-    return;
-  LONG_PTR ex = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
-  SetWindowLongPtrW (hwnd, GWL_EXSTYLE,
-                     (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) &
-                         ~WS_EX_APPWINDOW);
-  ShellLayerManager::instance ().place_and_commit (
-      hwnd, ShellLayerBand::L3_InteractivePopover, nullptr, nullptr,
-      /*show_window=*/false, /*activate=*/false, shell_layer_sub::kL3Popover,
-      /*bump_activation=*/true);
-}
-
-static void
-clear_popover_initial_focus (GtkWidget *popover)
-{
-  if (popover == nullptr || !GTK_IS_WIDGET (popover))
-    return;
-  GtkRoot *root = gtk_widget_get_root (popover);
-  if (root != nullptr && GTK_IS_WINDOW (root)) {
-    GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
-    if (cur != nullptr &&
-        (cur == popover || gtk_widget_is_ancestor (cur, popover))) {
-      gtk_window_set_focus (GTK_WINDOW (root), nullptr);
-    }
-    gtk_window_set_focus_visible (GTK_WINDOW (root), FALSE);
-  }
+  return make_context_menu_separator ();
 }
 
 void
@@ -1785,38 +1747,7 @@ finalize_context_popover (WinomeAppGrid *self, GtkWidget *tile,
                           GtkWidget *popover, GtkWidget *box)
 {
   gtk_popover_set_child (GTK_POPOVER (popover), box);
-  GtkEventController *pk = gtk_event_controller_key_new ();
-  gtk_event_controller_set_propagation_phase (pk, GTK_PHASE_CAPTURE);
-  g_signal_connect (
-      pk, "key-pressed",
-      G_CALLBACK (+[] (GtkEventControllerKey *, guint keyval, guint,
-                       GdkModifierType, gpointer ud) -> gboolean {
-        GtkWidget *pop = GTK_WIDGET (ud);
-        if (keyval == GDK_KEY_Escape) {
-          gtk_popover_popdown (GTK_POPOVER (pop));
-          return GDK_EVENT_STOP;
-        }
-        if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab ||
-            keyval == GDK_KEY_Down || keyval == GDK_KEY_Up) {
-          if (GtkRoot *root = gtk_widget_get_root (pop)) {
-            if (GTK_IS_WINDOW (root)) {
-              gtk_window_set_focus_visible (GTK_WINDOW (root), TRUE);
-              GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
-              if (cur == nullptr ||
-                  (cur != pop && !gtk_widget_is_ancestor (cur, pop))) {
-                gtk_widget_child_focus (
-                    pop, (keyval == GDK_KEY_Up || keyval == GDK_KEY_ISO_Left_Tab)
-                             ? GTK_DIR_TAB_BACKWARD
-                             : GTK_DIR_TAB_FORWARD);
-                return GDK_EVENT_STOP;
-              }
-            }
-          }
-        }
-        return GDK_EVENT_PROPAGATE;
-      }),
-      popover);
-  gtk_widget_add_controller (popover, pk);
+  attach_context_popover_keyboard_nav (popover);
 
   g_signal_connect (
       popover, "closed", G_CALLBACK (+[] (GtkPopover *p, gpointer d) {
@@ -1836,37 +1767,10 @@ finalize_context_popover (WinomeAppGrid *self, GtkWidget *tile,
   g_object_add_weak_pointer (G_OBJECT (tile),
                              reinterpret_cast<gpointer *> (&self->menu_tile));
 
-  g_signal_connect (
-      popover, "map", G_CALLBACK (+[] (GtkWidget *p, gpointer G_GNUC_UNUSED) {
-        gtk_widget_set_opacity (p, 0.0);
-        tween_opacity (p, 0.0, 1.0, 140, Ease::ease_out_quad);
-        promote_popover_hwnd_topmost (p);
-        clear_popover_initial_focus (p);
-        g_object_ref (p);
-        g_idle_add_full (
-            G_PRIORITY_HIGH_IDLE,
-            [] (gpointer data) -> gboolean {
-              GtkWidget *pop = GTK_WIDGET (data);
-              promote_popover_hwnd_topmost (pop);
-              clear_popover_initial_focus (pop);
-              g_object_unref (pop);
-              return G_SOURCE_REMOVE;
-            },
-            p, nullptr);
-      }),
-      nullptr);
+  attach_context_popover_map_effects (popover, 140);
 
   self->active_menu = popover;
-  if (GtkRoot *root = gtk_widget_get_root (tile)) {
-    if (GdkSurface *ps = gtk_native_get_surface (GTK_NATIVE (root))) {
-      HWND ph = static_cast<HWND> (gdk_win32_surface_get_handle (ps));
-      if (ph != nullptr && IsWindow (ph) && GetForegroundWindow () != ph)
-        winome::acquire_shell_foreground (ph);
-    }
-  }
-  gtk_popover_popup (GTK_POPOVER (popover));
-  promote_popover_hwnd_topmost (popover);
-  clear_popover_initial_focus (popover);
+  popup_context_popover_with_foreground (popover, tile);
 }
 
 void
@@ -2792,7 +2696,7 @@ build_drag_ghost_widget (WinomeAppGrid *self, const AppGridItem &item,
   // bare shrunken icon texture (Dash icon size) with NO background box, NO
   // shadow, and NO text label.
   const int ghost_icon_sz =
-      std::clamp (static_cast<int> (std::lround (icon_size * 0.68)), 36, 64);
+      std::clamp (static_cast<int> (std::lround (icon_size * 0.68)), 36, 96);
   if (out_ghost_size != nullptr)
     *out_ghost_size = ghost_icon_sz;
 
@@ -5620,9 +5524,16 @@ cancel_main_drag (WinomeAppGrid *self, bool restore_layout)
   clear_main_src_tile (self);
   if (prev_src != nullptr && GTK_IS_WIDGET (prev_src))
     set_tile_scale_and_fade (self, prev_src, false, false, false);
-  if (d->ghost != nullptr && self->drag_layer != nullptr) {
-    gtk_fixed_remove (GTK_FIXED (self->drag_layer), d->ghost);
+  if (d->ghost != nullptr) {
+    GtkWidget *host = d->ghost_host != nullptr ? d->ghost_host : self->drag_layer;
+    if (host != nullptr && GTK_IS_FIXED (host) &&
+        gtk_widget_get_parent (d->ghost) == host) {
+      gtk_fixed_remove (GTK_FIXED (host), d->ghost);
+    } else if (gtk_widget_get_parent (d->ghost) != nullptr) {
+      gtk_widget_unparent (d->ghost);
+    }
     d->ghost = nullptr;
+    d->ghost_host = nullptr;
   }
   if (self->drop_indicator != nullptr)
     gtk_widget_set_visible (self->drop_indicator, FALSE);
@@ -5917,19 +5828,70 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
         (self->async != nullptr && self->async->built_icon_size > 0)
             ? self->async->built_icon_size
             : 80;
-    d->ghost = build_drag_ghost_widget (self, d->item, icon_sz, &d->ghost_size);
-    gtk_fixed_put (GTK_FIXED (self->drag_layer), d->ghost,
-                   d->start_x - d->ghost_size * 0.5,
-                   d->start_y - d->ghost_size * 0.5);
+    GtkWidget *host = self->drag_layer;
+    double host_scale = 1.0;
+    double gx = d->start_x;
+    double gy = d->start_y;
+    if (self->drag_root_fixed != nullptr &&
+        GTK_IS_FIXED (self->drag_root_fixed) &&
+        self->root_overlay != nullptr) {
+      graphene_point_t p0 = GRAPHENE_POINT_INIT (0.f, 0.f);
+      graphene_point_t p1 = GRAPHENE_POINT_INIT (100.f, 0.f);
+      graphene_point_t q0{}, q1{};
+      if (gtk_widget_compute_point (self->root_overlay, self->drag_root_fixed,
+                                    &p0, &q0) &&
+          gtk_widget_compute_point (self->root_overlay, self->drag_root_fixed,
+                                    &p1, &q1)) {
+        const double dist = std::hypot (q1.x - q0.x, q1.y - q0.y);
+        if (dist > 10.0)
+          host_scale = dist / 100.0;
+      }
+      graphene_point_t sp =
+          GRAPHENE_POINT_INIT (static_cast<float> (d->start_x),
+                               static_cast<float> (d->start_y));
+      graphene_point_t dp{};
+      if (gtk_widget_compute_point (self->root_overlay, self->drag_root_fixed,
+                                    &sp, &dp)) {
+        host = self->drag_root_fixed;
+        gx = dp.x;
+        gy = dp.y;
+      }
+    }
+    const int scaled_icon_sz =
+        std::max (36, static_cast<int> (std::lround (icon_sz * host_scale)));
+    d->ghost = build_drag_ghost_widget (self, d->item, scaled_icon_sz,
+                                        &d->ghost_size);
+    d->ghost_host = host;
+    if (host != nullptr && GTK_IS_FIXED (host)) {
+      gtk_fixed_put (GTK_FIXED (host), d->ghost, gx - d->ghost_size * 0.5,
+                     gy - d->ghost_size * 0.5);
+      gtk_widget_insert_before (d->ghost, host, nullptr);
+    }
     set_edge_hints_dnd (self, true, 0);
   }
 
   d->cur_x = d->start_x + offset_x;
   d->cur_y = d->start_y + offset_y;
-  if (d->ghost != nullptr && self->drag_layer != nullptr) {
-    gtk_fixed_move (GTK_FIXED (self->drag_layer), d->ghost,
-                    d->cur_x - d->ghost_size * 0.5,
-                    d->cur_y - d->ghost_size * 0.5);
+  if (d->ghost != nullptr) {
+    GtkWidget *host = d->ghost_host != nullptr ? d->ghost_host : self->drag_layer;
+    if (host != nullptr && GTK_IS_FIXED (host)) {
+      double gx = d->cur_x;
+      double gy = d->cur_y;
+      if (host == self->drag_root_fixed && self->root_overlay != nullptr) {
+        graphene_point_t sp =
+            GRAPHENE_POINT_INIT (static_cast<float> (d->cur_x),
+                                 static_cast<float> (d->cur_y));
+        graphene_point_t dp{};
+        if (gtk_widget_compute_point (self->root_overlay, host, &sp, &dp)) {
+          gx = dp.x;
+          gy = dp.y;
+        }
+      }
+      gtk_fixed_move (GTK_FIXED (host), d->ghost, gx - d->ghost_size * 0.5,
+                      gy - d->ghost_size * 0.5);
+      if (host == self->drag_root_fixed)
+        gtk_widget_insert_before (d->ghost, host, nullptr);
+    }
   }
 
   // Edge-dwell page flipping.
@@ -6747,6 +6709,12 @@ winome_app_grid_dispose (GObject *object)
   close_folder_dialog (self, true);
   finish_closing_folder_immediately (self);
   clear_menu_tile_highlight (self);
+  if (self->drag_root_fixed != nullptr) {
+    g_object_remove_weak_pointer (
+        G_OBJECT (self->drag_root_fixed),
+        reinterpret_cast<gpointer *> (&self->drag_root_fixed));
+    self->drag_root_fixed = nullptr;
+  }
   self->page_dots.clear ();
   G_OBJECT_CLASS (winome_app_grid_parent_class)->dispose (object);
 }
@@ -6828,7 +6796,7 @@ winome_app_grid_init (WinomeAppGrid *self)
   gtk_box_set_spacing (GTK_BOX (self), 0);
   gtk_widget_set_halign (GTK_WIDGET (self), GTK_ALIGN_FILL);
   gtk_widget_set_valign (GTK_WIDGET (self), GTK_ALIGN_FILL);
-  gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_HIDDEN);
+  gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
 
   self->root_overlay = gtk_overlay_new ();
   gtk_widget_set_hexpand (self->root_overlay, TRUE);
@@ -7327,14 +7295,7 @@ app_grid_close_menu (GtkWidget *grid)
     GtkWidget *pop = self->active_menu;
     self->active_menu = nullptr;
     clear_menu_tile_highlight (self);
-    // Hold a temporary ref across popdown so a synchronous "closed" signal
-    // unparenting the popover cannot finalize `pop` while GTK finishes
-    // popdown or before we check its parent.
-    g_object_ref (pop);
-    gtk_popover_popdown (GTK_POPOVER (pop));
-    if (gtk_widget_get_parent (pop) != nullptr)
-      gtk_widget_unparent (pop);
-    g_object_unref (pop);
+    safe_popdown_context_popover (pop);
   }
 }
 
@@ -7418,6 +7379,28 @@ app_grid_set_dash_drop_cb (GtkWidget *grid, AppGridDashDropCb cb,
   WinomeAppGrid *self = WINOME_APP_GRID (grid);
   self->on_dash_drop = cb;
   self->dash_drop_data = user_data;
+}
+
+void
+app_grid_set_drag_overlay_root (GtkWidget *grid, GtkWidget *root_fixed)
+{
+  if (grid == nullptr)
+    return;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  if (self->drag_root_fixed == root_fixed)
+    return;
+  if (self->drag_root_fixed != nullptr) {
+    g_object_remove_weak_pointer (
+        G_OBJECT (self->drag_root_fixed),
+        reinterpret_cast<gpointer *> (&self->drag_root_fixed));
+    self->drag_root_fixed = nullptr;
+  }
+  if (root_fixed != nullptr && GTK_IS_FIXED (root_fixed)) {
+    self->drag_root_fixed = root_fixed;
+    g_object_add_weak_pointer (
+        G_OBJECT (root_fixed),
+        reinterpret_cast<gpointer *> (&self->drag_root_fixed));
+  }
 }
 
 void

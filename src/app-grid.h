@@ -67,6 +67,9 @@ void app_grid_set_folder_toggled_cb (GtkWidget *grid,
                                      void *user_data);
 void app_grid_set_dash_drop_cb (GtkWidget *grid, AppGridDashDropCb cb,
                                 void *user_data);
+// Attach Overview's top-level GtkFixed root so dragged app/folder ghosts float
+// unclipped above the App Grid, Dash, Search bar, and all other Overview UI.
+void app_grid_set_drag_overlay_root (GtkWidget *grid, GtkWidget *root_fixed);
 // Reconcile App Grid layout immediately against current pinned_apps & disk
 // generation so Dash favorites and App Grid stay strictly disjoint.
 void app_grid_sync_pins (GtkWidget *grid);

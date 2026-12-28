@@ -274,6 +274,7 @@ GTK4_BUTTON_OVERRIDE = """
 #panel .panel-button {
   background-image: none;
   background-color: transparent;
+  background-clip: padding-box;
   outline: none;
   transition-property: background-color;
   transition-duration: 150ms;
@@ -297,6 +298,9 @@ GTK4_BUTTON_OVERRIDE = """
   border: none;
 }
 #panel .panel-button.clock-display .clock {
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
   transition-property: background-color;
   transition-duration: 150ms;
   transition-timing-function: ease;
@@ -562,6 +566,9 @@ entry.search-entry.search-dormant text {
 #panel .panel-button {
   padding: 0 12px;
   min-height: 0;
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background-clip: padding-box;
   outline: none;
   box-shadow: none;
 }
@@ -574,11 +581,21 @@ entry.search-entry.search-dormant text {
 /* GNOME keeps a panel button highlighted (:active / :overview) while its menu
    or the Activities overview / App Grid is open; GTK4 clears :active when the
    mouse is released. The host toggles "open" for popup menus while
-   #panelActivities paints its overview/hover pill and continuous workspace dots
-   in lockstep with overview.cpp. */
+   #panelActivities paints its 3px-inset pill and continuous workspace dots in
+   lockstep with overview.cpp. Keep every panel button's pill color, inset
+   (via border: 3px solid transparent + background-clip: padding-box), and
+   opacity curve (0.17 hover / 0.28 active-open / 0.32 open:hover) aligned 1:1
+   with #panelActivities. */
+#panel .panel-button:not(.clock-display):hover {
+  background-color: rgba(250, 250, 251, 0.17);
+}
+#panel .panel-button:not(.clock-display):active,
+#panel .panel-button:not(.clock-display):checked,
 #panel .panel-button:not(.clock-display).open {
   background-color: rgba(250, 250, 251, 0.28);
 }
+#panel .panel-button:not(.clock-display):active:hover,
+#panel .panel-button:not(.clock-display):checked:hover,
 #panel .panel-button:not(.clock-display).open:hover {
   background-color: rgba(250, 250, 251, 0.32);
 }
@@ -598,11 +615,18 @@ entry.search-entry.search-dormant text {
   box-shadow: none;
   transition: none;
 }
-#panel .panel-button.clock-display.open .clock {
-  background-color: rgba(255, 255, 255, 0.28);
+#panel .panel-button.clock-display:hover .clock {
+  background-color: rgba(250, 250, 251, 0.17);
 }
+#panel .panel-button.clock-display:active .clock,
+#panel .panel-button.clock-display:checked .clock,
+#panel .panel-button.clock-display.open .clock {
+  background-color: rgba(250, 250, 251, 0.28);
+}
+#panel .panel-button.clock-display:active:hover .clock,
+#panel .panel-button.clock-display:checked:hover .clock,
 #panel .panel-button.clock-display.open:hover .clock {
-  background-color: rgba(255, 255, 255, 0.32);
+  background-color: rgba(250, 250, 251, 0.32);
 }
 
 /* Strip GTK4 Default-dark button gradient/border bleed on GNOME UI controls

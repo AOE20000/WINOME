@@ -16,6 +16,7 @@
 #include "shell-layer-manager.h"
 #include "ui-scale.h"
 #include "virtual-desktop.h"
+#include "win32-string.h"
 
 #include <dwmapi.h>
 #include <gdk/win32/gdkwin32.h>
@@ -340,34 +341,6 @@ std::string trim_copy(const std::string& s) {
   while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])))
     --e;
   return s.substr(b, e - b);
-}
-
-std::wstring utf8_to_wide(const std::string& utf8) {
-  if (utf8.empty())
-    return {};
-  int need = MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
-                                 static_cast<int>(utf8.size()), nullptr, 0);
-  if (need <= 0)
-    return {};
-  std::wstring out(static_cast<size_t>(need), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, utf8.data(),
-                      static_cast<int>(utf8.size()), out.data(), need);
-  return out;
-}
-
-std::string wide_to_utf8(const std::wstring& w) {
-  if (w.empty())
-    return {};
-  int need = WideCharToMultiByte(CP_UTF8, 0, w.data(),
-                                 static_cast<int>(w.size()), nullptr, 0,
-                                 nullptr, nullptr);
-  if (need <= 0)
-    return {};
-  std::string out(static_cast<size_t>(need), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w.data(),
-                      static_cast<int>(w.size()), out.data(), need,
-                      nullptr, nullptr);
-  return out;
 }
 
 std::string format_win32_error_utf8(DWORD err) {
@@ -2031,6 +2004,24 @@ void run_dialog_shutdown_helper() {
 
 namespace {
 
+bool query_run_dialog_light_theme() {
+  const auto& cfg = get_config();
+  if (cfg.shell_theme_mode == "light")
+    return true;
+  if (cfg.shell_theme_mode != "auto")
+    return false;
+  DWORD val = 0;
+  DWORD sz = sizeof(val);
+  if (RegGetValueW(
+          HKEY_CURRENT_USER,
+          L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+          L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &val,
+          &sz) == ERROR_SUCCESS) {
+    return val != 0;
+  }
+  return false;
+}
+
 void standalone_load_shell_theme_css() {
   GdkDisplay* disp = gdk_display_get_default();
   if (disp == nullptr)
@@ -2044,6 +2035,53 @@ void standalone_load_shell_theme_css() {
   }
   gtk_css_provider_load_from_resource(s_theme_prov,
                                       "/org/winome/theme/gnome-shell-gtk4.css");
+  static GtkCssProvider* s_light_prov = nullptr;
+  if (s_light_prov == nullptr) {
+    s_light_prov = gtk_css_provider_new();
+    gtk_style_context_add_provider_for_display(
+        disp, GTK_STYLE_PROVIDER(s_light_prov),
+        GTK_STYLE_PROVIDER_PRIORITY_APPLICATION + 2);
+  }
+  if (query_run_dialog_light_theme()) {
+    static const char* kLightCss = R"(
+window#winomeRunDialogWindow {
+  color: #1e1e22;
+}
+.modal-dialog {
+  background-color: #fafafa;
+  color: #1e1e22;
+  border: 1px solid rgba(0, 0, 0, 0.14);
+  box-shadow: 0 12px 32px 0 rgba(0, 0, 0, 0.24);
+}
+.modal-dialog label {
+  color: #111114;
+}
+.modal-dialog.run-dialog entry.run-dialog-entry {
+  background-color: rgba(0, 0, 0, 0.08);
+  color: #111114;
+  caret-color: #111114;
+}
+.modal-dialog.run-dialog entry.run-dialog-entry:hover {
+  background-color: rgba(0, 0, 0, 0.11);
+  color: #111114;
+}
+.modal-dialog.run-dialog entry.run-dialog-entry:focus,
+.modal-dialog.run-dialog entry.run-dialog-entry:focus-within {
+  background-color: #ffffff;
+  color: #111114;
+  box-shadow: inset 0 0 0 2px @winome_focus_ring;
+}
+.modal-dialog.run-dialog .run-dialog-description {
+  color: rgba(30, 30, 34, 0.72);
+}
+.modal-dialog.run-dialog .run-dialog-description.run-dialog-error-text {
+  color: #c01c28;
+}
+)";
+    gtk_css_provider_load_from_string(s_light_prov, kLightCss);
+  } else {
+    gtk_css_provider_load_from_string(s_light_prov, "");
+  }
 }
 
 void standalone_spawn_fresh_shell(DWORD wait_pid, bool safe_mode) {

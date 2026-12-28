@@ -7,6 +7,7 @@
 #include "monitor-manager.h"
 #endif
 #include "host-utils.h"
+#include "win32-string.h"
 
 #ifndef WINOME_SHELL_MEDIA_PROXY
 #include <bcrypt.h>
@@ -899,30 +900,13 @@ load_shell_image_for_path (const std::wstring &path, int size)
 std::string
 app_wide_to_utf8 (const std::wstring &w)
 {
-  if (w.empty ())
-    return {};
-  int n = WideCharToMultiByte (CP_UTF8, 0, w.c_str (), (int)w.size (),
-                               nullptr, 0, nullptr, nullptr);
-  if (n <= 0)
-    return {};
-  std::string out ((size_t)n, '\0');
-  WideCharToMultiByte (CP_UTF8, 0, w.c_str (), (int)w.size (), out.data (), n,
-                       nullptr, nullptr);
-  return out;
+  return wide_to_utf8 (w);
 }
 
 std::wstring
 app_utf8_to_wide (const std::string &s)
 {
-  if (s.empty ())
-    return {};
-  int n = MultiByteToWideChar (CP_UTF8, 0, s.c_str (), (int)s.size (), nullptr,
-                               0);
-  if (n <= 0)
-    return {};
-  std::wstring out ((size_t)n, L'\0');
-  MultiByteToWideChar (CP_UTF8, 0, s.c_str (), (int)s.size (), out.data (), n);
-  return out;
+  return utf8_to_wide (s);
 }
 
 std::string

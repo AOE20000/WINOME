@@ -5,6 +5,7 @@
 // and canonical extension slot registry helpers (P5-3 & P5-4).
 
 #include "plugin-ui-schema.h"
+#include "json-lite.h"
 
 #include <algorithm>
 #include <cctype>
@@ -657,28 +658,7 @@ std::string make_plugin_ui_slot_key(const std::string& plugin_id,
 }
 
 void plugin_ui_append_json_escaped(const std::string& s, std::string* out) {
-  out->push_back('"');
-  for (unsigned char ch : s) {
-    switch (ch) {
-      case '"': *out += "\\\""; break;
-      case '\\': *out += "\\\\"; break;
-      case '\b': *out += "\\b"; break;
-      case '\f': *out += "\\f"; break;
-      case '\n': *out += "\\n"; break;
-      case '\r': *out += "\\r"; break;
-      case '\t': *out += "\\t"; break;
-      default:
-        if (ch < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
-          *out += buf;
-        } else {
-          out->push_back(static_cast<char>(ch));
-        }
-        break;
-    }
-  }
-  out->push_back('"');
+  winome::append_json_quoted(s, out);
 }
 
 std::string serialize_plugin_widget_json(const PluginWidgetSpec& w) {

@@ -288,6 +288,10 @@ bool winome_shell_query_windows_accent_rgb (uint32_t *out_rgb);
 // is enabled; returns false when default GNOME blue should be used.
 bool winome_shell_active_accent_rgba (GdkRGBA *out);
 
+// Returns true when the active WINOME shell theme is Light (either explicit
+// shell_theme_mode == "light" or "auto" with Windows light shell preference).
+bool winome_shell_is_light_theme (void);
+
 // Pure helper (unit-tested): adapt a raw Windows DWM accent color (0x00RRGGBB)
 // so it stays vivid and legible against dark (#2d2d30) or light (#fafafa) shell
 // surfaces while preserving its hue (mirrors Windows 11 AccentLight2 behavior

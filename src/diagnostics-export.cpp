@@ -3,6 +3,7 @@
 
 #include "diagnostics-export.h"
 
+#include "win32-string.h"
 #include "winome-version.h"
 
 #include <shlobj.h>
@@ -24,20 +25,6 @@ constexpr uint16_t kZipMethodDeflate = 8u;
 constexpr uint32_t kSigLocalHeader = 0x04034b50u;
 constexpr uint32_t kSigCentralHeader = 0x02014b50u;
 constexpr uint32_t kSigEndCentral = 0x06054b50u;
-
-std::string wide_to_utf8(const std::wstring& w) {
-  if (w.empty())
-    return {};
-  int need = WideCharToMultiByte(CP_UTF8, 0, w.data(),
-                                 static_cast<int>(w.size()), nullptr, 0,
-                                 nullptr, nullptr);
-  if (need <= 0)
-    return {};
-  std::string out(static_cast<size_t>(need), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
-                      out.data(), need, nullptr, nullptr);
-  return out;
-}
 
 void current_dos_datetime(uint16_t* out_time, uint16_t* out_date) {
   SYSTEMTIME st{};

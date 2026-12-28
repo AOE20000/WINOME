@@ -14,6 +14,7 @@
 #include "plugin-host.h"
 #include "shell-layer-manager.h"
 #include "shell-panel.h"
+#include "win32-string.h"
 
 #include <windows.h>
 #include <dwmapi.h>
@@ -69,17 +70,7 @@ struct CachedPidName {
 std::unordered_map<DWORD, CachedPidName> g_pid_name_cache;
 
 std::string fw_wide_to_utf8(const std::wstring& w) {
-  if (w.empty())
-    return {};
-  const int need = WideCharToMultiByte(
-      CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr,
-      nullptr);
-  if (need <= 0)
-    return {};
-  std::string out(static_cast<size_t>(need), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
-                      out.data(), need, nullptr, nullptr);
-  return out;
+  return winome::wide_to_utf8(w);
 }
 
 std::string resolve_process_basename_utf8(DWORD pid) {

@@ -15,11 +15,13 @@
 // + zero focus steal + rate-limited async virtual-desktop pinning.
 
 #include "osd-window.h"
+#include "cairo-utils.h"
 #include "fonts.h"
 #include "host-utils.h"
 #include "monitor-manager.h"
 #include "overview.h"
 #include "shell-layer-manager.h"
+#include "shell-panel.h"
 #include "st-engine.h"
 #include "ui-scale.h"
 #include "system-worker-proxy.h"
@@ -273,11 +275,7 @@ ease_out_quad (double t)
 void
 draw_capsule_path (cairo_t* cr, double x, double y, double w, double h)
 {
-  const double r = std::min (w, h) * 0.5;
-  cairo_new_sub_path (cr);
-  cairo_arc (cr, x + w - r, y + r, r, -G_PI_2, G_PI_2);
-  cairo_arc (cr, x + r, y + r, r, G_PI_2, 3.0 * G_PI_2);
-  cairo_close_path (cr);
+  cairo_add_rounded_rect (cr, x, y, w, h, std::min (w, h) * 0.5);
 }
 
 // Shared %osd_panel capsule backdrop + 3-layer elevation shadow.
@@ -320,12 +318,21 @@ draw_osd_backdrop (GtkDrawingArea* area G_GNUC_UNUSED,
     cairo_fill (cr);
   }
 
+  const bool light = winome_shell_is_light_theme ();
   draw_capsule_path (cr, x, y, w, h);
-  cairo_set_source_rgba (cr, m.bg_r, m.bg_g, m.bg_b, 0.96 * g_fade);
+  if (light) {
+    cairo_set_source_rgba (cr, 250.0 / 255.0, 250.0 / 255.0, 251.0 / 255.0,
+                           0.96 * g_fade);
+  } else {
+    cairo_set_source_rgba (cr, m.bg_r, m.bg_g, m.bg_b, 0.96 * g_fade);
+  }
   cairo_fill (cr);
 
   draw_capsule_path (cr, x + 0.5, y + 0.5, w - 1.0, h - 1.0);
-  cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, 0.08 * g_fade);
+  if (light)
+    cairo_set_source_rgba (cr, 0.0, 0.0, 0.0, 0.14 * g_fade);
+  else
+    cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, 0.08 * g_fade);
   cairo_set_line_width (cr, 1.0);
   cairo_stroke (cr);
 }
@@ -351,15 +358,27 @@ draw_bar_level (GtkDrawingArea* area G_GNUC_UNUSED,
   const double w = static_cast<double> (width);
   const double r = std::min (bar_h * 0.5, w * 0.5);
 
+  const bool light = winome_shell_is_light_theme ();
   draw_capsule_path (cr, 0.0, bar_y, w, bar_h);
-  cairo_set_source_rgba (cr, m.track_r, m.track_g, m.track_b, m.track_a);
+  if (light)
+    cairo_set_source_rgba (cr, 0.0, 0.0, 0.0, 0.16);
+  else
+    cairo_set_source_rgba (cr, m.track_r, m.track_g, m.track_b, m.track_a);
   cairo_fill (cr);
 
   const double end_x = osd_bar_fill_end_x (w, bar_h, g_level_cur, g_level_max);
   if (end_x > 0.0) {
     const double fill_w = std::clamp (end_x + r, 2.0 * r, w);
     draw_capsule_path (cr, 0.0, bar_y, fill_w, bar_h);
-    cairo_set_source_rgba (cr, m.fill_r, m.fill_g, m.fill_b, m.fill_a);
+    GdkRGBA accent{};
+    if (light) {
+      if (winome_shell_active_accent_rgba (&accent))
+        cairo_set_source_rgba (cr, accent.red, accent.green, accent.blue, 1.0);
+      else
+        cairo_set_source_rgba (cr, 30.0 / 255.0, 30.0 / 255.0, 34.0 / 255.0, 0.92);
+    } else {
+      cairo_set_source_rgba (cr, m.fill_r, m.fill_g, m.fill_b, m.fill_a);
+    }
     cairo_fill (cr);
   }
 }
@@ -381,14 +400,18 @@ draw_ws_dots (GtkDrawingArea* area G_GNUC_UNUSED,
     return;
   }
 
+  const bool light = winome_shell_is_light_theme ();
   const UnifiedOsdMetrics& m = osd_metrics ();
   double x = kShadowPad + m.ws_padding_x + m.ws_unit * 0.5;
   const double cy = static_cast<double> (height) * 0.5;
   for (int i = 0; i < g_ws_count; ++i) {
     const bool active = (i == g_ws_active);
     const double rad = (active ? m.ws_dot_active : m.ws_dot_inactive) * 0.5;
-    const double alpha = (active ? 1.0 : 0.5) * g_fade;
-    cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, alpha);
+    const double alpha = (active ? 1.0 : 0.45) * g_fade;
+    if (light)
+      cairo_set_source_rgba (cr, 30.0 / 255.0, 30.0 / 255.0, 34.0 / 255.0, alpha);
+    else
+      cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, alpha);
     cairo_arc (cr, x, cy, rad, 0.0, 2.0 * G_PI);
     cairo_fill (cr);
     x += m.ws_unit + m.ws_spacing;

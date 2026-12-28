@@ -39,7 +39,64 @@ void win_event_hook_uncloak_suppressed_taskview();
 // uncloaks any suppressed windows when the window expires or WINOME exits.
 void win_event_hook_suppress_edge_shell_popups(DWORD duration_ms = 1600);
 bool win_event_hook_is_edge_shell_suppressed();
+void win_event_hook_remember_cloaked_edge_popup(HWND hwnd);
 void win_event_hook_uncloak_suppressed_edge_popups();
+
+// Pure helper: returns true for Windows 10/11 AppContainer / UWP shell flyout
+// host processes (Start Menu, Search, Quick Settings / Notification Center,
+// Widgets) whose Windows.UI.Core.CoreWindow instances live in immersive Z-bands
+// skipped by EnumWindows() and must never be left SW_HIDE or DWM_CLOAKED_APP
+// when WINOME exits.
+inline bool is_uwp_shell_flyout_process(const wchar_t* exe_name) {
+  if (exe_name == nullptr || exe_name[0] == L'\0')
+    return false;
+  return _wcsicmp(exe_name, L"StartMenuExperienceHost.exe") == 0 ||
+         _wcsicmp(exe_name, L"SearchHost.exe") == 0 ||
+         _wcsicmp(exe_name, L"SearchApp.exe") == 0 ||
+         _wcsicmp(exe_name, L"ShellExperienceHost.exe") == 0 ||
+         _wcsicmp(exe_name, L"Widgets.exe") == 0 ||
+         _wcsicmp(exe_name, L"WidgetService.exe") == 0 ||
+         _wcsicmp(exe_name, L"WebExperienceHost.exe") == 0;
+}
+
+struct UwpShellWindowRestorePlan {
+  bool clear_app_cloak = false;
+  bool clear_empty_region = false;
+  bool restore_ws_visible = false;
+};
+
+// Pure helper: decides how restore_suppressed_shell_windows() should repair a
+// UWP shell flyout window on exit/recovery without flashing it visibly on
+// screen.
+// - DWM_CLOAKED_APP (0x1): always cleared regardless of WS_VISIBLE.
+// - Empty 0x0 GDI region: always cleared.
+// - WS_VISIBLE == FALSE on a CoreWindow that is still DWM_CLOAKED_SHELL (0x2)
+//   and larger than a 1x1 dummy host: silently re-enable WS_VISIBLE via
+//   SW_SHOWNOACTIVATE while DWM_CLOAKED_SHELL keeps it hidden, so Start Menu /
+//   Search / Notifications render immediately the next time Windows uncloaks
+//   DWM_CLOAKED_SHELL.
+inline UwpShellWindowRestorePlan compute_uwp_shell_window_restore_plan(
+    bool is_shell_flyout_proc,
+    bool is_core_window,
+    bool is_visible,
+    DWORD cloaked_flags,
+    bool has_empty_region,
+    int rect_w,
+    int rect_h) {
+  UwpShellWindowRestorePlan plan{};
+  if (!is_shell_flyout_proc)
+    return plan;
+  constexpr DWORD kDwmCloakedApp = 0x1u;
+  constexpr DWORD kDwmCloakedShell = 0x2u;
+  plan.clear_app_cloak = (cloaked_flags & kDwmCloakedApp) != 0;
+  plan.clear_empty_region = has_empty_region;
+  const bool non_dummy_rect = (rect_w > 1 || rect_h > 1);
+  if (is_core_window && !is_visible &&
+      (cloaked_flags & kDwmCloakedShell) != 0 && non_dummy_rect) {
+    plan.restore_ws_visible = true;
+  }
+  return plan;
+}
 
 // Pure helper: returns true for Windows native shell popups that can be
 // accidentally woken by single-finger bezel/edge touch swipes (bottom ->

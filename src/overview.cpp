@@ -78,8 +78,12 @@
 #include "overview-thumbs.h"
 #include "overview-trigger.h"
 #include "settings-window.h"
+#include "cairo-utils.h"
+#include "gtk-win32-utils.h"
+#include "shell-context-menu.h"
 #include "shell-layer-manager.h"
 #include "shell-panel.h"
+#include "win32-string.h"
 #include "st-engine.h"
 #include "ui-scale.h"
 #include "system-status.h"
@@ -341,20 +345,6 @@ static WallpaperStatSnap stat_file_snap (const std::wstring &path) {
   snap.size = (static_cast<uint64_t> (fad.nFileSizeHigh) << 32) |
               fad.nFileSizeLow;
   return snap;
-}
-
-std::string overview_wide_to_utf8 (const std::wstring &w) {
-  if (w.empty ())
-    return {};
-  const int need = WideCharToMultiByte (
-      CP_UTF8, 0, w.data (), static_cast<int> (w.size ()), nullptr, 0, nullptr,
-      nullptr);
-  if (need <= 0)
-    return {};
-  std::string out (static_cast<size_t> (need), '\0');
-  WideCharToMultiByte (CP_UTF8, 0, w.data (), static_cast<int> (w.size ()),
-                       out.data (), need, nullptr, nullptr);
-  return out;
 }
 
 // Shared hover-chrome close button toplevel + unified lightweight DComp L5
@@ -903,15 +893,6 @@ is_valid_monitor (HMONITOR mon)
   return GetMonitorInfoW (mon, &mi) != FALSE;
 }
 
-static void
-set_hwnd_cloaked (HWND hwnd, bool cloak)
-{
-  if (hwnd == nullptr || !IsWindow (hwnd))
-    return;
-  BOOL val = cloak ? TRUE : FALSE;
-  DwmSetWindowAttribute (hwnd, DWMWA_CLOAK, &val, sizeof (val));
-}
-
 static bool
 is_any_panel_hwnd (HWND h)
 {
@@ -1092,18 +1073,6 @@ hwnd_title_utf8 (HWND hwnd)
   if (n > 0)
     WideCharToMultiByte (CP_UTF8, 0, title, -1, out.data (), n, nullptr,
                          nullptr);
-  return out;
-}
-
-std::string
-wide_to_utf8 (const wchar_t *ws)
-{
-  if (ws == nullptr || ws[0] == L'\0')
-    return {};
-  int n = WideCharToMultiByte (CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
-  std::string out (n > 0 ? n - 1 : 0, '\0');
-  if (n > 0)
-    WideCharToMultiByte (CP_UTF8, 0, ws, -1, out.data (), n, nullptr, nullptr);
   return out;
 }
 
@@ -1558,7 +1527,7 @@ winome_app_grid_clip_init (WinomeAppGridClip *self)
   self->cached_page0_scale = 0;
   self->cached_page0_ui_scale = 1.0;
   self->capture_idle_source = 0;
-  gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_HIDDEN);
+  gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
 }
 
 static GtkWidget *
@@ -1869,21 +1838,6 @@ app_grid_clip_set_transition (GtkWidget *clip_widget, bool active,
 
 
 // --- wallpaper ----------------------------------------------------------------
-
-static std::string
-wide_to_utf8 (const std::wstring &ws)
-{
-  if (ws.empty ())
-    return {};
-  int need = WideCharToMultiByte (CP_UTF8, 0, ws.c_str (), -1, nullptr, 0,
-                                  nullptr, nullptr);
-  if (need <= 1)
-    return {};
-  std::string out (static_cast<size_t> (need - 1), '\0');
-  WideCharToMultiByte (CP_UTF8, 0, ws.c_str (), -1, out.data (), need,
-                       nullptr, nullptr);
-  return out;
-}
 
 static std::wstring
 monitor_rect_fallback_id (const RECT &rc)
@@ -2901,12 +2855,12 @@ load_wallpapers_sync_for_monitor (HMONITOR monitor,
       g_last_emitted_wp_color = rw.color_rgb;
       g_last_emitted_wp_mtime = cur_mtime;
       g_last_emitted_wp_size = cur_size;
-      const std::string wp_utf8 = overview_wide_to_utf8 (rw.path);
+      const std::string wp_utf8 = wide_to_utf8 (rw.path);
       if (!was_initialized) {
         winome::plugin_host_set_wallpaper_context (wp_utf8);
       } else if (wp_diff) {
         winome::plugin_host_emit_wallpaper_changed (
-            overview_wide_to_utf8 (mon_id), wp_utf8, rw.color_rgb);
+            wide_to_utf8 (mon_id), wp_utf8, rw.color_rgb);
       }
     }
   }
@@ -3113,12 +3067,12 @@ on_async_wallpaper_batch_ready (gpointer user_data)
         g_last_emitted_wp_size = 0;
       }
       const std::string wp_utf8 =
-          overview_wide_to_utf8 (primary_wp_resolved.path);
+          wide_to_utf8 (primary_wp_resolved.path);
       if (!was_initialized) {
         winome::plugin_host_set_wallpaper_context (wp_utf8);
       } else if (wp_diff) {
         winome::plugin_host_emit_wallpaper_changed (
-            overview_wide_to_utf8 (primary_wp_mon_id), wp_utf8,
+            wide_to_utf8 (primary_wp_mon_id), wp_utf8,
             primary_wp_resolved.color_rgb);
       }
     }
@@ -12417,13 +12371,7 @@ finish_hide (void)
   m_drag_end_us = 0;
   m_press_slot_hwnd = nullptr;
   m_press_slot_ws = -1;
-  if (m_window_menu_popover != nullptr) {
-    GtkWidget *pop = m_window_menu_popover;
-    m_window_menu_popover = nullptr;
-    gtk_popover_popdown (GTK_POPOVER (pop));
-    if (gtk_widget_get_parent (pop) != nullptr)
-      gtk_widget_unparent (pop);
-  }
+  close_window_slot_context_menu ();
   if (m_dash != nullptr) {
     overview_dash_close_menu (m_dash);
     overview_dash_clear_transient_states (m_dash);
@@ -12456,13 +12404,7 @@ finish_hide (void)
     gtk_widget_set_opacity (m_search, 1.0);
     gtk_widget_set_can_target (m_search, TRUE);
   }
-  if (m_window_menu_popover != nullptr) {
-    GtkWidget *pop = m_window_menu_popover;
-    m_window_menu_popover = nullptr;
-    gtk_popover_popdown (GTK_POPOVER (pop));
-    if (gtk_widget_get_parent (pop) != nullptr)
-      gtk_widget_unparent (pop);
-  }
+  close_window_slot_context_menu ();
   if (m_dash != nullptr) {
     cancel_tween (m_dash, TweenTarget::Kind::opacity);
     gtk_widget_set_opacity (m_dash, 1.0);
@@ -15244,8 +15186,10 @@ apply_search_fade_progress (double p)
   if (m_search_view_scale_bin != nullptr) {
     gtk_widget_set_opacity (m_search_view_scale_bin, p);
     gtk_widget_set_visible (m_search_view_scale_bin, p > 0.005 ? TRUE : FALSE);
-    if (m_search_view != nullptr)
+    if (m_search_view != nullptr) {
+      gtk_widget_set_opacity (m_search_view, 1.0);
       gtk_widget_set_visible (m_search_view, p > 0.005 ? TRUE : FALSE);
+    }
   } else if (m_search_view != nullptr) {
     gtk_widget_set_opacity (m_search_view, p);
     gtk_widget_set_visible (m_search_view, p > 0.005 ? TRUE : FALSE);
@@ -15865,6 +15809,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
                                on_app_grid_pins_changed_cb, this);
     app_grid_set_folder_toggled_cb (m_app_grid, on_app_grid_folder_toggled_cb, this);
     app_grid_set_dash_drop_cb (m_app_grid, on_app_grid_dash_drop_cb, this);
+    app_grid_set_drag_overlay_root (m_app_grid, m_root);
     app_grid_set_menu_closed_cb (
         m_app_grid,
         +[] (void *ud) {
@@ -16925,14 +16870,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       gtk_widget_set_opacity (m_search, 1.0);
       gtk_widget_set_can_target (m_search, TRUE);
     }
-    if (m_window_menu_popover != nullptr) {
-    GtkWidget *pop = m_window_menu_popover;
-    m_window_menu_popover = nullptr;
-    gtk_popover_popdown (GTK_POPOVER (pop));
-    if (gtk_widget_get_parent (pop) != nullptr)
-      gtk_widget_unparent (pop);
-  }
-  if (m_dash != nullptr) {
+    close_window_slot_context_menu ();
+    if (m_dash != nullptr) {
       cancel_tween (m_dash, TweenTarget::Kind::opacity);
       gtk_widget_set_opacity (m_dash, 1.0);
       gtk_widget_set_can_target (m_dash, TRUE);
@@ -16943,8 +16882,13 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     m_folder_dialog_open = false;
     if (m_search_view != nullptr) {
       overview_search_view_reset (m_search_view);
-      gtk_widget_set_opacity (m_search_view, 0.0);
+      gtk_widget_set_opacity (m_search_view,
+                              m_search_view_scale_bin != nullptr ? 1.0 : 0.0);
       gtk_widget_set_visible (m_search_view, FALSE);
+    }
+    if (m_search_view_scale_bin != nullptr) {
+      gtk_widget_set_opacity (m_search_view_scale_bin, 0.0);
+      gtk_widget_set_visible (m_search_view_scale_bin, FALSE);
     }
     if (m_ws_bg != nullptr || is_dcomp_wallpaper_active ())
       set_ws_bg_opacity (1.0);
@@ -17107,8 +17051,13 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       set_mini_opacity (0);
       if (m_search_view != nullptr) {
         overview_search_view_reset (m_search_view);
-        gtk_widget_set_opacity (m_search_view, 0.0);
+        gtk_widget_set_opacity (m_search_view,
+                                m_search_view_scale_bin != nullptr ? 1.0 : 0.0);
         gtk_widget_set_visible (m_search_view, FALSE);
+      }
+      if (m_search_view_scale_bin != nullptr) {
+        gtk_widget_set_opacity (m_search_view_scale_bin, 0.0);
+        gtk_widget_set_visible (m_search_view_scale_bin, FALSE);
       }
       if (m_ws_bg != nullptr || is_dcomp_wallpaper_active ()) {
         set_ws_bg_opacity (1.0);
@@ -17210,11 +17159,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     if (m_window_menu_popover != nullptr) {
       GtkWidget *pop = m_window_menu_popover;
       m_window_menu_popover = nullptr;
-      g_object_ref (pop);
-      gtk_popover_popdown (GTK_POPOVER (pop));
-      if (gtk_widget_get_parent (pop) != nullptr)
-        gtk_widget_unparent (pop);
-      g_object_unref (pop);
+      safe_popdown_context_popover (pop);
     }
   }
 
@@ -17898,97 +17843,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     }
 
     gtk_popover_set_child (GTK_POPOVER (popover), card);
-    auto clear_hud_initial_focus = [] (GtkWidget *pop) {
-      if (pop == nullptr || !GTK_IS_WIDGET (pop))
-        return;
-      if (GtkRoot *root = gtk_widget_get_root (pop)) {
-        if (GTK_IS_WINDOW (root)) {
-          GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
-          if (cur != nullptr &&
-              (cur == pop || gtk_widget_is_ancestor (cur, pop))) {
-            gtk_window_set_focus (GTK_WINDOW (root), nullptr);
-          }
-          gtk_window_set_focus_visible (GTK_WINDOW (root), FALSE);
-        }
-      }
-    };
-    GtkEventController *hud_keys = gtk_event_controller_key_new ();
-    gtk_event_controller_set_propagation_phase (hud_keys, GTK_PHASE_CAPTURE);
-    g_signal_connect (
-        hud_keys, "key-pressed",
-        G_CALLBACK (+[] (GtkEventControllerKey *, guint keyval, guint,
-                         GdkModifierType, gpointer ud) -> gboolean {
-          GtkWidget *pop = GTK_WIDGET (ud);
-          if (keyval == GDK_KEY_Escape) {
-            gtk_popover_popdown (GTK_POPOVER (pop));
-            return GDK_EVENT_STOP;
-          }
-          if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab ||
-              keyval == GDK_KEY_Left || keyval == GDK_KEY_Right ||
-              keyval == GDK_KEY_Up || keyval == GDK_KEY_Down) {
-            if (GtkRoot *root = gtk_widget_get_root (pop)) {
-              if (GTK_IS_WINDOW (root)) {
-                gtk_window_set_focus_visible (GTK_WINDOW (root), TRUE);
-                GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
-                if (cur == nullptr ||
-                    (cur != pop && !gtk_widget_is_ancestor (cur, pop))) {
-                  gtk_widget_child_focus (
-                      pop, (keyval == GDK_KEY_Left || keyval == GDK_KEY_Up ||
-                            keyval == GDK_KEY_ISO_Left_Tab)
-                               ? GTK_DIR_TAB_BACKWARD
-                               : GTK_DIR_TAB_FORWARD);
-                  return GDK_EVENT_STOP;
-                }
-              }
-            }
-          }
-          return GDK_EVENT_PROPAGATE;
-        }),
-        popover);
-    gtk_widget_add_controller (popover, hud_keys);
-    g_signal_connect (
-        popover, "map",
-        G_CALLBACK (+[] (GtkWidget *w, gpointer) {
-          gtk_widget_set_opacity (w, 0.0);
-          tween_opacity (w, 0.0, 1.0, 135, Ease::ease_out_quad);
-          GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (w));
-          if (surf != nullptr) {
-            HWND ph = static_cast<HWND> (gdk_win32_surface_get_handle (surf));
-            if (ph != nullptr && IsWindow (ph))
-              ensure_hwnd_topmost (ph);
-          }
-          if (GtkRoot *root = gtk_widget_get_root (w)) {
-            if (GTK_IS_WINDOW (root)) {
-              GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
-              if (cur != nullptr &&
-                  (cur == w || gtk_widget_is_ancestor (cur, w))) {
-                gtk_window_set_focus (GTK_WINDOW (root), nullptr);
-              }
-              gtk_window_set_focus_visible (GTK_WINDOW (root), FALSE);
-            }
-          }
-          g_object_ref (w);
-          g_idle_add_full (
-              G_PRIORITY_HIGH_IDLE,
-              [] (gpointer d) -> gboolean {
-                GtkWidget *pop = GTK_WIDGET (d);
-                if (GtkRoot *root = gtk_widget_get_root (pop)) {
-                  if (GTK_IS_WINDOW (root)) {
-                    GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
-                    if (cur != nullptr &&
-                        (cur == pop || gtk_widget_is_ancestor (cur, pop))) {
-                      gtk_window_set_focus (GTK_WINDOW (root), nullptr);
-                    }
-                    gtk_window_set_focus_visible (GTK_WINDOW (root), FALSE);
-                  }
-                }
-                g_object_unref (pop);
-                return G_SOURCE_REMOVE;
-              },
-              w, nullptr);
-          restack_locked ();
-        }),
-        nullptr);
+    attach_context_popover_keyboard_nav (popover);
+    attach_context_popover_map_effects (popover, 135, &restack_locked);
     g_signal_connect (
         popover, "closed",
         G_CALLBACK (+[] (GtkPopover *p, gpointer ud) {
@@ -18001,10 +17857,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
         this);
 
     m_window_menu_popover = popover;
-    if (m_hwnd != nullptr && IsWindow (m_hwnd) && GetForegroundWindow () != m_hwnd)
-      winome::acquire_shell_foreground (m_hwnd);
-    gtk_popover_popup (GTK_POPOVER (popover));
-    clear_hud_initial_focus (popover);
+    popup_context_popover_with_foreground (popover, m_window);
   }
 
   bool handle_escape ()
@@ -18226,13 +18079,15 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     m_root = nullptr;
     m_focus_sink = nullptr;
     m_search = nullptr;
-  m_search_scale_bin = nullptr;
+    m_search_scale_bin = nullptr;
     m_search_view = nullptr;
+    m_search_view_scale_bin = nullptr;
     m_window_menu_popover = nullptr;
     m_ws_bg = nullptr;
     m_app_grid_clip = nullptr;
     m_app_grid = nullptr;
     m_dash = nullptr;
+    m_dash_scale_bin = nullptr;
     m_thumbs = nullptr;
 
     m_pending_reveal = false;
@@ -18354,13 +18209,15 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     m_root = nullptr;
     m_focus_sink = nullptr;
     m_search = nullptr;
-  m_search_scale_bin = nullptr;
+    m_search_scale_bin = nullptr;
     m_search_view = nullptr;
+    m_search_view_scale_bin = nullptr;
     m_window_menu_popover = nullptr;
     m_ws_bg = nullptr;
     m_app_grid_clip = nullptr;
     m_app_grid = nullptr;
     m_dash = nullptr;
+    m_dash_scale_bin = nullptr;
     m_thumbs = nullptr;
 
     GtkWidget *win = m_window;
@@ -19324,12 +19181,8 @@ render_pill_chrome_surface (const char *css_class, const std::string &text,
   const double inset = 0.5;
   const double rw = static_cast<double> (pill_w_log) - 2.0 * inset;
   const double rh = static_cast<double> (pill_h_log) - 2.0 * inset;
-  const double r = rh * 0.5;
 
-  cairo_new_sub_path (cr);
-  cairo_arc (cr, inset + rw - r, inset + r, r, -G_PI / 2.0, G_PI / 2.0);
-  cairo_arc (cr, inset + r, inset + r, r, G_PI / 2.0, 1.5 * G_PI);
-  cairo_close_path (cr);
+  cairo_add_rounded_rect (cr, inset, inset, rw, rh, rh * 0.5);
   cairo_set_source_rgba (cr, bg.red, bg.green, bg.blue, bg.alpha);
   cairo_fill_preserve (cr);
   if (border_w > 0.0 && border.alpha > 0.001f) {
@@ -19601,14 +19454,8 @@ render_thumb_badges_surface (const std::vector<RemoteBadgeOverlayItem> &items,
     const double py = by - 1.5;
     const double pw = static_cast<double> (lw) + 6.0;
     const double ph = static_cast<double> (lh) + 3.0;
-    const double r = 4.0;
 
-    cairo_new_sub_path (cr);
-    cairo_arc (cr, px + pw - r, py + r, r, -G_PI / 2.0, 0.0);
-    cairo_arc (cr, px + pw - r, py + ph - r, r, 0.0, G_PI / 2.0);
-    cairo_arc (cr, px + r, py + ph - r, r, G_PI / 2.0, G_PI);
-    cairo_arc (cr, px + r, py + r, r, G_PI, 1.5 * G_PI);
-    cairo_close_path (cr);
+    cairo_add_rounded_rect (cr, px, py, pw, ph, 4.0);
     cairo_set_source_rgba (cr, 0.08, 0.09, 0.11, 0.84);
     cairo_fill (cr);
 
@@ -21954,9 +21801,17 @@ dismiss_native_task_view_if_visible (void)
     // immediately so it never flashes visibly, then inject a real SendInput
     // VK_ESCAPE tagged with WINOME's bypass marker so WH_KEYBOARD_LL passes it
     // straight to the foreground Task View InputSite without closing Overview (#60).
+    if (g_overview_cloaked_taskview_hwnd != nullptr &&
+        g_overview_cloaked_taskview_hwnd != fg &&
+        IsWindow (g_overview_cloaked_taskview_hwnd)) {
+      BOOL uncloak = FALSE;
+      DwmSetWindowAttribute (g_overview_cloaked_taskview_hwnd, DWMWA_CLOAK,
+                             &uncloak, sizeof (uncloak));
+    }
     BOOL cloak = TRUE;
     DwmSetWindowAttribute (fg, DWMWA_CLOAK, &cloak, sizeof (cloak));
     g_overview_cloaked_taskview_hwnd = fg;
+    win_event_hook_remember_cloaked_edge_popup (fg);
     if (g_last_taskview_esc_us == 0 ||
         (now_us - g_last_taskview_esc_us) >= 140LL * 1000) {
       g_last_taskview_esc_us = now_us;
@@ -22068,11 +21923,37 @@ dismiss_native_edge_popups_if_visible (void)
             nullptr);
       }
     }
+    if (g_overview_cloaked_edge_hwnd != nullptr &&
+        g_overview_cloaked_edge_hwnd != fg &&
+        IsWindow (g_overview_cloaked_edge_hwnd)) {
+      BOOL uncloak = FALSE;
+      DwmSetWindowAttribute (g_overview_cloaked_edge_hwnd, DWMWA_CLOAK,
+                             &uncloak, sizeof (uncloak));
+    }
     BOOL cloak = TRUE;
     DwmSetWindowAttribute (fg, DWMWA_CLOAK, &cloak, sizeof (cloak));
     g_overview_cloaked_edge_hwnd = fg;
-    if (!is_core)
-      ShowWindowAsync (fg, SW_HIDE);
+    win_event_hook_remember_cloaked_edge_popup (fg);
+    if (!is_core) {
+      wchar_t exe_buf[MAX_PATH] = {};
+      bool is_uwp_flyout = false;
+      DWORD fg_pid = 0;
+      GetWindowThreadProcessId (fg, &fg_pid);
+      if (fg_pid != 0) {
+        HANDLE hp = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, fg_pid);
+        if (hp != nullptr) {
+          DWORD n = MAX_PATH;
+          if (QueryFullProcessImageNameW (hp, 0, exe_buf, &n) != 0) {
+            const wchar_t *base = wcsrchr (exe_buf, L'\\');
+            is_uwp_flyout =
+                is_uwp_shell_flyout_process (base != nullptr ? base + 1 : exe_buf);
+          }
+          CloseHandle (hp);
+        }
+      }
+      if (!is_uwp_flyout)
+        ShowWindowAsync (fg, SW_HIDE);
+    }
   }
 }
 
@@ -24361,6 +24242,26 @@ overview_shutdown (void)
     g_source_remove (g_touch_lift_suppress_idle);
     g_touch_lift_suppress_idle = 0;
   }
+  if (g_taskview_suppress_timer != 0) {
+    g_source_remove (g_taskview_suppress_timer);
+    g_taskview_suppress_timer = 0;
+  }
+  if (g_overview_cloaked_taskview_hwnd != nullptr &&
+      IsWindow (g_overview_cloaked_taskview_hwnd)) {
+    BOOL uncloak = FALSE;
+    DwmSetWindowAttribute (g_overview_cloaked_taskview_hwnd, DWMWA_CLOAK,
+                           &uncloak, sizeof (uncloak));
+  }
+  g_overview_cloaked_taskview_hwnd = nullptr;
+  if (g_overview_cloaked_edge_hwnd != nullptr &&
+      IsWindow (g_overview_cloaked_edge_hwnd)) {
+    BOOL uncloak = FALSE;
+    DwmSetWindowAttribute (g_overview_cloaked_edge_hwnd, DWMWA_CLOAK,
+                           &uncloak, sizeof (uncloak));
+  }
+  g_overview_cloaked_edge_hwnd = nullptr;
+  win_event_hook_uncloak_suppressed_taskview ();
+  win_event_hook_uncloak_suppressed_edge_popups ();
   g_touch_lift_need_taskview_dismiss = false;
   for (auto &kv : g_raw_hid_devs)
     kv.second.reset_swipe ();

@@ -2,6 +2,7 @@
 // Copyright (C) 2026 WINOME contributors
 
 #include "worker-protocol.h"
+#include "json-lite.h"
 
 #include <sddl.h>
 
@@ -344,31 +345,7 @@ std::wstring worker_build_user_sddl() {
 }
 
 std::string worker_json_escape(const std::string& s) {
-  std::string out;
-  out.reserve(s.size() + 2);
-  out.push_back('"');
-  for (unsigned char ch : s) {
-    switch (ch) {
-      case '"':  out += "\\\""; break;
-      case '\\': out += "\\\\"; break;
-      case '\b': out += "\\b"; break;
-      case '\f': out += "\\f"; break;
-      case '\n': out += "\\n"; break;
-      case '\r': out += "\\r"; break;
-      case '\t': out += "\\t"; break;
-      default:
-        if (ch < 0x20) {
-          char buf[8];
-          std::snprintf(buf, sizeof(buf), "\\u%04x", ch);
-          out += buf;
-        } else {
-          out.push_back(static_cast<char>(ch));
-        }
-        break;
-    }
-  }
-  out.push_back('"');
-  return out;
+  return winome::json_quote(s);
 }
 
 bool worker_json_get_raw(const std::string& json,

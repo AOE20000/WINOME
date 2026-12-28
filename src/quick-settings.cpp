@@ -27,6 +27,7 @@
 #include "win-event-hook.h"
 #include "workspace-manager.h"
 #include "shell-layer-manager.h"
+#include "shell-modal-lightbox.h"
 #include "shell-panel.h"
 #include "background-apps.h"
 #include "plugin-host.h"
@@ -701,6 +702,7 @@ struct SliderTheme {
   GdkRGBA trough_color = {1.0f, 1.0f, 1.0f, 0.15f};
   GdkRGBA highlight_color = {0.208f, 0.518f, 0.894f, 1.0f};
   GdkRGBA handle_color = {1.0f, 1.0f, 1.0f, 1.0f};
+  GdkRGBA handle_border_color = {0.0f, 0.0f, 0.0f, 0.0f};
   bool resolved = false;
 };
 
@@ -750,6 +752,12 @@ get_slider_theme (void)
   GdkRGBA active_accent{};
   if (winome_shell_active_accent_rgba (&active_accent))
     theme.highlight_color = active_accent;
+
+  if (winome_shell_is_light_theme ()) {
+    theme.trough_color = {0.0f, 0.0f, 0.0f, 0.16f};
+    theme.handle_color = {1.0f, 1.0f, 1.0f, 1.0f};
+    theme.handle_border_color = {0.0f, 0.0f, 0.0f, 0.24f};
+  }
 
   return theme;
 }
@@ -873,14 +881,24 @@ winome_quick_slider_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
                           0, cy - st.trough_height / 2.0,
                           cx, st.trough_height, trough_r);
 
-  // Handle: white circle.
-  if (w > 0)
+  // Handle: circle (with crisp subtle rim in light mode so white knob stands
+  // out cleanly against #fafafa cards).
+  if (w > 0) {
+    if (st.handle_border_color.alpha > 0.01f) {
+      append_rounded_color (snapshot, &st.handle_border_color,
+                            cx - st.handle_radius - 1.0,
+                            cy - st.handle_radius - 1.0,
+                            2.0 * (st.handle_radius + 1.0),
+                            2.0 * (st.handle_radius + 1.0),
+                            static_cast<float> (st.handle_radius + 1.0));
+    }
     append_rounded_color (snapshot, &st.handle_color,
                           cx - st.handle_radius,
                           cy - st.handle_radius,
                           2.0 * st.handle_radius,
                           2.0 * st.handle_radius,
                           (float)st.handle_radius);
+  }
 }
 
 static void
@@ -3310,56 +3328,19 @@ run_wifi_task_async (GtkWidget *panel,
 // equal neutral Cancel / Connect buttons, Escape cancel, 100ms fade in/out.
 
 struct WifiModalState {
-  GtkWidget *window = nullptr;
+  winome::ShellModalLightbox lightbox;
   GtkWidget *entry = nullptr;
   GtkWidget *caps_lbl = nullptr;
   GtkWidget *connect_btn = nullptr;
   GtkWidget *button_box = nullptr;
   GtkWidget *panel = nullptr;
   std::string ssid;
-  winome::ShellOverlayShowPipeline show_pipeline;
-  std::vector<GtkWidget *> extra_lightboxes;
-  std::vector<std::unique_ptr<winome::ShellOverlayShowPipeline>> extra_pipelines;
   bool closing = false;
   uint64_t generation = 0;
 };
 
 static WifiModalState g_wifi_modal;
 constexpr int kWifiModalFadeMs = 100;
-
-static void close_wifi_password_dialog ();
-
-static bool
-prepare_wifi_lightbox_rect (HWND hwnd, const RECT &mon_rc, RECT *out_rect)
-{
-  if (hwnd == nullptr || !IsWindow (hwnd))
-    return false;
-  LONG_PTR ex = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
-  SetWindowLongPtrW (hwnd, GWL_EXSTYLE,
-                     (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & ~WS_EX_APPWINDOW);
-  winome::harden_shell_overlay_hwnd (hwnd, false);
-  const int w = std::max<int> (mon_rc.right - mon_rc.left, 1);
-  const int h = std::max<int> (mon_rc.bottom - mon_rc.top, 1);
-  if (out_rect != nullptr)
-    *out_rect = RECT{mon_rc.left, mon_rc.top, mon_rc.left + w, mon_rc.top + h};
-  return true;
-}
-
-static void
-destroy_wifi_extra_lightboxes ()
-{
-  for (auto &pipe : g_wifi_modal.extra_pipelines) {
-    if (pipe)
-      pipe->cancel (true);
-  }
-  g_wifi_modal.extra_pipelines.clear ();
-  std::vector<GtkWidget *> extras = std::move (g_wifi_modal.extra_lightboxes);
-  g_wifi_modal.extra_lightboxes.clear ();
-  for (GtkWidget *w : extras) {
-    if (w != nullptr && GTK_IS_WIDGET (w))
-      gtk_window_destroy (GTK_WINDOW (w));
-  }
-}
 
 static void
 sync_wifi_caps_lock_warning ()
@@ -3371,16 +3352,8 @@ sync_wifi_caps_lock_warning ()
 }
 
 static void
-close_wifi_password_dialog ()
+clear_wifi_modal_refs ()
 {
-  ++g_wifi_modal.generation;
-  g_wifi_modal.show_pipeline.cancel (true);
-  destroy_wifi_extra_lightboxes ();
-  if (g_wifi_modal.window != nullptr) {
-    GtkWidget *w = g_wifi_modal.window;
-    g_wifi_modal.window = nullptr;
-    gtk_window_destroy (GTK_WINDOW (w));
-  }
   if (g_wifi_modal.panel != nullptr) {
     g_object_unref (g_wifi_modal.panel);
     g_wifi_modal.panel = nullptr;
@@ -3394,6 +3367,14 @@ close_wifi_password_dialog ()
 }
 
 static void
+close_wifi_password_dialog ()
+{
+  ++g_wifi_modal.generation;
+  g_wifi_modal.lightbox.close ();
+  clear_wifi_modal_refs ();
+}
+
+static void
 fade_close_wifi_password_dialog ()
 {
   if (g_wifi_modal.closing)
@@ -3401,54 +3382,17 @@ fade_close_wifi_password_dialog ()
   g_wifi_modal.closing = true;
   if (g_wifi_modal.button_box != nullptr)
     gtk_widget_set_sensitive (g_wifi_modal.button_box, FALSE);
-  if (g_wifi_modal.window == nullptr) {
-    close_wifi_password_dialog ();
-    return;
-  }
   const uint64_t gen = g_wifi_modal.generation;
-  for (GtkWidget *extra : g_wifi_modal.extra_lightboxes) {
-    if (extra != nullptr && GTK_IS_WIDGET (extra)) {
-      winome::tween_opacity (extra, gtk_widget_get_opacity (extra), 0.0,
-                             kWifiModalFadeMs, winome::Ease::ease_out_quad);
-    }
-  }
-  winome::tween_opacity (
-      g_wifi_modal.window, gtk_widget_get_opacity (g_wifi_modal.window), 0.0,
-      kWifiModalFadeMs, winome::Ease::ease_out_quad, [gen] () {
-        if (g_wifi_modal.generation == gen)
-          close_wifi_password_dialog ();
-      });
+  g_wifi_modal.lightbox.fade_close ([gen] () {
+    if (g_wifi_modal.generation == gen)
+      clear_wifi_modal_refs ();
+  });
 }
 
 static void
 on_wifi_pwd_cancel (GtkButton *b G_GNUC_UNUSED, gpointer user_data G_GNUC_UNUSED)
 {
   fade_close_wifi_password_dialog ();
-}
-
-static gboolean
-on_wifi_pwd_key_pressed (GtkEventControllerKey *ctrl G_GNUC_UNUSED,
-                         guint keyval,
-                         guint keycode G_GNUC_UNUSED,
-                         GdkModifierType state G_GNUC_UNUSED,
-                         gpointer user_data G_GNUC_UNUSED)
-{
-  sync_wifi_caps_lock_warning ();
-  if (keyval == GDK_KEY_Escape) {
-    fade_close_wifi_password_dialog ();
-    return GDK_EVENT_STOP;
-  }
-  return GDK_EVENT_PROPAGATE;
-}
-
-static void
-on_wifi_pwd_key_released (GtkEventControllerKey *ctrl G_GNUC_UNUSED,
-                          guint keyval G_GNUC_UNUSED,
-                          guint keycode G_GNUC_UNUSED,
-                          GdkModifierType state G_GNUC_UNUSED,
-                          gpointer user_data G_GNUC_UNUSED)
-{
-  sync_wifi_caps_lock_warning ();
 }
 
 // Mirror upstream NetworkSecretDialog._updateOkButton + _validateWpaPsk:
@@ -3484,78 +3428,6 @@ on_wifi_pwd_submit (GtkWidget *w G_GNUC_UNUSED, gpointer user_data G_GNUC_UNUSED
 }
 
 static void
-on_wifi_modal_destroy (GtkWidget *widget, gpointer ud G_GNUC_UNUSED)
-{
-  if (widget != g_wifi_modal.window)
-    return;
-  g_wifi_modal.show_pipeline.cancel (true);
-  destroy_wifi_extra_lightboxes ();
-  if (g_wifi_modal.panel != nullptr) {
-    g_object_unref (g_wifi_modal.panel);
-    g_wifi_modal.panel = nullptr;
-  }
-  g_wifi_modal.window = nullptr;
-  g_wifi_modal.entry = nullptr;
-  g_wifi_modal.caps_lbl = nullptr;
-  g_wifi_modal.connect_btn = nullptr;
-  g_wifi_modal.button_box = nullptr;
-  g_wifi_modal.ssid.clear ();
-  g_wifi_modal.closing = false;
-}
-
-static GtkWidget *
-create_wifi_secondary_lightbox_window (const winome::MonitorDescriptor &mon)
-{
-  GtkWidget *win = gtk_window_new ();
-  gtk_widget_set_name (win, "winomeEndSessionLightbox");
-  gtk_window_set_decorated (GTK_WINDOW (win), FALSE);
-  gtk_window_set_resizable (GTK_WINDOW (win), TRUE);
-  gtk_window_set_title (GTK_WINDOW (win), "WINOME Wi-Fi Auth Backdrop");
-
-  GtkWidget *shade = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_add_css_class (shade, "end-session-lightbox");
-  gtk_widget_set_hexpand (shade, TRUE);
-  gtk_widget_set_vexpand (shade, TRUE);
-  gtk_window_set_child (GTK_WINDOW (win), shade);
-
-  int log_w = 1;
-  int log_h = 1;
-  winome::compute_fullscreen_gtk_logical_size (mon.monitor_rect, mon.dpi_x, 0,
-                                               &log_w, &log_h);
-  gtk_window_set_default_size (GTK_WINDOW (win), log_w, log_h);
-  gtk_widget_set_opacity (win, 0.0);
-
-  GtkEventController *key_ctrl = gtk_event_controller_key_new ();
-  gtk_event_controller_set_propagation_phase (key_ctrl, GTK_PHASE_CAPTURE);
-  g_signal_connect (key_ctrl, "key-pressed",
-                    G_CALLBACK (on_wifi_pwd_key_pressed), nullptr);
-  gtk_widget_add_controller (win, key_ctrl);
-  g_signal_connect (
-      win, "close-request",
-      G_CALLBACK (+[] (GtkWindow *, gpointer) -> gboolean {
-        fade_close_wifi_password_dialog ();
-        return TRUE;
-      }),
-      nullptr);
-
-  auto pipe = std::make_unique<winome::ShellOverlayShowPipeline> ();
-  winome::ShellOverlayShowConfig cfg{};
-  cfg.band = winome::ShellLayerBand::L1_EmergencyModal;
-  cfg.sub_order = winome::shell_layer_sub::kL1EndSessionBackdrop;
-  cfg.monitor = mon.hmonitor;
-  cfg.activate_foreground = false;
-  cfg.fade_widget = win;
-  cfg.fade_duration_ms = kWifiModalFadeMs;
-  const RECT mon_rc = mon.monitor_rect;
-  cfg.compute_rect = [mon_rc] (HWND hwnd, RECT *out_rc) {
-    return prepare_wifi_lightbox_rect (hwnd, mon_rc, out_rc);
-  };
-  pipe->begin_show (win, cfg);
-  g_wifi_modal.extra_pipelines.push_back (std::move (pipe));
-  return win;
-}
-
-static void
 show_wifi_password_dialog (const char *ssid, GtkWidget *panel)
 {
   close_wifi_password_dialog ();
@@ -3572,54 +3444,10 @@ show_wifi_password_dialog (const char *ssid, GtkWidget *panel)
   // authentication lightbox so it doesn't linger open behind the dimmer.
   winome_shell_panel_close_popovers_immediate ();
 
-  const std::vector<winome::MonitorDescriptor> monitors =
-      winome::enumerate_monitors ();
-  winome::MonitorDescriptor primary_desc{};
-  bool found_target = false;
-  for (const auto &m : monitors) {
-    if (m.hmonitor == target_mon) {
-      primary_desc = m;
-      found_target = true;
-      break;
-    }
-  }
-  if (!found_target && !monitors.empty ()) {
-    primary_desc = monitors[0];
-    found_target = true;
-  }
-  if (!found_target) {
-    primary_desc.monitor_rect = winome::monitor_manager_active_workarea ();
-    primary_desc.dpi_x = 96;
-    primary_desc.dpi_y = 96;
-  }
-
   ++g_wifi_modal.generation;
   g_wifi_modal.ssid = ssid != nullptr ? ssid : "";
   g_wifi_modal.panel = panel != nullptr ? GTK_WIDGET (g_object_ref (panel)) : nullptr;
   g_wifi_modal.closing = false;
-
-  for (const auto &m : monitors) {
-    if (m.hmonitor != primary_desc.hmonitor) {
-      GtkWidget *extra = create_wifi_secondary_lightbox_window (m);
-      g_wifi_modal.extra_lightboxes.push_back (extra);
-    }
-  }
-
-  GtkWidget *dlg = gtk_window_new ();
-  g_wifi_modal.window = dlg;
-  gtk_widget_set_name (dlg, "winomeEndSessionLightbox");
-  gtk_window_set_decorated (GTK_WINDOW (dlg), FALSE);
-  gtk_window_set_resizable (GTK_WINDOW (dlg), TRUE);
-  gtk_window_set_modal (GTK_WINDOW (dlg), TRUE);
-  gtk_window_set_title (GTK_WINDOW (dlg),
-                        tr ("Authentication Required", "需要身份验证"));
-  winome::install_bundled_fonts (dlg);
-
-  // Fullscreen radial-vignette lightbox container (upstream lightbox.js).
-  GtkWidget *lightbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_add_css_class (lightbox, "end-session-lightbox");
-  gtk_widget_set_hexpand (lightbox, TRUE);
-  gtk_widget_set_vexpand (lightbox, TRUE);
 
   // Centered GNOME ModalDialog card (.modal-dialog.prompt-dialog):
   // upstream _dialogs.scss: width 28em (~406px), padding 24px, spacing 18px.
@@ -3705,72 +3533,33 @@ show_wifi_password_dialog (const char *ssid, GtkWidget *panel)
   gtk_box_append (GTK_BOX (btns), connect_btn);
   gtk_box_append (GTK_BOX (box), btns);
 
-  GtkWidget *card_scale_bin = winome::winome_ui_scale_bin_new (box);
-  gtk_widget_set_halign (card_scale_bin, GTK_ALIGN_CENTER);
-  gtk_widget_set_valign (card_scale_bin, GTK_ALIGN_CENTER);
-  gtk_widget_set_hexpand (card_scale_bin, TRUE);
-  gtk_widget_set_vexpand (card_scale_bin, TRUE);
-  winome::winome_ui_scale_bin_sync_for_monitor (card_scale_bin,
-                                                primary_desc.hmonitor);
-  gtk_box_append (GTK_BOX (lightbox), card_scale_bin);
-  gtk_window_set_child (GTK_WINDOW (dlg), lightbox);
-
   g_signal_connect (entry, "changed", G_CALLBACK (on_wifi_pwd_changed),
                     connect_btn);
   g_signal_connect (connect_btn, "clicked", G_CALLBACK (on_wifi_pwd_submit),
                     nullptr);
   g_signal_connect (entry, "activate", G_CALLBACK (on_wifi_pwd_submit), nullptr);
 
-  GtkEventController *key_ctrl = gtk_event_controller_key_new ();
-  gtk_event_controller_set_propagation_phase (key_ctrl, GTK_PHASE_CAPTURE);
-  g_signal_connect (key_ctrl, "key-pressed",
-                    G_CALLBACK (on_wifi_pwd_key_pressed), nullptr);
-  g_signal_connect (key_ctrl, "key-released",
-                    G_CALLBACK (on_wifi_pwd_key_released), nullptr);
-  gtk_widget_add_controller (dlg, key_ctrl);
-  g_signal_connect (
-      dlg, "close-request",
-      G_CALLBACK (+[] (GtkWindow *, gpointer) -> gboolean {
-        fade_close_wifi_password_dialog ();
-        return TRUE;
-      }),
-      nullptr);
-  g_signal_connect (dlg, "destroy", G_CALLBACK (on_wifi_modal_destroy), nullptr);
-
-  int log_w = 1;
-  int log_h = 1;
-  winome::compute_fullscreen_gtk_logical_size (
-      primary_desc.monitor_rect, primary_desc.dpi_x, 0, &log_w, &log_h);
-  gtk_window_set_default_size (GTK_WINDOW (dlg), log_w, log_h);
-  gtk_widget_set_opacity (dlg, 0.0);
-
-  winome::ShellOverlayShowConfig primary_cfg{};
-  primary_cfg.band = winome::ShellLayerBand::L1_EmergencyModal;
-  primary_cfg.sub_order = winome::shell_layer_sub::kL1ModalDialog;
-  primary_cfg.monitor = primary_desc.hmonitor;
-  primary_cfg.activate_foreground = true;
-  primary_cfg.fade_widget = dlg;
-  primary_cfg.fade_duration_ms = kWifiModalFadeMs;
-  const RECT primary_rc = primary_desc.monitor_rect;
-  primary_cfg.compute_rect = [primary_rc] (HWND hwnd, RECT *out_rc) {
-    return prepare_wifi_lightbox_rect (hwnd, primary_rc, out_rc);
+  winome::ShellModalLightboxConfig lb_cfg{};
+  lb_cfg.target_monitor = target_mon;
+  lb_cfg.primary_title = tr ("Authentication Required", "需要身份验证");
+  lb_cfg.backdrop_title = "WINOME Wi-Fi Auth Backdrop";
+  lb_cfg.primary_sub_order = winome::shell_layer_sub::kL1ModalDialog;
+  lb_cfg.backdrop_sub_order = winome::shell_layer_sub::kL1EndSessionBackdrop;
+  lb_cfg.fade_ms = kWifiModalFadeMs;
+  lb_cfg.on_request_close = [] () { fade_close_wifi_password_dialog (); };
+  lb_cfg.on_key_pressed = [] (guint, GdkModifierType) {
+    sync_wifi_caps_lock_warning ();
+    return false;
   };
-  primary_cfg.on_revealed = [primary_rc] (HWND hwnd) {
-    if (hwnd != nullptr && IsWindow (hwnd)) {
-      const int pw = std::max<int> (primary_rc.right - primary_rc.left, 1);
-      const int ph = std::max<int> (primary_rc.bottom - primary_rc.top, 1);
-      RECT cur{};
-      if (!GetWindowRect (hwnd, &cur) || cur.left != primary_rc.left ||
-          cur.top != primary_rc.top || (cur.right - cur.left) != pw ||
-          (cur.bottom - cur.top) != ph) {
-        SetWindowPos (hwnd, nullptr, primary_rc.left, primary_rc.top, pw, ph,
-                      SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-      }
-    }
+  lb_cfg.on_key_released = [] (guint, GdkModifierType) {
+    sync_wifi_caps_lock_warning ();
+  };
+  lb_cfg.on_revealed = [] (GtkWidget *) {
     if (g_wifi_modal.entry != nullptr && GTK_IS_WIDGET (g_wifi_modal.entry))
       gtk_widget_grab_focus (g_wifi_modal.entry);
   };
-  g_wifi_modal.show_pipeline.begin_show (dlg, primary_cfg);
+  lb_cfg.on_destroyed = [] () { clear_wifi_modal_refs (); };
+  g_wifi_modal.lightbox.open (box, lb_cfg);
 }
 
 static void

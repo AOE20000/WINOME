@@ -4,6 +4,7 @@
 #include "shell-layer-manager.h"
 
 #include "easing.h"
+#include "gtk-win32-utils.h"
 #include "host-utils.h"
 #include "virtual-desktop.h"
 
@@ -18,9 +19,6 @@
 namespace winome {
 namespace {
 
-constexpr DWORD kDwmCloakAttr = 13;            // DWMWA_CLOAK
-constexpr DWORD kDwmTransitionsDisabled = 3;   // DWMWA_TRANSITIONS_FORCEDISABLED
-
 struct ScopeBoolGuard {
   bool& flag;
   explicit ScopeBoolGuard(bool& f) : flag(f) { flag = true; }
@@ -28,12 +26,7 @@ struct ScopeBoolGuard {
 };
 
 HWND resolve_widget_hwnd(GtkWidget* window) {
-  if (window == nullptr || !GTK_IS_NATIVE(window))
-    return nullptr;
-  GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(window));
-  if (surf == nullptr)
-    return nullptr;
-  return static_cast<HWND>(gdk_win32_surface_get_handle(surf));
+  return winome::gtk_widget_win32_hwnd(window);
 }
 
 bool is_monitor_grouped_tier(uint8_t tier) {
@@ -695,10 +688,7 @@ void ShellOverlayShowPipeline::detach_sources_and_signals() {
 }
 
 void ShellOverlayShowPipeline::set_hwnd_cloaked(bool cloak) {
-  if (hwnd_ == nullptr || !IsWindow(hwnd_))
-    return;
-  BOOL val = cloak ? TRUE : FALSE;
-  DwmSetWindowAttribute(hwnd_, kDwmCloakAttr, &val, sizeof(val));
+  winome::set_hwnd_cloaked(hwnd_, cloak);
 }
 
 void ShellOverlayShowPipeline::attach_after_paint_if_possible() {
@@ -897,9 +887,7 @@ void ShellOverlayShowPipeline::begin_show(GtkWidget* window,
 
   if (hwnd_ != nullptr && IsWindow(hwnd_)) {
     if (cfg_.disable_dwm_transitions) {
-      BOOL disable = TRUE;
-      DwmSetWindowAttribute(hwnd_, kDwmTransitionsDisabled, &disable,
-                            sizeof(disable));
+      winome::set_hwnd_dwm_transitions_disabled(hwnd_, true);
     }
     set_hwnd_cloaked(true);
     // Lock initial rect while still hidden & cloaked (no SWP_SHOWWINDOW yet).

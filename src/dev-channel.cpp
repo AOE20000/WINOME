@@ -9,6 +9,7 @@
 #include "monitor-manager.h"
 #include "perf-metrics.h"
 #include "shell-layer-manager.h"
+#include "win32-string.h"
 
 #include <gtk/gtk.h>
 #include <gdk/win32/gdkwin32.h>
@@ -77,28 +78,6 @@ std::string trim_ws(const std::string& s) {
   while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])))
     --e;
   return s.substr(b, e - b);
-}
-
-std::string wide_to_utf8(const wchar_t* ws) {
-  if (ws == nullptr || ws[0] == L'\0')
-    return {};
-  int need = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
-  if (need <= 1)
-    return {};
-  std::string out(static_cast<size_t>(need - 1), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, ws, -1, out.data(), need, nullptr, nullptr);
-  return out;
-}
-
-std::wstring utf8_to_wide(const std::string& s) {
-  if (s.empty())
-    return {};
-  int need = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-  if (need <= 1)
-    return {};
-  std::wstring out(static_cast<size_t>(need - 1), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, out.data(), need);
-  return out;
 }
 
 std::string arg_str(const std::map<std::string, std::string>& args,

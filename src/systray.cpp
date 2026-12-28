@@ -6,6 +6,7 @@
 
 #include "native-taskbar.h"
 #include "perf-metrics.h"
+#include "win32-string.h"
 
 #include <cstdio>
 
@@ -134,17 +135,6 @@ std::string lower_ascii(const std::string& s) {
   out.reserve(s.size());
   for (unsigned char c : s)
     out.push_back(static_cast<char>(std::tolower(c)));
-  return out;
-}
-
-std::string wide_to_utf8(const wchar_t* wstr) {
-  if (wstr == nullptr || wstr[0] == L'\0')
-    return {};
-  int need = WideCharToMultiByte(CP_UTF8, 0, wstr, -1, nullptr, 0, nullptr, nullptr);
-  if (need <= 1)
-    return {};
-  std::string out(static_cast<size_t>(need - 1), '\0');
-  WideCharToMultiByte(CP_UTF8, 0, wstr, -1, out.data(), need, nullptr, nullptr);
   return out;
 }
 

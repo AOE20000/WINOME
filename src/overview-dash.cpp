@@ -23,6 +23,7 @@
 #include "overview-secondary.h"
 #include "overview-trigger.h"
 #include "plugin-host.h"
+#include "shell-context-menu.h"
 #include "shell-layer-manager.h"
 #include "shell-panel.h"
 #include "st-engine.h"
@@ -1219,79 +1220,6 @@ make_dash_sep (void)
   return sep;
 }
 
-static void
-promote_dash_popover_hwnd_topmost (GtkWidget *popover)
-{
-  if (popover == nullptr || !gtk_widget_get_visible (popover))
-    return;
-  GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (popover));
-  if (surf == nullptr)
-    return;
-  HWND hwnd = static_cast<HWND> (gdk_win32_surface_get_handle (surf));
-  if (hwnd != nullptr && IsWindow (hwnd)) {
-    LONG_PTR ex = GetWindowLongPtrW (hwnd, GWL_EXSTYLE);
-    if ((ex & WS_EX_TOPMOST) == 0)
-      SetWindowLongPtrW (hwnd, GWL_EXSTYLE, ex | WS_EX_TOPMOST);
-    ShellLayerManager::instance ().place_and_commit (
-        hwnd, ShellLayerBand::L3_InteractivePopover, nullptr, nullptr,
-        /*show_window=*/false, /*activate=*/false, shell_layer_sub::kL3Popover,
-        /*bump_activation=*/true);
-  }
-}
-
-static void
-clear_dash_popover_initial_focus (GtkWidget *popover)
-{
-  if (popover == nullptr || !GTK_IS_WIDGET (popover))
-    return;
-  GtkRoot *root = gtk_widget_get_root (popover);
-  if (root != nullptr && GTK_IS_WINDOW (root)) {
-    GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
-    if (cur != nullptr &&
-        (cur == popover || gtk_widget_is_ancestor (cur, popover))) {
-      gtk_window_set_focus (GTK_WINDOW (root), nullptr);
-    }
-    gtk_window_set_focus_visible (GTK_WINDOW (root), FALSE);
-  }
-}
-
-static void
-attach_dash_popover_key_nav (GtkWidget *popover)
-{
-  GtkEventController *pk = gtk_event_controller_key_new ();
-  gtk_event_controller_set_propagation_phase (pk, GTK_PHASE_CAPTURE);
-  g_signal_connect (
-      pk, "key-pressed",
-      G_CALLBACK (+[] (GtkEventControllerKey *, guint keyval, guint,
-                       GdkModifierType, gpointer ud) -> gboolean {
-        GtkWidget *pop = GTK_WIDGET (ud);
-        if (keyval == GDK_KEY_Escape) {
-          gtk_popover_popdown (GTK_POPOVER (pop));
-          return GDK_EVENT_STOP;
-        }
-        if (keyval == GDK_KEY_Tab || keyval == GDK_KEY_ISO_Left_Tab ||
-            keyval == GDK_KEY_Down || keyval == GDK_KEY_Up) {
-          if (GtkRoot *root = gtk_widget_get_root (pop)) {
-            if (GTK_IS_WINDOW (root)) {
-              gtk_window_set_focus_visible (GTK_WINDOW (root), TRUE);
-              GtkWidget *cur = gtk_window_get_focus (GTK_WINDOW (root));
-              if (cur == nullptr ||
-                  (cur != pop && !gtk_widget_is_ancestor (cur, pop))) {
-                gtk_widget_child_focus (
-                    pop, (keyval == GDK_KEY_Up || keyval == GDK_KEY_ISO_Left_Tab)
-                             ? GTK_DIR_TAB_BACKWARD
-                             : GTK_DIR_TAB_FORWARD);
-                return GDK_EVENT_STOP;
-              }
-            }
-          }
-        }
-        return GDK_EVENT_PROPAGATE;
-      }),
-      popover);
-  gtk_widget_add_controller (popover, pk);
-}
-
 void
 show_dash_context_menu (WinomeDash *self, int index)
 {
@@ -1570,39 +1498,12 @@ show_dash_context_menu (WinomeDash *self, int index)
         overview_restore_focus_if_active ();
       }),
       self);
-  g_signal_connect (
-      popover, "map", G_CALLBACK (+[] (GtkWidget *p, gpointer G_GNUC_UNUSED) {
-        gtk_widget_set_opacity (p, 0.0);
-        tween_opacity (p, 0.0, 1.0, 140, Ease::ease_out_quad);
-        promote_dash_popover_hwnd_topmost (p);
-        clear_dash_popover_initial_focus (p);
-        g_object_ref (p);
-        g_idle_add_full (
-            G_PRIORITY_HIGH_IDLE,
-            [] (gpointer data) -> gboolean {
-              GtkWidget *pop = GTK_WIDGET (data);
-              promote_dash_popover_hwnd_topmost (pop);
-              clear_dash_popover_initial_focus (pop);
-              g_object_unref (pop);
-              return G_SOURCE_REMOVE;
-            },
-            p, nullptr);
-      }),
-      nullptr);
-  attach_dash_popover_key_nav (popover);
+  attach_context_popover_map_effects (popover, 140);
+  attach_context_popover_keyboard_nav (popover);
   self->active_menu = popover;
   self->active_menu_index = index;
   g_print ("[menu] dash open index=%d id=%s\n", index, app.id.c_str ());
-  if (GtkRoot *root = gtk_widget_get_root (GTK_WIDGET (self))) {
-    if (GdkSurface *ps = gtk_native_get_surface (GTK_NATIVE (root))) {
-      HWND ph = static_cast<HWND> (gdk_win32_surface_get_handle (ps));
-      if (ph != nullptr && IsWindow (ph) && GetForegroundWindow () != ph)
-        winome::acquire_shell_foreground (ph);
-    }
-  }
-  gtk_popover_popup (GTK_POPOVER (popover));
-  promote_dash_popover_hwnd_topmost (popover);
-  clear_dash_popover_initial_focus (popover);
+  popup_context_popover_with_foreground (popover, GTK_WIDGET (self));
 }
 
 bool
@@ -1775,27 +1676,11 @@ show_dash_scope_menu (WinomeDash *self, double x, double y)
         overview_restore_focus_if_active ();
       }),
       self);
-  g_signal_connect (
-      popover, "map", G_CALLBACK (+[] (GtkWidget *p, gpointer G_GNUC_UNUSED) {
-        gtk_widget_set_opacity (p, 0.0);
-        tween_opacity (p, 0.0, 1.0, 140, Ease::ease_out_quad);
-        promote_dash_popover_hwnd_topmost (p);
-        clear_dash_popover_initial_focus (p);
-      }),
-      nullptr);
-  attach_dash_popover_key_nav (popover);
+  attach_context_popover_map_effects (popover, 140);
+  attach_context_popover_keyboard_nav (popover);
   self->active_menu = popover;
   self->active_menu_index = -1;
-  if (GtkRoot *root = gtk_widget_get_root (GTK_WIDGET (self))) {
-    if (GdkSurface *ps = gtk_native_get_surface (GTK_NATIVE (root))) {
-      HWND ph = static_cast<HWND> (gdk_win32_surface_get_handle (ps));
-      if (ph != nullptr && IsWindow (ph) && GetForegroundWindow () != ph)
-        winome::acquire_shell_foreground (ph);
-    }
-  }
-  gtk_popover_popup (GTK_POPOVER (popover));
-  promote_dash_popover_hwnd_topmost (popover);
-  clear_dash_popover_initial_focus (popover);
+  popup_context_popover_with_foreground (popover, GTK_WIDGET (self));
 }
 
 void
@@ -3067,13 +2952,7 @@ overview_dash_close_menu (GtkWidget *dash)
     GtkWidget *m = self->active_menu;
     self->active_menu = nullptr;
     self->active_menu_index = -1;
-    // Hold a temporary ref across popdown so a synchronous "closed" signal
-    // unparenting the popover cannot finalize `m` before we check its parent.
-    g_object_ref (m);
-    gtk_popover_popdown (GTK_POPOVER (m));
-    if (gtk_widget_get_parent (m) != nullptr)
-      gtk_widget_unparent (m);
-    g_object_unref (m);
+    safe_popdown_context_popover (m);
   }
 }
 
