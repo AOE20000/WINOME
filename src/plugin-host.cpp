@@ -2738,6 +2738,7 @@ bool plugin_host_action(const std::string& op,
 
   std::shared_ptr<PluginRun> to_stop;
   std::shared_ptr<PluginRun> ping_run;
+  std::shared_ptr<PluginRun> dev_notify_run;
   std::vector<std::string> tb_clear;
   std::vector<std::string> qs_clear;
   bool need_start = false;
@@ -2852,15 +2853,13 @@ bool plugin_host_action(const std::string& op,
       config_dev_delta = +1;
       if (rec->current_run &&
           (rec->state == PluginState::Running || rec->state == PluginState::Starting)) {
-        rec->current_run->write_line(
-            "{\"type\":\"event\",\"event\":\"dev.permission_changed\",\"dev_allowed\":true}");
+        dev_notify_run = rec->current_run;
       }
     } else if (op == "dev_revoke") {
       config_dev_delta = -1;
       if (rec->current_run &&
           (rec->state == PluginState::Running || rec->state == PluginState::Starting)) {
-        rec->current_run->write_line(
-            "{\"type\":\"event\",\"event\":\"dev.permission_changed\",\"dev_allowed\":false}");
+        dev_notify_run = rec->current_run;
       }
     } else {
       if (out_err) *out_err = "unsupported plugin op: " + op;
@@ -2868,7 +2867,9 @@ bool plugin_host_action(const std::string& op,
     }
   }
 
-  // Persist config mutations OUTSIDE g_mu and marshaled onto the GTK main thread.
+  // Persist config mutations OUTSIDE g_mu and marshaled onto the GTK main thread
+  // BEFORE notifying the plugin process so its immediate DEV requests never race
+  // ahead of is_dev_allowed_in_config().
   if (config_disable_delta > 0)
     set_disabled_in_config(plugin_id, true);
   else if (config_disable_delta < 0)
@@ -2879,12 +2880,20 @@ bool plugin_host_action(const std::string& op,
     set_dev_allowed_in_config(plugin_id, false);
 
   if (op == "dev_allow") {
+    if (dev_notify_run) {
+      dev_notify_run->write_line(
+          "{\"type\":\"event\",\"event\":\"dev.permission_changed\",\"dev_allowed\":true}");
+    }
     schedule_plugins_changed();
     return true;
   }
   if (op == "dev_revoke") {
     dev_style_remove_by_prefix("plugin:" + plugin_id + ":");
     dev_modules_on_plugin_stopped(plugin_id);
+    if (dev_notify_run) {
+      dev_notify_run->write_line(
+          "{\"type\":\"event\",\"event\":\"dev.permission_changed\",\"dev_allowed\":false}");
+    }
     schedule_plugins_changed();
     return true;
   }
