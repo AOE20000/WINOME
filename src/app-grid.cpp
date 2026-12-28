@@ -1583,7 +1583,7 @@ on_tile_action_launch (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
     return;
   HMONITOR mon = monitor_manager_monitor_for_widget (GTK_WIDGET (self));
   if (app_index_launch (entry, false, mon)) {
-    close_folder_dialog (self);
+    close_folder_dialog (self, true);
     if (self->on_launch_done != nullptr)
       self->on_launch_done (self->user_data);
   }
@@ -1598,7 +1598,7 @@ on_tile_action_admin (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
     return;
   HMONITOR mon = monitor_manager_monitor_for_widget (GTK_WIDGET (self));
   if (app_index_launch (entry, true, mon)) {
-    close_folder_dialog (self);
+    close_folder_dialog (self, true);
     if (self->on_launch_done != nullptr)
       self->on_launch_done (self->user_data);
   }
@@ -1638,7 +1638,7 @@ on_tile_action_location (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
     return;
   HMONITOR mon = monitor_manager_monitor_for_widget (GTK_WIDGET (self));
   if (app_index_open_location (entry, mon)) {
-    close_folder_dialog (self);
+    close_folder_dialog (self, true);
     if (self->on_launch_done != nullptr)
       self->on_launch_done (self->user_data);
   }
@@ -1678,7 +1678,7 @@ on_tile_action_window (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
   HWND hwnd = ctx->hwnd;
   app_grid_close_menu (GTK_WIDGET (self));
   if (hwnd != nullptr && app_index_activate_hwnd (hwnd)) {
-    close_folder_dialog (self);
+    close_folder_dialog (self, true);
     if (self->on_launch_done != nullptr)
       self->on_launch_done (self->user_data);
   }
@@ -2170,7 +2170,7 @@ on_tile_clicked (GtkButton *btn, gpointer user_data)
   bool ctrl = (GetKeyState (VK_CONTROL) & 0x8000) != 0;
   HMONITOR mon = monitor_manager_monitor_for_widget (GTK_WIDGET (ctx->self));
   if (activate_or_launch_entry (ctx->entry, ctrl, mon)) {
-    close_folder_dialog (ctx->self);
+    close_folder_dialog (ctx->self, true);
     if (ctx->self->on_launch_done != nullptr)
       ctx->self->on_launch_done (ctx->self->user_data);
   }
@@ -2184,7 +2184,7 @@ on_tile_middle_click (GtkGestureClick *gesture G_GNUC_UNUSED,
   auto *ctx = static_cast<TileActionCtx *> (user_data);
   HMONITOR mon = monitor_manager_monitor_for_widget (GTK_WIDGET (ctx->self));
   if (app_index_launch (ctx->entry, false, mon)) {
-    close_folder_dialog (ctx->self);
+    close_folder_dialog (ctx->self, true);
     if (ctx->self->on_launch_done != nullptr)
       ctx->self->on_launch_done (ctx->self->user_data);
   }
@@ -4272,17 +4272,24 @@ on_folder_drag_cancel (GtkGesture *gesture G_GNUC_UNUSED,
 void
 finish_closing_folder_immediately (WinomeAppGrid *self)
 {
-  if (self == nullptr || self->closing_folder_window == nullptr)
+  if (self == nullptr)
     return;
-  GtkWidget *old_win = self->closing_folder_window;
-  g_object_remove_weak_pointer (
-      G_OBJECT (old_win),
-      reinterpret_cast<gpointer *> (&self->closing_folder_window));
-  self->closing_folder_window = nullptr;
-  self->closing_folder_hwnd = nullptr;
-  if (GTK_IS_WIDGET (old_win)) {
-    gtk_widget_set_visible (old_win, FALSE);
-    gtk_window_destroy (GTK_WINDOW (old_win));
+  if (self->closing_folder_window != nullptr) {
+    GtkWidget *old_win = self->closing_folder_window;
+    g_object_remove_weak_pointer (
+        G_OBJECT (old_win),
+        reinterpret_cast<gpointer *> (&self->closing_folder_window));
+    self->closing_folder_window = nullptr;
+    self->closing_folder_hwnd = nullptr;
+    if (GTK_IS_WIDGET (old_win)) {
+      gtk_widget_set_visible (old_win, FALSE);
+      gtk_window_destroy (GTK_WINDOW (old_win));
+    }
+  }
+  if (self->folder_window == nullptr && self->content_box != nullptr &&
+      GTK_IS_WIDGET (self->content_box)) {
+    gtk_widget_set_opacity (self->content_box, 1.0);
+    gtk_widget_set_can_target (self->content_box, TRUE);
   }
 }
 
@@ -4392,19 +4399,28 @@ close_folder_dialog (WinomeAppGrid *self, bool immediate)
       ~FolderCloseAnim () {
         if (hwnd != nullptr)
           ShellLayerManager::instance ().unregister_window (hwnd);
+        if (bg_box != nullptr) {
+          if (GTK_IS_WIDGET (bg_box) &&
+              (owner == nullptr || owner->folder_window == nullptr)) {
+            gtk_widget_set_opacity (bg_box, 1.0);
+            gtk_widget_set_can_target (bg_box, TRUE);
+          }
+          g_object_remove_weak_pointer (
+              G_OBJECT (bg_box), reinterpret_cast<gpointer *> (&bg_box));
+        }
+        if (src_tile != nullptr) {
+          if (GTK_IS_WIDGET (src_tile) &&
+              (owner == nullptr || owner->folder_src_tile != src_tile)) {
+            gtk_widget_set_opacity (src_tile, 1.0);
+          }
+          g_object_remove_weak_pointer (
+              G_OBJECT (src_tile), reinterpret_cast<gpointer *> (&src_tile));
+        }
         if (owner != nullptr) {
           if (owner->closing_folder_hwnd == hwnd)
             owner->closing_folder_hwnd = nullptr;
           g_object_remove_weak_pointer (
               G_OBJECT (owner), reinterpret_cast<gpointer *> (&owner));
-        }
-        if (bg_box != nullptr) {
-          g_object_remove_weak_pointer (
-              G_OBJECT (bg_box), reinterpret_cast<gpointer *> (&bg_box));
-        }
-        if (src_tile != nullptr) {
-          g_object_remove_weak_pointer (
-              G_OBJECT (src_tile), reinterpret_cast<gpointer *> (&src_tile));
         }
       }
     };
@@ -6355,6 +6371,11 @@ rebuild_all_pages (WinomeAppGrid *self, bool preserve_drag)
   }
 
   app_grid_close_menu (GTK_WIDGET (self));
+  if (self->folder_window == nullptr && self->closing_folder_window == nullptr &&
+      self->content_box != nullptr) {
+    gtk_widget_set_opacity (self->content_box, 1.0);
+    gtk_widget_set_can_target (self->content_box, TRUE);
+  }
   if (self->page_swipe != nullptr)
     self->page_swipe->reset ();
   self->bg_swipe_pressed = false;
@@ -7091,7 +7112,7 @@ app_grid_set_query (GtkWidget *grid, const std::string &query_lower)
     self->index_loaded = true;
     sync_layout_with_index (self, dim.page_size);
   }
-  close_folder_dialog (self);
+  close_folder_dialog (self, true);
   if (!self->query_lower.empty ()) {
     self->search_items = build_app_grid_items (
         self->all_apps, self->pinned_layout, self->query_lower);
@@ -7149,7 +7170,7 @@ app_grid_rebuild (GtkWidget *grid, int avail_w, int avail_h,
   } else if (pins_or_disk_stale) {
     sync_layout_with_index (self, dim.page_size);
   }
-  close_folder_dialog (self);
+  close_folder_dialog (self, true);
   if (!self->query_lower.empty ()) {
     self->search_items = build_app_grid_items (
         self->all_apps, self->pinned_layout, self->query_lower);
@@ -7337,11 +7358,43 @@ app_grid_set_menu_closed_cb (GtkWidget *grid, void (*on_menu_closed) (void *),
 }
 
 bool
-app_grid_close_open_folder (GtkWidget *grid)
+app_grid_close_open_folder (GtkWidget *grid, bool immediate)
 {
   if (grid == nullptr)
     return false;
-  return close_folder_dialog (WINOME_APP_GRID (grid));
+  return close_folder_dialog (WINOME_APP_GRID (grid), immediate);
+}
+
+bool
+app_grid_is_ready_for_snapshot (GtkWidget *grid)
+{
+  if (grid == nullptr)
+    return false;
+  WinomeAppGrid *self = WINOME_APP_GRID (grid);
+  if (self->folder_window != nullptr || self->closing_folder_window != nullptr ||
+      self->folder_fade_source != 0 || self->active_menu != nullptr) {
+    return false;
+  }
+  if (self->main_drag != nullptr && self->main_drag->active)
+    return false;
+  if (gtk_widget_get_opacity (grid) < 0.995)
+    return false;
+  if (self->content_box != nullptr &&
+      gtk_widget_get_opacity (self->content_box) < 0.995) {
+    return false;
+  }
+  if (self->folder_src_tile != nullptr &&
+      GTK_IS_WIDGET (self->folder_src_tile) &&
+      gtk_widget_get_opacity (self->folder_src_tile) < 0.995) {
+    return false;
+  }
+  if (self->async != nullptr) {
+    for (const PendingIconJob &job : self->async->pending_jobs) {
+      if (job.page == 0)
+        return false;
+    }
+  }
+  return true;
 }
 
 void
@@ -7403,7 +7456,7 @@ app_grid_sync_pins (GtkWidget *grid)
         break;
     }
   }
-  close_folder_dialog (self);
+  close_folder_dialog (self, true);
   rebuild_all_pages (self);
   if (found_reopen)
     open_folder_dialog (self, reopen_item, false, open_fpage);

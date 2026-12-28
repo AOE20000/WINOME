@@ -55,7 +55,8 @@ bool app_grid_has_open_menu (GtkWidget *grid);
 void app_grid_set_menu_closed_cb (GtkWidget *grid,
                                   void (*on_menu_closed) (void *),
                                   void *user_data);
-bool app_grid_close_open_folder (GtkWidget *grid);
+bool app_grid_close_open_folder (GtkWidget *grid, bool immediate = false);
+bool app_grid_is_ready_for_snapshot (GtkWidget *grid);
 void app_grid_cancel_drag (GtkWidget *grid);
 using AppGridDashDropCb = bool (*) (const std::string &app_id, double overlay_x,
                                     double overlay_y, GtkWidget *coord_widget,

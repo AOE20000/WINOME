@@ -1382,6 +1382,7 @@ typedef struct {
 G_DEFINE_TYPE (WinomeAppGridClip, winome_app_grid_clip, GTK_TYPE_WIDGET)
 
 static bool app_grid_clip_can_capture (OverviewView *owner);
+static bool app_grid_clip_owner_unobstructed (OverviewView *owner);
 static void app_grid_clip_on_page0_captured (OverviewView *owner);
 
 static void
@@ -1637,10 +1638,16 @@ app_grid_clip_capture_page0_now (GtkWidget *clip_widget, bool check_owner_idle)
     return false;
   if (check_owner_idle && !app_grid_clip_can_capture (self->owner))
     return false;
+  if (self->owner != nullptr && !app_grid_clip_owner_unobstructed (self->owner))
+    return false;
   GtkWidget *widget = GTK_WIDGET (self);
   if (!gtk_widget_get_visible (widget) ||
       !gtk_widget_get_visible (self->child) ||
-      app_grid_current_page (self->child) != 0) {
+      !gtk_widget_get_mapped (widget) ||
+      !gtk_widget_get_mapped (self->child) ||
+      gtk_widget_get_opacity (widget) < 0.995 ||
+      app_grid_current_page (self->child) != 0 ||
+      !app_grid_is_ready_for_snapshot (self->child)) {
     return false;
   }
   const int w = gtk_widget_get_width (widget);
@@ -1749,10 +1756,12 @@ app_grid_clip_get_cached_page0_cairo (GtkWidget *clip_widget,
   }
   const int scale =
       std::clamp (gtk_widget_get_scale_factor (clip_widget), 1, 2);
+  const uint64_t ver = app_grid_visual_version (self->child);
   if (self->cached_page0_w != self->target_w ||
       self->cached_page0_h != self->target_h ||
       self->cached_page0_scale != scale ||
       std::fabs (self->cached_page0_ui_scale - self->ui_scale) >= 0.002 ||
+      self->cached_page0_version != ver ||
       self->cached_page0_upload_gen == 0) {
     return nullptr;
   }
@@ -1803,6 +1812,8 @@ app_grid_clip_begin_transition (GtkWidget *clip_widget, double opacity,
 
   const int scale =
       std::clamp (gtk_widget_get_scale_factor (clip_widget), 1, 2);
+  const uint64_t ver =
+      self->child != nullptr ? app_grid_visual_version (self->child) : 0;
   const bool has_cached =
       (self->cached_page0_cairo != nullptr || self->cached_page0_tex != nullptr);
   const bool can_use_cache =
@@ -1811,6 +1822,7 @@ app_grid_clip_begin_transition (GtkWidget *clip_widget, double opacity,
        self->cached_page0_w == self->target_w &&
        self->cached_page0_h == self->target_h &&
        self->cached_page0_scale == scale &&
+       self->cached_page0_version == ver &&
        std::fabs (self->cached_page0_ui_scale - self->ui_scale) < 0.002);
   if (can_use_cache) {
     if (self->cached_page0_cairo != nullptr) {
@@ -7470,6 +7482,10 @@ on_overview_after_paint (GdkFrameClock *clock G_GNUC_UNUSED,
       if (clear_th)
         m_dcomp_layer->clear_thumbs_overlay (true);
     }
+    if (clear_ag && m_target_state == ControlsState::APP_GRID &&
+        m_app_grid_clip != nullptr) {
+      app_grid_clip_schedule_page0_capture (m_app_grid_clip);
+    }
   }
   if (m_uncloak_on_after_paint && m_window != nullptr &&
       gtk_widget_get_visible (m_window) &&
@@ -11870,7 +11886,7 @@ start_state_transition (ControlsState to_state, guint duration_ms,
     overview_dash_clear_transient_states (m_dash);
   }
   if (to_state != ControlsState::APP_GRID && m_app_grid != nullptr) {
-    app_grid_close_open_folder (m_app_grid);
+    app_grid_close_open_folder (m_app_grid, true);
     app_grid_close_menu (m_app_grid);
   }
   if (m_dash != nullptr)
@@ -12414,7 +12430,7 @@ finish_hide (void)
     overview_dash_set_apps_active (m_dash, false);
   }
   if (m_app_grid != nullptr) {
-    app_grid_close_open_folder (m_app_grid);
+    app_grid_close_open_folder (m_app_grid, true);
     app_grid_close_menu (m_app_grid);
     app_grid_reset_page (m_app_grid);
     app_grid_clip_set_transition (m_app_grid_clip, false, 1.0, 0.0, true);
@@ -12436,6 +12452,7 @@ finish_hide (void)
       gtk_entry_reset_im_context (GTK_ENTRY (m_search));
     gtk_widget_remove_css_class (m_search, "search-active");
     set_search_dormant (true);
+    cancel_tween (m_search, TweenTarget::Kind::opacity);
     gtk_widget_set_opacity (m_search, 1.0);
     gtk_widget_set_can_target (m_search, TRUE);
   }
@@ -12447,6 +12464,7 @@ finish_hide (void)
       gtk_widget_unparent (pop);
   }
   if (m_dash != nullptr) {
+    cancel_tween (m_dash, TweenTarget::Kind::opacity);
     gtk_widget_set_opacity (m_dash, 1.0);
     gtk_widget_set_can_target (m_dash, TRUE);
   }
@@ -15427,9 +15445,13 @@ on_app_grid_folder_toggled (bool open, void *user_data G_GNUC_UNUSED)
   // 24px post-press drift guard in on_click_released().
   m_click_has_press = false;
   const AnimPolicy folder_anim = current_overview_anim_policy ();
-  const guint folder_fade_ms = folder_anim.scale_duration_ms (200u);
+  const bool animate_restore =
+      open || (m_app_grid_mode && m_target_state == ControlsState::APP_GRID);
+  const guint folder_fade_ms =
+      animate_restore ? folder_anim.scale_duration_ms (200u) : 0u;
   if (m_search != nullptr) {
     const double tgt = open ? 0.30 : 1.0;
+    cancel_tween (m_search, TweenTarget::Kind::opacity);
     if (folder_fade_ms > 0) {
       tween_opacity (m_search, gtk_widget_get_opacity (m_search), tgt,
                      folder_fade_ms, Ease::ease_out_quad);
@@ -15441,6 +15463,7 @@ on_app_grid_folder_toggled (bool open, void *user_data G_GNUC_UNUSED)
   close_window_slot_context_menu ();
   if (m_dash != nullptr) {
     const double tgt = open ? 0.30 : 1.0;
+    cancel_tween (m_dash, TweenTarget::Kind::opacity);
     if (folder_fade_ms > 0) {
       tween_opacity (m_dash, gtk_widget_get_opacity (m_dash), tgt,
                      folder_fade_ms, Ease::ease_out_quad);
@@ -16898,6 +16921,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       }
       gtk_widget_remove_css_class (m_search, "search-active");
       set_search_dormant (true);
+      cancel_tween (m_search, TweenTarget::Kind::opacity);
       gtk_widget_set_opacity (m_search, 1.0);
       gtk_widget_set_can_target (m_search, TRUE);
     }
@@ -16909,11 +16933,12 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       gtk_widget_unparent (pop);
   }
   if (m_dash != nullptr) {
+      cancel_tween (m_dash, TweenTarget::Kind::opacity);
       gtk_widget_set_opacity (m_dash, 1.0);
       gtk_widget_set_can_target (m_dash, TRUE);
     }
     if (m_app_grid != nullptr)
-      app_grid_close_open_folder (m_app_grid);
+      app_grid_close_open_folder (m_app_grid, true);
     m_search_mode = false;
     m_folder_dialog_open = false;
     if (m_search_view != nullptr) {
@@ -17069,7 +17094,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     }
     set_hover (-1, true, false);
     if (m_app_grid != nullptr)
-      app_grid_close_open_folder (m_app_grid);
+      app_grid_close_open_folder (m_app_grid, true);
     if (m_search_mode || m_search_fade_source != 0) {
       cancel_search_fade ();
       m_search_fade_cur = 0.0;
@@ -17141,7 +17166,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
         overview_search_view_reset (m_search_view);
     }
     if (m_app_grid != nullptr)
-      app_grid_close_open_folder (m_app_grid);
+      app_grid_close_open_folder (m_app_grid, true);
     if (is_remote_peek_active () || m_swipe_peek_active ||
         m_peek_snap_source != 0 || !m_peek_leaving.empty ()) {
       m_swipe_peek_engine.reset ();
@@ -18691,13 +18716,22 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
 }
 
 static bool
+app_grid_clip_owner_unobstructed (OverviewView *v)
+{
+  if (v == nullptr)
+    return false;
+  return !v->m_search_mode && !v->m_folder_dialog_open &&
+         !v->m_clear_dcomp_app_grid_on_after_paint;
+}
+
+static bool
 app_grid_clip_can_capture (OverviewView *v)
 {
   if (v == nullptr)
     return false;
   return v->m_anim.source == 0 && v->m_switch_source == 0 &&
          v->m_target_state == ControlsState::APP_GRID &&
-         !v->m_search_mode && !v->m_folder_dialog_open;
+         app_grid_clip_owner_unobstructed (v);
 }
 
 static void
