@@ -1731,7 +1731,8 @@ compute_app_folder_zoom_frame (double progress_01,
                                double source_cx_px,
                                double source_cy_px,
                                double source_size_px,
-                               const RECT &dialog_want_px)
+                               const RECT &dialog_want_px,
+                               bool clamp_to_dialog)
 {
   AppFolderZoomFrame out{};
   const double t = std::clamp (progress_01, 0.0, 1.0);
@@ -1751,7 +1752,7 @@ compute_app_folder_zoom_frame (double progress_01,
 
   const double min_scale =
       (has_source_bounds && source_size_px > 0.0)
-          ? std::clamp (source_size_px / dlg_size, 0.18, 0.65)
+          ? std::clamp (source_size_px / dlg_size, 0.18, 0.68)
           : 0.72;
 
   if (opening) {
@@ -1768,27 +1769,40 @@ compute_app_folder_zoom_frame (double progress_01,
                           : dlg_cy;
     out.win_left = static_cast<int> (std::lround (cx - dlg_w * 0.5));
     out.win_top = static_cast<int> (std::lround (cy - dlg_h * 0.5));
-    const double max_dx = std::max (0.0, (1.0 - out.scale) * dlg_w * 0.44);
-    const double max_dy = std::max (0.0, (1.0 - out.scale) * dlg_h * 0.44);
-    out.in_window_dx_px = std::clamp (cx - dlg_cx, -max_dx, max_dx);
-    out.in_window_dy_px = std::clamp (cy - dlg_cy, -max_dy, max_dy);
+    if (clamp_to_dialog) {
+      const double max_dx = std::max (0.0, (1.0 - out.scale) * dlg_w * 0.44);
+      const double max_dy = std::max (0.0, (1.0 - out.scale) * dlg_h * 0.44);
+      out.in_window_dx_px = std::clamp (cx - dlg_cx, -max_dx, max_dx);
+      out.in_window_dy_px = std::clamp (cy - dlg_cy, -max_dy, max_dy);
+    } else {
+      out.in_window_dx_px = cx - dlg_cx;
+      out.in_window_dy_px = cy - dlg_cy;
+    }
   } else {
     const double inv = 1.0 - eased;
     out.scale = min_scale + (1.0 - min_scale) * inv;
-    out.opacity = std::clamp (1.0 - t * t, 0.0, 1.0);
+    // Ease-out fade reaching 0.0 cleanly by t=0.90 while the source folder
+    // icon cross-fades back to 1.0 over t=[0.35, 0.90], so the closing dialog
+    // is completely invisible before window teardown (zero end-of-close pop).
+    const double fade_t = std::clamp (t / 0.90, 0.0, 1.0);
+    out.opacity = std::clamp ((1.0 - fade_t) * (1.0 - fade_t), 0.0, 1.0);
     out.bg_opacity = 0.25 + 0.75 * eased;
-    // Upstream appDisplay.js: source folder fades back in during the second half.
-    out.src_opacity = std::clamp ((t - 0.5) * 2.0, 0.0, 1.0);
+    out.src_opacity = std::clamp ((t - 0.35) / 0.55, 0.0, 1.0);
     const double cx =
         has_source_bounds ? (dlg_cx + (source_cx_px - dlg_cx) * eased) : dlg_cx;
     const double cy =
         has_source_bounds ? (dlg_cy + (source_cy_px - dlg_cy) * eased) : dlg_cy;
     out.win_left = static_cast<int> (std::lround (cx - dlg_w * 0.5));
     out.win_top = static_cast<int> (std::lround (cy - dlg_h * 0.5));
-    const double max_dx = std::max (0.0, (1.0 - out.scale) * dlg_w * 0.44);
-    const double max_dy = std::max (0.0, (1.0 - out.scale) * dlg_h * 0.44);
-    out.in_window_dx_px = std::clamp (cx - dlg_cx, -max_dx, max_dx);
-    out.in_window_dy_px = std::clamp (cy - dlg_cy, -max_dy, max_dy);
+    if (clamp_to_dialog) {
+      const double max_dx = std::max (0.0, (1.0 - out.scale) * dlg_w * 0.44);
+      const double max_dy = std::max (0.0, (1.0 - out.scale) * dlg_h * 0.44);
+      out.in_window_dx_px = std::clamp (cx - dlg_cx, -max_dx, max_dx);
+      out.in_window_dy_px = std::clamp (cy - dlg_cy, -max_dy, max_dy);
+    } else {
+      out.in_window_dx_px = cx - dlg_cx;
+      out.in_window_dy_px = cy - dlg_cy;
+    }
   }
   return out;
 }

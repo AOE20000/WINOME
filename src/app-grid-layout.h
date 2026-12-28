@@ -201,7 +201,8 @@ AppFolderZoomFrame compute_app_folder_zoom_frame (
     double source_cx_px,
     double source_cy_px,
     double source_size_px,
-    const RECT &dialog_want_px);
+    const RECT &dialog_want_px,
+    bool clamp_to_dialog = true);
 
 // Computes the visual target slot index for an existing tile at @slot_idx
 // while a drag insertion hovers at @insert_idx (matching GNOME IconGrid

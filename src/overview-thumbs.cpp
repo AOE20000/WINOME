@@ -1128,6 +1128,25 @@ overview_thumbs_get_radius (GtkWidget *thumbs)
   return self->thumb_radius;
 }
 
+double
+overview_thumbs_get_indicator_inner_radius (GtkWidget *thumbs)
+{
+  if (thumbs == nullptr)
+    return std::max (kIndicatorRadiusFallback - kIndicatorWidthFallback, 1.0);
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  resolve_theme (self);
+  return std::max (self->indicator_radius - self->indicator_width, 1.0);
+}
+
+int
+overview_thumbs_get_drop_target (GtkWidget *thumbs)
+{
+  if (thumbs == nullptr)
+    return -1;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  return self->drop_target;
+}
+
 gboolean
 overview_thumbs_get_rect (GtkWidget *thumbs, int index, GdkRectangle *out)
 {

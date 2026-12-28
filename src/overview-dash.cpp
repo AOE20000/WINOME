@@ -108,10 +108,13 @@ struct WinomeDash {
   bool label_showing = false;
   uint64_t label_anim_gen = 0;
   GtkWidget *active_menu; // right-click GtkPopover
+  int active_menu_index = -1; // tile index owning active_menu (-1 = pill/none)
 
   // Internal Dash drag-and-drop state (reorder / pin / unpin / workspace drop).
   bool drag_pressed = false;
   bool drag_active = false;
+  bool drag_is_touch = false;
+  bool drag_long_press_armed = false;
   bool drag_on_pill_bg = false;
   bool drag_long_press_menu_opened = false;
   bool wmptr_long_press_menu_opened = false;
@@ -127,6 +130,21 @@ struct WinomeDash {
   int drag_drop_slot = -1;
   bool drag_over_show_apps_unpin = false;
   GtkWidget *drag_ghost = nullptr;
+  int drag_ghost_size = 48;
+  GtkGesture *click_gesture = nullptr;
+  GtkGesture *drag_gesture = nullptr;
+
+  // Live sibling-slide & source vacate animation state (mirrors App Grid).
+  std::vector<double> tile_anim_dx;
+  double sep_anim_dx = 0.0;
+  double ext_gap_cur = 0.0;
+  double ext_gap_target = 0.0;
+  int ext_gap_last_slot = -1;
+  int drag_anim_src_index = -1;
+  double drag_src_scale_cur = 1.0;
+  double drag_src_scale_target = 1.0;
+  guint drag_anim_tick_id = 0;
+  gint64 drag_anim_last_us = 0;
 
   // External AppGrid-to-Dash drag-over state.
   bool ext_drag_active = false;
@@ -532,6 +550,164 @@ recompute_layout (WinomeDash *self)
     self->tile_rects.push_back ({x, y, (double)tile, (double)tile});
     x += tile + self->item_gap;
   }
+  self->tile_anim_dx.assign (self->tile_rects.size (), 0.0);
+  self->sep_anim_dx = 0.0;
+  self->ext_gap_cur = 0.0;
+  self->ext_gap_target = 0.0;
+  self->ext_gap_last_slot = -1;
+  self->drag_anim_src_index = -1;
+  self->drag_src_scale_cur = 1.0;
+  self->drag_src_scale_target = 1.0;
+}
+
+double
+dash_slot_stride (const WinomeDash *self)
+{
+  if (self == nullptr)
+    return 0.0;
+  return static_cast<double> (self->icon_size + 2 * kTilePad + self->item_gap);
+}
+
+gboolean
+dash_drag_anim_tick_cb (GtkWidget *widget, GdkFrameClock *clock G_GNUC_UNUSED,
+                        gpointer user_data)
+{
+  WinomeDash *self = WINOME_DASH (user_data);
+  if (self == nullptr)
+    return G_SOURCE_REMOVE;
+
+  const gint64 now_us = g_get_monotonic_time ();
+  const double dt_ms =
+      (self->drag_anim_last_us > 0)
+          ? std::clamp (static_cast<double> (now_us - self->drag_anim_last_us) /
+                            1000.0,
+                        1.0, 64.0)
+          : 16.0;
+  self->drag_anim_last_us = now_us;
+
+  const WinomeConfig &cfg = get_config ();
+  const AnimPolicy pol =
+      AnimPolicy::make (cfg.animations_enabled, cfg.animation_speed_percent);
+  const double alpha =
+      pol.enabled ? (1.0 - std::exp (-dt_ms / (42.0 / pol.speed_scale))) : 1.0;
+
+  bool dirty = false;
+  bool moving = false;
+
+  const double d_gap = self->ext_gap_target - self->ext_gap_cur;
+  if (std::abs (d_gap) > 0.25) {
+    self->ext_gap_cur += d_gap * alpha;
+    dirty = true;
+    moving = true;
+  } else if (self->ext_gap_cur != self->ext_gap_target) {
+    self->ext_gap_cur = self->ext_gap_target;
+    dirty = true;
+  }
+  if (self->ext_gap_cur <= 0.01 && self->ext_gap_target <= 0.01)
+    self->ext_gap_last_slot = -1;
+
+  const double d_sc = self->drag_src_scale_target - self->drag_src_scale_cur;
+  if (std::abs (d_sc) > 0.005) {
+    self->drag_src_scale_cur += d_sc * alpha;
+    dirty = true;
+    moving = true;
+  } else if (self->drag_src_scale_cur != self->drag_src_scale_target) {
+    self->drag_src_scale_cur = self->drag_src_scale_target;
+    dirty = true;
+  }
+  if (!self->drag_active && self->drag_src_scale_cur >= 0.995)
+    self->drag_anim_src_index = -1;
+
+  const size_t n_tiles = self->tile_rects.size ();
+  if (self->tile_anim_dx.size () != n_tiles)
+    self->tile_anim_dx.assign (n_tiles, 0.0);
+
+  const double stride = dash_slot_stride (self);
+  const int ext_slot =
+      (self->ext_drag_active && !self->ext_drag_over_unpin &&
+       self->ext_drag_drop_slot >= 0)
+          ? self->ext_drag_drop_slot
+          : self->ext_gap_last_slot;
+  for (size_t i = 0; i < n_tiles; ++i) {
+    const double target_dx = compute_dash_drag_tile_target_dx (
+        static_cast<int> (i), self->pinned_count, stride, self->drag_active,
+        self->drag_src_index, self->drag_src_pinned, self->drag_drop_slot,
+        self->ext_gap_cur, ext_slot);
+    const double diff = target_dx - self->tile_anim_dx[i];
+    if (std::abs (diff) > 0.25) {
+      self->tile_anim_dx[i] += diff * alpha;
+      dirty = true;
+      moving = true;
+    } else if (self->tile_anim_dx[i] != target_dx) {
+      self->tile_anim_dx[i] = target_dx;
+      dirty = true;
+    }
+  }
+
+  double sep_target = 0.0;
+  if (self->drag_active && !self->drag_src_pinned && self->drag_drop_slot >= 0 &&
+      self->drag_src_index >= self->pinned_count) {
+    sep_target = stride;
+  } else if (self->ext_gap_cur > 0.01 && ext_slot >= 0) {
+    sep_target = self->ext_gap_cur * 0.5;
+  }
+  const double d_sep = sep_target - self->sep_anim_dx;
+  if (std::abs (d_sep) > 0.25) {
+    self->sep_anim_dx += d_sep * alpha;
+    dirty = true;
+    moving = true;
+  } else if (self->sep_anim_dx != sep_target) {
+    self->sep_anim_dx = sep_target;
+    dirty = true;
+  }
+
+  if (dirty)
+    gtk_widget_queue_draw (widget);
+  if (!moving) {
+    self->drag_anim_tick_id = 0;
+    self->drag_anim_last_us = 0;
+    return G_SOURCE_REMOVE;
+  }
+  return G_SOURCE_CONTINUE;
+}
+
+void
+ensure_dash_drag_anim_running (WinomeDash *self)
+{
+  if (self == nullptr)
+    return;
+  if (self->drag_anim_tick_id == 0) {
+    self->drag_anim_last_us = g_get_monotonic_time ();
+    self->drag_anim_tick_id = gtk_widget_add_tick_callback (
+        GTK_WIDGET (self), dash_drag_anim_tick_cb, self, nullptr);
+  }
+  gtk_widget_queue_draw (GTK_WIDGET (self));
+}
+
+bool
+is_dash_gesture_touch_input (GtkGesture *gesture)
+{
+  if (gesture != nullptr) {
+    GdkEvent *ev =
+        gtk_event_controller_get_current_event (GTK_EVENT_CONTROLLER (gesture));
+    if (ev != nullptr) {
+      GdkEventType et = gdk_event_get_event_type (ev);
+      if (et == GDK_TOUCH_BEGIN || et == GDK_TOUCH_UPDATE ||
+          et == GDK_TOUCH_END || et == GDK_TOUCH_CANCEL) {
+        return true;
+      }
+      if (gdk_event_get_pointer_emulated (ev))
+        return true;
+      GdkDevice *dev = gdk_event_get_device (ev);
+      if (dev != nullptr &&
+          gdk_device_get_source (dev) == GDK_SOURCE_TOUCHSCREEN) {
+        return true;
+      }
+      return false;
+    }
+  }
+  const ULONG_PTR extra = static_cast<ULONG_PTR> (GetMessageExtraInfo ());
+  return ((extra & 0xFFFFFF00UL) == 0xFF515700UL);
 }
 
 void
@@ -694,14 +870,19 @@ cancel_dash_internal_drag (WinomeDash *self, bool notify_ws_clear)
     hide_label (self);
   self->drag_pressed = false;
   self->drag_active = false;
+  self->drag_is_touch = false;
+  self->drag_long_press_armed = false;
+  self->active_menu_index = -1;
   self->drag_src_index = -1;
   self->drag_src_pinned = false;
   self->drag_app_id.clear ();
   self->drag_exe_path.clear ();
   self->drag_drop_slot = -1;
   self->drag_over_show_apps_unpin = false;
-  if (was_active)
-    gtk_widget_queue_draw (GTK_WIDGET (self));
+  if (was_active) {
+    self->drag_src_scale_target = 1.0;
+    ensure_dash_drag_anim_running (self);
+  }
 }
 
 void
@@ -1121,6 +1302,11 @@ show_dash_context_menu (WinomeDash *self, int index)
 
   overview_dash_close_menu (GTK_WIDGET (self));
   hide_label (self);
+  if (self->hover_index != -1 || self->pressed_index != -1) {
+    self->hover_index = -1;
+    self->pressed_index = -1;
+    gtk_widget_queue_draw (GTK_WIDGET (self));
+  }
 
   const DashApp &app = self->apps[index];
   const DashTileRect &r = self->tile_rects[index];
@@ -1375,8 +1561,10 @@ show_dash_context_menu (WinomeDash *self, int index)
       popover, "closed", G_CALLBACK (+[] (GtkPopover *p, gpointer d) {
         g_print ("[menu] dash closed\n");
         auto *dash = WINOME_DASH (d);
-        if (dash->active_menu == GTK_WIDGET (p))
+        if (dash->active_menu == GTK_WIDGET (p)) {
           dash->active_menu = nullptr;
+          dash->active_menu_index = -1;
+        }
         if (gtk_widget_get_parent (GTK_WIDGET (p)) != nullptr)
           gtk_widget_unparent (GTK_WIDGET (p));
         overview_restore_focus_if_active ();
@@ -1403,6 +1591,7 @@ show_dash_context_menu (WinomeDash *self, int index)
       nullptr);
   attach_dash_popover_key_nav (popover);
   self->active_menu = popover;
+  self->active_menu_index = index;
   g_print ("[menu] dash open index=%d id=%s\n", index, app.id.c_str ());
   if (GtkRoot *root = gtk_widget_get_root (GTK_WIDGET (self))) {
     if (GdkSurface *ps = gtk_native_get_surface (GTK_NATIVE (root))) {
@@ -1416,13 +1605,34 @@ show_dash_context_menu (WinomeDash *self, int index)
   clear_dash_popover_initial_focus (popover);
 }
 
+bool
+is_dash_motion_touch_input (GtkEventControllerMotion *motion)
+{
+  if (motion != nullptr) {
+    GdkEvent *ev =
+        gtk_event_controller_get_current_event (GTK_EVENT_CONTROLLER (motion));
+    if (ev != nullptr) {
+      if (gdk_event_get_pointer_emulated (ev))
+        return true;
+      GdkDevice *dev = gdk_event_get_device (ev);
+      if (dev != nullptr &&
+          gdk_device_get_source (dev) == GDK_SOURCE_TOUCHSCREEN) {
+        return true;
+      }
+    }
+  }
+  const ULONG_PTR extra = static_cast<ULONG_PTR> (GetMessageExtraInfo ());
+  return ((extra & 0xFFFFFF00UL) == 0xFF515700UL);
+}
+
 void
 on_dash_motion_enter (GtkEventControllerMotion *motion, double x, double y,
                       gpointer user_data)
 {
-  (void)motion;
   WinomeDash *self = WINOME_DASH (user_data);
   if (self->drag_active || self->ext_drag_active)
+    return;
+  if (is_dash_motion_touch_input (motion))
     return;
   int index = tile_at (self, x, y);
   if (index != self->hover_index) {
@@ -1458,8 +1668,7 @@ void
 on_dash_motion (GtkEventControllerMotion *motion, double x, double y,
                 gpointer user_data)
 {
-  (void)motion;
-  on_dash_motion_enter (nullptr, x, y, user_data);
+  on_dash_motion_enter (motion, x, y, user_data);
 }
 
 void
@@ -1504,6 +1713,11 @@ show_dash_scope_menu (WinomeDash *self, double x, double y)
 {
   overview_dash_close_menu (GTK_WIDGET (self));
   hide_label (self);
+  if (self->hover_index != -1 || self->pressed_index != -1) {
+    self->hover_index = -1;
+    self->pressed_index = -1;
+    gtk_widget_queue_draw (GTK_WIDGET (self));
+  }
 
   GtkWidget *popover = gtk_popover_new ();
   install_bundled_fonts (popover);
@@ -1552,8 +1766,10 @@ show_dash_scope_menu (WinomeDash *self, double x, double y)
   g_signal_connect (
       popover, "closed", G_CALLBACK (+[] (GtkPopover *p, gpointer d) {
         auto *dash = WINOME_DASH (d);
-        if (dash->active_menu == GTK_WIDGET (p))
+        if (dash->active_menu == GTK_WIDGET (p)) {
           dash->active_menu = nullptr;
+          dash->active_menu_index = -1;
+        }
         if (gtk_widget_get_parent (GTK_WIDGET (p)) != nullptr)
           gtk_widget_unparent (GTK_WIDGET (p));
         overview_restore_focus_if_active ();
@@ -1569,6 +1785,7 @@ show_dash_scope_menu (WinomeDash *self, double x, double y)
       nullptr);
   attach_dash_popover_key_nav (popover);
   self->active_menu = popover;
+  self->active_menu_index = -1;
   if (GtkRoot *root = gtk_widget_get_root (GTK_WIDGET (self))) {
     if (GdkSurface *ps = gtk_native_get_surface (GTK_NATIVE (root))) {
       HWND ph = static_cast<HWND> (gdk_win32_surface_get_handle (ps));
@@ -1628,9 +1845,11 @@ on_dash_long_press_timeout (gpointer user_data)
     return G_SOURCE_REMOVE;
   }
   self->long_press_us = g_get_monotonic_time ();
+  self->drag_long_press_armed = true;
   self->drag_long_press_menu_opened = true;
-  if (self->pressed_index != -1) {
+  if (self->pressed_index != -1 || self->hover_index != -1) {
     self->pressed_index = -1;
+    self->hover_index = -1;
     gtk_widget_queue_draw (GTK_WIDGET (self));
   }
   show_dash_context_menu (self, self->drag_src_index);
@@ -1643,10 +1862,15 @@ on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
 {
   (void)n_press;
   WinomeDash *self = WINOME_DASH (user_data);
-  if (self->pressed_index != -1) {
+  const bool touch_click = is_dash_gesture_touch_input (GTK_GESTURE (gesture));
+  if (self->pressed_index != -1 || (touch_click && self->hover_index != -1)) {
     self->pressed_index = -1;
+    if (touch_click)
+      self->hover_index = -1;
     gtk_widget_queue_draw (GTK_WIDGET (self));
   }
+  if (touch_click)
+    hide_label (self);
   if (self->drag_active || self->drag_long_press_menu_opened)
     return;
   if (self->long_press_us > 0 &&
@@ -1696,6 +1920,11 @@ on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
   }
 
   gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  if (self->hover_index != -1 || self->pressed_index != -1) {
+    self->hover_index = -1;
+    self->pressed_index = -1;
+    gtk_widget_queue_draw (GTK_WIDGET (self));
+  }
   hide_label (self);
   self->label_showing = false;
   GdkEvent *ev = gtk_gesture_get_last_event (
@@ -1715,24 +1944,26 @@ on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
 }
 
 void
-on_dash_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
+on_dash_drag_begin (GtkGestureDrag *gesture, double start_x,
                     double start_y, gpointer user_data)
 {
   WinomeDash *self = WINOME_DASH (user_data);
-  const bool already_menu_open =
-      (self->wmptr_long_press_menu_opened && self->active_menu != nullptr);
+  const bool had_wmptr_menu = self->wmptr_long_press_menu_opened;
   self->wmptr_long_press_menu_opened = false;
   cancel_dash_internal_drag (self, false);
+  const bool touch_input = is_dash_gesture_touch_input (GTK_GESTURE (gesture));
   int idx = tile_at (self, start_x, start_y);
   if (idx < 0 || idx >= (int)self->apps.size ()) {
     if (idx < 0 && start_x >= self->pill_x &&
         start_x < self->pill_x + self->pill_w && start_y >= self->pill_y &&
         start_y < self->pill_y + self->pill_h) {
+      const bool already_pill_menu =
+          (self->active_menu != nullptr && self->active_menu_index < 0);
       self->drag_on_pill_bg = true;
       self->drag_start_x = start_x;
       self->drag_start_y = start_y;
-      self->drag_long_press_menu_opened = already_menu_open;
-      if (!already_menu_open) {
+      self->drag_long_press_menu_opened = already_pill_menu || had_wmptr_menu;
+      if (!self->drag_long_press_menu_opened) {
         self->drag_long_press_timer = g_timeout_add (
             kLongPressMenuDelayMs, on_dash_long_press_timeout, self);
       }
@@ -1740,7 +1971,15 @@ on_dash_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED, double start_x,
     return;
   }
 
+  // Mirror App Grid's on_main_drag_begin: check the live menu & owning tile
+  // directly (not only a one-shot boolean) so dragging after long-press ALWAYS
+  // starts cleanly regardless of which timer opened the menu.
+  const bool already_menu_open =
+      (self->active_menu != nullptr &&
+       (self->active_menu_index == idx || had_wmptr_menu));
   self->drag_pressed = true;
+  self->drag_is_touch = touch_input;
+  self->drag_long_press_armed = !touch_input || already_menu_open;
   self->drag_long_press_menu_opened = already_menu_open;
   self->drag_src_index = idx;
   self->drag_src_pinned = self->apps[idx].pinned;
@@ -1780,6 +2019,12 @@ on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
   if (!self->drag_active) {
     if (std::hypot (dx, dy) < kDashDragThresholdPx)
       return;
+    // Match App Grid touch interaction: require long-press menu before entering
+    // touch drag so ordinary swipes never accidentally rip Dash icons out.
+    if (self->drag_is_touch && !self->drag_long_press_armed) {
+      cancel_dash_internal_drag (self, false);
+      return;
+    }
     if (self->drag_long_press_timer != 0) {
       g_source_remove (self->drag_long_press_timer);
       self->drag_long_press_timer = 0;
@@ -1787,21 +2032,46 @@ on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
     self->drag_long_press_menu_opened = false;
     self->long_press_us = 0;
     self->drag_active = true;
+    self->drag_anim_src_index = self->drag_src_index;
+    self->drag_src_scale_cur = 1.0;
+    self->drag_src_scale_target = 0.0;
     self->pressed_index = -1;
     self->hover_index = -1;
     overview_dash_close_menu (GTK_WIDGET (self));
     hide_label (self);
     self->label_showing = false;
-    gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    if (gesture != nullptr)
+      gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+    ensure_dash_drag_anim_running (self);
 
     if (self->root_fixed != nullptr &&
         self->apps[self->drag_src_index].icon != nullptr) {
+      double dash_scale = 1.0;
+      graphene_point_t p0 = GRAPHENE_POINT_INIT (0.f, 0.f);
+      graphene_point_t p1 = GRAPHENE_POINT_INIT (100.f, 0.f);
+      graphene_point_t q0{}, q1{};
+      if (gtk_widget_compute_point (GTK_WIDGET (self), self->root_fixed, &p0,
+                                    &q0) &&
+          gtk_widget_compute_point (GTK_WIDGET (self), self->root_fixed, &p1,
+                                    &q1)) {
+        const double d = std::hypot (q1.x - q0.x, q1.y - q0.y);
+        if (d > 10.0)
+          dash_scale = d / 100.0;
+      }
+      // Match App Grid / GNOME AppIcon.getDragActor(): bare shrunken icon
+      // centered cleanly under cursor with zero background box or extra glow.
+      const int ghost_css = std::clamp (
+          static_cast<int> (std::lround (self->icon_size * 0.68)), 36, 56);
+      const int ghost_root_sz = std::max (
+          24, static_cast<int> (std::lround (ghost_css * dash_scale)));
+      self->drag_ghost_size = ghost_root_sz;
+
       GtkWidget *pic = gtk_picture_new_for_paintable (
           GDK_PAINTABLE (self->apps[self->drag_src_index].icon));
       gtk_picture_set_content_fit (GTK_PICTURE (pic), GTK_CONTENT_FIT_CONTAIN);
-      gtk_widget_set_size_request (pic, self->icon_size, self->icon_size);
+      gtk_widget_set_size_request (pic, ghost_root_sz, ghost_root_sz);
       gtk_widget_set_can_target (pic, FALSE);
-      gtk_widget_set_opacity (pic, 0.90);
+      gtk_widget_set_opacity (pic, 1.0);
       gtk_fixed_put (GTK_FIXED (self->root_fixed), pic, 0, 0);
       gtk_widget_insert_before (pic, self->root_fixed, nullptr);
       self->drag_ghost = pic;
@@ -1824,8 +2094,8 @@ on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
       root_y = dst_pt.y;
       if (self->drag_ghost != nullptr) {
         gtk_fixed_move (GTK_FIXED (self->root_fixed), self->drag_ghost,
-                        root_x - self->drag_grab_off_x,
-                        root_y - self->drag_grab_off_y);
+                        root_x - self->drag_ghost_size * 0.5,
+                        root_y - self->drag_ghost_size * 0.5);
         gtk_widget_insert_before (self->drag_ghost, self->root_fixed, nullptr);
       }
     }
@@ -1888,7 +2158,7 @@ on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
       place_label (self, show_apps_idx, tr ("Unpin", "取消固定"));
     else if (unpin_changed)
       hide_label (self);
-    gtk_widget_queue_draw (GTK_WIDGET (self));
+    ensure_dash_drag_anim_running (self);
   }
 }
 
@@ -1974,10 +2244,14 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
   if (w <= 0 || h <= 0)
     return;
 
-  // .dash-background pill with subtle 1px GNOME border.
+  // .dash-background pill with subtle 1px GNOME border (expands symmetrically
+  // during external App Grid drag-over to open a clean drop slot).
   graphene_rect_t pill_rect;
-  graphene_rect_init (&pill_rect, self->pill_x, self->pill_y, self->pill_w,
-                      self->pill_h);
+  graphene_rect_init (&pill_rect,
+                      static_cast<float> (self->pill_x - self->ext_gap_cur * 0.5),
+                      static_cast<float> (self->pill_y),
+                      static_cast<float> (self->pill_w + self->ext_gap_cur),
+                      static_cast<float> (self->pill_h));
   GskRoundedRect pill;
   gsk_rounded_rect_init_from_rect (&pill, &pill_rect, (float)kDashPillRadius);
   gtk_snapshot_push_rounded_clip (snapshot, &pill);
@@ -1991,22 +2265,39 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
   // Separator between Pinned Favorites and Unpinned Running Apps.
   if (self->separator_x >= 0) {
     graphene_rect_t sep_rect;
-    graphene_rect_init (&sep_rect, (float)self->separator_x,
+    graphene_rect_init (&sep_rect,
+                        static_cast<float> (self->separator_x + self->sep_anim_dx),
                         (float)(self->pill_y + kDashPadV + 6), 1.0f,
                         (float)std::max (self->pill_h - 2 * kDashPadV - 12, 8));
     gtk_snapshot_append_color (snapshot, &self->sep_color, &sep_rect);
   }
 
-  // Tiles.
+  // Tiles (with smooth live sibling-shift offsets and scaleAndFade source vacate).
   const bool unpin_highlight =
       self->drag_over_show_apps_unpin || self->ext_drag_over_unpin;
   for (int i = 0; i < (int)self->tile_rects.size (); ++i) {
-    const DashTileRect &r = self->tile_rects[i];
+    const double anim_dx =
+        (i < (int)self->tile_anim_dx.size ()) ? self->tile_anim_dx[i] : 0.0;
+    DashTileRect r = self->tile_rects[i];
+    r.x += anim_dx;
     bool is_show_apps = (i == (int)self->apps.size ());
-    bool is_drag_src = (self->drag_active && i == self->drag_src_index);
+    const bool is_anim_src =
+        (i == self->drag_anim_src_index && self->drag_src_scale_cur < 0.995);
+    if (is_anim_src && self->drag_src_scale_cur <= 0.01)
+      continue;
 
-    if (is_drag_src)
-      gtk_snapshot_push_opacity (snapshot, 0.30);
+    if (is_anim_src) {
+      gtk_snapshot_push_opacity (snapshot, self->drag_src_scale_cur);
+      const float s = static_cast<float> (0.5 + 0.5 * self->drag_src_scale_cur);
+      const float cx = static_cast<float> (r.x + r.w * 0.5);
+      const float cy = static_cast<float> (r.y + r.h * 0.5);
+      graphene_point_t p_in = GRAPHENE_POINT_INIT (cx, cy);
+      graphene_point_t p_out = GRAPHENE_POINT_INIT (-cx, -cy);
+      gtk_snapshot_save (snapshot);
+      gtk_snapshot_translate (snapshot, &p_in);
+      gtk_snapshot_scale (snapshot, s, s);
+      gtk_snapshot_translate (snapshot, &p_out);
+    }
 
     // .overview-icon tile background (active / hover / unpin target / checked).
     const GdkRGBA *bg_tile = nullptr;
@@ -2027,17 +2318,6 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       gtk_snapshot_push_rounded_clip (snapshot, &rounded);
       gtk_snapshot_append_color (snapshot, bg_tile, &rect);
       gtk_snapshot_pop (snapshot);
-      if (is_show_apps && unpin_highlight) {
-        GdkRGBA accent = {0.208f, 0.518f, 0.894f, 0.90f};
-        GdkRGBA active_accent{};
-        if (winome_shell_active_accent_rgba (&active_accent)) {
-          accent = active_accent;
-          accent.alpha = 0.90f;
-        }
-        const float bw[4] = {2.0f, 2.0f, 2.0f, 2.0f};
-        const GdkRGBA bc[4] = {accent, accent, accent, accent};
-        gtk_snapshot_append_border (snapshot, &rounded, bw, bc);
-      }
     }
 
     // Icon.
@@ -2140,41 +2420,10 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       g_object_unref (pl);
     }
 
-    if (is_drag_src)
+    if (is_anim_src) {
+      gtk_snapshot_restore (snapshot);
       gtk_snapshot_pop (snapshot);
-  }
-
-  // Favorite drop insertion indicator (internal or external drag-over).
-  const int drop_slot =
-      self->drag_active ? self->drag_drop_slot
-                        : (self->ext_drag_active ? self->ext_drag_drop_slot : -1);
-  if (drop_slot >= 0 && !self->tile_rects.empty ()) {
-    double bar_x = self->pill_x + kDashPadH - 2.0;
-    const int n_fav = std::min (self->pinned_count, (int)self->tile_rects.size ());
-    if (n_fav == 0) {
-      bar_x = self->tile_rects[0].x - 3.0;
-    } else if (drop_slot == 0) {
-      bar_x = self->tile_rects[0].x - 3.0;
-    } else if (drop_slot >= n_fav) {
-      const DashTileRect &last = self->tile_rects[n_fav - 1];
-      bar_x = last.x + last.w + 1.0;
-    } else {
-      const DashTileRect &prev = self->tile_rects[drop_slot - 1];
-      const DashTileRect &next = self->tile_rects[drop_slot];
-      bar_x = (prev.x + prev.w + next.x) / 2.0 - 2.0;
     }
-    const double bar_h = std::max (20.0, (double)self->icon_size - 4.0);
-    const double bar_y = self->pill_y + kDashPadV + kTilePad +
-                         ((double)self->icon_size - bar_h) / 2.0;
-    graphene_rect_t ind_rect;
-    graphene_rect_init (&ind_rect, (float)bar_x, (float)bar_y, 4.0f,
-                        (float)bar_h);
-    GskRoundedRect ind_rr;
-    gsk_rounded_rect_init_from_rect (&ind_rr, &ind_rect, 2.0f);
-    const GdkRGBA ind_color = {0.208f, 0.518f, 0.894f, 0.95f};
-    gtk_snapshot_push_rounded_clip (snapshot, &ind_rr);
-    gtk_snapshot_append_color (snapshot, &ind_color, &ind_rect);
-    gtk_snapshot_pop (snapshot);
   }
 }
 
@@ -2203,9 +2452,16 @@ winome_dash_init (WinomeDash *self)
   new (&self->ext_drag_app_id) std::string ();
   new (&self->apps) std::vector<DashApp> ();
   new (&self->tile_rects) std::vector<DashTileRect> ();
+  new (&self->tile_anim_dx) std::vector<double> ();
+  self->active_menu_index = -1;
   self->drag_src_index = -1;
   self->drag_drop_slot = -1;
   self->ext_drag_drop_slot = -1;
+  self->ext_gap_last_slot = -1;
+  self->drag_anim_src_index = -1;
+  self->drag_src_scale_cur = 1.0;
+  self->drag_src_scale_target = 1.0;
+  self->drag_ghost_size = 48;
   self->separator_x = -1;
   self->icon_size = 64;
   self->item_gap = kItemGap;
@@ -2213,6 +2469,9 @@ winome_dash_init (WinomeDash *self)
   self->pressed_index = -1;
   self->last_max_height = 96;
   self->last_active_desktop = -1;
+  gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
+  gtk_widget_set_focusable (GTK_WIDGET (self), FALSE);
+  gtk_widget_set_focus_on_click (GTK_WIDGET (self), FALSE);
   gtk_widget_set_cursor_from_name (GTK_WIDGET (self), "default");
 }
 
@@ -2220,6 +2479,11 @@ static void
 winome_dash_dispose (GObject *object)
 {
   WinomeDash *self = WINOME_DASH (object);
+  if (self->drag_anim_tick_id != 0) {
+    gtk_widget_remove_tick_callback (GTK_WIDGET (self),
+                                     self->drag_anim_tick_id);
+    self->drag_anim_tick_id = 0;
+  }
   cancel_dash_internal_drag (self, false);
   overview_dash_external_drag_cancel (GTK_WIDGET (self));
   overview_dash_close_menu (GTK_WIDGET (self));
@@ -2272,8 +2536,10 @@ winome_dash_finalize (GObject *object)
   WinomeDash *self = WINOME_DASH (object);
   using DashAppVecT = std::vector<DashApp>;
   using RectVecT = std::vector<DashTileRect>;
+  using DoubleVecT = std::vector<double>;
   using StrT = std::string;
   using WStrT = std::wstring;
+  self->tile_anim_dx.~DoubleVecT ();
   self->tile_rects.~RectVecT ();
   self->apps.~DashAppVecT ();
   self->ext_drag_app_id.~StrT ();
@@ -2405,20 +2671,27 @@ overview_dash_new (GtkWidget *root_fixed)
   g_signal_connect (motion, "leave", G_CALLBACK (on_dash_motion_leave), self);
   gtk_widget_add_controller (GTK_WIDGET (self), motion);
 
-  GtkGesture *click = gtk_gesture_click_new ();
-  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click), 0);
-  g_signal_connect (click, "pressed", G_CALLBACK (on_dash_press), self);
-  g_signal_connect (click, "stopped", G_CALLBACK (on_dash_click_stopped), self);
-  g_signal_connect (click, "released", G_CALLBACK (on_dash_click), self);
-  gtk_widget_add_controller (GTK_WIDGET (self), GTK_EVENT_CONTROLLER (click));
-
+  // Capture-phase drag controller (matching App Grid's main_drag_gesture) runs
+  // before click so dragging after long-press or mouse drag always claims the
+  // gesture cleanly without fighting GtkGestureClick.
   GtkGesture *drag = gtk_gesture_drag_new ();
+  self->drag_gesture = drag;
   gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (drag), GDK_BUTTON_PRIMARY);
+  gtk_event_controller_set_propagation_phase (GTK_EVENT_CONTROLLER (drag),
+                                              GTK_PHASE_CAPTURE);
   g_signal_connect (drag, "drag-begin", G_CALLBACK (on_dash_drag_begin), self);
   g_signal_connect (drag, "drag-update", G_CALLBACK (on_dash_drag_update), self);
   g_signal_connect (drag, "drag-end", G_CALLBACK (on_dash_drag_end), self);
   g_signal_connect (drag, "cancel", G_CALLBACK (on_dash_drag_cancel), self);
   gtk_widget_add_controller (GTK_WIDGET (self), GTK_EVENT_CONTROLLER (drag));
+
+  GtkGesture *click = gtk_gesture_click_new ();
+  self->click_gesture = click;
+  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click), 0);
+  g_signal_connect (click, "pressed", G_CALLBACK (on_dash_press), self);
+  g_signal_connect (click, "stopped", G_CALLBACK (on_dash_click_stopped), self);
+  g_signal_connect (click, "released", G_CALLBACK (on_dash_click), self);
+  gtk_widget_add_controller (GTK_WIDGET (self), GTK_EVENT_CONTROLLER (click));
 
   return GTK_WIDGET (self);
 }
@@ -2520,7 +2793,13 @@ overview_dash_external_drag_motion (GtkWidget *dash, const std::string &app_id,
       place_label (self, show_apps_idx, tr ("Unpin", "取消固定"));
     else if (unpin_changed)
       hide_label (self);
-    gtk_widget_queue_draw (dash);
+    if (!next_unpin && next_slot >= 0) {
+      self->ext_gap_last_slot = next_slot;
+      self->ext_gap_target = dash_slot_stride (self);
+    } else {
+      self->ext_gap_target = 0.0;
+    }
+    ensure_dash_drag_anim_running (self);
   }
   return true;
 }
@@ -2533,9 +2812,25 @@ overview_dash_trigger_long_press_menu_at (GtkWidget *dash,
   if (dash == nullptr || !GTK_IS_WIDGET (dash) || coord_widget == nullptr)
     return false;
   WinomeDash *self = WINOME_DASH (dash);
-  if (self->drag_active || self->drag_long_press_menu_opened ||
-      ((self->drag_pressed || self->drag_on_pill_bg) &&
-       self->drag_long_press_timer != 0)) {
+  if (self->drag_active)
+    return false;
+  // If GTK's own drag gesture already opened the long-press menu on this same
+  // finger hold, acknowledge it and refresh suppression so Overview keeps
+  // tracking long-press drag handoff and release suppression seamlessly.
+  if (self->drag_long_press_menu_opened && self->active_menu != nullptr) {
+    self->long_press_us = g_get_monotonic_time ();
+    self->wmptr_long_press_menu_opened = true;
+    return true;
+  }
+  if ((self->drag_pressed || self->drag_on_pill_bg) &&
+      self->drag_long_press_timer != 0) {
+    g_source_remove (self->drag_long_press_timer);
+    self->drag_long_press_timer = 0;
+    on_dash_long_press_timeout (self);
+    if (self->drag_long_press_menu_opened && self->active_menu != nullptr) {
+      self->wmptr_long_press_menu_opened = true;
+      return true;
+    }
     return false;
   }
   graphene_point_t src = GRAPHENE_POINT_INIT (static_cast<float> (coord_x),
@@ -2571,6 +2866,147 @@ overview_dash_is_drag_pressed_or_active (GtkWidget *dash)
     return false;
   WinomeDash *self = WINOME_DASH (dash);
   return self->drag_pressed || self->drag_active;
+}
+
+bool
+overview_dash_is_drag_active (GtkWidget *dash)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash))
+    return false;
+  WinomeDash *self = WINOME_DASH (dash);
+  return self->drag_active;
+}
+
+bool
+overview_dash_contains_root_point (GtkWidget *dash, GtkWidget *coord_widget,
+                                   double coord_x, double coord_y)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash) ||
+      !gtk_widget_get_visible (dash) || coord_widget == nullptr) {
+    return false;
+  }
+  WinomeDash *self = WINOME_DASH (dash);
+  graphene_point_t src = GRAPHENE_POINT_INIT (static_cast<float> (coord_x),
+                                              static_cast<float> (coord_y));
+  graphene_point_t dst = GRAPHENE_POINT_INIT (0.f, 0.f);
+  if (!gtk_widget_compute_point (coord_widget, dash, &src, &dst))
+    return false;
+  return dst.x >= self->pill_x && dst.x <= self->pill_x + self->pill_w &&
+         dst.y >= self->pill_y && dst.y <= self->pill_y + self->pill_h;
+}
+
+bool
+overview_dash_touch_drag_begin (GtkWidget *dash, GtkWidget *coord_widget,
+                                double start_x, double start_y,
+                                double cur_x, double cur_y)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash) || coord_widget == nullptr)
+    return false;
+  WinomeDash *self = WINOME_DASH (dash);
+  graphene_point_t s_in = GRAPHENE_POINT_INIT (static_cast<float> (start_x),
+                                               static_cast<float> (start_y));
+  graphene_point_t c_in = GRAPHENE_POINT_INIT (static_cast<float> (cur_x),
+                                               static_cast<float> (cur_y));
+  graphene_point_t s_out{}, c_out{};
+  if (!gtk_widget_compute_point (coord_widget, dash, &s_in, &s_out) ||
+      !gtk_widget_compute_point (coord_widget, dash, &c_in, &c_out)) {
+    return false;
+  }
+  const int idx = tile_at (self, s_out.x, s_out.y);
+  if (idx < 0 || idx >= static_cast<int> (self->apps.size ()))
+    return false;
+
+  cancel_dash_internal_drag (self, false);
+  self->wmptr_long_press_menu_opened = false;
+  self->drag_pressed = true;
+  self->drag_is_touch = false;
+  self->drag_long_press_armed = true;
+  self->drag_long_press_menu_opened = (self->active_menu != nullptr);
+  self->drag_src_index = idx;
+  self->drag_src_pinned = self->apps[idx].pinned;
+  self->drag_app_id = self->apps[idx].id;
+  self->drag_exe_path = self->apps[idx].exe_path;
+  self->drag_start_x = s_out.x;
+  self->drag_start_y = s_out.y;
+  const DashTileRect &r = self->tile_rects[idx];
+  self->drag_grab_off_x = s_out.x - (r.x + kTilePad);
+  self->drag_grab_off_y = s_out.y - (r.y + kTilePad);
+
+  on_dash_drag_update (nullptr, c_out.x - s_out.x, c_out.y - s_out.y, self);
+  if (!self->drag_active) {
+    cancel_dash_internal_drag (self, false);
+    return false;
+  }
+  return true;
+}
+
+void
+overview_dash_touch_drag_update (GtkWidget *dash, GtkWidget *coord_widget,
+                                 double cur_x, double cur_y)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash) || coord_widget == nullptr)
+    return;
+  WinomeDash *self = WINOME_DASH (dash);
+  if (!self->drag_active)
+    return;
+  graphene_point_t c_in = GRAPHENE_POINT_INIT (static_cast<float> (cur_x),
+                                               static_cast<float> (cur_y));
+  graphene_point_t c_out{};
+  if (!gtk_widget_compute_point (coord_widget, dash, &c_in, &c_out))
+    return;
+  on_dash_drag_update (nullptr, c_out.x - self->drag_start_x,
+                       c_out.y - self->drag_start_y, self);
+}
+
+void
+overview_dash_touch_drag_end (GtkWidget *dash, GtkWidget *coord_widget,
+                              double cur_x, double cur_y, bool cancel)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash))
+    return;
+  WinomeDash *self = WINOME_DASH (dash);
+  if (!self->drag_active && !self->drag_pressed)
+    return;
+  if (cancel || coord_widget == nullptr) {
+    cancel_dash_internal_drag (self, true);
+    return;
+  }
+  graphene_point_t c_in = GRAPHENE_POINT_INIT (static_cast<float> (cur_x),
+                                               static_cast<float> (cur_y));
+  graphene_point_t c_out{};
+  if (!gtk_widget_compute_point (coord_widget, dash, &c_in, &c_out)) {
+    cancel_dash_internal_drag (self, true);
+    return;
+  }
+  on_dash_drag_end (nullptr, c_out.x - self->drag_start_x,
+                    c_out.y - self->drag_start_y, self);
+}
+
+void
+overview_dash_reset_stalled_drag_gesture (GtkWidget *dash)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash))
+    return;
+  WinomeDash *self = WINOME_DASH (dash);
+  if (self->drag_active)
+    return;
+  cancel_dash_internal_drag (self, false);
+  if (self->click_gesture != nullptr) {
+    gtk_event_controller_reset (GTK_EVENT_CONTROLLER (self->click_gesture));
+  }
+  if (self->drag_gesture != nullptr) {
+    gtk_event_controller_reset (GTK_EVENT_CONTROLLER (self->drag_gesture));
+  }
+  self->wmptr_long_press_menu_opened = (self->active_menu != nullptr);
+}
+
+void
+overview_dash_refresh_long_press_suppress_us (GtkWidget *dash)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash))
+    return;
+  WinomeDash *self = WINOME_DASH (dash);
+  self->long_press_us = g_get_monotonic_time ();
 }
 
 bool
@@ -2617,7 +3053,8 @@ overview_dash_external_drag_cancel (GtkWidget *dash)
   self->ext_drag_already_pinned = false;
   self->ext_drag_drop_slot = -1;
   self->ext_drag_over_unpin = false;
-  gtk_widget_queue_draw (dash);
+  self->ext_gap_target = 0.0;
+  ensure_dash_drag_anim_running (self);
 }
 
 void
@@ -2629,6 +3066,7 @@ overview_dash_close_menu (GtkWidget *dash)
   if (self->active_menu != nullptr) {
     GtkWidget *m = self->active_menu;
     self->active_menu = nullptr;
+    self->active_menu_index = -1;
     // Hold a temporary ref across popdown so a synchronous "closed" signal
     // unparenting the popover cannot finalize `m` before we check its parent.
     g_object_ref (m);
@@ -2646,6 +3084,29 @@ overview_dash_has_open_menu (GtkWidget *dash)
     return false;
   WinomeDash *self = WINOME_DASH (dash);
   return self->active_menu != nullptr && gtk_widget_get_visible (self->active_menu);
+}
+
+void
+overview_dash_clear_transient_states (GtkWidget *dash)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash))
+    return;
+  WinomeDash *self = WINOME_DASH (dash);
+  if (self->label_timeout != 0) {
+    g_source_remove (self->label_timeout);
+    self->label_timeout = 0;
+  }
+  if (self->label_reset_timeout != 0) {
+    g_source_remove (self->label_reset_timeout);
+    self->label_reset_timeout = 0;
+  }
+  self->label_showing = false;
+  hide_label (self);
+  if (self->hover_index != -1 || self->pressed_index != -1) {
+    self->hover_index = -1;
+    self->pressed_index = -1;
+    gtk_widget_queue_draw (dash);
+  }
 }
 
 struct DashAsyncIconJob {
@@ -3170,6 +3631,12 @@ overview_dash_repopulate (
   const int prev_pill_w = self->pill_w;
   const int prev_pill_h = self->pill_h;
   recompute_layout (self);
+  self->pressed_index = -1;
+  if (self->hover_index >= static_cast<int> (self->tile_rects.size ()) ||
+      self->pill_w != prev_pill_w || self->pill_h != prev_pill_h) {
+    self->hover_index = -1;
+    hide_label (self);
+  }
   if (self->pill_w != prev_pill_w || self->pill_h != prev_pill_h)
     gtk_widget_queue_resize (dash);
   else

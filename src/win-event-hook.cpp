@@ -675,7 +675,7 @@ void remember_cloaked_edge_popup(HWND hwnd) {
   }
 }
 
-void suppress_native_edge_popup_hwnd(HWND hwnd) {
+void suppress_native_edge_popup_hwnd(HWND hwnd, bool is_core_window = false) {
   if (hwnd == nullptr || !IsWindow(hwnd))
     return;
   BOOL cloak = TRUE;
@@ -683,7 +683,11 @@ void suppress_native_edge_popup_hwnd(HWND hwnd) {
   remember_cloaked_edge_popup(hwnd);
   PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
   PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
-  ShowWindowAsync(hwnd, SW_HIDE);
+  // Never call ShowWindowAsync(SW_HIDE) on an AppContainer
+  // Windows.UI.Core.CoreWindow: hiding it prevents UWP from processing
+  // VK_ESCAPE while leaving it permanently stuck as GetForegroundWindow().
+  if (!is_core_window)
+    ShowWindowAsync(hwnd, SW_HIDE);
 }
 
 bool maybe_suppress_native_edge_popup(HWND hwnd, const wchar_t* cls) {
@@ -706,7 +710,8 @@ bool maybe_suppress_native_edge_popup(HWND hwnd, const wchar_t* cls) {
   const std::wstring title = window_title(hwnd);
   const std::wstring exe = process_basename_for_hwnd(hwnd);
   if (is_native_edge_popup_process_or_class(exe.c_str(), cls, title.c_str())) {
-    suppress_native_edge_popup_hwnd(hwnd);
+    const bool is_core = (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0);
+    suppress_native_edge_popup_hwnd(hwnd, is_core);
     return true;
   }
   if (wcscmp(cls, kXamlIslandClass) == 0 && belongs_to_explorer_fast(hwnd)) {

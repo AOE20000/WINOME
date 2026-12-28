@@ -153,6 +153,47 @@ void overview_thumbs_set_per_desktop_wallpapers (
 int overview_thumbs_get_width (GtkWidget *thumbs);
 int overview_thumbs_get_height (GtkWidget *thumbs);
 double overview_thumbs_get_radius (GtkWidget *thumbs);
+double overview_thumbs_get_indicator_inner_radius (GtkWidget *thumbs);
+int overview_thumbs_get_drop_target (GtkWidget *thumbs);
+
+struct ThumbCornerMaskStyle {
+  uint32_t rgb = 0x222226u;
+  double radius_px = 6.0;
+};
+
+// Pure helper (unit-tested): choose corner-mask color & radius for a live-DWM
+// workspace thumbnail pill. Active / drop-target pills mask their 4 sharp DWM
+// corners using the focus ring's accent color at its inner arc radius
+// (indicator_radius - indicator_width) so the ring's rounded inner corners are
+// never clipped by sharp DWM corners or dark #222226 spandrels.
+inline ThumbCornerMaskStyle
+resolve_thumb_pill_corner_mask (bool is_active_or_drop,
+                                uint32_t accent_rgb,
+                                uint32_t backdrop_rgb,
+                                double pill_radius_px,
+                                double inner_indicator_radius_px,
+                                uint8_t opacity = 255)
+{
+  ThumbCornerMaskStyle out{};
+  if (is_active_or_drop) {
+    const double a = std::clamp (static_cast<double> (opacity) / 255.0, 0.0, 1.0);
+    auto blend_ch = [a] (uint32_t fg, uint32_t bg, int shift) -> uint32_t {
+      const double f = static_cast<double> ((fg >> shift) & 0xFFu);
+      const double b = static_cast<double> ((bg >> shift) & 0xFFu);
+      const int v = std::clamp<int> (static_cast<int> (std::lround (b + (f - b) * a)),
+                                     0, 255);
+      return static_cast<uint32_t> (v) << shift;
+    };
+    out.rgb = blend_ch (accent_rgb, backdrop_rgb, 16) |
+              blend_ch (accent_rgb, backdrop_rgb, 8) |
+              blend_ch (accent_rgb, backdrop_rgb, 0);
+    out.radius_px = std::max (inner_indicator_radius_px, 1.0);
+  } else {
+    out.rgb = backdrop_rgb;
+    out.radius_px = std::max (pill_radius_px, 1.0);
+  }
+  return out;
+}
 
 // Pill @index bounds in widget coordinates (LOGICAL px), for hit tests and
 // the DWM mini-thumbnail layout.

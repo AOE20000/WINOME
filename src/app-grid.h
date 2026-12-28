@@ -97,6 +97,18 @@ bool app_grid_trigger_long_press_menu_at (GtkWidget *grid,
                                           GtkWidget *coord_widget,
                                           double coord_x, double coord_y);
 bool app_grid_is_drag_pressed_or_active (GtkWidget *grid);
+bool app_grid_is_drag_active (GtkWidget *grid);
+// Direct C++ touch-drag handoff driven from OverviewView Raw HID / WM_POINTER
+// after long-press menu opens (zero fake WM_LBUTTONDOWN or GetKeyState issues).
+bool app_grid_touch_drag_begin (GtkWidget *grid, GtkWidget *coord_widget,
+                                double start_x, double start_y,
+                                double cur_x, double cur_y);
+void app_grid_touch_drag_update (GtkWidget *grid, GtkWidget *coord_widget,
+                                 double cur_x, double cur_y);
+void app_grid_touch_drag_end (GtkWidget *grid, GtkWidget *coord_widget,
+                              double cur_x, double cur_y, bool cancel);
+void app_grid_reset_stalled_drag_gesture (GtkWidget *grid);
+void app_grid_refresh_long_press_suppress_us (GtkWidget *grid);
 
 // 1:1 continuous horizontal page scrubbing via SwipeTracker (#59).
 bool app_grid_swipe_begin (GtkWidget *grid, bool is_touchpad,

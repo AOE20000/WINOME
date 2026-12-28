@@ -477,14 +477,51 @@ resolve_effective_activate_hwnd (HWND target)
   return target;
 }
 
+static std::string
+hwnd_process_basename_diag (HWND hwnd)
+{
+  if (hwnd == nullptr || !IsWindow (hwnd))
+    return {};
+  DWORD pid = 0;
+  GetWindowThreadProcessId (hwnd, &pid);
+  if (pid == 0)
+    return {};
+  HANDLE proc = OpenProcess (PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+  if (proc == nullptr)
+    return {};
+  wchar_t path[MAX_PATH] = {};
+  DWORD len = MAX_PATH;
+  std::string out;
+  if (QueryFullProcessImageNameW (proc, 0, path, &len) != 0 && len > 0) {
+    std::wstring full (path, len);
+    size_t sep = full.find_last_of (L'\\');
+    std::wstring base =
+        (sep != std::wstring::npos) ? full.substr (sep + 1) : full;
+    int u8 = WideCharToMultiByte (CP_UTF8, 0, base.c_str (),
+                                  static_cast<int> (base.size ()), nullptr, 0,
+                                  nullptr, nullptr);
+    if (u8 > 0) {
+      out.resize (static_cast<size_t> (u8));
+      WideCharToMultiByte (CP_UTF8, 0, base.c_str (),
+                           static_cast<int> (base.size ()), &out[0], u8,
+                           nullptr, nullptr);
+    }
+  }
+  CloseHandle (proc);
+  return out;
+}
+
+static bool is_cloaked (HWND hwnd);
+
 // Last-resort foreground transfer used when a (possibly stale) AppContainer
 // CoreWindow (Start/Search/etc., class Windows.UI.Core.CoreWindow) keeps the
 // foreground and every softer tier was rejected. Diagnostics showed fg stuck on
 // such a window so that every Overview window switch failed to activate the
-// chosen window. Zeroes the foreground lock timeout, attaches to the foreground
-// thread (bounded; skipped for hung windows) and re-issues SetForegroundWindow.
+// chosen window. Zeroes the foreground lock timeout WITHOUT broadcasting
+// WM_SETTINGCHANGE (SPIF_SENDCHANGE caused DWM/wallpaper64/GTK stalls & black
+// flashes), dislodges hidden/cloaked CoreWindows, and re-issues activation.
 static void
-force_foreground_last_resort (HWND effective)
+force_foreground_last_resort (HWND effective, bool allow_topmost_flip = true)
 {
   if (effective == nullptr || !IsWindow (effective))
     return;
@@ -492,12 +529,21 @@ force_foreground_last_resort (HWND effective)
   if (fg == effective)
     return;
 
+  // Never pass SPIF_SENDCHANGE here: broadcasting WM_SETTINGCHANGE mid-Overview
+  // synchronously stalls DWM / wallpaper engines / GTK4 and flashes black.
   DWORD old_timeout = 0;
   const bool have_old = SystemParametersInfoW (
                             SPI_GETFOREGROUNDLOCKTIMEOUT, 0, &old_timeout, 0) != FALSE;
   if (have_old && old_timeout != 0) {
-    SystemParametersInfoW (SPI_SETFOREGROUNDLOCKTIMEOUT, 0, (PVOID) 0,
-                           SPIF_SENDCHANGE);
+    SystemParametersInfoW (SPI_SETFOREGROUNDLOCKTIMEOUT, 0, (PVOID) 0, 0);
+  }
+
+  // If foreground is a stale hidden/cloaked UWP CoreWindow (e.g. Shell/Start
+  // flyout), send a single bypassed Escape pulse to ask the UWP host to yield
+  // foreground before attempting Win32 transfer.
+  if (fg != nullptr && is_uwp_or_shell_focus_window (fg) &&
+      (!IsWindowVisible (fg) || is_cloaked (fg))) {
+    send_synthetic_escape_bypassing_hook ();
   }
 
   DWORD cur_tid = GetCurrentThreadId ();
@@ -520,7 +566,13 @@ force_foreground_last_resort (HWND effective)
   BringWindowToTop (effective);
   SetForegroundWindow (effective);
   if (GetForegroundWindow () != effective) {
-    // Topmost flip forces the z-order/activation path to re-evaluate.
+    SwitchToThisWindow (effective, TRUE);
+    SetForegroundWindow (effective);
+  }
+  if (GetForegroundWindow () != effective && allow_topmost_flip) {
+    // Topmost flip forces the z-order/activation path to re-evaluate (only
+    // safe when Overview is no longer covering the screen or effective itself
+    // is already topmost).
     const bool was_topmost =
         (GetWindowLongPtrW (effective, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     UINT f = SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER;
@@ -537,7 +589,7 @@ force_foreground_last_resort (HWND effective)
     AttachThreadInput (cur_tid, fg_tid, FALSE);
   if (have_old && old_timeout != 0) {
     SystemParametersInfoW (SPI_SETFOREGROUNDLOCKTIMEOUT, 0,
-                           (PVOID) (UINT_PTR) old_timeout, SPIF_SENDCHANGE);
+                           (PVOID) (UINT_PTR) old_timeout, 0);
   }
 }
 
@@ -548,7 +600,8 @@ force_foreground_last_resort (HWND effective)
 static bool
 activate_target_window_robust (HWND target, bool suppress_dwm_transition,
                                HWND *out_effective = nullptr,
-                               bool *out_disabled_dwm_anim = nullptr)
+                               bool *out_disabled_dwm_anim = nullptr,
+                               bool allow_topmost_flip = true)
 {
   if (out_effective != nullptr)
     *out_effective = nullptr;
@@ -663,7 +716,7 @@ activate_target_window_robust (HWND target, bool suppress_dwm_transition,
   }
   if (!is_activated ()) {
     // Tier 6: foreground lock override (stale CoreWindow holding foreground).
-    force_foreground_last_resort (effective);
+    force_foreground_last_resort (effective, allow_topmost_flip);
   }
 
   return is_activated ();
@@ -803,6 +856,7 @@ struct MiniSlot {
   BYTE last_opacity = 0;
   bool props_applied = false;
   bool is_live_wp_pill = false;
+  int desktop_index = -1;
 };
 
 struct Animation {
@@ -4401,6 +4455,7 @@ struct OverviewView {
   gint64 m_drag_snapback_start_us = 0;
   guint m_drag_snapback_source = 0;
   int m_drag_drop_ws_peek = -1;
+  GtkGesture *m_drag_gesture = nullptr;
   bool m_drag_active = false;
   bool m_drag_is_mouse = false;
   bool m_drag_polling_lmb = false;
@@ -4415,6 +4470,9 @@ struct OverviewView {
   gint64 m_wmptr_lp_up_us = 0;
   bool m_wmptr_synth_drag = false;
   bool m_wmptr_synth_from_hid = false;
+  enum class DirectTouchDragTarget { None, Dash, AppGrid, WindowSlot };
+  DirectTouchDragTarget m_direct_touch_drag_target =
+      DirectTouchDragTarget::None;
   POINT m_wmptr_synth_last_cli{};
   double m_drag_press_lx = 0.0;
   double m_drag_press_ly = 0.0;
@@ -7469,6 +7527,31 @@ sync_mini_previews_visibility (BYTE opacity)
   const BYTE effective_opacity = opacity;
   const double pill_radius_px =
       overview_thumbs_get_radius (m_thumbs) * dpi_scale * cur_scale;
+  const double inner_ind_radius_px =
+      overview_thumbs_get_indicator_inner_radius (m_thumbs) * dpi_scale *
+      cur_scale;
+  const int drop_tgt = overview_thumbs_get_drop_target (m_thumbs);
+  uint32_t active_accent_rgb = 0x3584E4u;
+  uint32_t drop_accent_rgb = 0x7AB8FAu;
+  {
+    GdkRGBA acc{};
+    if (winome_shell_active_accent_rgba (&acc)) {
+      auto to_u8 = [] (float c) -> uint32_t {
+        return static_cast<uint32_t> (
+            std::clamp<int> (static_cast<int> (std::lround (c * 255.0f)), 0, 255));
+      };
+      active_accent_rgb =
+          (to_u8 (acc.red) << 16) | (to_u8 (acc.green) << 8) | to_u8 (acc.blue);
+      drop_accent_rgb =
+          (to_u8 (acc.red * 0.75f + 0.25f) << 16) |
+          (to_u8 (acc.green * 0.75f + 0.25f) << 8) |
+          to_u8 (acc.blue * 0.75f + 0.25f);
+    }
+  }
+  const bool indicator_settled =
+      (m_last_thumbs_indicator_pos < 0.0 ||
+       std::abs (m_last_thumbs_indicator_pos -
+                 static_cast<double> (m_desktop_active)) < 0.15);
   std::vector<winome::DCompCornerMaskRect> thumb_corner_masks;
 
   for (MiniSlot &m : m_mini_slots) {
@@ -7520,13 +7603,23 @@ sync_mini_previews_visibility (BYTE opacity)
     }
 
     if (m.is_live_wp_pill && !m_dcomp_thumbs_active) {
+      const bool is_active_pill =
+          (indicator_settled && m.desktop_index >= 0 &&
+           m.desktop_index == m_desktop_active);
+      const bool is_drop_pill =
+          (!is_active_pill && m.desktop_index >= 0 &&
+           m.desktop_index == drop_tgt);
+      const auto style = winome::resolve_thumb_pill_corner_mask (
+          is_active_pill || is_drop_pill,
+          is_active_pill ? active_accent_rgb : drop_accent_rgb, 0x222226u,
+          pill_radius_px, inner_ind_radius_px, effective_opacity);
       winome::DCompCornerMaskRect cm{};
       cm.left = static_cast<float> (transformed.left);
       cm.top = static_cast<float> (transformed.top);
       cm.right = static_cast<float> (transformed.right);
       cm.bottom = static_cast<float> (transformed.bottom);
-      cm.radius_px = static_cast<float> (pill_radius_px);
-      cm.backdrop_rgb = 0x222226u;
+      cm.radius_px = static_cast<float> (style.radius_px);
+      cm.backdrop_rgb = style.rgb;
       thumb_corner_masks.push_back (cm);
     }
 
@@ -7700,6 +7793,7 @@ create_mini_previews (HMONITOR monitor, const RECT &monitor_rect,
                 live_host_rc, monitor_rect, src_sz.cx, src_sz.cy, panel);
             wp_m.has_base_src = true;
             wp_m.is_live_wp_pill = true;
+            wp_m.desktop_index = d;
             m_mini_slots.push_back (wp_m);
           } else {
             DwmUnregisterThumbnail (wp_thumb);
@@ -11580,6 +11674,8 @@ switch_workspace_animated (int to, bool is_internal = false,
   if (m_thumbs != nullptr && m_thumbs_has_pills) {
     invalidate_thumbs_gpu_snapshot ();
     overview_thumbs_set_active (m_thumbs, m_desktop_active);
+    if (m_live_dwm_target.active && !m_mini_slots.empty ())
+      sync_mini_previews_visibility (m_mini_target_opacity);
   }
 
   const gint64 now_us = g_get_monotonic_time ();
@@ -11769,8 +11865,10 @@ start_state_transition (ControlsState to_state, guint duration_ms,
                                        std::memory_order_release);
 
   close_window_slot_context_menu ();
-  if (m_dash != nullptr)
+  if (m_dash != nullptr) {
     overview_dash_close_menu (m_dash);
+    overview_dash_clear_transient_states (m_dash);
+  }
   if (to_state != ControlsState::APP_GRID && m_app_grid != nullptr) {
     app_grid_close_open_folder (m_app_grid);
     app_grid_close_menu (m_app_grid);
@@ -12203,15 +12301,23 @@ finish_hide (void)
     // is still visible covering the screen: otherwise ShowWindow(m_hwnd,
     // SW_HIDE) synchronously activates the previously focused desktop window
     // (Window 2), causing a visible Window 2 flash or focus reversion before
-    // @focus_target rises.
+    // @focus_target rises. Keep allow_topmost_flip=false here so @focus_target
+    // never briefly pops above the still-visible Overview before atomic hide.
     activate_target_window_robust (focus_target, true, &effective_focus_target,
-                                   &disabled_dwm_anim);
+                                   &disabled_dwm_anim,
+                                   /*allow_topmost_flip=*/false);
   }
-  // Hide m_hwnd FIRST (behind the still-visible fullscreen DComp wallpaper +
-  // live window thumbnail layer) and hide m_dcomp_layer IMMEDIATELY SECOND
-  // (atomically hiding live_hwnd + dcomp_hwnd BEFORE any DComp Commit/clear),
-  // so closing Overview never exposes m_hwnd's #222226 backdrop OR live_hwnd's
-  // fullscreen wallpaper on top of user windows for a frame.
+  // Atomically cloak m_hwnd + dcomp_hwnd + live_wp_hwnd BEFORE hiding so DWM
+  // removes all Overview layers in one single VBlank frame with zero black
+  // backdrop flash or live-wallpaper-over-window flash.
+  HWND dh_hide = dcomp_hwnd ();
+  HWND lh_hide = live_wp_hwnd ();
+  if (m_hwnd != nullptr && IsWindow (m_hwnd))
+    set_hwnd_cloaked (m_hwnd, true);
+  if (dh_hide != nullptr && IsWindow (dh_hide))
+    set_hwnd_cloaked (dh_hide, true);
+  if (lh_hide != nullptr && IsWindow (lh_hide))
+    set_hwnd_cloaked (lh_hide, true);
   if (m_window != nullptr && gtk_widget_get_visible (m_window))
     gtk_widget_set_visible (m_window, FALSE);
   if (m_hwnd != nullptr && IsWindow (m_hwnd) && IsWindowVisible (m_hwnd))
@@ -12223,6 +12329,12 @@ finish_hide (void)
   } else {
     clear_dcomp_transition_overlays (true);
   }
+  if (dh_hide != nullptr && IsWindow (dh_hide))
+    set_hwnd_cloaked (dh_hide, false);
+  if (lh_hide != nullptr && IsWindow (lh_hide))
+    set_hwnd_cloaked (lh_hide, false);
+  if (m_hwnd != nullptr && IsWindow (m_hwnd))
+    set_hwnd_cloaked (m_hwnd, false);
   if (m_thumbs != nullptr)
     overview_thumbs_set_live_dwm_active (m_thumbs, false);
   m_live_dwm_target = {};
@@ -12240,10 +12352,14 @@ finish_hide (void)
     HWND fg_now = GetForegroundWindow ();
     if (fg_now != focus_target && fg_now != effective_focus_target) {
       const bool ok = activate_target_window_robust (
-          focus_target, false, &effective_focus_target);
-      g_print ("[ov-activate] post-SW_HIDE recover target=%p ok=%d fg=%p\n",
+          focus_target, false, &effective_focus_target, nullptr,
+          /*allow_topmost_flip=*/true);
+      HWND fg_after = GetForegroundWindow ();
+      g_print ("[ov-activate] post-SW_HIDE recover target=%p ok=%d fg=%p(%s:%s)\n",
                static_cast<void *> (focus_target), ok ? 1 : 0,
-               static_cast<void *> (GetForegroundWindow ()));
+               static_cast<void *> (fg_after),
+               hwnd_class_utf8_diag (fg_after).c_str (),
+               hwnd_process_basename_diag (fg_after).c_str ());
       if (!ok)
         schedule_post_hide_activate_verify (focus_target,
                                             effective_focus_target);
@@ -12294,6 +12410,7 @@ finish_hide (void)
   }
   if (m_dash != nullptr) {
     overview_dash_close_menu (m_dash);
+    overview_dash_clear_transient_states (m_dash);
     overview_dash_set_apps_active (m_dash, false);
   }
   if (m_app_grid != nullptr) {
@@ -13115,6 +13232,8 @@ slot_drag_long_press_timeout_cb (gpointer ud)
   }
   self->m_drag_long_press_menu_opened = true;
   self->m_drag_long_press_menu_us = g_get_monotonic_time ();
+  if (self->m_wmptr_lp_active)
+    self->m_wmptr_lp_menu_opened = true;
   self->show_window_slot_context_menu (
       self->m_drag_hwnd, self->m_drag_press_lx, self->m_drag_press_ly);
   return G_SOURCE_REMOVE;
@@ -13138,8 +13257,8 @@ on_drag_begin (GtkGestureDrag *drag, double x, double y,
   // If the finger already lifted right after WM_POINTERDOWN long-press opened
   // the context menu, Windows synthesizes a trailing WM_LBUTTONDOWN+UP tap:
   // ignore it here so it neither closes the menu nor arms a duplicate timer.
-  if (m_wmptr_lp_up_us > 0 &&
-      (g_get_monotonic_time () - m_wmptr_lp_up_us) < 300000) {
+  if (!m_wmptr_synth_drag && m_wmptr_lp_up_us > 0 &&
+      (g_get_monotonic_time () - m_wmptr_lp_up_us) < 400000) {
     gtk_gesture_set_state (GTK_GESTURE (drag), GTK_EVENT_SEQUENCE_DENIED);
     return;
   }
@@ -13149,8 +13268,11 @@ on_drag_begin (GtkGestureDrag *drag, double x, double y,
   set_hover (-1, true, false);
   reset_drag_state (false);
   const bool preserve_wmptr_menu =
-      (m_wmptr_lp_menu_opened && m_window_menu_popover != nullptr);
-  m_wmptr_lp_menu_opened = false;
+      ((m_wmptr_lp_menu_opened || m_wmptr_synth_drag) &&
+       m_window_menu_popover != nullptr);
+  // Keep m_wmptr_lp_menu_opened intact while the finger is still down so
+  // dragging after Windows cancels touch-to-mouse (>750ms) still hands off to
+  // synthetic drag, and lifting without dragging ALWAYS suppresses trailing tap.
   if (!preserve_wmptr_menu)
     close_window_slot_context_menu ();
   if (g_live_wallpaper_owner == this &&
@@ -13202,7 +13324,10 @@ on_drag_begin (GtkGestureDrag *drag, double x, double y,
       m_drag_cur_py = py;
       m_drag_long_press_menu_opened = preserve_wmptr_menu;
       if (!preserve_wmptr_menu) {
-        m_drag_long_press_menu_us = 0;
+        if (m_drag_long_press_menu_us > 0 &&
+            (g_get_monotonic_time () - m_drag_long_press_menu_us) >= 600000) {
+          m_drag_long_press_menu_us = 0;
+        }
         m_drag_long_press_timer = g_timeout_add (
             kLongPressMenuDelayMs, slot_drag_long_press_timeout_cb, this);
       }
@@ -13274,7 +13399,8 @@ on_drag_update (GtkGestureDrag *drag G_GNUC_UNUSED, double dx, double dy,
     // Claim the gesture sequence so GtkGestureClick (on_click_released, which
     // runs before on_drag_end on button release) does not misinterpret the
     // drop release over a peeking workspace as a workspace-switch click.
-    gtk_gesture_set_state (GTK_GESTURE (drag), GTK_EVENT_SEQUENCE_CLAIMED);
+    if (drag != nullptr)
+      gtk_gesture_set_state (GTK_GESTURE (drag), GTK_EVENT_SEQUENCE_CLAIMED);
     set_hover (-1, true);
     promote_slot_thumb_to_top (m_slots[m_drag_slot]);
     m_drag_scale_start_us = g_get_monotonic_time ();
@@ -13991,9 +14117,10 @@ acquire_overview_foreground (HWND hwnd)
       s_last_fail_target = hwnd;
       s_last_fail_fg = cur_fg;
       s_last_fail_us = now_us;
-      g_print ("[ov-focus] acquire_foreground failed target=%p fg=%p(%s)\n",
+      g_print ("[ov-focus] acquire_foreground failed target=%p fg=%p(%s:%s)\n",
                static_cast<void *> (hwnd), static_cast<void *> (cur_fg),
-               hwnd_class_utf8_diag (cur_fg).c_str ());
+               hwnd_class_utf8_diag (cur_fg).c_str (),
+               hwnd_process_basename_diag (cur_fg).c_str ());
     }
   }
   restack_locked ();
@@ -15299,19 +15426,27 @@ on_app_grid_folder_toggled (bool open, void *user_data G_GNUC_UNUSED)
   // itself) so the first blank-space click after opening never exceeds the
   // 24px post-press drift guard in on_click_released().
   m_click_has_press = false;
+  const AnimPolicy folder_anim = current_overview_anim_policy ();
+  const guint folder_fade_ms = folder_anim.scale_duration_ms (200u);
   if (m_search != nullptr) {
-    gtk_widget_set_opacity (m_search, open ? 0.30 : 1.0);
+    const double tgt = open ? 0.30 : 1.0;
+    if (folder_fade_ms > 0) {
+      tween_opacity (m_search, gtk_widget_get_opacity (m_search), tgt,
+                     folder_fade_ms, Ease::ease_out_quad);
+    } else {
+      gtk_widget_set_opacity (m_search, tgt);
+    }
     gtk_widget_set_can_target (m_search, open ? FALSE : TRUE);
   }
-  if (m_window_menu_popover != nullptr) {
-    GtkWidget *pop = m_window_menu_popover;
-    m_window_menu_popover = nullptr;
-    gtk_popover_popdown (GTK_POPOVER (pop));
-    if (gtk_widget_get_parent (pop) != nullptr)
-      gtk_widget_unparent (pop);
-  }
+  close_window_slot_context_menu ();
   if (m_dash != nullptr) {
-    gtk_widget_set_opacity (m_dash, open ? 0.30 : 1.0);
+    const double tgt = open ? 0.30 : 1.0;
+    if (folder_fade_ms > 0) {
+      tween_opacity (m_dash, gtk_widget_get_opacity (m_dash), tgt,
+                     folder_fade_ms, Ease::ease_out_quad);
+    } else {
+      gtk_widget_set_opacity (m_dash, tgt);
+    }
     gtk_widget_set_can_target (m_dash, open ? FALSE : TRUE);
   }
   if ((m_ws_bg != nullptr || is_dcomp_wallpaper_active ()) && !m_search_mode)
@@ -15781,6 +15916,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
         this);
 
     GtkGesture *drag = gtk_gesture_drag_new ();
+    m_drag_gesture = drag;
     gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (drag), GDK_BUTTON_PRIMARY);
     g_signal_connect (drag, "drag-begin", G_CALLBACK (on_drag_begin_cb), this);
     g_signal_connect (drag, "drag-update", G_CALLBACK (on_drag_update_cb), this);
@@ -15797,10 +15933,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     auto touch_capture_cb = +[] (GtkEventControllerLegacy *, GdkEvent *ev,
                                  gpointer ud) -> gboolean {
           auto *self = static_cast<OverviewView *> (ud);
-          if (self == nullptr || ev == nullptr ||
-              !get_config ().touch_gestures_enabled || !self->m_placed ||
-              self->m_target_state == ControlsState::HIDDEN ||
-              self->m_search_mode || self->m_folder_dialog_open) {
+          if (self == nullptr || ev == nullptr || !self->m_placed ||
+              self->m_target_state == ControlsState::HIDDEN) {
             return GDK_EVENT_PROPAGATE;
           }
           const GdkEventType et = gdk_event_get_event_type (ev);
@@ -15812,6 +15946,52 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
                et == GDK_BUTTON_RELEASE);
           if (!is_touch_ev && !is_ptr_ev)
             return GDK_EVENT_PROPAGATE;
+
+          // Long-press touch release & synthetic-drag isolation on m_window's
+          // own surface (never blocks events on a popover's GdkSurface):
+          // GTK4 WinPointer translates WM_POINTERUP directly into GDK_TOUCH_END
+          // (bypassing WM_LBUTTONUP), so swallow raw touch / emulated clicks
+          // while a long-press menu is open or just lifted (cleared immediately
+          // on any brand-new touchdown).
+          GdkSurface *ev_surf = gdk_event_get_surface (ev);
+          GdkSurface *win_surf =
+              self->m_window != nullptr
+                  ? gtk_native_get_surface (GTK_NATIVE (self->m_window))
+                  : nullptr;
+          const bool on_own_surface =
+              (ev_surf == nullptr || win_surf == nullptr || ev_surf == win_surf);
+          if (on_own_surface) {
+            if (self->m_wmptr_synth_drag) {
+              if (is_touch_ev)
+                return GDK_EVENT_STOP;
+              return GDK_EVENT_PROPAGATE;
+            }
+            const gint64 now_lp_us = g_get_monotonic_time ();
+            const bool lp_guard =
+                self->m_wmptr_lp_menu_opened ||
+                (self->m_wmptr_lp_up_us > 0 &&
+                 (now_lp_us - self->m_wmptr_lp_up_us) < 400000);
+            if (lp_guard) {
+              // Note: do NOT inspect Win32 GetMessageExtraInfo() here because
+              // GdkEvents are dispatched asynchronously from GDK's queue, so
+              // GetMessageExtraInfo() reflects the latest unrelated Win32
+              // message (which could cause our own queued synthetic WM_LBUTTONUP
+              // to be misclassified as touch and swallowed). Win32 touch-promoted
+              // WM_LBUTTONDOWN/UP is already filtered synchronously in
+              // overview_subclass_wndproc.
+              const bool is_touch_or_emulated_click =
+                  is_touch_ev ||
+                  ((et == GDK_BUTTON_PRESS || et == GDK_BUTTON_RELEASE) &&
+                   gdk_event_get_pointer_emulated (ev));
+              if (is_touch_or_emulated_click)
+                return GDK_EVENT_STOP;
+            }
+          }
+
+          if (!get_config ().touch_gestures_enabled || self->m_search_mode ||
+              self->m_folder_dialog_open) {
+            return GDK_EVENT_PROPAGATE;
+          }
 
           double ex = 0.0, ey = 0.0;
           if (!gdk_event_get_position (ev, &ex, &ey))
@@ -16539,9 +16719,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
             const bool is_touch_ev =
                 (ev != nullptr &&
                  (gdk_event_get_pointer_emulated (ev) ||
-                  gdk_event_get_event_type (ev) == GDK_TOUCH_BEGIN)) ||
-                ((static_cast<ULONG_PTR> (GetMessageExtraInfo ()) &
-                  0xFFFFFF00UL) == 0xFF515700UL);
+                  gdk_event_get_event_type (ev) == GDK_TOUCH_BEGIN));
             if (is_touch_ev)
               return;
           }
@@ -16872,6 +17050,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
         m_peek_snap_source != 0 || !m_peek_leaving.empty () ||
         !m_ws_peek_out_cur.empty ();
     cancel_active_swipes ();
+    cancel_touch_long_press ();
+    m_wmptr_lp_menu_opened = false;
     m_last_thumbs_indicator_pos = -1.0;
     m_opening_in_progress = false;
     m_pending_post_anim_rebuild = false;
@@ -17013,7 +17193,14 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     }
   }
 
-  bool has_active_gtk_drag () const
+  bool has_active_gtk_drag_moving () const
+  {
+    return m_drag_active ||
+           (m_app_grid != nullptr && app_grid_is_drag_active (m_app_grid)) ||
+           (m_dash != nullptr && overview_dash_is_drag_active (m_dash));
+  }
+
+  bool has_pressed_gtk_drag () const
   {
     return m_drag_slot >= 0 || m_drag_active ||
            (m_app_grid != nullptr &&
@@ -17022,20 +17209,125 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
             overview_dash_is_drag_pressed_or_active (m_dash));
   }
 
-  void dispatch_synth_mouse_to_gtk (UINT msg, WPARAM wp, POINT cli)
+  void reset_stalled_gtk_drags_preserving_menu ()
   {
-    if (m_hwnd == nullptr || !IsWindow (m_hwnd))
-      return;
-    WNDPROC orig = m_orig_overview_wndproc;
-    if (orig == nullptr) {
-      orig = reinterpret_cast<WNDPROC> (
-          GetPropW (m_hwnd, L"WINOME_OverviewOrigProc"));
+    if (!m_drag_active) {
+      const gint64 saved_lp_us = m_drag_long_press_menu_us;
+      reset_drag_state (false);
+      if (m_drag_gesture != nullptr)
+        gtk_event_controller_reset (GTK_EVENT_CONTROLLER (m_drag_gesture));
+      m_drag_long_press_menu_us = saved_lp_us;
     }
-    if (orig == nullptr)
+    if (m_app_grid != nullptr)
+      app_grid_reset_stalled_drag_gesture (m_app_grid);
+    if (m_dash != nullptr)
+      overview_dash_reset_stalled_drag_gesture (m_dash);
+  }
+
+  bool begin_direct_slot_touch_drag (double start_lx, double start_ly,
+                                     double cur_lx, double cur_ly)
+  {
+    if (m_window == nullptr || m_app_grid_mode || m_search_mode ||
+        m_folder_dialog_open || m_desktops.empty () ||
+        m_target_state == ControlsState::HIDDEN || !overview_active ()) {
+      return false;
+    }
+    if (m_switch_source != 0)
+      switch_finish (false);
+    set_hover (-1, true, false);
+    reset_drag_state (false);
+
+    const int scale = std::max (gtk_widget_get_scale_factor (m_window), 1);
+    const int px = static_cast<int> (start_lx * scale);
+    const int py = static_cast<int> (start_ly * scale);
+    const int active_ws = std::max (m_desktop_active, 0);
+    for (int i = 0; i < static_cast<int> (m_slots.size ()); ++i) {
+      if (m_slots[i].desktop_index != active_ws)
+        continue;
+      const RECT r = slot_display_rect (i);
+      if (px >= r.left && px < r.right && py >= r.top && py < r.bottom) {
+        if (g_live_wallpaper_owner == this &&
+            winome::should_pause_live_wallpaper_for_animation (
+                is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
+          live_wallpaper_set_paused (true);
+        }
+        m_drag_slot = i;
+        m_drag_hwnd = m_slots[i].target;
+        m_drag_is_mouse = false;
+        m_drag_polling_lmb = false;
+        m_press_slot_hwnd = m_slots[i].target;
+        m_press_slot_ws = active_ws;
+        m_drag_orig_rect = m_slots[i].rect;
+        m_drag_start_px = px;
+        m_drag_start_py = py;
+        m_drag_press_lx = start_lx;
+        m_drag_press_ly = start_ly;
+        m_drag_cur_px = px;
+        m_drag_cur_py = py;
+        m_drag_long_press_menu_opened = (m_window_menu_popover != nullptr);
+        m_drag_offset_x = m_drag_orig_rect.left - px;
+        m_drag_offset_y = m_drag_orig_rect.top - py;
+        const int orig_w = m_drag_orig_rect.right - m_drag_orig_rect.left;
+        const int orig_h = m_drag_orig_rect.bottom - m_drag_orig_rect.top;
+        const int max_dim = std::max (orig_w, orig_h);
+        m_drag_base_scale =
+            max_dim > 0
+                ? std::clamp (static_cast<double> (kWindowDndSize * scale) /
+                                  max_dim,
+                              0.38, 0.82)
+                : 0.65;
+        m_drag_scale_from = 1.0;
+        m_drag_cur_scale = 1.0;
+        m_drag_target_scale = m_drag_base_scale;
+        m_drag_over_thumb = false;
+        on_drag_update (nullptr, cur_lx - start_lx, cur_ly - start_ly, nullptr);
+        if (!m_drag_active) {
+          reset_drag_state (false);
+          return false;
+        }
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void finish_direct_touch_drag (bool cancel)
+  {
+    if (!m_wmptr_synth_drag)
       return;
-    const LPARAM lp = MAKELPARAM (static_cast<SHORT> (cli.x),
-                                  static_cast<SHORT> (cli.y));
-    CallWindowProcW (orig, m_hwnd, msg, wp, lp);
+    const DirectTouchDragTarget tgt = m_direct_touch_drag_target;
+    const POINT cli = m_wmptr_synth_last_cli;
+    m_wmptr_synth_drag = false;
+    m_wmptr_synth_from_hid = false;
+    m_direct_touch_drag_target = DirectTouchDragTarget::None;
+    const int sc =
+        (m_window != nullptr)
+            ? std::max (gtk_widget_get_scale_factor (m_window), 1)
+            : 1;
+    const double cur_lx = static_cast<double> (cli.x) / sc;
+    const double cur_ly = static_cast<double> (cli.y) / sc;
+    switch (tgt) {
+      case DirectTouchDragTarget::Dash:
+        if (m_dash != nullptr)
+          overview_dash_touch_drag_end (m_dash, m_root, cur_lx, cur_ly, cancel);
+        break;
+      case DirectTouchDragTarget::AppGrid:
+        if (m_app_grid != nullptr) {
+          app_grid_touch_drag_end (m_app_grid, m_root, cur_lx, cur_ly, cancel);
+        }
+        break;
+      case DirectTouchDragTarget::WindowSlot:
+        if (cancel) {
+          reset_drag_state (true);
+          flush_pending_post_drag_rebuild ();
+        } else {
+          on_drag_end (nullptr, cur_lx - m_drag_press_lx,
+                       cur_ly - m_drag_press_ly, nullptr);
+        }
+        break;
+      case DirectTouchDragTarget::None:
+        break;
+    }
   }
 
   void cancel_touch_long_press ()
@@ -17044,12 +17336,8 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       g_source_remove (m_wmptr_lp_timer);
       m_wmptr_lp_timer = 0;
     }
-    if (m_wmptr_synth_drag) {
-      const POINT cli = m_wmptr_synth_last_cli;
-      dispatch_synth_mouse_to_gtk (WM_LBUTTONUP, 0, cli);
-      m_wmptr_synth_drag = false;
-      m_wmptr_synth_from_hid = false;
-    }
+    if (m_wmptr_synth_drag)
+      finish_direct_touch_drag (true);
     m_wmptr_lp_pid = 0;
     m_wmptr_lp_active = false;
   }
@@ -17116,8 +17404,19 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
             }
             return G_SOURCE_REMOVE;
           }
-          if (!ov->m_app_grid_mode && ov->m_drag_slot < 0 &&
-              !ov->m_drag_active) {
+          if (!ov->m_app_grid_mode && !ov->m_drag_active) {
+            if (ov->m_drag_long_press_menu_opened &&
+                ov->m_window_menu_popover != nullptr) {
+              ov->m_wmptr_lp_menu_opened = true;
+              ov->m_drag_long_press_menu_us = g_get_monotonic_time ();
+              return G_SOURCE_REMOVE;
+            }
+            if (ov->m_drag_slot >= 0 && ov->m_drag_long_press_timer != 0) {
+              g_source_remove (ov->m_drag_long_press_timer);
+              ov->m_drag_long_press_timer = 0;
+              slot_drag_long_press_timeout_cb (ov);
+              return G_SOURCE_REMOVE;
+            }
             const int active_ws = std::max (ov->m_desktop_active, 0);
             for (int i = 0; i < static_cast<int> (ov->m_slots.size ()); ++i) {
               if (ov->m_slots[i].desktop_index != active_ws)
@@ -17144,7 +17443,7 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
     if (m_wmptr_synth_drag) {
       if (from_hid != m_wmptr_synth_from_hid)
         return;
-      if (m_hwnd == nullptr || !IsWindow (m_hwnd))
+      if (m_hwnd == nullptr || !IsWindow (m_hwnd) || m_window == nullptr)
         return;
       POINT cli = scr_pt;
       if (!ScreenToClient (m_hwnd, &cli))
@@ -17152,43 +17451,92 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       if (cli.x != m_wmptr_synth_last_cli.x ||
           cli.y != m_wmptr_synth_last_cli.y) {
         m_wmptr_synth_last_cli = cli;
-        dispatch_synth_mouse_to_gtk (WM_MOUSEMOVE, MK_LBUTTON, cli);
+        const int sc = std::max (gtk_widget_get_scale_factor (m_window), 1);
+        const double cur_lx = static_cast<double> (cli.x) / sc;
+        const double cur_ly = static_cast<double> (cli.y) / sc;
+        switch (m_direct_touch_drag_target) {
+          case DirectTouchDragTarget::Dash:
+            if (m_dash != nullptr)
+              overview_dash_touch_drag_update (m_dash, m_root, cur_lx, cur_ly);
+            break;
+          case DirectTouchDragTarget::AppGrid:
+            if (m_app_grid != nullptr)
+              app_grid_touch_drag_update (m_app_grid, m_root, cur_lx, cur_ly);
+            break;
+          case DirectTouchDragTarget::WindowSlot:
+            on_drag_update (nullptr, cur_lx - m_drag_press_lx,
+                            cur_ly - m_drag_press_ly, nullptr);
+            break;
+          case DirectTouchDragTarget::None:
+            break;
+        }
       }
       return;
     }
     if (pid != 0 && m_wmptr_lp_pid != 0 && pid != m_wmptr_lp_pid)
       return;
-    const double dpi_scale =
-        std::max (winome::ui_scale_for_monitor (m_monitor).dpi_scale, 1.0);
+    const double eff_scale =
+        std::max (winome::ui_scale_for_monitor (m_monitor).effective_scale, 1.0);
     const double move_px = std::hypot (
         static_cast<double> (scr_pt.x - m_wmptr_lp_start_scr.x),
         static_cast<double> (scr_pt.y - m_wmptr_lp_start_scr.y));
     if (m_wmptr_lp_timer != 0) {
-      if (move_px >= 18.0 * dpi_scale)
+      if (move_px >= 18.0 * eff_scale)
         cancel_touch_long_press ();
       return;
     }
-    // After the long-press menu has been open past Windows' ~750ms native
-    // Press-and-Hold timeout, Windows stops promoting finger movement to
-    // WM_LBUTTONDOWN + WM_MOUSEMOVE. Hand off seamlessly into GTK4's drag
-    // gestures directly via synthetic mouse messages once the finger moves.
+    // Unified direct C++ touch-drag handoff after the long-press menu opens:
+    // completely bypasses fake WM_LBUTTONDOWN / GetKeyState(VK_LBUTTON) /
+    // SetCapture so Dash, App Grid, and Window Slots all trigger with the exact
+    // same crisp 12dp feel regardless of how long the menu has been open.
     if (m_wmptr_lp_active && m_wmptr_lp_menu_opened &&
-        move_px >= 10.0 * dpi_scale && !has_active_gtk_drag () &&
-        m_hwnd != nullptr && IsWindow (m_hwnd)) {
+        move_px >= 12.0 * eff_scale && !has_active_gtk_drag_moving () &&
+        m_hwnd != nullptr && IsWindow (m_hwnd) && m_window != nullptr) {
       POINT start_cli = m_wmptr_lp_start_scr;
       POINT cur_cli = scr_pt;
       if (ScreenToClient (m_hwnd, &start_cli) &&
           ScreenToClient (m_hwnd, &cur_cli)) {
+        const int sc = std::max (gtk_widget_get_scale_factor (m_window), 1);
+        const double start_lx = static_cast<double> (start_cli.x) / sc;
+        const double start_ly = static_cast<double> (start_cli.y) / sc;
+        const double cur_lx = static_cast<double> (cur_cli.x) / sc;
+        const double cur_ly = static_cast<double> (cur_cli.y) / sc;
+
+        reset_stalled_gtk_drags_preserving_menu ();
         m_wmptr_synth_drag = true;
         m_wmptr_synth_from_hid = from_hid;
         m_wmptr_synth_last_cli = cur_cli;
-        g_print ("[ov-lp] synth-drag begin from_hid=%d (%ld,%ld)->(%ld,%ld)\n",
-                 from_hid ? 1 : 0, start_cli.x, start_cli.y, cur_cli.x,
-                 cur_cli.y);
-        dispatch_synth_mouse_to_gtk (WM_MOUSEMOVE, 0, start_cli);
-        dispatch_synth_mouse_to_gtk (WM_LBUTTONDOWN, MK_LBUTTON, start_cli);
-        dispatch_synth_mouse_to_gtk (WM_MOUSEMOVE, MK_LBUTTON, cur_cli);
-        m_wmptr_lp_menu_opened = false;
+
+        DirectTouchDragTarget started = DirectTouchDragTarget::None;
+        if (start_cli.y >= m_dash_top && m_dash != nullptr) {
+          if (overview_dash_touch_drag_begin (m_dash, m_root, start_lx,
+                                              start_ly, cur_lx, cur_ly)) {
+            started = DirectTouchDragTarget::Dash;
+          }
+        } else if (m_app_grid_mode && m_app_grid != nullptr) {
+          if (app_grid_touch_drag_begin (m_app_grid, m_root, start_lx,
+                                         start_ly, cur_lx, cur_ly)) {
+            started = DirectTouchDragTarget::AppGrid;
+          }
+        } else if (!m_app_grid_mode) {
+          if (begin_direct_slot_touch_drag (start_lx, start_ly, cur_lx,
+                                            cur_ly)) {
+            started = DirectTouchDragTarget::WindowSlot;
+          }
+        }
+
+        if (started != DirectTouchDragTarget::None) {
+          m_direct_touch_drag_target = started;
+          m_wmptr_lp_menu_opened = false;
+          g_print ("[ov-lp] direct-drag begin target=%d from_hid=%d "
+                   "(%ld,%ld)->(%ld,%ld)\n",
+                   static_cast<int> (started), from_hid ? 1 : 0, start_cli.x,
+                   start_cli.y, cur_cli.x, cur_cli.y);
+        } else {
+          m_wmptr_synth_drag = false;
+          m_wmptr_synth_from_hid = false;
+          m_direct_touch_drag_target = DirectTouchDragTarget::None;
+        }
       }
     }
   }
@@ -17201,11 +17549,19 @@ on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED,
       return;
     const bool was_synth = m_wmptr_synth_drag;
     const bool opened = m_wmptr_lp_menu_opened;
+    if (was_synth)
+      finish_direct_touch_drag (false);
     cancel_touch_long_press ();
     if (opened || was_synth) {
       m_wmptr_lp_up_us = now_us;
-      if (opened)
+      if (opened && !was_synth) {
         m_drag_long_press_menu_us = now_us;
+        if (m_app_grid != nullptr)
+          app_grid_refresh_long_press_suppress_us (m_app_grid);
+        if (m_dash != nullptr)
+          overview_dash_refresh_long_press_suppress_us (m_dash);
+        reset_stalled_gtk_drags_preserving_menu ();
+      }
     }
     m_wmptr_lp_menu_opened = false;
   }
@@ -19892,6 +20248,21 @@ handle_overview_win32_touch_pointer (OverviewView *v,
     }
   }
 
+  // Swallow all WM_POINTER* frames while synthetic mouse drag (driven from Raw
+  // HID) is active so DefWindowProcW never emits WM_CAPTURECHANGED /
+  // GDK_GRAB_BROKEN and WinPointer never overwrites the synthetic drag cursor!
+  if (v->m_wmptr_synth_drag) {
+    if (!v->m_wmptr_synth_from_hid) {
+      if (msg == kWmPointerUpdate)
+        v->update_touch_long_press_at (scr_pt, pid, false);
+      else if (msg == kWmPointerUp || msg == kWmPointerCaptureChanged)
+        v->end_touch_long_press (now_us, pid);
+    }
+    if (s_skip_frame != nullptr)
+      s_skip_frame (pid);
+    return true;
+  }
+
   // Swallow all Win32 WM_POINTER* packets at the HWND level while an active
   // Raw HID 1-finger or multi-finger follow-finger swipe is running so GTK4's
   // Dash / hover / GtkGestureDrag controllers never wake up and queue 120Hz
@@ -20939,6 +21310,7 @@ process_raw_hid_complete_frame (RawHidTouchDevice &dev,
   // peek, or App Grid swipes NEVER get silently swallowed.
   if (prev_max == 0 && act >= 1) {
     v->m_touch_multi_dispatched = false;
+    v->m_wmptr_lp_up_us = 0;
     if (act == 1 && !v->m_swipe_from_hid) {
       v->m_touch_multi_lock_until_us = 0;
       v->m_hid_touch_active_until_us = 0;
@@ -20950,6 +21322,20 @@ process_raw_hid_complete_frame (RawHidTouchDevice &dev,
   // buffering so context menus ALWAYS open while the finger is still down,
   // and hands off seamlessly into synthetic drag even after Windows' ~750ms
   // native Press-and-Hold timeout has cancelled WM_LBUTTONDOWN promotion).
+  auto point_on_dash_pill = [&] (POINT scr_pt) -> bool {
+    if (v->m_dash == nullptr || v->m_root == nullptr || v->m_window == nullptr ||
+        v->m_hwnd == nullptr || !IsWindow (v->m_hwnd)) {
+      return false;
+    }
+    POINT cli = scr_pt;
+    if (!ScreenToClient (v->m_hwnd, &cli))
+      return false;
+    const int sc = std::max (gtk_widget_get_scale_factor (v->m_window), 1);
+    return overview_dash_contains_root_point (
+        v->m_dash, v->m_root, static_cast<double> (cli.x) / sc,
+        static_cast<double> (cli.y) / sc);
+  };
+
   if (act == 1 && dev.tracker.max_fingers == 1 && !dev.tracker.dispatched &&
       (!v->m_drag_active || v->m_wmptr_synth_drag) && !v->m_search_mode &&
       !v->m_folder_dialog_open && !frame_active.empty ()) {
@@ -20957,19 +21343,27 @@ process_raw_hid_complete_frame (RawHidTouchDevice &dev,
     if (prev_max == 0) {
       const ScreenEdgeZone zone =
           classify_screen_edge_zone (cur_pt, dev.mon_rect, dev_panel_h_px);
-      if (zone == ScreenEdgeZone::None)
+      // Treat touches landing on the Dash pill as interactive Dash presses
+      // even near the bottom edge so Dash long-press & drag work across the
+      // full height of every Dash icon.
+      if (zone == ScreenEdgeZone::None ||
+          (zone == ScreenEdgeZone::Bottom && point_on_dash_pill (cur_pt))) {
         v->start_touch_long_press_at (cur_pt, 0u);
+      }
     } else {
       v->update_touch_long_press_at (cur_pt, 0u, true);
     }
-    if (v->m_wmptr_synth_drag)
+    if (v->m_wmptr_synth_drag) {
+      v->m_hid_touch_active_until_us = now_us + 250000;
       return;
+    }
   } else if (act >= 2) {
     v->cancel_touch_long_press ();
   } else if (act == 0) {
     const bool was_synth = v->m_wmptr_synth_drag;
     v->end_touch_long_press (now_us, 0u);
     if (was_synth) {
+      v->m_hid_touch_active_until_us = now_us + 250000;
       dev.reset_swipe ();
       dev.tracker.reset ();
       return;
@@ -20980,7 +21374,7 @@ process_raw_hid_complete_frame (RawHidTouchDevice &dev,
   //   - Bottom edge swipe up -> 1:1 follow-finger "Go Home" (dismiss Overview)
   //   - Left/Right edge inward swipe (on lift) -> Overview "Back"
   if (act == 1 && dev.tracker.max_fingers == 1 && !dev.tracker.dispatched &&
-      !v->m_drag_active) {
+      !v->m_drag_active && !v->m_wmptr_lp_menu_opened) {
     POINT first_pt{};
     double dx = 0.0, dy = 0.0;
     if (dev.tracker.first_start_point (&first_pt) &&
@@ -20988,6 +21382,7 @@ process_raw_hid_complete_frame (RawHidTouchDevice &dev,
       const ScreenEdgeZone zone =
           classify_screen_edge_zone (first_pt, dev.mon_rect, dev_panel_h_px);
       if (zone == ScreenEdgeZone::Bottom && !dev.swipe_rejected &&
+          !point_on_dash_pill (first_pt) &&
           !v->m_search_mode && !v->m_folder_dialog_open) {
         if (dy <= -18.0 && std::fabs (dy) > std::fabs (dx) * 1.25) {
           double cx = 0.0, cy = 0.0;
@@ -21615,17 +22010,20 @@ dismiss_native_edge_popups_if_visible (void)
   const gint64 now_us = g_get_monotonic_time ();
   HWND fg = GetForegroundWindow ();
   if (is_native_edge_popup_hwnd (fg)) {
-    BOOL cloak = TRUE;
-    DwmSetWindowAttribute (fg, DWMWA_CLOAK, &cloak, sizeof (cloak));
-    g_overview_cloaked_edge_hwnd = fg;
-    ShowWindowAsync (fg, SW_HIDE);
+    // Send bypassed VK_ESCAPE BEFORE cloaking and NEVER call ShowWindowAsync
+    // (fg, SW_HIDE) on a Windows.UI.Core.CoreWindow: hiding an AppContainer
+    // CoreWindow causes it to ignore VK_ESCAPE while permanently holding the
+    // Win32 foreground lock (which previously broke every subsequent Overview
+    // window switch).
+    const bool is_core = is_uwp_or_shell_focus_window (fg);
     if (g_last_taskview_esc_us == 0 ||
         (now_us - g_last_taskview_esc_us) >= 140LL * 1000) {
       g_last_taskview_esc_us = now_us;
       send_synthetic_escape_bypassing_hook ();
       g_print ("[touch-edge] dismissed native edge popup via synthetic ESC "
-               "(fg=%p cls=%s)\n",
-               static_cast<void *> (fg), hwnd_class_utf8_diag (fg).c_str ());
+               "(fg=%p cls=%s exe=%s)\n",
+               static_cast<void *> (fg), hwnd_class_utf8_diag (fg).c_str (),
+               hwnd_process_basename_diag (fg).c_str ());
       for (guint delay_ms : {55u, 150u}) {
         g_timeout_add (
             delay_ms,
@@ -21636,6 +22034,11 @@ dismiss_native_edge_popups_if_visible (void)
             nullptr);
       }
     }
+    BOOL cloak = TRUE;
+    DwmSetWindowAttribute (fg, DWMWA_CLOAK, &cloak, sizeof (cloak));
+    g_overview_cloaked_edge_hwnd = fg;
+    if (!is_core)
+      ShowWindowAsync (fg, SW_HIDE);
   }
 }
 
@@ -21931,13 +22334,24 @@ overview_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
       GetPropW (hwnd, kOverviewViewProp));
 
   // While synthetic touch drag is actively driving GTK4 directly, suppress any
-  // late touch-synthesized Win32 mouse messages from DefWindowProcW so they
-  // cannot cancel or duplicate the drag.
-  if (v != nullptr && v->m_wmptr_synth_drag &&
-      (msg == WM_LBUTTONDOWN || msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP) &&
+  // late touch-synthesized Win32 mouse messages AND WM_CAPTURECHANGED from
+  // DefWindowProcW so Windows never emits GDK_GRAB_BROKEN and cancels the drag.
+  if (v != nullptr && v->m_wmptr_synth_drag && msg == WM_CAPTURECHANGED)
+    return 0;
+  if (v != nullptr &&
       ((static_cast<ULONG_PTR> (GetMessageExtraInfo ()) & 0xFFFFFF00UL) ==
        0xFF515700UL)) {
-    return 0;
+    if (v->m_wmptr_synth_drag &&
+        (msg == WM_LBUTTONDOWN || msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP)) {
+      return 0;
+    }
+    if (!v->m_wmptr_synth_drag &&
+        (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP) &&
+        (v->m_wmptr_lp_menu_opened ||
+         (v->m_wmptr_lp_up_us > 0 &&
+          (g_get_monotonic_time () - v->m_wmptr_lp_up_us) < 400000))) {
+      return 0;
+    }
   }
 
   if (msg == WM_INPUT) {

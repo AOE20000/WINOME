@@ -10584,11 +10584,25 @@ int main() {
       CHECK(f1.win_left == dlg_rc.left && f1.win_top == dlg_rc.top);
       CHECK(std::abs(f1.in_window_dx_px) < 1e-4);
       CHECK(std::abs(f1.in_window_dy_px) < 1e-4);
-      // At t=0, in-window GPU offset points toward source icon and stays safely
-      // inside (1 - scale) * dlg_size * 0.44 so it never clips stationary HWND.
+      // At t=0 with default clamp_to_dialog=true, in-window GPU offset stays
+      // inside (1 - scale) * dlg_size * 0.44; with clamp_to_dialog=false (used
+      // by the expanded union folder HWND), it reaches the EXACT source folder
+      // center at any scale/position (e.g. 150% DPI portrait top-left corner).
       CHECK(f0.in_window_dx_px < -100.0 && f0.in_window_dy_px < -100.0);
       CHECK(std::abs(f0.in_window_dx_px) <= (1.0 - f0.scale) * 560.0 * 0.44 + 0.5);
       CHECK(std::abs(f0.in_window_dy_px) <= (1.0 - f0.scale) * 560.0 * 0.44 + 0.5);
+
+      const RECT portrait_dlg{280, 460, 1256, 1436};  // 976x976 @ 150% DPI, center (768, 948)
+      const auto fu0 = winome::compute_app_folder_zoom_frame(
+          0.0, true, true, 180.0, 220.0, 150.0, portrait_dlg,
+          /*clamp_to_dialog=*/false);
+      CHECK(std::abs(fu0.in_window_dx_px - (180.0 - 768.0)) < 1e-4);
+      CHECK(std::abs(fu0.in_window_dy_px - (220.0 - 948.0)) < 1e-4);
+      const auto fuc1 = winome::compute_app_folder_zoom_frame(
+          1.0, false, true, 180.0, 220.0, 150.0, portrait_dlg,
+          /*clamp_to_dialog=*/false);
+      CHECK(std::abs(fuc1.in_window_dx_px - (180.0 - 768.0)) < 1e-4);
+      CHECK(std::abs(fuc1.in_window_dy_px - (220.0 - 948.0)) < 1e-4);
 
       // Close (t=1.0): shrinks back to source icon center, restores backdrop & src.
       const auto fc1 = winome::compute_app_folder_zoom_frame(
@@ -10618,6 +10632,25 @@ int main() {
       CHECK(winome::compute_app_grid_drag_nudge_slot(1, 4, 1, true) == 2);
       CHECK(winome::compute_app_grid_drag_nudge_slot(3, 4, 1, true) == 4);
       CHECK(winome::compute_app_grid_drag_nudge_slot(4, 4, 1, true) == 4);
+
+      // Dash live sibling-shift mapping (synced with App Grid / GNOME dash.js):
+      // 1) Reorder pinned favorite forward (src=1 -> drop_slot=4 => eff_dst=3):
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(0, 5, 80.0, true, 1, true, 4, 0.0, -1)) < 1e-4);
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(1, 5, 80.0, true, 1, true, 4, 0.0, -1)) < 1e-4);
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(2, 5, 80.0, true, 1, true, 4, 0.0, -1) - (-80.0)) < 1e-4);
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(3, 5, 80.0, true, 1, true, 4, 0.0, -1) - (-80.0)) < 1e-4);
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(4, 5, 80.0, true, 1, true, 4, 0.0, -1)) < 1e-4);
+      // 2) Reorder pinned favorite backward (src=3 -> drop_slot=1):
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(1, 5, 80.0, true, 3, true, 1, 0.0, -1) - 80.0) < 1e-4);
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(2, 5, 80.0, true, 3, true, 1, 0.0, -1) - 80.0) < 1e-4);
+      // 3) Drag unpinned running app (src=5) into favorites at slot=2:
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(1, 4, 80.0, true, 5, false, 2, 0.0, -1)) < 1e-4);
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(2, 4, 80.0, true, 5, false, 2, 0.0, -1) - 80.0) < 1e-4);
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(4, 4, 80.0, true, 5, false, 2, 0.0, -1) - 80.0) < 1e-4);
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(6, 4, 80.0, true, 5, false, 2, 0.0, -1)) < 1e-4);
+      // 4) External drag from App Grid over Dash slot=2 opens symmetric gap:
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(1, 4, 80.0, false, -1, false, -1, 80.0, 2) - (-40.0)) < 1e-4);
+      CHECK(std::abs(winome::compute_dash_drag_tile_target_dx(2, 4, 80.0, false, -1, false, -1, 80.0, 2) - 40.0) < 1e-4);
       // Cross-page / external Dash drag (insert=2): slots >= 2 shift right by 1.
       CHECK(winome::compute_app_grid_drag_nudge_slot(1, -1, 2, false) == 1);
       CHECK(winome::compute_app_grid_drag_nudge_slot(2, -1, 2, false) == 3);
@@ -11743,6 +11776,27 @@ int main() {
               RECT{0, 0, 3840, 2160}, 192, 0, &lw, &lh);
           CHECK(lw == 1920);
           CHECK(lh == 1080);
+        }
+
+        // K. Live-DWM workspace thumbnail corner mask color & radius:
+        {
+          const auto active_m = winome::resolve_thumb_pill_corner_mask(
+              true, 0x3584E4u, 0x222226u, 6.0, 5.0, 255);
+          CHECK(active_m.rgb == 0x3584E4u);
+          CHECK(std::abs(active_m.radius_px - 5.0) < 1e-4);
+          const auto inactive_m = winome::resolve_thumb_pill_corner_mask(
+              false, 0x3584E4u, 0x222226u, 6.0, 5.0, 255);
+          CHECK(inactive_m.rgb == 0x222226u);
+          CHECK(std::abs(inactive_m.radius_px - 6.0) < 1e-4);
+          const auto faded_m = winome::resolve_thumb_pill_corner_mask(
+              true, 0x3584E4u, 0x222226u, 6.0, 5.0, 0);
+          CHECK(faded_m.rgb == 0x222226u);
+          // Folder close dissolves to opacity=0 cleanly by t=0.90 before teardown.
+          const RECT dlg_rc{200, 100, 760, 660};
+          const auto fc90 = winome::compute_app_folder_zoom_frame(
+              0.90, false, true, 120.0, 120.0, 100.0, dlg_rc);
+          CHECK(std::abs(fc90.opacity - 0.0) < 1e-4);
+          CHECK(std::abs(fc90.src_opacity - 1.0) < 1e-4);
         }
         // K. DComp live-wallpaper card shadow Z-order policy:
         // Live DWM cards composite shadow_root ABOVE clip_visual (over corner

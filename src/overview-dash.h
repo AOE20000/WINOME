@@ -154,6 +154,52 @@ dash_drop_slot_for_x (double local_x, int pinned_count,
   return std::max (0, n);
 }
 
+// Pure helper (unit-tested): computes the target horizontal shift (in CSS px)
+// for Dash tile @tile_idx during internal or external drag-and-drop so sibling
+// tiles slide aside smoothly to open the drop slot (matching App Grid / GNOME
+// dash.js without a vertical insertion bar).
+inline double
+compute_dash_drag_tile_target_dx (int tile_idx,
+                                  int pinned_count,
+                                  double stride,
+                                  bool internal_drag,
+                                  int drag_src_index,
+                                  bool drag_src_pinned,
+                                  int drop_slot,
+                                  double ext_gap_cur,
+                                  int ext_drop_slot)
+{
+  if (stride <= 0.0)
+    return 0.0;
+  if (internal_drag && drop_slot >= 0 && drag_src_index >= 0) {
+    if (tile_idx == drag_src_index)
+      return 0.0;
+    if (drag_src_pinned) {
+      if (tile_idx < 0 || tile_idx >= pinned_count)
+        return 0.0;
+      const int eff_dst = std::clamp (
+          (drop_slot > drag_src_index) ? (drop_slot - 1) : drop_slot, 0,
+          std::max (pinned_count - 1, 0));
+      if (eff_dst > drag_src_index) {
+        if (tile_idx > drag_src_index && tile_idx <= eff_dst)
+          return -stride;
+      } else if (eff_dst < drag_src_index) {
+        if (tile_idx >= eff_dst && tile_idx < drag_src_index)
+          return stride;
+      }
+      return 0.0;
+    }
+    if (tile_idx >= drop_slot && tile_idx < drag_src_index)
+      return stride;
+    return 0.0;
+  }
+  if (ext_gap_cur > 0.01 && ext_drop_slot >= 0) {
+    return (tile_idx < ext_drop_slot) ? (-ext_gap_cur * 0.5)
+                                      : (ext_gap_cur * 0.5);
+  }
+  return 0.0;
+}
+
 // Callback invoked when dragging a Dash app icon above/outside the Dash pill so
 // Overview can highlight workspace drop targets (@commit == false) or launch
 // a new instance of the app on the dropped workspace (@commit == true).
@@ -200,6 +246,9 @@ void overview_dash_set_workspace_drop_cb (GtkWidget *dash,
                                           void *user_data);
 void overview_dash_close_menu (GtkWidget *dash);
 bool overview_dash_has_open_menu (GtkWidget *dash);
+// Clear transient hover/pressed highlights and floating hover label (e.g. on
+// Overview state transitions, hide, display rotation, or touch taps).
+void overview_dash_clear_transient_states (GtkWidget *dash);
 
 // Trigger long-press context menu at (@coord_x, @coord_y) in @coord_widget's
 // coordinate space when a stationary Win32 WM_POINTERDOWN hold fires before
@@ -208,6 +257,21 @@ bool overview_dash_trigger_long_press_menu_at (GtkWidget *dash,
                                                GtkWidget *coord_widget,
                                                double coord_x, double coord_y);
 bool overview_dash_is_drag_pressed_or_active (GtkWidget *dash);
+bool overview_dash_is_drag_active (GtkWidget *dash);
+bool overview_dash_contains_root_point (GtkWidget *dash,
+                                        GtkWidget *coord_widget,
+                                        double coord_x, double coord_y);
+// Direct C++ touch-drag handoff driven from OverviewView Raw HID / WM_POINTER
+// after long-press menu opens (zero fake WM_LBUTTONDOWN or GetKeyState issues).
+bool overview_dash_touch_drag_begin (GtkWidget *dash, GtkWidget *coord_widget,
+                                     double start_x, double start_y,
+                                     double cur_x, double cur_y);
+void overview_dash_touch_drag_update (GtkWidget *dash, GtkWidget *coord_widget,
+                                      double cur_x, double cur_y);
+void overview_dash_touch_drag_end (GtkWidget *dash, GtkWidget *coord_widget,
+                                   double cur_x, double cur_y, bool cancel);
+void overview_dash_reset_stalled_drag_gesture (GtkWidget *dash);
+void overview_dash_refresh_long_press_suppress_us (GtkWidget *dash);
 
 // External drag-and-drop hooks (used by AppGrid when dragging an app tile down
 // onto the Dash pill to pin at a specific slot or unpin over Show Apps).
