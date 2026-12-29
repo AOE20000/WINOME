@@ -1701,6 +1701,9 @@ struct OverviewView {
 
 
 
+  void init_window_and_widgets (HMONITOR monitor);
+  void init_input_controllers (void);
+  void init_window_lifecycle_signals (void);
   void init_for_monitor (HMONITOR monitor);
 
   bool start_deferred_open_animation (bool skip_restack = false);

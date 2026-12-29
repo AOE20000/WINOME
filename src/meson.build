@@ -26,6 +26,8 @@ winome_sources = files(
   'overview-view-dcomp.cpp',
   'overview-view-input.cpp',
   'overview-view-layout.cpp',
+  'overview-view-lifecycle.cpp',
+  'overview-view-search.cpp',
   'overview-wallpaper.cpp',
   'overview-window-activation.cpp',
   'overview-window-enum.cpp',
