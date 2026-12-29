@@ -543,6 +543,9 @@ typedef struct {
 } WinomeWorkspaceBgClass;
 
 GType winome_workspace_bg_get_type (void);
+void winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
+                                        GtkWidget *widget,
+                                        GtkSnapshot *snapshot);
 
 #define WINOME_WORKSPACE_BG(obj) \
   (G_TYPE_CHECK_INSTANCE_CAST ((obj), winome_workspace_bg_get_type (), \

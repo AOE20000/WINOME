@@ -22,6 +22,8 @@ winome_sources = files(
   'overview-live-watch.cpp',
   'overview-native-popups.cpp',
   'overview-touch.cpp',
+  'overview-view-dcomp.cpp',
+  'overview-view-layout.cpp',
   'overview-wallpaper.cpp',
   'overview-window-activation.cpp',
   'overview-window-enum.cpp',
