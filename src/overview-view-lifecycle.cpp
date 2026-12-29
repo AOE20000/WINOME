@@ -1548,11 +1548,11 @@ bool OverviewView::has_pressed_gtk_drag () const
 void OverviewView::reset_stalled_gtk_drags_preserving_menu ()
 {
   if (!m_drag_active) {
-    const gint64 saved_lp_us = m_drag_long_press_menu_us;
+    const gint64 saved_lp_us = m_drag_lp.menu_opened_us;
     reset_drag_state (false);
     if (m_drag_gesture != nullptr)
       gtk_event_controller_reset (GTK_EVENT_CONTROLLER (m_drag_gesture));
-    m_drag_long_press_menu_us = saved_lp_us;
+    m_drag_lp.menu_opened_us = saved_lp_us;
   }
   if (m_app_grid != nullptr)
     app_grid_reset_stalled_drag_gesture (m_app_grid);
@@ -1705,10 +1705,7 @@ void OverviewView::cleanup_on_destroy (GtkWidget *w)
   cancel_focus_verify ();
   cancel_settle_hover ();
 
-  if (m_drag_long_press_timer != 0) {
-    g_source_remove (m_drag_long_press_timer);
-    m_drag_long_press_timer = 0;
-  }
+  m_drag_lp.cancel_timer ();
   cancel_touch_long_press ();
   m_wmptr_lp_menu_opened = false;
   m_wmptr_lp_up_us = 0;

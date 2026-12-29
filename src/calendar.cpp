@@ -3,6 +3,7 @@
 // GNOME-style calendar (matches js/ui/calendar.js Calendar widget).
 
 #include "quick-settings.h"
+#include "gtk-win32-utils.h"
 #include "host-utils.h"
 #include "i18n.h"
 #include "notifications.h"
@@ -1332,12 +1333,9 @@ winome_calendar_new (void)
   data->message_view = msg_view;
 
   GtkWidget *msg_scroll = gtk_scrolled_window_new ();
-  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (msg_scroll),
-                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_propagate_natural_height (
-      GTK_SCROLLED_WINDOW (msg_scroll), TRUE);
-  gtk_scrolled_window_set_max_content_height (
-      GTK_SCROLLED_WINDOW (msg_scroll), 360);
+  winome::configure_touch_scrolled_window (msg_scroll, 360);
+  gtk_scrolled_window_set_propagate_natural_width (
+      GTK_SCROLLED_WINDOW (msg_scroll), FALSE);
   gtk_widget_set_vexpand (msg_scroll, TRUE);
   gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (msg_scroll), msg_view);
   gtk_widget_set_visible (msg_scroll, FALSE);
@@ -1422,12 +1420,9 @@ winome_calendar_new (void)
 
   GtkWidget *displays_scroll = gtk_scrolled_window_new ();
   gtk_widget_add_css_class (displays_scroll, "datemenu-displays-section");
-  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (displays_scroll),
-                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_propagate_natural_height (
-      GTK_SCROLLED_WINDOW (displays_scroll), TRUE);
-  gtk_scrolled_window_set_max_content_height (
-      GTK_SCROLLED_WINDOW (displays_scroll), 240);
+  winome::configure_touch_scrolled_window (displays_scroll, 240);
+  gtk_scrolled_window_set_propagate_natural_width (
+      GTK_SCROLLED_WINDOW (displays_scroll), FALSE);
 
   GtkWidget *displays_box = gtk_box_new (GTK_ORIENTATION_VERTICAL,
                                        cal_displays_spacing ());

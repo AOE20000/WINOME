@@ -21,7 +21,7 @@
 #include "monitor-manager.h"
 #include "overview.h"
 #include "shell-layer-manager.h"
-#include "shell-panel.h"
+#include "shell-theme.h"
 #include "st-engine.h"
 #include "ui-scale.h"
 #include "system-worker-proxy.h"

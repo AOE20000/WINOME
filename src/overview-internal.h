@@ -43,6 +43,7 @@
 #include "settings-window.h"
 #include "cairo-utils.h"
 #include "gtk-win32-utils.h"
+#include "shell-long-press-drag.h"
 #include "shell-context-menu.h"
 #include "shell-layer-manager.h"
 #include "shell-panel.h"
@@ -811,9 +812,7 @@ struct OverviewView {
   bool m_drag_active = false;
   bool m_drag_is_mouse = false;
   bool m_drag_polling_lmb = false;
-  bool m_drag_long_press_menu_opened = false;
-  gint64 m_drag_long_press_menu_us = 0;
-  guint m_drag_long_press_timer = 0;
+  winome::LongPressDragState m_drag_lp;
   guint m_wmptr_lp_timer = 0;
   uint32_t m_wmptr_lp_pid = 0;
   bool m_wmptr_lp_active = false;

@@ -25,6 +25,7 @@
 #include "plugin-host.h"
 #include "shell-context-menu.h"
 #include "shell-layer-manager.h"
+#include "shell-long-press-drag.h"
 #include "st-engine.h"
 #include "swipe-tracker.h"
 #include "ui-scale.h"
@@ -1211,9 +1212,7 @@ struct MainDragState {
   bool pressed = false;
   bool active = false;
   bool is_touch = false;
-  bool long_press_armed = false;
-  bool long_press_menu_opened = false;
-  guint long_press_timer = 0;
+  winome::LongPressDragState lp;
   bool is_folder = false;
   std::string item_id;
   AppGridItem item;
@@ -1254,9 +1253,7 @@ struct FolderDragState {
   bool pressed = false;
   bool active = false;
   bool is_touch = false;
-  bool long_press_armed = false;
-  bool long_press_menu_opened = false;
-  guint long_press_timer = 0;
+  winome::LongPressDragState lp;
   std::string folder_id;
   AppEntry entry;
   int src_index = -1;
@@ -2057,18 +2054,16 @@ on_tile_clicked (GtkButton *btn, gpointer user_data)
       ctx->self->menu_tile == GTK_WIDGET (btn)) {
     return;
   }
-  const gint64 last_lp = static_cast<gint64> (reinterpret_cast<intptr_t> (
-      g_object_get_data (G_OBJECT (btn), "winome-tile-lp-us")));
-  if (last_lp > 0 && (g_get_monotonic_time () - last_lp) < 600000) {
-    g_object_set_data (G_OBJECT (btn), "winome-tile-lp-us", nullptr);
+  if (winome::consume_widget_long_press_suppress (G_OBJECT (btn),
+                                                  g_get_monotonic_time ())) {
     return;
   }
   if ((ctx->self->main_drag != nullptr &&
        (ctx->self->main_drag->active ||
-        ctx->self->main_drag->long_press_menu_opened)) ||
+        ctx->self->main_drag->lp.menu_opened)) ||
       (ctx->self->folder_drag != nullptr &&
        (ctx->self->folder_drag->active ||
-        ctx->self->folder_drag->long_press_menu_opened))) {
+        ctx->self->folder_drag->lp.menu_opened))) {
     return;
   }
   bool ctrl = (GetKeyState (VK_CONTROL) & 0x8000) != 0;
@@ -3816,13 +3811,8 @@ cancel_folder_drag (WinomeAppGrid *self, bool restore_layout)
   if (self == nullptr || self->folder_drag == nullptr)
     return;
   FolderDragState *d = self->folder_drag;
-  if (d->long_press_timer != 0) {
-    g_source_remove (d->long_press_timer);
-    d->long_press_timer = 0;
-  }
   d->is_touch = false;
-  d->long_press_armed = false;
-  d->long_press_menu_opened = false;
+  d->lp.cancel_press ();
   cancel_folder_drag_delayed_move (self);
   if (d->edge_flip_timer != 0) {
     g_source_remove (d->edge_flip_timer);
@@ -3881,16 +3871,14 @@ on_folder_drag_long_press_timeout (gpointer user_data)
   if (self == nullptr || self->folder_drag == nullptr)
     return G_SOURCE_REMOVE;
   FolderDragState *d = self->folder_drag;
-  d->long_press_timer = 0;
+  d->lp.clear_timer_fired ();
   if (!d->pressed || d->active || d->src_tile == nullptr ||
       !GTK_IS_WIDGET (d->src_tile)) {
     return G_SOURCE_REMOVE;
   }
-  d->long_press_armed = true;
-  d->long_press_menu_opened = true;
-  g_object_set_data (G_OBJECT (d->src_tile), "winome-tile-lp-us",
-                     reinterpret_cast<gpointer> (
-                         static_cast<intptr_t> (g_get_monotonic_time ())));
+  const gint64 now_us = g_get_monotonic_time ();
+  d->lp.on_menu_opened (now_us);
+  winome::mark_widget_long_press_suppress (G_OBJECT (d->src_tile), now_us);
   show_tile_context_menu (d->src_tile, self, d->entry, d->folder_id);
   return G_SOURCE_REMOVE;
 }
@@ -3940,8 +3928,7 @@ on_folder_drag_begin (GtkGestureDrag *gesture, double start_x,
       d->pressed = true;
       d->active = false;
       d->is_touch = touch_input;
-      d->long_press_armed = !touch_input || already_menu_open;
-      d->long_press_menu_opened = already_menu_open;
+      d->lp.begin_press (touch_input, already_menu_open);
       d->layout_mutated = false;
       d->folder_id = self->open_folder_id;
       d->entry = tctx->entry;
@@ -3957,8 +3944,7 @@ on_folder_drag_begin (GtkGestureDrag *gesture, double start_x,
       g_object_add_weak_pointer (
           G_OBJECT (tile), reinterpret_cast<gpointer *> (&d->src_tile));
       if (!already_menu_open) {
-        d->long_press_timer = g_timeout_add (
-            kLongPressMenuDelayMs, on_folder_drag_long_press_timeout, self);
+        d->lp.arm_default_timer (on_folder_drag_long_press_timeout, self);
       }
       return;
     }
@@ -3973,19 +3959,16 @@ on_folder_drag_update (GtkGestureDrag *gesture, double offset_x,
   if (self->folder_drag == nullptr || !self->folder_drag->pressed)
     return;
   FolderDragState *d = self->folder_drag;
-  double dist = std::hypot (offset_x, offset_y);
   if (!d->active) {
-    if (dist < kDragStartThresholdPx)
+    const auto decision = d->lp.classify_motion (
+        d->is_touch, offset_x, offset_y, kDragStartThresholdPx);
+    if (decision == winome::LongPressDragDecision::Pending)
       return;
-    if (d->is_touch && !d->long_press_armed) {
+    if (decision == winome::LongPressDragDecision::CancelPress) {
       cancel_folder_drag (self, false);
       return;
     }
-    if (d->long_press_timer != 0) {
-      g_source_remove (d->long_press_timer);
-      d->long_press_timer = 0;
-    }
-    d->long_press_menu_opened = false;
+    d->lp.consume_for_drag ();
     d->active = true;
     d->pre_drag_layout = self->layout;
     d->pre_drag_fpage = self->folder_page;
@@ -4117,13 +4100,11 @@ on_folder_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
   if (self->folder_drag == nullptr)
     return;
   if (!self->folder_drag->active) {
-    if (self->folder_drag->long_press_menu_opened &&
+    if (self->folder_drag->lp.menu_opened &&
         self->folder_drag->src_tile != nullptr &&
         GTK_IS_WIDGET (self->folder_drag->src_tile)) {
-      g_object_set_data (G_OBJECT (self->folder_drag->src_tile),
-                         "winome-tile-lp-us",
-                         reinterpret_cast<gpointer> (
-                             static_cast<intptr_t> (g_get_monotonic_time ())));
+      winome::mark_widget_long_press_suppress (
+          G_OBJECT (self->folder_drag->src_tile), g_get_monotonic_time ());
     }
     cancel_folder_drag (self, false);
     return;
@@ -5086,15 +5067,13 @@ on_folder_tile_clicked (GtkButton *btn, gpointer user_data)
       fctx->self->menu_tile == GTK_WIDGET (btn)) {
     return;
   }
-  const gint64 last_lp = static_cast<gint64> (reinterpret_cast<intptr_t> (
-      g_object_get_data (G_OBJECT (btn), "winome-tile-lp-us")));
-  if (last_lp > 0 && (g_get_monotonic_time () - last_lp) < 600000) {
-    g_object_set_data (G_OBJECT (btn), "winome-tile-lp-us", nullptr);
+  if (winome::consume_widget_long_press_suppress (G_OBJECT (btn),
+                                                  g_get_monotonic_time ())) {
     return;
   }
   if (fctx->self->main_drag != nullptr &&
       (fctx->self->main_drag->active ||
-       fctx->self->main_drag->long_press_menu_opened)) {
+       fctx->self->main_drag->lp.menu_opened)) {
     return;
   }
   open_folder_dialog (fctx->self, fctx->item, false, 0);
@@ -5505,13 +5484,8 @@ cancel_main_drag (WinomeAppGrid *self, bool restore_layout)
   if (self == nullptr || self->main_drag == nullptr)
     return;
   MainDragState *d = self->main_drag;
-  if (d->long_press_timer != 0) {
-    g_source_remove (d->long_press_timer);
-    d->long_press_timer = 0;
-  }
   d->is_touch = false;
-  d->long_press_armed = false;
-  d->long_press_menu_opened = false;
+  d->lp.cancel_press ();
   cancel_main_drag_delayed_move (self);
   clear_main_folder_preview (self);
   if (d->edge_flip_timer != 0) {
@@ -5635,16 +5609,14 @@ on_main_drag_long_press_timeout (gpointer user_data)
   if (self == nullptr || self->main_drag == nullptr)
     return G_SOURCE_REMOVE;
   MainDragState *d = self->main_drag;
-  d->long_press_timer = 0;
+  d->lp.clear_timer_fired ();
   if (!d->pressed || d->active || d->src_tile == nullptr ||
       !GTK_IS_WIDGET (d->src_tile)) {
     return G_SOURCE_REMOVE;
   }
-  d->long_press_armed = true;
-  d->long_press_menu_opened = true;
-  g_object_set_data (G_OBJECT (d->src_tile), "winome-tile-lp-us",
-                     reinterpret_cast<gpointer> (
-                         static_cast<intptr_t> (g_get_monotonic_time ())));
+  const gint64 now_us = g_get_monotonic_time ();
+  d->lp.on_menu_opened (now_us);
+  winome::mark_widget_long_press_suppress (G_OBJECT (d->src_tile), now_us);
   if (d->is_folder)
     show_folder_context_menu (d->src_tile, self, d->item);
   else
@@ -5708,8 +5680,7 @@ on_main_drag_begin (GtkGestureDrag *gesture, double start_x,
       d->pressed = true;
       d->active = false;
       d->is_touch = touch_input;
-      d->long_press_armed = !touch_input || already_menu_open;
-      d->long_press_menu_opened = already_menu_open;
+      d->lp.begin_press (touch_input, already_menu_open);
       d->layout_mutated = false;
       d->start_x = start_x;
       d->start_y = start_y;
@@ -5724,8 +5695,7 @@ on_main_drag_begin (GtkGestureDrag *gesture, double start_x,
       // holding still opens the context menu while keeping this drag gesture
       // alive; continuing to drag dismisses the menu and enters tile drag.
       if (!already_menu_open) {
-        d->long_press_timer = g_timeout_add (
-            kLongPressMenuDelayMs, on_main_drag_long_press_timeout, self);
+        d->lp.arm_default_timer (on_main_drag_long_press_timeout, self);
       }
       return;
     }
@@ -5780,7 +5750,7 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
 
   if (!d->active) {
     const AppGridTouchIntent intent = classify_app_grid_tile_motion (
-        d->is_touch, self->total_pages > 1, d->long_press_armed, offset_x,
+        d->is_touch, self->total_pages > 1, d->lp.armed, offset_x,
         offset_y, kDragStartThresholdPx);
     if (intent == AppGridTouchIntent::Pending)
       return;
@@ -5806,11 +5776,7 @@ on_main_drag_update (GtkGestureDrag *gesture, double offset_x, double offset_y,
       cancel_main_drag (self, false);
       return;
     }
-    if (d->long_press_timer != 0) {
-      g_source_remove (d->long_press_timer);
-      d->long_press_timer = 0;
-    }
-    d->long_press_menu_opened = false;
+    d->lp.consume_for_drag ();
     d->active = true;
     d->pre_drag_layout = self->layout;
     d->pre_drag_page = self->page;
@@ -6076,13 +6042,11 @@ on_main_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
   if (self->main_drag == nullptr)
     return;
   if (!self->main_drag->active) {
-    if (self->main_drag->long_press_menu_opened &&
+    if (self->main_drag->lp.menu_opened &&
         self->main_drag->src_tile != nullptr &&
         GTK_IS_WIDGET (self->main_drag->src_tile)) {
-      g_object_set_data (G_OBJECT (self->main_drag->src_tile),
-                         "winome-tile-lp-us",
-                         reinterpret_cast<gpointer> (
-                             static_cast<intptr_t> (g_get_monotonic_time ())));
+      winome::mark_widget_long_press_suppress (
+          G_OBJECT (self->main_drag->src_tile), g_get_monotonic_time ());
     }
     cancel_main_drag (self, false);
     return;
@@ -7847,16 +7811,14 @@ app_grid_trigger_long_press_menu_at (GtkWidget *grid,
   // If GTK's own drag gesture already opened the long-press menu on this hold,
   // refresh click-suppression and acknowledge so Overview keeps tracking drag
   // handoff and finger-lift suppression seamlessly.
-  if (self->main_drag->long_press_menu_opened && self->active_menu != nullptr) {
+  if (self->main_drag->lp.menu_opened && self->active_menu != nullptr) {
     app_grid_refresh_long_press_suppress_us (grid);
     return true;
   }
-  if (self->main_drag->pressed && self->main_drag->long_press_timer != 0) {
-    g_source_remove (self->main_drag->long_press_timer);
-    self->main_drag->long_press_timer = 0;
+  if (self->main_drag->pressed && self->main_drag->lp.has_pending_timer ()) {
+    self->main_drag->lp.cancel_timer ();
     on_main_drag_long_press_timeout (self);
-    return self->main_drag->long_press_menu_opened &&
-           self->active_menu != nullptr;
+    return self->main_drag->lp.menu_opened && self->active_menu != nullptr;
   }
 
   graphene_point_t src = GRAPHENE_POINT_INIT (static_cast<float> (coord_x),
@@ -7879,9 +7841,8 @@ app_grid_trigger_long_press_menu_at (GtkWidget *grid,
       GtkWidget *tile = unwrap_tile_btn (cell);
       if (tile == nullptr || !GTK_IS_WIDGET (tile))
         return false;
-      g_object_set_data (G_OBJECT (tile), "winome-tile-lp-us",
-                         reinterpret_cast<gpointer> (
-                             static_cast<intptr_t> (g_get_monotonic_time ())));
+      winome::mark_widget_long_press_suppress (G_OBJECT (tile),
+                                               g_get_monotonic_time ());
       if (auto *tctx = static_cast<TileActionCtx *> (
               g_object_get_data (G_OBJECT (tile), "winome-tile-action"))) {
         show_tile_context_menu (tile, self, tctx->entry, std::string{});
@@ -7983,8 +7944,7 @@ app_grid_touch_drag_begin (GtkWidget *grid, GtkWidget *coord_widget,
       d->pressed = true;
       d->active = false;
       d->is_touch = false;
-      d->long_press_armed = true;
-      d->long_press_menu_opened = (self->active_menu != nullptr);
+      d->lp.begin_synthetic_drag (self->active_menu != nullptr);
       d->layout_mutated = false;
       d->start_x = s_out.x;
       d->start_y = s_out.y;
@@ -8076,9 +8036,8 @@ app_grid_refresh_long_press_suppress_us (GtkWidget *grid)
     return;
   WinomeAppGrid *self = WINOME_APP_GRID (grid);
   if (self->menu_tile != nullptr && GTK_IS_WIDGET (self->menu_tile)) {
-    g_object_set_data (G_OBJECT (self->menu_tile), "winome-tile-lp-us",
-                       reinterpret_cast<gpointer> (
-                           static_cast<intptr_t> (g_get_monotonic_time ())));
+    winome::mark_widget_long_press_suppress (G_OBJECT (self->menu_tile),
+                                             g_get_monotonic_time ());
   }
 }
 

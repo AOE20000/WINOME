@@ -10,6 +10,7 @@
 #include "app-index.h"
 #include "config.h"
 #include "end-session-dialog.h"
+#include "gtk-win32-utils.h"
 #include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
@@ -2222,8 +2223,7 @@ winome_search_view_init (WinomeSearchView *self)
   gtk_widget_set_vexpand (GTK_WIDGET (self), TRUE);
 
   self->scroll = gtk_scrolled_window_new ();
-  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (self->scroll),
-                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  winome::configure_touch_scrolled_window (self->scroll);
   gtk_widget_set_hexpand (self->scroll, TRUE);
   gtk_widget_set_vexpand (self->scroll, TRUE);
 

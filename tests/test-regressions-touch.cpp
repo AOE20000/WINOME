@@ -2,6 +2,7 @@
 // Copyright (C) 2026 WINOME contributors
 
 #include "test-harness.h"
+#include "shell-long-press-drag.h"
 
 namespace winome_test {
 
@@ -2185,6 +2186,49 @@ static void test_regressions_30_to_31() {
           CHECK(!p_other.clear_app_cloak);
           CHECK(!p_other.clear_empty_region);
           CHECK(!p_other.restore_ws_visible);
+        }
+
+        // N. Unified LongPressDragState (Item #65 reusable state machine):
+        {
+          winome::LongPressDragState lp;
+          // Touch press before hold arms cancels accidental drag on travel.
+          lp.begin_press(true, false);
+          CHECK(!lp.armed && !lp.menu_opened);
+          CHECK(lp.classify_motion(true, 4.0, 2.0, 8.0) ==
+                winome::LongPressDragDecision::Pending);
+          CHECK(lp.classify_motion(true, 10.0, 1.0, 8.0) ==
+                winome::LongPressDragDecision::CancelPress);
+
+          // Hold fires -> menu opens -> touch travel now promotes to drag.
+          lp.on_menu_opened(1000000);
+          CHECK(lp.armed && lp.menu_opened);
+          CHECK(lp.classify_motion(true, 10.0, 1.0, 8.0) ==
+                winome::LongPressDragDecision::StartDrag);
+          // Releasing without dragging cancels press flags but preserves
+          // click suppression within kLongPressReleaseSuppressUs (600 ms).
+          lp.cancel_press();
+          CHECK(!lp.armed && !lp.menu_opened);
+          CHECK(lp.should_suppress_click(1300000));
+          // One-shot timestamp suppression consumed cleanly.
+          CHECK(!lp.should_suppress_click(1350000));
+
+          // Stale suppression timestamp expires after 600 ms.
+          lp.on_menu_opened(2000000);
+          lp.cancel_press();
+          lp.expire_stale_suppress(2600000);
+          CHECK(!lp.should_suppress_click(2600001));
+
+          // Promoting menu -> active drag clears menu_opened & timestamp.
+          lp.on_menu_opened(3000000);
+          lp.consume_for_drag();
+          CHECK(!lp.menu_opened);
+          CHECK(!lp.should_suppress_click(3100000));
+
+          // Mouse press arms immediately without waiting for hold timer.
+          lp.begin_press(false, false);
+          CHECK(lp.armed && !lp.menu_opened);
+          CHECK(lp.classify_motion(false, 9.0, 0.0, 8.0) ==
+                winome::LongPressDragDecision::StartDrag);
         }
       }
 }

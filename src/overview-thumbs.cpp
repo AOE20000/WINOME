@@ -13,7 +13,7 @@
 
 #include "overview-thumbs.h"
 #include "overview-layout.h"
-#include "shell-panel.h"
+#include "shell-theme.h"
 #include "st-engine.h"
 
 #include <algorithm>

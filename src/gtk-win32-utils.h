@@ -10,6 +10,8 @@
 #include <gtk/gtk.h>
 #include <windows.h>
 
+#include <algorithm>
+
 namespace winome {
 
 // Returns the underlying Win32 HWND for a realized GtkNative (window/popover),
@@ -62,6 +64,58 @@ inline void apply_shell_overlay_exstyle(HWND hwnd,
     want &= ~static_cast<LONG_PTR>(WS_EX_TRANSPARENT);
   if (want != ex)
     SetWindowLongPtrW(hwnd, GWL_EXSTYLE, want);
+}
+
+// Configures a GtkScrolledWindow for smooth Win32 touch drag-scrolling
+// (kinetic scrolling + overlay scrollbars, never horizontal scrollbar).
+// When @max_h > 0, also propagates natural width/height up to @max_h.
+inline void configure_touch_scrolled_window(GtkWidget* scroll,
+                                            int max_h = -1) {
+  if (scroll == nullptr || !GTK_IS_SCROLLED_WINDOW(scroll))
+    return;
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(scroll),
+                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_kinetic_scrolling(GTK_SCROLLED_WINDOW(scroll), TRUE);
+  gtk_scrolled_window_set_overlay_scrolling(GTK_SCROLLED_WINDOW(scroll), TRUE);
+  if (max_h > 0) {
+    gtk_scrolled_window_set_propagate_natural_width(
+        GTK_SCROLLED_WINDOW(scroll), TRUE);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(scroll), TRUE);
+    gtk_scrolled_window_set_max_content_height(
+        GTK_SCROLLED_WINDOW(scroll), max_h);
+  }
+}
+
+// Creates a touch-friendly GtkScrolledWindow wrapping @child with natural
+// height propagation up to @max_h logical px.
+inline GtkWidget* make_touch_scrolled_window(GtkWidget* child,
+                                             int max_h = 280) {
+  GtkWidget* scroll = gtk_scrolled_window_new();
+  configure_touch_scrolled_window(scroll, max_h);
+  if (child != nullptr)
+    gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroll), child);
+  return scroll;
+}
+
+inline double scrolled_window_get_vpos(GtkWidget* scroll) {
+  if (scroll == nullptr || !GTK_IS_SCROLLED_WINDOW(scroll))
+    return 0.0;
+  GtkAdjustment* vadj =
+      gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
+  return vadj != nullptr ? gtk_adjustment_get_value(vadj) : 0.0;
+}
+
+inline void scrolled_window_restore_vpos(GtkWidget* scroll, double vpos) {
+  if (scroll == nullptr || !GTK_IS_SCROLLED_WINDOW(scroll) || vpos <= 0.0)
+    return;
+  GtkAdjustment* vadj =
+      gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroll));
+  if (vadj == nullptr)
+    return;
+  const double max_v = std::max(
+      0.0, gtk_adjustment_get_upper(vadj) - gtk_adjustment_get_page_size(vadj));
+  gtk_adjustment_set_value(vadj, std::clamp(vpos, 0.0, max_v));
 }
 
 }  // namespace winome

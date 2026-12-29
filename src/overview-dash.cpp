@@ -25,6 +25,7 @@
 #include "plugin-host.h"
 #include "shell-context-menu.h"
 #include "shell-layer-manager.h"
+#include "shell-long-press-drag.h"
 #include "shell-panel.h"
 #include "st-engine.h"
 #include "system-status.h"
@@ -115,11 +116,9 @@ struct WinomeDash {
   bool drag_pressed = false;
   bool drag_active = false;
   bool drag_is_touch = false;
-  bool drag_long_press_armed = false;
   bool drag_on_pill_bg = false;
-  bool drag_long_press_menu_opened = false;
   bool wmptr_long_press_menu_opened = false;
-  guint drag_long_press_timer = 0;
+  winome::LongPressDragState drag_lp;
   int drag_src_index = -1;
   bool drag_src_pinned = false;
   std::string drag_app_id;
@@ -164,7 +163,6 @@ struct WinomeDash {
   std::vector<DashTileRect> tile_rects;
   int hover_index = -1;    // -1 = none
   int pressed_index = -1;  // -1 = none
-  gint64 long_press_us = 0;
   bool show_apps_active = false;
 
   HMONITOR last_monitor = nullptr;
@@ -856,12 +854,8 @@ void
 cancel_dash_internal_drag (WinomeDash *self, bool notify_ws_clear)
 {
   const bool was_active = self->drag_active;
-  if (self->drag_long_press_timer != 0) {
-    g_source_remove (self->drag_long_press_timer);
-    self->drag_long_press_timer = 0;
-  }
   self->drag_on_pill_bg = false;
-  self->drag_long_press_menu_opened = false;
+  self->drag_lp.cancel_press ();
   clear_dash_drag_ghost (self);
   if (notify_ws_clear && was_active && self->ws_drop_cb != nullptr) {
     self->ws_drop_cb (std::string{}, std::wstring{}, -10000.0, -10000.0, false,
@@ -872,7 +866,6 @@ cancel_dash_internal_drag (WinomeDash *self, bool notify_ws_clear)
   self->drag_pressed = false;
   self->drag_active = false;
   self->drag_is_touch = false;
-  self->drag_long_press_armed = false;
   self->active_menu_index = -1;
   self->drag_src_index = -1;
   self->drag_src_pinned = false;
@@ -1716,12 +1709,11 @@ on_dash_long_press_timeout (gpointer user_data)
   WinomeDash *self = WINOME_DASH (user_data);
   if (self == nullptr)
     return G_SOURCE_REMOVE;
-  self->drag_long_press_timer = 0;
+  self->drag_lp.clear_timer_fired ();
   if (self->drag_active)
     return G_SOURCE_REMOVE;
   if (self->drag_on_pill_bg) {
-    self->long_press_us = g_get_monotonic_time ();
-    self->drag_long_press_menu_opened = true;
+    self->drag_lp.on_menu_opened (g_get_monotonic_time (), false);
     show_dash_scope_menu (self, self->drag_start_x, self->drag_start_y);
     return G_SOURCE_REMOVE;
   }
@@ -1729,9 +1721,7 @@ on_dash_long_press_timeout (gpointer user_data)
       self->drag_src_index >= (int)self->apps.size ()) {
     return G_SOURCE_REMOVE;
   }
-  self->long_press_us = g_get_monotonic_time ();
-  self->drag_long_press_armed = true;
-  self->drag_long_press_menu_opened = true;
+  self->drag_lp.on_menu_opened (g_get_monotonic_time ());
   if (self->pressed_index != -1 || self->hover_index != -1) {
     self->pressed_index = -1;
     self->hover_index = -1;
@@ -1756,14 +1746,10 @@ on_dash_click (GtkGestureClick *gesture, int n_press, double x, double y,
   }
   if (touch_click)
     hide_label (self);
-  if (self->drag_active || self->drag_long_press_menu_opened)
-    return;
-  if (self->long_press_us > 0 &&
-      (g_get_monotonic_time () - self->long_press_us) < 600000) {
-    self->long_press_us = 0;
+  if (self->drag_active ||
+      self->drag_lp.should_suppress_click (g_get_monotonic_time ())) {
     return;
   }
-  self->long_press_us = 0;
 
   guint button =
       gtk_gesture_single_get_current_button (GTK_GESTURE_SINGLE (gesture));
@@ -1847,10 +1833,9 @@ on_dash_drag_begin (GtkGestureDrag *gesture, double start_x,
       self->drag_on_pill_bg = true;
       self->drag_start_x = start_x;
       self->drag_start_y = start_y;
-      self->drag_long_press_menu_opened = already_pill_menu || had_wmptr_menu;
-      if (!self->drag_long_press_menu_opened) {
-        self->drag_long_press_timer = g_timeout_add (
-            kLongPressMenuDelayMs, on_dash_long_press_timeout, self);
+      self->drag_lp.menu_opened = already_pill_menu || had_wmptr_menu;
+      if (!self->drag_lp.menu_opened) {
+        self->drag_lp.arm_default_timer (on_dash_long_press_timeout, self);
       }
     }
     return;
@@ -1864,8 +1849,7 @@ on_dash_drag_begin (GtkGestureDrag *gesture, double start_x,
        (self->active_menu_index == idx || had_wmptr_menu));
   self->drag_pressed = true;
   self->drag_is_touch = touch_input;
-  self->drag_long_press_armed = !touch_input || already_menu_open;
-  self->drag_long_press_menu_opened = already_menu_open;
+  self->drag_lp.begin_press (touch_input, already_menu_open);
   self->drag_src_index = idx;
   self->drag_src_pinned = self->apps[idx].pinned;
   self->drag_app_id = self->apps[idx].id;
@@ -1876,8 +1860,7 @@ on_dash_drag_begin (GtkGestureDrag *gesture, double start_x,
   self->drag_grab_off_x = start_x - (r.x + kTilePad);
   self->drag_grab_off_y = start_y - (r.y + kTilePad);
   if (!already_menu_open) {
-    self->drag_long_press_timer =
-        g_timeout_add (kLongPressMenuDelayMs, on_dash_long_press_timeout, self);
+    self->drag_lp.arm_default_timer (on_dash_long_press_timeout, self);
   }
 }
 
@@ -1888,10 +1871,7 @@ on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
   WinomeDash *self = WINOME_DASH (user_data);
   if (self->drag_on_pill_bg) {
     if (std::hypot (dx, dy) >= kDashDragThresholdPx) {
-      if (self->drag_long_press_timer != 0) {
-        g_source_remove (self->drag_long_press_timer);
-        self->drag_long_press_timer = 0;
-      }
+      self->drag_lp.cancel_timer ();
       self->drag_on_pill_bg = false;
     }
     return;
@@ -1902,20 +1882,17 @@ on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
   }
 
   if (!self->drag_active) {
-    if (std::hypot (dx, dy) < kDashDragThresholdPx)
+    const auto decision = self->drag_lp.classify_motion (
+        self->drag_is_touch, dx, dy, kDashDragThresholdPx);
+    if (decision == winome::LongPressDragDecision::Pending)
       return;
     // Match App Grid touch interaction: require long-press menu before entering
     // touch drag so ordinary swipes never accidentally rip Dash icons out.
-    if (self->drag_is_touch && !self->drag_long_press_armed) {
+    if (decision == winome::LongPressDragDecision::CancelPress) {
       cancel_dash_internal_drag (self, false);
       return;
     }
-    if (self->drag_long_press_timer != 0) {
-      g_source_remove (self->drag_long_press_timer);
-      self->drag_long_press_timer = 0;
-    }
-    self->drag_long_press_menu_opened = false;
-    self->long_press_us = 0;
+    self->drag_lp.consume_for_drag ();
     self->drag_active = true;
     self->drag_anim_src_index = self->drag_src_index;
     self->drag_src_scale_cur = 1.0;
@@ -2053,8 +2030,8 @@ on_dash_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED, double dx, double dy,
 {
   WinomeDash *self = WINOME_DASH (user_data);
   if (!self->drag_active) {
-    if (self->drag_long_press_menu_opened)
-      self->long_press_us = g_get_monotonic_time ();
+    if (self->drag_lp.menu_opened)
+      self->drag_lp.refresh_suppress (g_get_monotonic_time ());
     cancel_dash_internal_drag (self, false);
     return;
   }
@@ -2702,17 +2679,16 @@ overview_dash_trigger_long_press_menu_at (GtkWidget *dash,
   // If GTK's own drag gesture already opened the long-press menu on this same
   // finger hold, acknowledge it and refresh suppression so Overview keeps
   // tracking long-press drag handoff and release suppression seamlessly.
-  if (self->drag_long_press_menu_opened && self->active_menu != nullptr) {
-    self->long_press_us = g_get_monotonic_time ();
+  if (self->drag_lp.menu_opened && self->active_menu != nullptr) {
+    self->drag_lp.refresh_suppress (g_get_monotonic_time ());
     self->wmptr_long_press_menu_opened = true;
     return true;
   }
   if ((self->drag_pressed || self->drag_on_pill_bg) &&
-      self->drag_long_press_timer != 0) {
-    g_source_remove (self->drag_long_press_timer);
-    self->drag_long_press_timer = 0;
+      self->drag_lp.has_pending_timer ()) {
+    self->drag_lp.cancel_timer ();
     on_dash_long_press_timeout (self);
-    if (self->drag_long_press_menu_opened && self->active_menu != nullptr) {
+    if (self->drag_lp.menu_opened && self->active_menu != nullptr) {
       self->wmptr_long_press_menu_opened = true;
       return true;
     }
@@ -2725,7 +2701,7 @@ overview_dash_trigger_long_press_menu_at (GtkWidget *dash,
     return false;
   const int idx = tile_at (self, dst.x, dst.y);
   if (idx >= 0 && idx < (int)self->apps.size ()) {
-    self->long_press_us = g_get_monotonic_time ();
+    self->drag_lp.refresh_suppress (g_get_monotonic_time ());
     self->wmptr_long_press_menu_opened = true;
     if (self->pressed_index != -1) {
       self->pressed_index = -1;
@@ -2736,7 +2712,7 @@ overview_dash_trigger_long_press_menu_at (GtkWidget *dash,
   }
   if (idx < 0 && dst.x >= self->pill_x && dst.x < self->pill_x + self->pill_w &&
       dst.y >= self->pill_y && dst.y < self->pill_y + self->pill_h) {
-    self->long_press_us = g_get_monotonic_time ();
+    self->drag_lp.refresh_suppress (g_get_monotonic_time ());
     self->wmptr_long_press_menu_opened = true;
     show_dash_scope_menu (self, dst.x, dst.y);
     return true;
@@ -2805,8 +2781,7 @@ overview_dash_touch_drag_begin (GtkWidget *dash, GtkWidget *coord_widget,
   self->wmptr_long_press_menu_opened = false;
   self->drag_pressed = true;
   self->drag_is_touch = false;
-  self->drag_long_press_armed = true;
-  self->drag_long_press_menu_opened = (self->active_menu != nullptr);
+  self->drag_lp.begin_synthetic_drag (self->active_menu != nullptr);
   self->drag_src_index = idx;
   self->drag_src_pinned = self->apps[idx].pinned;
   self->drag_app_id = self->apps[idx].id;
@@ -2891,7 +2866,7 @@ overview_dash_refresh_long_press_suppress_us (GtkWidget *dash)
   if (dash == nullptr || !GTK_IS_WIDGET (dash))
     return;
   WinomeDash *self = WINOME_DASH (dash);
-  self->long_press_us = g_get_monotonic_time ();
+  self->drag_lp.refresh_suppress (g_get_monotonic_time ());
 }
 
 bool

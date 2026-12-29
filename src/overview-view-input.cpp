@@ -476,11 +476,7 @@ if (restore_visuals && m_drag_snapback_slot >= 0 &&
   SlotEntry &s = m_slots[static_cast<size_t> (m_drag_snapback_slot)];
   apply_thumb_rect (s, s.rect, 255);
 }
-if (m_drag_long_press_timer != 0) {
-  g_source_remove (m_drag_long_press_timer);
-  m_drag_long_press_timer = 0;
-}
-m_drag_long_press_menu_opened = false;
+m_drag_lp.cancel_press ();
 m_drag_snapback_slot = -1;
 m_drag_slot = -1;
 m_drag_hwnd = nullptr;
@@ -780,15 +776,14 @@ gboolean OverviewView::slot_drag_long_press_timeout_cb (gpointer ud)
 auto *self = static_cast<OverviewView *> (ud);
 if (self == nullptr)
   return G_SOURCE_REMOVE;
-self->m_drag_long_press_timer = 0;
+self->m_drag_lp.clear_timer_fired ();
 if (!self->is_open () || self->m_search_mode || self->m_app_grid_mode ||
     self->m_drag_active || self->m_drag_slot < 0 ||
     self->m_drag_hwnd == nullptr || !IsWindow (self->m_drag_hwnd) ||
     self->m_window == nullptr) {
   return G_SOURCE_REMOVE;
 }
-self->m_drag_long_press_menu_opened = true;
-self->m_drag_long_press_menu_us = g_get_monotonic_time ();
+self->m_drag_lp.on_menu_opened (g_get_monotonic_time ());
 if (self->m_wmptr_lp_active)
   self->m_wmptr_lp_menu_opened = true;
 self->show_window_slot_context_menu (
@@ -877,14 +872,10 @@ for (int i = 0; i < (int)m_slots.size (); ++i) {
     m_drag_press_ly = y;
     m_drag_cur_px = px;
     m_drag_cur_py = py;
-    m_drag_long_press_menu_opened = preserve_wmptr_menu;
+    m_drag_lp.menu_opened = preserve_wmptr_menu;
     if (!preserve_wmptr_menu) {
-      if (m_drag_long_press_menu_us > 0 &&
-          (g_get_monotonic_time () - m_drag_long_press_menu_us) >= 600000) {
-        m_drag_long_press_menu_us = 0;
-      }
-      m_drag_long_press_timer = g_timeout_add (
-          kLongPressMenuDelayMs, slot_drag_long_press_timeout_cb, this);
+      m_drag_lp.expire_stale_suppress (g_get_monotonic_time ());
+      m_drag_lp.arm_default_timer (slot_drag_long_press_timeout_cb, this);
     }
     m_drag_offset_x = m_drag_orig_rect.left - px;
     m_drag_offset_y = m_drag_orig_rect.top - py;
@@ -924,10 +915,6 @@ m_drag_cur_py = m_drag_start_py + (int)(dy * scale);
 if (!m_drag_active) {
   if (!should_start_overview_slot_drag (dx, dy, 10.0))
     return;
-  if (m_drag_long_press_timer != 0) {
-    g_source_remove (m_drag_long_press_timer);
-    m_drag_long_press_timer = 0;
-  }
   if (m_wmptr_lp_timer != 0) {
     g_source_remove (m_wmptr_lp_timer);
     m_wmptr_lp_timer = 0;
@@ -937,11 +924,9 @@ if (!m_drag_active) {
     m_wmptr_lp_active = false;
     m_wmptr_lp_menu_opened = false;
   }
-  if (m_drag_long_press_menu_opened) {
+  if (m_drag_lp.menu_opened)
     close_window_slot_context_menu ();
-    m_drag_long_press_menu_opened = false;
-    m_drag_long_press_menu_us = 0;
-  }
+  m_drag_lp.consume_for_drag ();
   m_drag_active = true;
   update_search_placeholder ();
   // Match upstream dash.js _onWindowDragBegin(): dim Dash to 50% opacity.
@@ -1312,8 +1297,8 @@ if (winome::should_continue_drag_via_button_poll (
   }
   return;
 }
-if (!m_drag_active && m_drag_long_press_menu_opened) {
-  m_drag_long_press_menu_us = g_get_monotonic_time ();
+if (!m_drag_active && m_drag_lp.menu_opened) {
+  m_drag_lp.refresh_suppress (g_get_monotonic_time ());
   reset_drag_state (false);
   return;
 }
@@ -1911,10 +1896,7 @@ guint button =
 if (m_drag_active) {
   return;
 }
-if (m_drag_long_press_menu_opened ||
-    (m_drag_long_press_menu_us > 0 &&
-     (g_get_monotonic_time () - m_drag_long_press_menu_us) < 600000)) {
-  m_drag_long_press_menu_us = 0;
+if (m_drag_lp.should_suppress_click (g_get_monotonic_time ())) {
   m_click_has_press = false;
   return;
 }
@@ -2743,7 +2725,7 @@ bool OverviewView::begin_direct_slot_touch_drag (double start_lx, double start_l
       m_drag_press_ly = start_ly;
       m_drag_cur_px = px;
       m_drag_cur_py = py;
-      m_drag_long_press_menu_opened = (m_window_menu_popover != nullptr);
+      m_drag_lp.begin_synthetic_drag (m_window_menu_popover != nullptr);
       m_drag_offset_x = m_drag_orig_rect.left - px;
       m_drag_offset_y = m_drag_orig_rect.top - py;
       const int orig_w = m_drag_orig_rect.right - m_drag_orig_rect.left;
@@ -2884,15 +2866,14 @@ void OverviewView::start_touch_long_press_at (POINT scr_pt, uint32_t pid)
           return G_SOURCE_REMOVE;
         }
         if (!ov->m_app_grid_mode && !ov->m_drag_active) {
-          if (ov->m_drag_long_press_menu_opened &&
+          if (ov->m_drag_lp.menu_opened &&
               ov->m_window_menu_popover != nullptr) {
             ov->m_wmptr_lp_menu_opened = true;
-            ov->m_drag_long_press_menu_us = g_get_monotonic_time ();
+            ov->m_drag_lp.refresh_suppress (g_get_monotonic_time ());
             return G_SOURCE_REMOVE;
           }
-          if (ov->m_drag_slot >= 0 && ov->m_drag_long_press_timer != 0) {
-            g_source_remove (ov->m_drag_long_press_timer);
-            ov->m_drag_long_press_timer = 0;
+          if (ov->m_drag_slot >= 0 && ov->m_drag_lp.has_pending_timer ()) {
+            ov->m_drag_lp.cancel_timer ();
             slot_drag_long_press_timeout_cb (ov);
             return G_SOURCE_REMOVE;
           }
@@ -2904,7 +2885,7 @@ void OverviewView::start_touch_long_press_at (POINT scr_pt, uint32_t pid)
             if (cli.x >= r.left && cli.x < r.right && cli.y >= r.top &&
                 cli.y < r.bottom) {
               ov->m_wmptr_lp_menu_opened = true;
-              ov->m_drag_long_press_menu_us = g_get_monotonic_time ();
+              ov->m_drag_lp.refresh_suppress (g_get_monotonic_time ());
               ov->show_window_slot_context_menu (ov->m_slots[i].target, lx,
                                                  ly);
               g_print ("[ov-lp] triggered target=slot (%.0f,%.0f)\n", lx, ly);
@@ -3034,7 +3015,7 @@ void OverviewView::end_touch_long_press (gint64 now_us, uint32_t pid)
   if (opened || was_synth) {
     m_wmptr_lp_up_us = now_us;
     if (opened && !was_synth) {
-      m_drag_long_press_menu_us = now_us;
+      m_drag_lp.refresh_suppress (now_us);
       if (m_app_grid != nullptr)
         app_grid_refresh_long_press_suppress_us (m_app_grid);
       if (m_dash != nullptr)

@@ -10,6 +10,8 @@
 //          light, dark mode, do-not-disturb, keyboard, airplane mode.
 
 #include "quick-settings.h"
+#include "quick-settings-primitives.h"
+#include "shell-theme.h"
 #include "host-utils.h"
 #include "config.h"
 #include "easing.h"
@@ -57,1057 +59,6 @@ tr (const char *en, const char *zh)
   return winome::tr (en, zh);
 }
 
-// $scalable_icon_size from gnome-shell-sass (1.091em at "Sans 11" -> 16px).
-#define QUICK_ICON_SIZE 16
-
-// $medium_scalable_icon_size = $scalable_icon_size * 1.5 -> 24px. Used by the
-// QuickToggleMenu header badge (`.quick-toggle-menu .header .icon`).
-#define QUICK_HEADER_ICON_SIZE 24
-
-static GtkWidget *find_quick_settings_root (GtkWidget *widget);
-static GtkWidget *quick_settings_open_drawer_child (GtkWidget *quick_settings);
-static gboolean quick_settings_is_menu_open_for (GtkWidget *quick_settings,
-                                                 GtkWidget *anchor);
-static void quick_settings_toggle_inline_menu (GtkWidget *quick_settings,
-                                               GtkWidget *anchor,
-                                               GtkWidget *menu,
-                                               GtkWidget *highlight = NULL);
-
-// --- QuickToggle -------------------------------------------------------------
-//
-// Standalone toggle (or non-toggling .power-item capsule), matching QuickToggle
-// / QuickSettingsItem in quickSettings.js:
-//   .quick-toggle.button
-//     box  (St.BoxLayout, spacing 9px)
-//       .quick-toggle-icon   (16px)
-//       titleBox             (x_expand, vertical)
-//         .quick-toggle-title
-//         .quick-toggle-subtitle   (hidden when subtitle == NULL)
-static GtkWidget *
-create_toggle_capsule (bool toggle_mode,
-                       const char *icon_name, const char *title,
-                       const char *subtitle,
-                       GtkWidget **icon_out,
-                       GtkWidget **title_out,
-                       GtkWidget **subtitle_out)
-{
-  GtkWidget *button;
-  GtkWidget *box;
-  GtkWidget *icon;
-  GtkWidget *title_box;
-  GtkWidget *title_label;
-  GtkWidget *subtitle_label = NULL;
-
-  button = toggle_mode ? gtk_toggle_button_new () : gtk_button_new ();
-  gtk_widget_add_css_class (button, "quick-toggle");
-  gtk_widget_add_css_class (button, "button");
-  gtk_widget_set_focus_on_click (button, FALSE);
-
-  box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 9);
-  gtk_widget_set_valign (box, GTK_ALIGN_CENTER);
-  gtk_widget_set_halign (box, GTK_ALIGN_FILL);
-  gtk_widget_set_hexpand (box, TRUE);
-  gtk_button_set_child (GTK_BUTTON (button), box);
-
-  icon = gtk_image_new_from_icon_name (icon_name);
-  gtk_image_set_pixel_size (GTK_IMAGE (icon), QUICK_ICON_SIZE);
-  gtk_widget_add_css_class (icon, "quick-toggle-icon");
-  gtk_widget_set_valign (icon, GTK_ALIGN_CENTER);
-  gtk_box_append (GTK_BOX (box), icon);
-
-  title_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_set_hexpand (title_box, TRUE);
-  gtk_widget_set_valign (title_box, GTK_ALIGN_CENTER);
-  gtk_box_append (GTK_BOX (box), title_box);
-
-  title_label = gtk_label_new (title);
-  gtk_widget_add_css_class (title_label, "quick-toggle-title");
-  gtk_label_set_ellipsize (GTK_LABEL (title_label), PANGO_ELLIPSIZE_END);
-  gtk_widget_set_halign (title_label, GTK_ALIGN_START);
-  gtk_widget_set_valign (title_label, GTK_ALIGN_CENTER);
-  gtk_box_append (GTK_BOX (title_box), title_label);
-
-  if (subtitle != NULL) {
-    subtitle_label = gtk_label_new (subtitle);
-    gtk_widget_add_css_class (subtitle_label, "quick-toggle-subtitle");
-    gtk_label_set_ellipsize (GTK_LABEL (subtitle_label), PANGO_ELLIPSIZE_END);
-    gtk_widget_set_halign (subtitle_label, GTK_ALIGN_START);
-    gtk_widget_set_valign (subtitle_label, GTK_ALIGN_CENTER);
-    gtk_box_append (GTK_BOX (title_box), subtitle_label);
-  }
-
-  if (icon_out)
-    *icon_out = icon;
-  if (title_out)
-    *title_out = title_label;
-  if (subtitle_out)
-    *subtitle_out = subtitle_label;
-
-  return button;
-}
-
-static GtkWidget *
-make_quick_toggle (const char *icon_name, const char *title,
-                   const char *subtitle,
-                   GtkWidget **icon_out, GtkWidget **title_out)
-{
-  return create_toggle_capsule (true, icon_name, title, subtitle,
-                                icon_out, title_out, NULL);
-}
-
-// --- QuickToggleMenu (inline accordion menu) ---------------------------------
-//
-// Expanded inline inside WinomeQuickSettingsGrid immediately under the row that
-// triggered it, matching QuickToggleMenu in quickSettings.js:
-//   .quick-toggle-menu
-//     .header
-//       .icon[.active]   24px glyph in a round badge
-//       .title            %title_3
-//       .subtitle         %caption_heading
-//     ScrolledWindow (natural height up to 280px)
-//       .popup-menu-item (12px radius, spacing 6px)
-
-typedef struct {
-  WinomeMenuItemCallback callback;
-  gpointer               user_data;
-} QuickMenuItemData;
-
-// Build one `.popup-menu-item` row. Items with a callback become clickable on
-// primary release (inside item bounds) rather than on press, so GTK4's
-// GtkScrolledWindow kinetic touch-scroll drag gesture can claim vertical swipes
-// without prematurely firing or closing the drawer.
-static void
-on_quick_menu_item_activated (GtkGestureClick *gesture, int n_press,
-                              double x, double y, gpointer user_data)
-{
-  const QuickMenuItemData *data =
-      static_cast<const QuickMenuItemData *> (user_data);
-
-  (void)n_press;
-
-  GtkWidget *item =
-      gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (gesture));
-  if (item == nullptr ||
-      !winome::is_quick_menu_release_inside (
-          x, y, gtk_widget_get_width (item), gtk_widget_get_height (item))) {
-    return;
-  }
-
-  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-
-  WinomeMenuItemCallback cb = data != NULL ? data->callback : NULL;
-  gpointer ud = data != NULL ? data->user_data : NULL;
-  GtkWidget *qs = find_quick_settings_root (item);
-
-  // Invoke callback before closing so row metadata stays live during cb().
-  if (cb != NULL)
-    cb (ud);
-
-  if (qs != NULL)
-    winome_quick_settings_close_menu (qs, TRUE);
-}
-
-// Unified touch-friendly scrolled container for all Control Center collapsible
-// menu lists (Wi-Fi, Bluetooth, Sound Output, Background Apps, Power, Modes,
-// Plugins). Enables kinetic touch-drag scrolling and overlay scrollbars.
-static GtkWidget *
-make_quick_menu_scrolled_window (GtkWidget *items_box, int max_h = 280)
-{
-  GtkWidget *scroll = gtk_scrolled_window_new ();
-  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll),
-                                  GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_scrolled_window_set_propagate_natural_width (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_propagate_natural_height (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_max_content_height (
-      GTK_SCROLLED_WINDOW (scroll), max_h);
-  gtk_scrolled_window_set_kinetic_scrolling (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  gtk_scrolled_window_set_overlay_scrolling (
-      GTK_SCROLLED_WINDOW (scroll), TRUE);
-  if (items_box != nullptr)
-    gtk_scrolled_window_set_child (GTK_SCROLLED_WINDOW (scroll), items_box);
-  return scroll;
-}
-
-static double
-quick_menu_scroll_get_vpos (GtkWidget *scroll)
-{
-  if (scroll == nullptr || !GTK_IS_SCROLLED_WINDOW (scroll))
-    return 0.0;
-  GtkAdjustment *vadj =
-      gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (scroll));
-  return vadj != nullptr ? gtk_adjustment_get_value (vadj) : 0.0;
-}
-
-static void
-quick_menu_scroll_restore_vpos (GtkWidget *scroll, double vpos)
-{
-  if (scroll == nullptr || !GTK_IS_SCROLLED_WINDOW (scroll) || vpos <= 0.0)
-    return;
-  GtkAdjustment *vadj =
-      gtk_scrolled_window_get_vadjustment (GTK_SCROLLED_WINDOW (scroll));
-  if (vadj == nullptr)
-    return;
-  const double max_v = std::max (
-      0.0, gtk_adjustment_get_upper (vadj) - gtk_adjustment_get_page_size (vadj));
-  gtk_adjustment_set_value (vadj, std::clamp (vpos, 0.0, max_v));
-}
-
-static GtkWidget *
-make_quick_menu_item (const WinomeMenuEntry *entry)
-{
-  if (entry->label == NULL) {
-    GtkWidget *sep_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_add_css_class (sep_row, "popup-separator-menu-item");
-    gtk_widget_set_margin_top (sep_row, 6);
-    gtk_widget_set_margin_bottom (sep_row, 6);
-    gtk_widget_set_margin_start (sep_row, 12);
-    gtk_widget_set_margin_end (sep_row, 12);
-
-    GtkWidget *sep_line = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
-    gtk_widget_add_css_class (sep_line, "popup-separator-menu-item-separator");
-    gtk_widget_set_hexpand (sep_line, TRUE);
-    gtk_widget_set_valign (sep_line, GTK_ALIGN_CENTER);
-    gtk_box_append (GTK_BOX (sep_row), sep_line);
-    return sep_row;
-  }
-
-  GtkWidget *item;
-  GtkWidget *box;
-  GtkWidget *icon = NULL;
-  GtkWidget *label;
-
-  item = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
-  gtk_widget_add_css_class (item, "popup-menu-item");
-  gtk_widget_set_focus_on_click (item, FALSE);
-
-  box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
-  gtk_widget_set_valign (box, GTK_ALIGN_CENTER);
-  gtk_widget_set_halign (box, GTK_ALIGN_FILL);
-  gtk_widget_set_hexpand (box, TRUE);
-  gtk_box_append (GTK_BOX (item), box);
-
-  if (entry->icon_name != NULL) {
-    icon = gtk_image_new_from_icon_name (entry->icon_name);
-    gtk_image_set_pixel_size (GTK_IMAGE (icon), QUICK_ICON_SIZE);
-    gtk_widget_add_css_class (icon, "popup-menu-icon");
-    gtk_widget_set_valign (icon, GTK_ALIGN_CENTER);
-    gtk_box_append (GTK_BOX (box), icon);
-  }
-
-  label = gtk_label_new (entry->label);
-  gtk_label_set_ellipsize (GTK_LABEL (label), PANGO_ELLIPSIZE_END);
-  gtk_label_set_xalign (GTK_LABEL (label), 0.0);
-  gtk_widget_set_valign (label, GTK_ALIGN_CENTER);
-  gtk_widget_set_hexpand (label, TRUE);
-  gtk_box_append (GTK_BOX (box), label);
-
-  // Radio-style active marker, matching `.popup-menu-ornament` upstream.
-  if (entry->checked) {
-    GtkWidget *ornament =
-        gtk_image_new_from_icon_name ("ornament-check-symbolic");
-    gtk_image_set_pixel_size (GTK_IMAGE (ornament), QUICK_ICON_SIZE);
-    gtk_widget_add_css_class (ornament, "popup-menu-ornament");
-    gtk_widget_set_valign (ornament, GTK_ALIGN_CENTER);
-    gtk_box_append (GTK_BOX (item), ornament);
-  }
-
-  if (entry->callback != NULL) {
-    QuickMenuItemData *data = g_new0 (QuickMenuItemData, 1);
-    data->callback = entry->callback;
-    data->user_data = entry->user_data;
-    // Tie lifetime to the menu item widget; callers often pass stack-allocated
-    // WinomeMenuEntry arrays when constructing the menu.
-    g_object_set_data_full (G_OBJECT (item), "menu-item-data", data, g_free);
-
-    GtkGesture *click = gtk_gesture_click_new ();
-
-    gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click),
-                                   GDK_BUTTON_PRIMARY);
-    g_signal_connect (click, "released",
-                      G_CALLBACK (on_quick_menu_item_activated), data);
-    gtk_widget_add_controller (item, GTK_EVENT_CONTROLLER (click));
-  }
-
-  return item;
-}
-
-static GtkWidget *
-build_quick_menu_header (const char *icon_name, const char *title,
-                         const char *subtitle, gboolean active)
-{
-  GtkWidget *header;
-  GtkWidget *row;
-  GtkWidget *text_col;
-  GtkWidget *icon = NULL;
-  GtkWidget *title_label = NULL;
-  GtkWidget *subtitle_label = NULL;
-
-  if (icon_name == NULL)
-    return NULL;
-
-  header = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_add_css_class (header, "header");
-
-  row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 12);
-  gtk_widget_set_valign (row, GTK_ALIGN_CENTER);
-
-  icon = gtk_image_new_from_icon_name (icon_name);
-  gtk_image_set_pixel_size (GTK_IMAGE (icon), QUICK_HEADER_ICON_SIZE);
-  gtk_widget_add_css_class (icon, "icon");
-  if (active)
-    gtk_widget_add_css_class (icon, "active");
-  gtk_widget_set_valign (icon, GTK_ALIGN_CENTER);
-  gtk_box_append (GTK_BOX (row), icon);
-
-  text_col = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_set_valign (text_col, GTK_ALIGN_CENTER);
-  gtk_widget_set_hexpand (text_col, TRUE);
-
-  title_label = gtk_label_new (title != NULL ? title : "");
-  gtk_widget_add_css_class (title_label, "title");
-  gtk_label_set_ellipsize (GTK_LABEL (title_label), PANGO_ELLIPSIZE_END);
-  gtk_label_set_xalign (GTK_LABEL (title_label), 0.0);
-  gtk_box_append (GTK_BOX (text_col), title_label);
-
-  subtitle_label = gtk_label_new (subtitle != NULL ? subtitle : "");
-  gtk_widget_add_css_class (subtitle_label, "subtitle");
-  gtk_label_set_ellipsize (GTK_LABEL (subtitle_label), PANGO_ELLIPSIZE_END);
-  gtk_label_set_xalign (GTK_LABEL (subtitle_label), 0.0);
-  gtk_widget_set_visible (subtitle_label,
-                          (subtitle != NULL && subtitle[0] != '\0') ? TRUE : FALSE);
-  gtk_box_append (GTK_BOX (text_col), subtitle_label);
-
-  gtk_box_append (GTK_BOX (row), text_col);
-  gtk_box_append (GTK_BOX (header), row);
-
-  g_object_set_data (G_OBJECT (header), "header-icon", icon);
-  g_object_set_data (G_OBJECT (header), "header-subtitle", subtitle_label);
-
-  return header;
-}
-
-// Build the card content for an inline QuickToggleMenu drawer.
-static GtkWidget *
-build_quick_menu_full (const WinomeMenuEntry *entries, guint n_entries,
-                       const char *header_icon, const char *header_title,
-                       const char *header_subtitle, gboolean header_active)
-{
-  GtkWidget *menu;
-  GtkWidget *header;
-  guint i;
-
-  menu = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  gtk_widget_add_css_class (menu, "quick-toggle-menu");
-  gtk_widget_set_hexpand (menu, TRUE);
-
-  header = build_quick_menu_header (header_icon, header_title,
-                                    header_subtitle, header_active);
-  if (header != NULL)
-    gtk_box_append (GTK_BOX (menu), header);
-
-  if (n_entries > 0) {
-    GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-    for (i = 0; i < n_entries; i++) {
-      GtkWidget *item = make_quick_menu_item (&entries[i]);
-      gtk_box_append (GTK_BOX (items_box), item);
-    }
-    GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
-    gtk_box_append (GTK_BOX (menu), scroll);
-  }
-
-  return menu;
-}
-
-static GtkWidget *
-build_quick_menu (const WinomeMenuEntry *entries, guint n_entries)
-{
-  return build_quick_menu_full (entries, n_entries, NULL, NULL, NULL, FALSE);
-}
-
-GtkWidget *
-winome_quick_menu_new_full (const WinomeMenuEntry *entries, guint n_entries,
-                            const char *header_icon,
-                            const char *header_title,
-                            const char *header_subtitle,
-                            gboolean header_active)
-{
-  g_return_val_if_fail (entries != NULL || n_entries == 0, NULL);
-  return build_quick_menu_full (entries, n_entries, header_icon,
-                                header_title, header_subtitle, header_active);
-}
-
-GtkWidget *
-winome_quick_menu_new (const WinomeMenuEntry *entries, guint n_entries)
-{
-  g_return_val_if_fail (entries != NULL || n_entries == 0, NULL);
-  return build_quick_menu (entries, n_entries);
-}
-
-// --- QuickMenuToggle ---------------------------------------------------------
-//
-// Split pill toggle matching QuickMenuToggle in upstream quickSettings.js and
-// GTK4's split-button pattern (outer GtkBox holding independent toggle +
-// separator + arrow buttons):
-//   .quick-toggle-has-menu        (outer GtkBox container)
-//     .quick-toggle.button        (GtkToggleButton: icon + title + subtitle)
-//     .quick-toggle-separator     (GtkSeparator, 1px vertical)
-//     .quick-toggle-menu-button   (GtkButton.icon-button: go-next-symbolic)
-//
-// When @menu_builder is NULL, the separator and arrow button are omitted so
-// `.quick-toggle:last-child` rounds all four capsule corners automatically.
-
-// Builds the inline drawer widget for a toggle's arrow. Returns a new widget
-// or NULL when no items are available.
-typedef GtkWidget *(*QuickMenuBuilder) (gpointer user_data);
-
-typedef struct {
-  GtkWidget        *container;        // outer .quick-toggle-has-menu box
-  GtkWidget        *toggle_part;      // left GtkToggleButton (.quick-toggle)
-  GtkWidget        *menu_button_part; // right GtkButton (.quick-toggle-menu-button), may be NULL
-  GtkWidget        *icon;             // icon image inside toggle_part
-  GtkWidget        *subtitle_label;   // optional subtitle label, may be NULL
-  QuickMenuBuilder  menu_builder;
-  gpointer          menu_builder_data;
-} MenuToggleParts;
-
-static void
-sync_menu_toggle_checked (GtkToggleButton *button, gpointer user_data)
-{
-  MenuToggleParts *parts = static_cast<MenuToggleParts *> (user_data);
-  if (gtk_toggle_button_get_active (button)) {
-    gtk_widget_set_state_flags (parts->container,
-                                GTK_STATE_FLAG_CHECKED, FALSE);
-    if (parts->menu_button_part != NULL) {
-      gtk_widget_set_state_flags (parts->menu_button_part,
-                                  GTK_STATE_FLAG_CHECKED, FALSE);
-    }
-  } else {
-    gtk_widget_unset_state_flags (parts->container,
-                                  GTK_STATE_FLAG_CHECKED);
-    if (parts->menu_button_part != NULL) {
-      gtk_widget_unset_state_flags (parts->menu_button_part,
-                                    GTK_STATE_FLAG_CHECKED);
-    }
-  }
-}
-
-static void
-clear_qs_transient_highlight (GtkWidget *w)
-{
-  if (w == nullptr || !GTK_IS_WIDGET (w))
-    return;
-  constexpr GtkStateFlags kTransient = static_cast<GtkStateFlags> (
-      GTK_STATE_FLAG_PRELIGHT | GTK_STATE_FLAG_ACTIVE |
-      GTK_STATE_FLAG_FOCUSED | GTK_STATE_FLAG_FOCUS_VISIBLE);
-  gtk_widget_unset_state_flags (w, kTransient);
-  for (GtkWidget *c = gtk_widget_get_first_child (w); c != nullptr;
-       c = gtk_widget_get_next_sibling (c)) {
-    clear_qs_transient_highlight (c);
-  }
-}
-
-static void
-schedule_qs_post_action_unhover (GtkWidget *w, guint delay_ms = 0)
-{
-  if (w == nullptr || !GTK_IS_WIDGET (w))
-    return;
-  clear_qs_transient_highlight (w);
-  struct UnhoverCtx {
-    GtkWidget *widget = nullptr;
-  };
-  auto *ctx = new UnhoverCtx{w};
-  g_object_add_weak_pointer (G_OBJECT (w),
-                             reinterpret_cast<gpointer *> (&ctx->widget));
-  auto cb = +[] (gpointer ud) -> gboolean {
-    auto *c = static_cast<UnhoverCtx *> (ud);
-    if (c != nullptr) {
-      if (c->widget != nullptr && GTK_IS_WIDGET (c->widget)) {
-        clear_qs_transient_highlight (c->widget);
-        gtk_widget_queue_draw (c->widget);
-        g_object_remove_weak_pointer (
-            G_OBJECT (c->widget), reinterpret_cast<gpointer *> (&c->widget));
-      }
-      delete c;
-    }
-    return G_SOURCE_REMOVE;
-  };
-  if (delay_ms > 0)
-    g_timeout_add (delay_ms, cb, ctx);
-  else
-    g_idle_add (cb, ctx);
-}
-
-static void
-on_menu_button_clicked (GtkButton *button, gpointer user_data)
-{
-  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
-  MenuToggleParts *parts = static_cast<MenuToggleParts *> (user_data);
-  if (parts == NULL || parts->menu_builder == NULL)
-    return;
-
-  GtkWidget *qs = find_quick_settings_root (parts->container);
-  if (qs == NULL)
-    return;
-
-  if (quick_settings_is_menu_open_for (qs, parts->container)) {
-    winome_quick_settings_close_menu (qs, TRUE);
-    return;
-  }
-
-  GtkWidget *menu = parts->menu_builder (parts->menu_builder_data);
-  if (menu != NULL)
-    quick_settings_toggle_inline_menu (qs, parts->container, menu);
-}
-
-static GtkWidget *
-make_quick_menu_toggle (const char *icon_name, const char *title,
-                        const char *subtitle,
-                        QuickMenuBuilder menu_builder,
-                        gpointer menu_builder_data)
-{
-  GtkWidget *container;
-  GtkWidget *toggle_part;
-  GtkWidget *icon = NULL;
-  GtkWidget *subtitle_label = NULL;
-  GtkWidget *separator = NULL;
-  GtkWidget *menu_button = NULL;
-  MenuToggleParts *parts;
-
-  container = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_add_css_class (container, "quick-toggle-has-menu");
-  gtk_widget_set_overflow (container, GTK_OVERFLOW_HIDDEN);
-
-  toggle_part = create_toggle_capsule (true, icon_name, title, subtitle,
-                                       &icon, NULL, &subtitle_label);
-  gtk_widget_set_hexpand (toggle_part, TRUE);
-  gtk_widget_set_valign (toggle_part, GTK_ALIGN_FILL);
-  gtk_box_append (GTK_BOX (container), toggle_part);
-
-  parts = g_new0 (MenuToggleParts, 1);
-  parts->container = container;
-  parts->toggle_part = toggle_part;
-  parts->icon = icon;
-  parts->subtitle_label = subtitle_label;
-  parts->menu_builder = menu_builder;
-  parts->menu_builder_data = menu_builder_data;
-
-  if (menu_builder != NULL) {
-    separator = gtk_separator_new (GTK_ORIENTATION_VERTICAL);
-    gtk_widget_add_css_class (separator, "quick-toggle-separator");
-    gtk_widget_set_valign (separator, GTK_ALIGN_FILL);
-    gtk_box_append (GTK_BOX (container), separator);
-
-    menu_button = gtk_button_new ();
-    gtk_widget_add_css_class (menu_button, "quick-toggle-menu-button");
-    gtk_widget_add_css_class (menu_button, "icon-button");
-    gtk_widget_set_focus_on_click (menu_button, FALSE);
-    gtk_widget_set_valign (menu_button, GTK_ALIGN_FILL);
-
-    GtkWidget *arrow = gtk_image_new_from_icon_name ("go-next-symbolic");
-    gtk_image_set_pixel_size (GTK_IMAGE (arrow), QUICK_ICON_SIZE);
-    gtk_widget_set_valign (arrow, GTK_ALIGN_CENTER);
-    gtk_widget_set_halign (arrow, GTK_ALIGN_CENTER);
-    gtk_button_set_child (GTK_BUTTON (menu_button), arrow);
-    gtk_box_append (GTK_BOX (container), menu_button);
-
-    parts->menu_button_part = menu_button;
-    g_signal_connect (menu_button, "clicked",
-                      G_CALLBACK (on_menu_button_clicked), parts);
-  }
-
-  g_object_set_data_full (G_OBJECT (container), "menu-toggle-parts",
-                          parts, g_free);
-  g_signal_connect (toggle_part, "toggled",
-                    G_CALLBACK (sync_menu_toggle_checked), parts);
-  sync_menu_toggle_checked (GTK_TOGGLE_BUTTON (toggle_part), parts);
-
-  return container;
-}
-
-static GtkWidget *
-quick_menu_toggle_button (GtkWidget *widget)
-{
-  MenuToggleParts *parts = static_cast<MenuToggleParts *> (
-      g_object_get_data (G_OBJECT (widget), "menu-toggle-parts"));
-  return parts != NULL ? parts->toggle_part : widget;
-}
-
-static void
-set_toggle_active_blocked (GtkWidget *widget, gboolean active,
-                           GCallback blocked_cb, gpointer cb_data)
-{
-  GtkWidget *btn = quick_menu_toggle_button (widget);
-  if (blocked_cb != NULL)
-    g_signal_handlers_block_by_func (btn, (gpointer) blocked_cb, cb_data);
-  gtk_toggle_button_set_active (GTK_TOGGLE_BUTTON (btn), active);
-  if (blocked_cb != NULL)
-    g_signal_handlers_unblock_by_func (btn, (gpointer) blocked_cb, cb_data);
-
-  MenuToggleParts *parts = static_cast<MenuToggleParts *> (
-      g_object_get_data (G_OBJECT (widget), "menu-toggle-parts"));
-  if (parts != NULL)
-    sync_menu_toggle_checked (GTK_TOGGLE_BUTTON (btn), parts);
-}
-
-// --- QuickSlider -------------------------------------------------------------
-//
-// Matching QuickSlider in quickSettings.js:
-//   .quick-slider (St.BoxLayout, spacing 6px)
-//     .icon-button.flat       (16px icon button)
-//     .slider-bin             (wraps the slider; padding 6px, radius 999px)
-//       scale
-// The trailing ">" menu button exists in native only when menuEnabled, which
-// is false here, so it is omitted.
-//
-// The slider itself is a custom widget (WinomeQuickSlider): GTK4's GtkScale
-// depends on the GTK theme's CSS for its trough/slider sizing, and this
-// environment ships no GTK theme, so GtkScale renders a 2x2 px handle that is
-// neither visible nor draggable. The custom widget draws the native GNOME
-// slider (4px rgba(255,255,255,0.15) trough, accent #3584e4 highlight, 18px
-// white handle) and handles pointer drag directly.
-
-typedef struct {
-  GtkWidget parent_instance;
-  double value;
-  gboolean dragging;
-} WinomeQuickSlider;
-
-typedef struct {
-  GtkWidgetClass parent_class;
-} WinomeQuickSliderClass;
-
-enum {
-  SLIDER_VALUE_CHANGED,
-  SLIDER_LAST_SIGNAL
-};
-
-static guint slider_signals[SLIDER_LAST_SIGNAL];
-
-#define WINOME_TYPE_QUICK_SLIDER (winome_quick_slider_get_type ())
-
-#define WINOME_QUICK_SLIDER(obj) (G_TYPE_CHECK_INSTANCE_CAST ((obj), \
-                                   WINOME_TYPE_QUICK_SLIDER, WinomeQuickSlider))
-
-G_DEFINE_TYPE (WinomeQuickSlider, winome_quick_slider, GTK_TYPE_WIDGET)
-
-#define SLIDER_HANDLE_RADIUS 9.0
-#define SLIDER_TROUGH_HEIGHT 4.0
-
-struct SliderTheme {
-  double handle_radius = SLIDER_HANDLE_RADIUS;
-  double trough_height = SLIDER_TROUGH_HEIGHT;
-  GdkRGBA trough_color = {1.0f, 1.0f, 1.0f, 0.15f};
-  GdkRGBA highlight_color = {0.208f, 0.518f, 0.894f, 1.0f};
-  GdkRGBA handle_color = {1.0f, 1.0f, 1.0f, 1.0f};
-  GdkRGBA handle_border_color = {0.0f, 0.0f, 0.0f, 0.0f};
-  bool resolved = false;
-};
-
-static SliderTheme g_slider_theme;
-static std::vector<GtkWidget *> g_live_sliders;
-
-void
-winome_quick_settings_invalidate_theme_cache (void)
-{
-  g_slider_theme = SliderTheme{};
-  for (GtkWidget *w : g_live_sliders) {
-    if (w != nullptr)
-      gtk_widget_queue_draw (w);
-  }
-}
-
-static const SliderTheme &
-get_slider_theme (void)
-{
-  SliderTheme &theme = g_slider_theme;
-  if (theme.resolved)
-    return theme;
-  theme.resolved = true;
-
-  winome::StEngine *e = winome::StEngine::get ();
-  if (e != nullptr) {
-    winome::StEngine::Node node (*e, nullptr, "", "slider", "");
-    double v = 0.0;
-    if (node.lookup_length ("-slider-handle-radius", &v) && v > 0.0)
-      theme.handle_radius = v;
-    if (node.lookup_length ("-barlevel-height", &v) && v > 0.0)
-      theme.trough_height = v;
-
-    std::string color_hex;
-    GdkRGBA parsed{};
-    if (node.lookup_color ("-barlevel-background-color", &color_hex) &&
-        gdk_rgba_parse (&parsed, color_hex.c_str ()))
-      theme.trough_color = parsed;
-    if (node.lookup_color ("-barlevel-active-background-color", &color_hex) &&
-        gdk_rgba_parse (&parsed, color_hex.c_str ()))
-      theme.highlight_color = parsed;
-    if (node.lookup_color ("color", &color_hex) &&
-        gdk_rgba_parse (&parsed, color_hex.c_str ()))
-      theme.handle_color = parsed;
-  }
-
-  GdkRGBA active_accent{};
-  if (winome_shell_active_accent_rgba (&active_accent))
-    theme.highlight_color = active_accent;
-
-  if (winome_shell_is_light_theme ()) {
-    theme.trough_color = {0.0f, 0.0f, 0.0f, 0.16f};
-    theme.handle_color = {1.0f, 1.0f, 1.0f, 1.0f};
-    theme.handle_border_color = {0.0f, 0.0f, 0.0f, 0.24f};
-  }
-
-  return theme;
-}
-
-static int
-qs_grid_spacing (const char *prop, int fallback)
-{
-  winome::StEngine *e = winome::StEngine::get ();
-  if (e == nullptr)
-    return fallback;
-  winome::StEngine::Node grid (*e, nullptr, "", "quick-settings-grid", "");
-  double v = 0.0;
-  if (grid.lookup_length (prop, &v) && v > 0.0)
-    return (int)(v + 0.5);
-  return fallback;
-}
-
-static void
-winome_quick_slider_set_value_from_x (WinomeQuickSlider *self, double x)
-{
-  const SliderTheme &st = get_slider_theme ();
-  int width = gtk_widget_get_width (GTK_WIDGET (self));
-  double min_x = st.handle_radius;
-  double max_x = width - st.handle_radius;
-  double value;
-
-  if (max_x <= min_x) {
-    value = 0.5;
-  } else {
-    value = CLAMP ((x - min_x) / (max_x - min_x), 0.0, 1.0);
-  }
-
-  if (value != self->value) {
-    self->value = value;
-    g_signal_emit (self, slider_signals[SLIDER_VALUE_CHANGED], 0);
-    gtk_widget_queue_draw (GTK_WIDGET (self));
-  }
-}
-
-static void
-on_slider_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED,
-                      double start_x,
-                      double start_y G_GNUC_UNUSED,
-                      gpointer user_data)
-{
-  WinomeQuickSlider *self = WINOME_QUICK_SLIDER (user_data);
-  self->dragging = TRUE;
-  winome_quick_slider_set_value_from_x (self, start_x);
-}
-
-static void
-on_slider_drag_update (GtkGestureDrag *gesture G_GNUC_UNUSED,
-                       double offset_x G_GNUC_UNUSED,
-                       double offset_y G_GNUC_UNUSED,
-                       gpointer user_data)
-{
-  double x, y;
-  gtk_gesture_get_point (GTK_GESTURE (gesture), NULL, &x, &y);
-  winome_quick_slider_set_value_from_x (
-      WINOME_QUICK_SLIDER (user_data), x);
-}
-
-static void
-on_slider_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
-                    double offset_x G_GNUC_UNUSED,
-                    double offset_y G_GNUC_UNUSED,
-                    gpointer user_data)
-{
-  WINOME_QUICK_SLIDER (user_data)->dragging = FALSE;
-}
-
-static void
-on_slider_pressed (GtkGestureClick *gesture G_GNUC_UNUSED,
-                   int n_press G_GNUC_UNUSED,
-                   double x, double y G_GNUC_UNUSED,
-                   gpointer user_data)
-{
-  winome_quick_slider_set_value_from_x (
-      WINOME_QUICK_SLIDER (user_data), x);
-}
-
-// Append a solid-color rounded rectangle (clip + color).
-static void
-append_rounded_color (GtkSnapshot *snapshot, const GdkRGBA *color,
-                      double x, double y, double w, double h, float radius)
-{
-  GskRoundedRect round;
-  graphene_rect_t r;
-  graphene_size_t corner = {radius, radius};
-
-  graphene_rect_init (&r, (float) x, (float) y, (float) w, (float) h);
-  gsk_rounded_rect_init (&round, &r, &corner, &corner, &corner, &corner);
-  gtk_snapshot_push_rounded_clip (snapshot, &round);
-  gtk_snapshot_append_color (snapshot, color, &r);
-  gtk_snapshot_pop (snapshot);
-}
-
-static void
-winome_quick_slider_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
-{
-  WinomeQuickSlider *self = WINOME_QUICK_SLIDER (widget);
-  const SliderTheme &st = get_slider_theme ();
-  double w = gtk_widget_get_width (widget);
-  double h = gtk_widget_get_height (widget);
-  double cy = h / 2.0;
-
-  // Handle center: value * (width - handle) + handle/2, clamped like native.
-  double cx = st.handle_radius +
-              CLAMP (self->value, 0.0, 1.0) *
-                  (w - 2.0 * st.handle_radius);
-  float trough_r = (float)(st.trough_height / 2.0);
-
-  // Trough: full width, rounded.
-  append_rounded_color (snapshot, &st.trough_color,
-                        0, cy - st.trough_height / 2.0,
-                        w, st.trough_height, trough_r);
-
-  // Highlight: from the origin (0) to the handle.
-  if (cx > 0)
-    append_rounded_color (snapshot, &st.highlight_color,
-                          0, cy - st.trough_height / 2.0,
-                          cx, st.trough_height, trough_r);
-
-  // Handle: circle (with crisp subtle rim in light mode so white knob stands
-  // out cleanly against #fafafa cards).
-  if (w > 0) {
-    if (st.handle_border_color.alpha > 0.01f) {
-      append_rounded_color (snapshot, &st.handle_border_color,
-                            cx - st.handle_radius - 1.0,
-                            cy - st.handle_radius - 1.0,
-                            2.0 * (st.handle_radius + 1.0),
-                            2.0 * (st.handle_radius + 1.0),
-                            static_cast<float> (st.handle_radius + 1.0));
-    }
-    append_rounded_color (snapshot, &st.handle_color,
-                          cx - st.handle_radius,
-                          cy - st.handle_radius,
-                          2.0 * st.handle_radius,
-                          2.0 * st.handle_radius,
-                          (float)st.handle_radius);
-  }
-}
-
-static void
-winome_quick_slider_measure (GtkWidget *widget G_GNUC_UNUSED,
-                             GtkOrientation orientation,
-                             int for_size G_GNUC_UNUSED,
-                             int *minimum, int *natural,
-                             int *minimum_baseline, int *natural_baseline)
-{
-  const SliderTheme &st = get_slider_theme ();
-  if (orientation == GTK_ORIENTATION_HORIZONTAL) {
-    *minimum = 0;
-    *natural = 150;
-  } else {
-    int h = (int)(2.0 * st.handle_radius + 4.0 + 0.5);
-    *minimum = h;
-    *natural = h;
-  }
-  if (minimum_baseline)
-    *minimum_baseline = -1;
-  if (natural_baseline)
-    *natural_baseline = -1;
-}
-
-static void
-winome_quick_slider_init (WinomeQuickSlider *self)
-{
-  GtkWidget *widget = GTK_WIDGET (self);
-  GtkGesture *gesture;
-
-  self->value = 0.0;
-  self->dragging = FALSE;
-
-  gesture = gtk_gesture_drag_new ();
-  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (gesture), 0);
-  g_signal_connect (gesture, "drag-begin",
-                    G_CALLBACK (on_slider_drag_begin), self);
-  g_signal_connect (gesture, "drag-update",
-                    G_CALLBACK (on_slider_drag_update), self);
-  g_signal_connect (gesture, "drag-end",
-                    G_CALLBACK (on_slider_drag_end), self);
-  gtk_widget_add_controller (widget, GTK_EVENT_CONTROLLER (gesture));
-
-  gesture = gtk_gesture_click_new ();
-  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (gesture), 0);
-  g_signal_connect (gesture, "pressed",
-                    G_CALLBACK (on_slider_pressed), self);
-  gtk_widget_add_controller (widget, GTK_EVENT_CONTROLLER (gesture));
-
-  gtk_widget_set_focusable (widget, TRUE);
-  g_live_sliders.push_back (widget);
-}
-
-static void
-winome_quick_slider_dispose (GObject *object)
-{
-  GtkWidget *widget = GTK_WIDGET (object);
-  g_live_sliders.erase (
-      std::remove (g_live_sliders.begin (), g_live_sliders.end (), widget),
-      g_live_sliders.end ());
-  G_OBJECT_CLASS (winome_quick_slider_parent_class)->dispose (object);
-}
-
-static void
-winome_quick_slider_class_init (WinomeQuickSliderClass *klass)
-{
-  GObjectClass *object_class = G_OBJECT_CLASS (klass);
-  GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
-
-  object_class->dispose = winome_quick_slider_dispose;
-  widget_class->snapshot = winome_quick_slider_snapshot;
-  widget_class->measure = winome_quick_slider_measure;
-  gtk_widget_class_set_css_name (widget_class, "slider");
-
-  slider_signals[SLIDER_VALUE_CHANGED] =
-      g_signal_new ("value-changed",
-                    G_TYPE_FROM_CLASS (klass),
-                    G_SIGNAL_RUN_LAST,
-                    0, NULL, NULL, NULL,
-                    G_TYPE_NONE, 0);
-}
-
-static GtkWidget *
-quick_slider_widget_new (void)
-{
-  return GTK_WIDGET (g_object_new (winome_quick_slider_get_type (), NULL));
-}
-
-static void
-quick_slider_set_value (GtkWidget *slider, double value)
-{
-  WinomeQuickSlider *self = WINOME_QUICK_SLIDER (slider);
-  value = CLAMP (value, 0.0, 1.0);
-  if (value != self->value) {
-    self->value = value;
-    gtk_widget_queue_draw (slider);
-  }
-}
-
-static double
-quick_slider_get_value (GtkWidget *slider)
-{
-  return WINOME_QUICK_SLIDER (slider)->value;
-}
-
-static gboolean
-quick_slider_is_dragging (GtkWidget *slider)
-{
-  return slider != NULL && WINOME_QUICK_SLIDER (slider)->dragging;
-}
-
-static void
-quick_slider_connect_value_changed (GtkWidget *slider,
-                                    GCallback callback, gpointer data)
-{
-  g_signal_connect (slider, "value-changed", callback, data);
-}
-
-static GtkWidget *
-make_quick_slider (const char *icon_name, GtkWidget **slider_out,
-                   GtkWidget **icon_out, GtkWidget **button_out,
-                   GtkWidget **menu_button_out = NULL)
-{
-  GtkWidget *box;
-  GtkWidget *icon_button;
-  GtkWidget *icon;
-  GtkWidget *slider_bin;
-  GtkWidget *slider;
-
-  box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
-  gtk_widget_add_css_class (box, "quick-slider");
-
-  icon_button = gtk_button_new ();
-  gtk_widget_add_css_class (icon_button, "icon-button");
-  gtk_widget_add_css_class (icon_button, "flat");
-  gtk_widget_set_focus_on_click (icon_button, FALSE);
-  gtk_widget_set_valign (icon_button, GTK_ALIGN_CENTER);
-
-  icon = gtk_image_new_from_icon_name (icon_name);
-  gtk_image_set_pixel_size (GTK_IMAGE (icon), QUICK_ICON_SIZE);
-  gtk_widget_set_halign (icon, GTK_ALIGN_CENTER);
-  gtk_widget_set_valign (icon, GTK_ALIGN_CENTER);
-  gtk_button_set_child (GTK_BUTTON (icon_button), icon);
-
-  gtk_box_append (GTK_BOX (box), icon_button);
-
-  slider_bin = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
-  gtk_widget_add_css_class (slider_bin, "slider-bin");
-  gtk_widget_set_hexpand (slider_bin, TRUE);
-  gtk_widget_set_valign (slider_bin, GTK_ALIGN_CENTER);
-
-  slider = quick_slider_widget_new ();
-  gtk_widget_set_hexpand (slider, TRUE);
-  gtk_widget_set_valign (slider, GTK_ALIGN_CENTER);
-  gtk_widget_set_halign (slider, GTK_ALIGN_FILL);
-  gtk_box_append (GTK_BOX (slider_bin), slider);
-
-  gtk_box_append (GTK_BOX (box), slider_bin);
-
-  if (menu_button_out != NULL) {
-    GtkWidget *menu_btn = gtk_button_new ();
-    gtk_widget_add_css_class (menu_btn, "icon-button");
-    gtk_widget_add_css_class (menu_btn, "flat");
-    gtk_widget_set_focus_on_click (menu_btn, FALSE);
-    gtk_widget_set_valign (menu_btn, GTK_ALIGN_CENTER);
-
-    GtkWidget *arrow = gtk_image_new_from_icon_name ("go-next-symbolic");
-    gtk_image_set_pixel_size (GTK_IMAGE (arrow), QUICK_ICON_SIZE);
-    gtk_widget_set_halign (arrow, GTK_ALIGN_CENTER);
-    gtk_widget_set_valign (arrow, GTK_ALIGN_CENTER);
-    gtk_button_set_child (GTK_BUTTON (menu_btn), arrow);
-
-    gtk_box_append (GTK_BOX (box), menu_btn);
-    *menu_button_out = menu_btn;
-  }
-
-  if (slider_out)
-    *slider_out = slider;
-  if (icon_out)
-    *icon_out = icon;
-  if (button_out)
-    *button_out = icon_button;
-
-  return box;
-}
-
-// A round .icon-button with a centered 16px symbolic icon (the system item's
-// screenshot/settings/lock/power buttons). Built manually so GTK4's
-// button-with-icon child cannot stretch the icon to fill the button.
-static GtkWidget *
-make_icon_button (const char *icon_name)
-{
-  GtkWidget *button;
-  GtkWidget *icon;
-
-  button = gtk_button_new ();
-  gtk_widget_add_css_class (button, "icon-button");
-  gtk_widget_set_focus_on_click (button, FALSE);
-  gtk_widget_set_hexpand (button, FALSE);
-
-  icon = gtk_image_new_from_icon_name (icon_name);
-  gtk_image_set_pixel_size (GTK_IMAGE (icon), QUICK_ICON_SIZE);
-  gtk_widget_set_halign (icon, GTK_ALIGN_CENTER);
-  gtk_widget_set_valign (icon, GTK_ALIGN_CENTER);
-  gtk_button_set_child (GTK_BUTTON (button), icon);
-
-  return button;
-}
-
 // --- Icon helpers ------------------------------------------------------------
 
 static const char *
@@ -1149,7 +100,7 @@ battery_icon_name (const winome::BatteryStatus &battery)
 static void
 on_volume_changed (GtkWidget *slider G_GNUC_UNUSED, gpointer G_GNUC_UNUSED user_data)
 {
-  winome::set_volume (quick_slider_get_value (slider));
+  winome::set_volume (winome_quick_slider_get_value (slider));
 }
 
 static void
@@ -1162,14 +113,14 @@ on_volume_mute_clicked (GtkButton *button G_GNUC_UNUSED, gpointer user_data)
 static void
 on_brightness_changed (GtkWidget *slider, gpointer G_GNUC_UNUSED user_data)
 {
-  winome::set_brightness_async (quick_slider_get_value (slider));
+  winome::set_brightness_async (winome_quick_slider_get_value (slider));
 }
 
 static void
 on_screenshot_clicked (GtkButton *button,
                        gpointer G_GNUC_UNUSED user_data)
 {
-  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
+  winome_quick_schedule_post_action_unhover (GTK_WIDGET (button), 0);
   std::thread ([] {
     CoInitializeEx (nullptr, COINIT_APARTMENTTHREADED);
     ShellExecuteW (nullptr, L"open", L"ms-screenclip:", nullptr, nullptr,
@@ -1305,7 +256,7 @@ static void
 on_dev_rebuild_restart_clicked (GtkButton *button,
                                 gpointer G_GNUC_UNUSED user_data)
 {
-  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
+  winome_quick_schedule_post_action_unhover (GTK_WIDGET (button), 0);
   static std::atomic<int64_t> s_last_launch_us{0};
   const int64_t now_us = g_get_monotonic_time ();
   const int64_t prev_us = s_last_launch_us.load (std::memory_order_acquire);
@@ -1397,7 +348,7 @@ on_cast_toggled (GtkToggleButton *button, gpointer G_GNUC_UNUSED user_data)
   if (!gtk_toggle_button_get_active (button))
     return;
   gtk_toggle_button_set_active (button, FALSE);
-  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
+  winome_quick_schedule_post_action_unhover (GTK_WIDGET (button), 0);
   winome_shell_panel_close_popovers ();
   winome::win_event_hook_allow_native_flyout (10000);
   winome::NativeTaskbar::suspend_keeper_ms (3000);
@@ -1422,7 +373,7 @@ on_settings_clicked (GtkButton *button,
       return;
     }
   }
-  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
+  winome_quick_schedule_post_action_unhover (GTK_WIDGET (button), 0);
   winome_shell_panel_close_popovers ();
   winome::open_settings_window ();
 }
@@ -1538,7 +489,7 @@ build_dark_mode_menu (gpointer user_data)
   items[6].callback = on_dark_mode_menu_activate;
   items[6].user_data = &targets[4];
 
-  GtkWidget *menu = build_quick_menu_full (
+  GtkWidget *menu = winome_quick_menu_new_full (
       items, G_N_ELEMENTS (items), "dark-mode-symbolic",
       tr ("Dark Style", "深色主题"), dark_mode_subtitle (apps_dark, sys_dark),
       (apps_dark || sys_dark) ? TRUE : FALSE);
@@ -1677,7 +628,7 @@ build_ws_mode_menu (gpointer user_data)
   items[4].callback = on_ws_mode_menu_activate;
   items[4].user_data = &targets[3];
 
-  GtkWidget *menu = build_quick_menu_full (
+  GtkWidget *menu = winome_quick_menu_new_full (
       items, G_N_ELEMENTS (items), ws_mode_icon (cur),
       tr ("Workspace Mode", "工作区模式"), ws_mode_short_label (cur),
       TRUE);
@@ -1704,7 +655,7 @@ idle_wlan_toggle_done (gpointer user_data)
   }
   if (res->panel != nullptr) {
     winome_quick_settings_refresh (res->panel);
-    GtkWidget *drawer = quick_settings_open_drawer_child (res->panel);
+    GtkWidget *drawer = winome_quick_settings_open_drawer_child (res->panel);
     if (drawer != nullptr) {
       auto *wm = static_cast<WifiMenu *> (
           g_object_get_data (G_OBJECT (drawer), "wifi-menu"));
@@ -1747,7 +698,7 @@ idle_bluetooth_task_done (gpointer user_data)
     gtk_widget_set_sensitive (res->button, TRUE);
   if (res->panel != nullptr) {
     winome_quick_settings_refresh (res->panel);
-    GtkWidget *drawer = quick_settings_open_drawer_child (res->panel);
+    GtkWidget *drawer = winome_quick_settings_open_drawer_child (res->panel);
     if (drawer != nullptr) {
       auto *bm = static_cast<BluetoothMenu *> (
           g_object_get_data (G_OBJECT (drawer), "bluetooth-menu"));
@@ -1839,977 +790,8 @@ on_airplane_toggled (GtkToggleButton *button, gpointer user_data)
 static void
 on_lock_clicked (GtkButton *button, gpointer G_GNUC_UNUSED user_data)
 {
-  schedule_qs_post_action_unhover (GTK_WIDGET (button), 0);
+  winome_quick_schedule_post_action_unhover (GTK_WIDGET (button), 0);
   winome::lock_screen ();
-}
-
-// --- QuickSettingsGrid -------------------------------------------------------
-//
-// Port of the native QuickSettingsLayout (quickSettings.js) into a custom
-// widget. GtkGrid would work, but it distributes surplus height to rows that
-// report expand and misaligns the toggle capsules; the native layout sizes
-// each row to its natural height and gives each child exactly its share, while
-// expanding any active QuickToggleMenu inline directly under its trigger row
-// using upstream's two-phase choreography (height first while card is hidden,
-// then opacity fade in place; opacity fade out first on close, then height).
-//
-// Layout (nColumns=2, row/column spacing 12px):
-//   - Invisible children (e.g. missing brightness, Bluetooth, keyboard) are
-//     skipped during row packing so remaining tiles pack without blank holes.
-//   - Children with column-span 1 are capped horizontally at `.quick-toggle`'s
-//     theme `max-width` (12em) resolved through StEngine.
-//   - childWidth = floor((width - columnSpacing) / 2); a spanned child gets
-//     childWidth * span + columnSpacing * (span - 1).
-
-enum class DrawerPhase {
-  Closed,
-  OpeningHeight,
-  OpeningFade,
-  Open,
-  ResizingOpen,
-  ClosingFade,
-  ClosingHeight,
-};
-
-static int
-qs_toggle_max_width (void)
-{
-  winome::StEngine *e = winome::StEngine::get ();
-  if (e == nullptr)
-    return 176;
-  winome::StEngine::Node toggle (*e, nullptr, "", "quick-toggle", "");
-  double v = 0.0;
-  if (toggle.lookup_length ("max-width", &v) && v > 0.0)
-    return (int)(v + 0.5);
-  return 176;
-}
-
-typedef struct {
-  GtkWidget *widget;
-  int col_span;
-} QuickGridChild;
-
-typedef struct {
-  GtkWidget parent_instance;
-  GPtrArray *children;
-  GtkWidget *drawer_child;
-  GtkWidget *drawer_anchor;
-  GtkWidget *drawer_highlight;
-  GtkWidget *pending_child;
-  GtkWidget *pending_anchor;
-  GtkWidget *pending_highlight;
-  DrawerPhase drawer_phase;
-  guint anim_tick_id;
-  gint64 anim_start_us;
-  int anim_duration_us;
-  double anim_from;
-  double anim_to;
-  double drawer_slot_h;
-  double drawer_opacity;
-  int row_spacing;
-  int column_spacing;
-  int toggle_max_width;
-} WinomeQuickSettingsGrid;
-
-typedef struct {
-  GtkWidgetClass parent_class;
-} WinomeQuickSettingsGridClass;
-
-#define WINOME_TYPE_QUICK_SETTINGS_GRID (winome_quick_settings_grid_get_type ())
-#define WINOME_QUICK_SETTINGS_GRID(obj) (G_TYPE_CHECK_INSTANCE_CAST ((obj), \
-    WINOME_TYPE_QUICK_SETTINGS_GRID, WinomeQuickSettingsGrid))
-
-G_DEFINE_TYPE (WinomeQuickSettingsGrid, winome_quick_settings_grid, GTK_TYPE_WIDGET)
-
-static void grid_start_anim (WinomeQuickSettingsGrid *self, DrawerPhase phase,
-                             double from, double to, int duration_ms);
-
-static gboolean
-grid_is_opening_or_open (WinomeQuickSettingsGrid *self)
-{
-  return self->drawer_phase == DrawerPhase::OpeningHeight ||
-         self->drawer_phase == DrawerPhase::OpeningFade ||
-         self->drawer_phase == DrawerPhase::Open ||
-         self->drawer_phase == DrawerPhase::ResizingOpen;
-}
-
-static void
-grid_stop_anim (WinomeQuickSettingsGrid *self)
-{
-  if (self->anim_tick_id != 0) {
-    gtk_widget_remove_tick_callback (GTK_WIDGET (self), self->anim_tick_id);
-    self->anim_tick_id = 0;
-  }
-}
-
-static void
-grid_clear_pending (WinomeQuickSettingsGrid *self)
-{
-  g_clear_object (&self->pending_child);
-  self->pending_anchor = NULL;
-  self->pending_highlight = NULL;
-}
-
-static void
-grid_detach_drawer (WinomeQuickSettingsGrid *self)
-{
-  if (self->drawer_child != NULL) {
-    gtk_widget_unparent (self->drawer_child);
-    self->drawer_child = NULL;
-  }
-  self->drawer_anchor = NULL;
-  self->drawer_highlight = NULL;
-}
-
-// Measure natural height of the inline QuickToggleMenu card at @for_width.
-static int
-measure_drawer_content_height (WinomeQuickSettingsGrid *self, int for_width)
-{
-  if (self->drawer_child == NULL ||
-      !gtk_widget_get_visible (self->drawer_child))
-    return 0;
-  int min_h = 0, nat_h = 0;
-  gtk_widget_measure (self->drawer_child, GTK_ORIENTATION_VERTICAL,
-                      for_width, &min_h, &nat_h, NULL, NULL);
-  return MAX (min_h, nat_h);
-}
-
-// Extra grid height consumed by the inline drawer slot (top gap + menu height).
-static int
-grid_current_slot_height (WinomeQuickSettingsGrid *self, int for_width,
-                          int anchor_row)
-{
-  if (anchor_row < 0 || self->drawer_child == NULL ||
-      self->drawer_phase == DrawerPhase::Closed)
-    return 0;
-
-  if (self->drawer_phase == DrawerPhase::Open ||
-      self->drawer_phase == DrawerPhase::ClosingFade) {
-    int menu_h = measure_drawer_content_height (self, for_width);
-    if (menu_h <= 0)
-      return 0;
-    int target = self->row_spacing + menu_h;
-    self->drawer_slot_h = (double)target;
-    return target;
-  }
-
-  return (int)(self->drawer_slot_h + 0.5);
-}
-
-static bool
-widget_contains_descendant (GtkWidget *ancestor, GtkWidget *target)
-{
-  for (GtkWidget *cur = target; cur != NULL; cur = gtk_widget_get_parent (cur)) {
-    if (cur == ancestor)
-      return true;
-  }
-  return false;
-}
-
-static void
-clear_dimmed_recursive (GtkWidget *w)
-{
-  if (w == NULL)
-    return;
-  gtk_widget_remove_css_class (w, "quick-settings-dimmed");
-  for (GtkWidget *ch = gtk_widget_get_first_child (w); ch != NULL;
-       ch = gtk_widget_get_next_sibling (ch)) {
-    clear_dimmed_recursive (ch);
-  }
-}
-
-static void
-dim_siblings_except_target (GtkWidget *container, GtkWidget *target)
-{
-  if (container == NULL || target == NULL)
-    return;
-  for (GtkWidget *ch = gtk_widget_get_first_child (container); ch != NULL;
-       ch = gtk_widget_get_next_sibling (ch)) {
-    if (ch == target) {
-      clear_dimmed_recursive (ch);
-    } else if (widget_contains_descendant (ch, target)) {
-      gtk_widget_remove_css_class (ch, "quick-settings-dimmed");
-      dim_siblings_except_target (ch, target);
-    } else {
-      gtk_widget_add_css_class (ch, "quick-settings-dimmed");
-    }
-  }
-}
-
-static void
-grid_set_dimmed (WinomeQuickSettingsGrid *self, GtkWidget *keep_clear,
-                 GtkWidget *highlight = NULL)
-{
-  const bool menu_open = (keep_clear != NULL);
-  for (GtkWidget *cur = GTK_WIDGET (self); cur != NULL;
-       cur = gtk_widget_get_parent (cur)) {
-    if (gtk_widget_has_css_class (cur, "quick-settings-popover-card")) {
-      if (menu_open)
-        gtk_widget_add_css_class (cur, "quick-settings-menu-open");
-      else
-        gtk_widget_remove_css_class (cur, "quick-settings-menu-open");
-      break;
-    }
-  }
-  for (guint i = 0; i < self->children->len; i++) {
-    QuickGridChild *c =
-        static_cast<QuickGridChild *> (g_ptr_array_index (self->children, i));
-    if (keep_clear == NULL) {
-      clear_dimmed_recursive (c->widget);
-    } else if (c->widget != keep_clear) {
-      clear_dimmed_recursive (c->widget);
-      gtk_widget_add_css_class (c->widget, "quick-settings-dimmed");
-    } else if (highlight != NULL && highlight != keep_clear &&
-               widget_contains_descendant (keep_clear, highlight)) {
-      // Multi-button header row (Item 12): dim sibling buttons inside the
-      // header row so only the active trigger button (e.g. Power) stays bright.
-      clear_dimmed_recursive (c->widget);
-      dim_siblings_except_target (c->widget, highlight);
-    } else {
-      clear_dimmed_recursive (c->widget);
-    }
-  }
-}
-
-// Pack visible grid children into 2-column rows and report the row index
-// containing @drawer_anchor (or -1).
-static GList **
-compute_rows (WinomeQuickSettingsGrid *self, int n_columns,
-              int *n_rows_out, int *anchor_row_out)
-{
-  GList **rows = g_new0 (GList *, self->children->len + 1);
-  int n_rows = 0;
-  int line_index = 0;
-  int anchor_row = -1;
-  gboolean cur_has_anchor = FALSE;
-  GList *cur = NULL;
-
-  for (guint i = 0; i < self->children->len; i++) {
-    QuickGridChild *c =
-        static_cast<QuickGridChild *> (g_ptr_array_index (self->children, i));
-    if (!gtk_widget_get_visible (c->widget))
-      continue;
-
-    int span = CLAMP (c->col_span, 1, n_columns);
-    c->col_span = span;
-
-    if (line_index == 0 || line_index + span > n_columns) {
-      if (cur != NULL) {
-        if (cur_has_anchor)
-          anchor_row = n_rows;
-        rows[n_rows++] = cur;
-      }
-      cur = NULL;
-      cur_has_anchor = FALSE;
-      line_index = 0;
-    }
-
-    if (c->widget == self->drawer_anchor)
-      cur_has_anchor = TRUE;
-    cur = g_list_append (cur, c);
-    line_index = (line_index + span) % n_columns;
-  }
-
-  if (cur != NULL) {
-    if (cur_has_anchor)
-      anchor_row = n_rows;
-    rows[n_rows++] = cur;
-  }
-  rows[n_rows] = NULL;
-
-  if (n_rows_out != NULL)
-    *n_rows_out = n_rows;
-  if (anchor_row_out != NULL)
-    *anchor_row_out = anchor_row;
-
-  return rows;
-}
-
-// Return the packed row index of @target inside the grid, or -1.
-static int
-grid_find_row_for (WinomeQuickSettingsGrid *self, GtkWidget *target)
-{
-  if (target == NULL)
-    return -1;
-  int n_rows = 0;
-  GList **rows = compute_rows (self, 2, &n_rows, NULL);
-  int found = -1;
-  for (int r = 0; r < n_rows; r++) {
-    for (GList *l = rows[r]; l != NULL; l = l->next) {
-      QuickGridChild *c = static_cast<QuickGridChild *> (l->data);
-      if (c->widget == target)
-        found = r;
-    }
-    g_list_free (rows[r]);
-  }
-  g_free (rows);
-  return found;
-}
-
-// Compute full target slot height (top spacing + menu card) at current grid width.
-static int
-grid_target_slot_height (WinomeQuickSettingsGrid *self)
-{
-  int w = gtk_widget_get_width (GTK_WIDGET (self));
-  int menu_h = measure_drawer_content_height (self, w > 0 ? w : -1);
-  return menu_h > 0 ? (self->row_spacing + menu_h) : 0;
-}
-
-// Attach @menu under @anchor with opacity 0 and start Phase 1 (height expansion).
-static void
-grid_open_drawer_now (WinomeQuickSettingsGrid *self, GtkWidget *anchor,
-                      GtkWidget *menu, double from_slot_h,
-                      GtkWidget *highlight = NULL)
-{
-  grid_stop_anim (self);
-  grid_detach_drawer (self);
-
-  self->drawer_anchor = anchor;
-  self->drawer_highlight = highlight;
-  self->drawer_child = menu;
-  gtk_widget_set_opacity (menu, 0.0);
-  gtk_widget_set_can_target (menu, FALSE);
-  gtk_widget_set_parent (menu, GTK_WIDGET (self));
-
-  self->drawer_opacity = 0.0;
-  self->drawer_slot_h = MAX (0.0, from_slot_h);
-  grid_set_dimmed (self, anchor, highlight);
-
-  int target_h = grid_target_slot_height (self);
-  const int base_ms = winome::QUICK_SETTINGS_ANIMATION_TIME / 2;
-  int dur_ms = base_ms;
-  if (target_h > 0 && from_slot_h > 0.0) {
-    double ratio = fabs ((double)target_h - from_slot_h) /
-                   MAX ((double)target_h, from_slot_h);
-    dur_ms = MAX (80, (int)(base_ms * ratio + 0.5));
-  }
-  grid_start_anim (self, DrawerPhase::OpeningHeight, self->drawer_slot_h,
-                   (double)target_h, dur_ms);
-}
-
-static void
-grid_promote_pending (WinomeQuickSettingsGrid *self, double from_slot_h)
-{
-  GtkWidget *anchor = self->pending_anchor;
-  GtkWidget *highlight = self->pending_highlight;
-  GtkWidget *menu = self->pending_child;
-  self->pending_anchor = NULL;
-  self->pending_highlight = NULL;
-  self->pending_child = NULL;
-  if (anchor == NULL || menu == NULL) {
-    g_clear_object (&menu);
-    return;
-  }
-  // grid_open_drawer_now parents @menu and sinks/uses the ref we transfer.
-  GtkWidget *menu_unowned = menu;
-  grid_open_drawer_now (self, anchor, menu_unowned, from_slot_h, highlight);
-  g_object_unref (menu_unowned);
-}
-
-static gboolean
-grid_on_anim_tick (GtkWidget *widget, GdkFrameClock *clock,
-                   gpointer user_data G_GNUC_UNUSED)
-{
-  WinomeQuickSettingsGrid *self = WINOME_QUICK_SETTINGS_GRID (widget);
-  const gint64 now = clock != NULL ? gdk_frame_clock_get_frame_time (clock)
-                                   : g_get_monotonic_time ();
-  if (self->anim_start_us == 0)
-    self->anim_start_us = now;
-
-  double t = 1.0;
-  if (self->anim_duration_us > 0)
-    t = (double)MAX ((gint64)0, now - self->anim_start_us) /
-        (double)self->anim_duration_us;
-  if (t >= 1.0)
-    t = 1.0;
-
-  const double e = winome::ease_sample (winome::Ease::ease_out_quad, t);
-  const double val = self->anim_from + (self->anim_to - self->anim_from) * e;
-
-  switch (self->drawer_phase) {
-  case DrawerPhase::OpeningHeight:
-  case DrawerPhase::ClosingHeight:
-    self->drawer_slot_h = val;
-    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child))
-      gtk_widget_set_opacity (self->drawer_child, 0.0);
-    gtk_widget_queue_resize (widget);
-    winome_shell_panel_sync_popover_size (widget);
-    break;
-  case DrawerPhase::ResizingOpen:
-    self->drawer_slot_h = val;
-    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child) &&
-        self->drawer_opacity < 1.0) {
-      self->drawer_opacity =
-          MIN (1.0, self->drawer_opacity + (1.0 - self->drawer_opacity) * e);
-      gtk_widget_set_opacity (self->drawer_child, self->drawer_opacity);
-    }
-    gtk_widget_queue_resize (widget);
-    winome_shell_panel_sync_popover_size (widget);
-    break;
-  case DrawerPhase::OpeningFade:
-  case DrawerPhase::ClosingFade:
-    self->drawer_opacity = CLAMP (val, 0.0, 1.0);
-    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child))
-      gtk_widget_set_opacity (self->drawer_child, self->drawer_opacity);
-    break;
-  case DrawerPhase::Closed:
-  case DrawerPhase::Open:
-    self->anim_tick_id = 0;
-    return G_SOURCE_REMOVE;
-  }
-
-  if (t < 1.0)
-    return G_SOURCE_CONTINUE;
-
-  const DrawerPhase finished_phase = self->drawer_phase;
-  self->anim_tick_id = 0;
-
-  if (finished_phase == DrawerPhase::OpeningHeight) {
-    self->drawer_slot_h = self->anim_to;
-    self->drawer_opacity = 0.0;
-    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child))
-      gtk_widget_set_can_target (self->drawer_child, TRUE);
-    gtk_widget_queue_resize (widget);
-    winome_shell_panel_sync_popover_size (widget);
-    int latest_h = grid_target_slot_height (self);
-    if (latest_h > 0 && fabs ((double)latest_h - self->drawer_slot_h) > 2.0) {
-      grid_start_anim (self, DrawerPhase::ResizingOpen, self->drawer_slot_h,
-                       (double)latest_h, 160);
-    } else {
-      grid_start_anim (self, DrawerPhase::OpeningFade, 0.0, 1.0,
-                       winome::QUICK_SETTINGS_ANIMATION_TIME / 2);
-    }
-  } else if (finished_phase == DrawerPhase::ResizingOpen) {
-    self->drawer_slot_h = self->anim_to;
-    self->drawer_opacity = 1.0;
-    self->drawer_phase = DrawerPhase::Open;
-    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child)) {
-      gtk_widget_set_opacity (self->drawer_child, 1.0);
-      gtk_widget_set_can_target (self->drawer_child, TRUE);
-    }
-    gtk_widget_queue_resize (widget);
-    winome_shell_panel_sync_popover_size (widget);
-  } else if (finished_phase == DrawerPhase::OpeningFade) {
-    self->drawer_phase = DrawerPhase::Open;
-    self->drawer_opacity = 1.0;
-    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child)) {
-      gtk_widget_set_opacity (self->drawer_child, 1.0);
-      gtk_widget_set_can_target (self->drawer_child, TRUE);
-    }
-  } else if (finished_phase == DrawerPhase::ClosingFade) {
-    self->drawer_opacity = 0.0;
-    if (self->drawer_child != NULL && GTK_IS_WIDGET (self->drawer_child)) {
-      gtk_widget_set_opacity (self->drawer_child, 0.0);
-      gtk_widget_set_can_target (self->drawer_child, FALSE);
-    }
-    if (self->pending_anchor != NULL && self->pending_child != NULL &&
-        grid_find_row_for (self, self->pending_anchor) ==
-            grid_find_row_for (self, self->drawer_anchor)) {
-      grid_promote_pending (self, self->drawer_slot_h);
-    } else {
-      const int base_ms = winome::QUICK_SETTINGS_ANIMATION_TIME / 2;
-      int close_ms = self->pending_child != NULL ? MIN (140, base_ms) : base_ms;
-      grid_start_anim (self, DrawerPhase::ClosingHeight, self->drawer_slot_h,
-                       0.0, close_ms);
-    }
-  } else if (finished_phase == DrawerPhase::ClosingHeight) {
-    grid_detach_drawer (self);
-    self->drawer_slot_h = 0.0;
-    self->drawer_opacity = 0.0;
-    self->drawer_phase = DrawerPhase::Closed;
-    gtk_widget_queue_resize (widget);
-    winome_shell_panel_sync_popover_size (widget);
-    if (self->pending_anchor != NULL && self->pending_child != NULL)
-      grid_promote_pending (self, 0.0);
-  }
-
-  return G_SOURCE_REMOVE;
-}
-
-static void
-grid_start_anim (WinomeQuickSettingsGrid *self, DrawerPhase phase,
-                 double from, double to, int duration_ms)
-{
-  grid_stop_anim (self);
-  self->drawer_phase = phase;
-  self->anim_from = from;
-  self->anim_to = to;
-  GdkFrameClock *fc = gtk_widget_get_frame_clock (GTK_WIDGET (self));
-  self->anim_start_us = fc != NULL ? gdk_frame_clock_get_frame_time (fc)
-                                   : g_get_monotonic_time ();
-  self->anim_duration_us = MAX (1, duration_ms) * 1000;
-  self->anim_tick_id =
-      gtk_widget_add_tick_callback (GTK_WIDGET (self), grid_on_anim_tick,
-                                    NULL, NULL);
-}
-
-static int
-max_child_height (GList *row, int child_width, int column_spacing)
-{
-  int h = 0;
-  for (GList *l = row; l != NULL; l = l->next) {
-    QuickGridChild *c = static_cast<QuickGridChild *>(l->data);
-    int for_w = -1;
-    if (child_width >= 0)
-      for_w = child_width * c->col_span + column_spacing * (c->col_span - 1);
-    int m, n;
-    gtk_widget_measure (c->widget, GTK_ORIENTATION_VERTICAL, for_w, &m, &n,
-                        NULL, NULL);
-    h = MAX (h, n);
-  }
-  return h;
-}
-
-static void
-winome_quick_settings_grid_measure (GtkWidget *widget,
-                                    GtkOrientation orientation,
-                                    int for_size,
-                                    int *minimum, int *natural,
-                                    int *minimum_baseline, int *natural_baseline)
-{
-  WinomeQuickSettingsGrid *self = WINOME_QUICK_SETTINGS_GRID (widget);
-  const int n_columns = 2;
-
-  if (minimum_baseline)
-    *minimum_baseline = -1;
-  if (natural_baseline)
-    *natural_baseline = -1;
-
-  if (orientation == GTK_ORIENTATION_HORIZONTAL) {
-    int min_w = 0, nat_w = 0;
-    for (guint i = 0; i < self->children->len; i++) {
-      QuickGridChild *c =
-          static_cast<QuickGridChild *> (g_ptr_array_index (self->children, i));
-      if (!gtk_widget_get_visible (c->widget))
-        continue;
-      int m, n;
-      gtk_widget_measure (c->widget, GTK_ORIENTATION_HORIZONTAL, -1,
-                          &m, &n, NULL, NULL);
-      int cm = m / c->col_span;
-      int cn = n / c->col_span;
-      if (c->col_span == 1) {
-        cm = MIN (cm, self->toggle_max_width);
-        cn = MIN (cn, self->toggle_max_width);
-      }
-      min_w = MAX (min_w, cm);
-      nat_w = MAX (nat_w, cn);
-    }
-    *minimum = n_columns * min_w + self->column_spacing;
-    *natural = n_columns * nat_w + self->column_spacing;
-  } else {
-    int n_rows = 0, anchor_row = -1;
-    GList **rows = compute_rows (self, n_columns, &n_rows, &anchor_row);
-    int child_width = for_size >= 0
-                          ? (for_size - self->column_spacing) / n_columns
-                          : -1;
-    int total_h = 0;
-    for (int r = 0; r < n_rows; r++) {
-      total_h += max_child_height (rows[r], child_width, self->column_spacing);
-      g_list_free (rows[r]);
-    }
-    g_free (rows);
-
-    if (n_rows > 1)
-      total_h += (n_rows - 1) * self->row_spacing;
-
-    total_h += grid_current_slot_height (self, for_size, anchor_row);
-
-    *minimum = total_h;
-    *natural = total_h;
-  }
-}
-
-static void
-winome_quick_settings_grid_size_allocate (GtkWidget *widget,
-                                          int width,
-                                          int height G_GNUC_UNUSED,
-                                          int baseline G_GNUC_UNUSED)
-{
-  WinomeQuickSettingsGrid *self = WINOME_QUICK_SETTINGS_GRID (widget);
-  const int n_columns = 2;
-
-  int n_rows = 0, anchor_row = -1;
-  GList **rows = compute_rows (self, n_columns, &n_rows, &anchor_row);
-
-  int child_width = (width - self->column_spacing) / n_columns;
-  int y = 0;
-
-  for (int r = 0; r < n_rows; r++) {
-    GList *row = rows[r];
-    int row_height = max_child_height (row, child_width, self->column_spacing);
-
-    int line_index = 0;
-    for (GList *l = row; l != NULL; l = l->next) {
-      QuickGridChild *c = static_cast<QuickGridChild *>(l->data);
-      int cw = child_width * c->col_span +
-               self->column_spacing * (c->col_span - 1);
-      int x = line_index * (child_width + self->column_spacing);
-
-      GtkAllocation alloc = {x, y, cw, row_height};
-      gtk_widget_size_allocate (c->widget, &alloc, -1);
-
-      line_index = (line_index + c->col_span) % n_columns;
-    }
-
-    y += row_height;
-    g_list_free (row);
-
-    int base_gap = (r + 1 < n_rows) ? self->row_spacing : 0;
-    int slot_h = (r == anchor_row)
-                     ? grid_current_slot_height (self, width, anchor_row)
-                     : 0;
-    if (r == anchor_row && self->drawer_child != NULL &&
-        self->drawer_phase != DrawerPhase::Closed) {
-      int menu_h = measure_drawer_content_height (self, width);
-      if (menu_h > 0) {
-        // Keep the card allocated at full natural height so internal text and
-        // scrollviews never reflow during Phase 1 height expansion.
-        GtkAllocation drawer_alloc = {0, y + self->row_spacing, width, menu_h};
-        gtk_widget_size_allocate (self->drawer_child, &drawer_alloc, -1);
-      }
-      y += base_gap + slot_h;
-    } else {
-      y += base_gap;
-    }
-  }
-  g_free (rows);
-}
-
-static void
-winome_quick_settings_grid_init (WinomeQuickSettingsGrid *self)
-{
-  self->children = g_ptr_array_new_with_free_func (g_free);
-  self->row_spacing = qs_grid_spacing ("spacing-rows", 12);
-  self->column_spacing = qs_grid_spacing ("spacing-columns", 12);
-  self->toggle_max_width = qs_toggle_max_width ();
-  self->drawer_phase = DrawerPhase::Closed;
-}
-
-static void
-winome_quick_settings_grid_dispose (GObject *object)
-{
-  WinomeQuickSettingsGrid *self = WINOME_QUICK_SETTINGS_GRID (object);
-  grid_stop_anim (self);
-  grid_clear_pending (self);
-  grid_detach_drawer (self);
-  if (self->children != NULL) {
-    for (guint i = 0; i < self->children->len; i++) {
-      QuickGridChild *c =
-          static_cast<QuickGridChild *> (g_ptr_array_index (self->children, i));
-      if (c != NULL && c->widget != NULL) {
-        gtk_widget_unparent (c->widget);
-        c->widget = NULL;
-      }
-    }
-    g_ptr_array_set_size (self->children, 0);
-  }
-  G_OBJECT_CLASS (winome_quick_settings_grid_parent_class)->dispose (object);
-}
-
-static void
-winome_quick_settings_grid_finalize (GObject *object)
-{
-  WinomeQuickSettingsGrid *self = WINOME_QUICK_SETTINGS_GRID (object);
-  if (self->children != NULL) {
-    g_ptr_array_unref (self->children);
-    self->children = NULL;
-  }
-  G_OBJECT_CLASS (winome_quick_settings_grid_parent_class)->finalize (object);
-}
-
-static void
-winome_quick_settings_grid_class_init (WinomeQuickSettingsGridClass *klass)
-{
-  GObjectClass *gobject_class = G_OBJECT_CLASS (klass);
-  GtkWidgetClass *widget_class = GTK_WIDGET_CLASS (klass);
-
-  gobject_class->dispose = winome_quick_settings_grid_dispose;
-  gobject_class->finalize = winome_quick_settings_grid_finalize;
-  widget_class->measure = winome_quick_settings_grid_measure;
-  widget_class->size_allocate = winome_quick_settings_grid_size_allocate;
-  gtk_widget_class_set_css_name (widget_class, "grid");
-}
-
-static GtkWidget *
-winome_quick_settings_grid_new (void)
-{
-  return GTK_WIDGET (g_object_new (winome_quick_settings_grid_get_type (), NULL));
-}
-
-static void
-winome_quick_settings_grid_attach (GtkWidget *grid, GtkWidget *child,
-                                   int col_span)
-{
-  WinomeQuickSettingsGrid *self = WINOME_QUICK_SETTINGS_GRID (grid);
-  QuickGridChild *c = g_new0 (QuickGridChild, 1);
-
-  c->widget = child;
-  c->col_span = col_span;
-  g_ptr_array_add (self->children, c);
-  gtk_widget_set_parent (child, grid);
-}
-
-static void
-winome_quick_settings_grid_detach (GtkWidget *grid, GtkWidget *child)
-{
-  WinomeQuickSettingsGrid *self = WINOME_QUICK_SETTINGS_GRID (grid);
-  if (self == NULL || child == NULL)
-    return;
-  if (self->drawer_anchor == child) {
-    grid_stop_anim (self);
-    grid_clear_pending (self);
-    grid_detach_drawer (self);
-    self->drawer_slot_h = 0.0;
-    self->drawer_opacity = 0.0;
-    self->drawer_phase = DrawerPhase::Closed;
-  }
-  for (guint i = 0; i < self->children->len; i++) {
-    QuickGridChild *c =
-        static_cast<QuickGridChild *> (g_ptr_array_index (self->children, i));
-    if (c->widget == child) {
-      gtk_widget_unparent (child);
-      g_ptr_array_remove_index (self->children, i);
-      gtk_widget_queue_resize (grid);
-      return;
-    }
-  }
-}
-
-static void
-winome_quick_settings_grid_move_to_end (GtkWidget *grid, GtkWidget *child)
-{
-  WinomeQuickSettingsGrid *self = WINOME_QUICK_SETTINGS_GRID (grid);
-  if (self == NULL || child == NULL || self->children == NULL)
-    return;
-  for (guint i = 0; i < self->children->len; i++) {
-    QuickGridChild *c =
-        static_cast<QuickGridChild *> (g_ptr_array_index (self->children, i));
-    if (c->widget == child) {
-      if (i + 1 < self->children->len) {
-        gpointer moved = g_ptr_array_steal_index (self->children, i);
-        g_ptr_array_add (self->children, moved);
-        gtk_widget_queue_resize (grid);
-      }
-      return;
-    }
-  }
-}
-
-static GtkWidget *
-find_quick_settings_root (GtkWidget *widget)
-{
-  GtkWidget *cur = widget;
-  while (cur != NULL) {
-    if (g_object_get_data (G_OBJECT (cur), "qs-grid") != NULL)
-      return cur;
-    cur = gtk_widget_get_parent (cur);
-  }
-  return NULL;
-}
-
-static WinomeQuickSettingsGrid *
-get_qs_grid (GtkWidget *quick_settings)
-{
-  if (quick_settings == NULL)
-    return NULL;
-  GtkWidget *grid = GTK_WIDGET (
-      g_object_get_data (G_OBJECT (quick_settings), "qs-grid"));
-  return grid != NULL ? WINOME_QUICK_SETTINGS_GRID (grid) : NULL;
-}
-
-static GtkWidget *
-quick_settings_open_drawer_child (GtkWidget *quick_settings)
-{
-  WinomeQuickSettingsGrid *grid = get_qs_grid (quick_settings);
-  if (grid == NULL || !grid_is_opening_or_open (grid))
-    return NULL;
-  return grid->drawer_child;
-}
-
-static gboolean
-quick_settings_is_menu_open_for (GtkWidget *quick_settings, GtkWidget *anchor)
-{
-  WinomeQuickSettingsGrid *grid = get_qs_grid (quick_settings);
-  if (grid == NULL || anchor == NULL)
-    return FALSE;
-  return grid->drawer_anchor == anchor && grid_is_opening_or_open (grid);
-}
-
-static void
-quick_settings_toggle_inline_menu (GtkWidget *quick_settings,
-                                   GtkWidget *anchor, GtkWidget *menu,
-                                   GtkWidget *highlight)
-{
-  WinomeQuickSettingsGrid *grid = get_qs_grid (quick_settings);
-  if (grid == NULL || anchor == NULL || menu == NULL)
-    return;
-
-  const bool same_trigger =
-      grid->drawer_anchor == anchor && grid->drawer_highlight == highlight;
-  if (same_trigger && quick_settings_is_menu_open_for (quick_settings, anchor)) {
-    g_object_ref_sink (menu);
-    g_object_unref (menu);
-    winome_quick_settings_close_menu (quick_settings, TRUE);
-    return;
-  }
-
-  // Re-opening the same drawer mid-close cleanly reverses the active tween.
-  if (same_trigger && grid->drawer_child != NULL) {
-    g_object_ref_sink (menu);
-    g_object_unref (menu);
-    grid_clear_pending (grid);
-    grid_set_dimmed (grid, anchor, highlight);
-    const int base_ms = winome::QUICK_SETTINGS_ANIMATION_TIME / 2;
-    if (grid->drawer_phase == DrawerPhase::ClosingFade) {
-      gtk_widget_set_can_target (grid->drawer_child, TRUE);
-      int ms = MAX (60, (int)(base_ms * (1.0 - grid->drawer_opacity) + 0.5));
-      grid_start_anim (grid, DrawerPhase::OpeningFade, grid->drawer_opacity,
-                       1.0, ms);
-    } else if (grid->drawer_phase == DrawerPhase::ClosingHeight) {
-      int target_h = grid_target_slot_height (grid);
-      int ms = target_h > 0
-                   ? MAX (80, (int)(base_ms *
-                                    MAX (0.0, (target_h - grid->drawer_slot_h) /
-                                                  (double)target_h) +
-                                    0.5))
-                   : base_ms;
-      grid_start_anim (grid, DrawerPhase::OpeningHeight, grid->drawer_slot_h,
-                       (double)target_h, ms);
-    }
-    return;
-  }
-
-  if (grid->drawer_phase == DrawerPhase::Closed || grid->drawer_child == NULL) {
-    grid_clear_pending (grid);
-    grid_open_drawer_now (grid, anchor, menu, 0.0, highlight);
-    return;
-  }
-
-  // Another menu is currently open or closing: queue @menu after fade-out.
-  grid_clear_pending (grid);
-  grid->pending_anchor = anchor;
-  grid->pending_highlight = highlight;
-  grid->pending_child = GTK_WIDGET (g_object_ref_sink (menu));
-  if (grid->drawer_phase == DrawerPhase::Open ||
-      grid->drawer_phase == DrawerPhase::OpeningFade ||
-      grid->drawer_phase == DrawerPhase::ResizingOpen) {
-    gtk_widget_set_can_target (grid->drawer_child, FALSE);
-    const int base_ms = winome::QUICK_SETTINGS_ANIMATION_TIME / 2;
-    int fade_ms = MAX (60, (int)(MIN (140, base_ms) * grid->drawer_opacity + 0.5));
-    grid_start_anim (grid, DrawerPhase::ClosingFade, grid->drawer_opacity,
-                     0.0, fade_ms);
-  } else if (grid->drawer_phase == DrawerPhase::OpeningHeight) {
-    if (grid_find_row_for (grid, anchor) ==
-        grid_find_row_for (grid, grid->drawer_anchor)) {
-      grid_promote_pending (grid, grid->drawer_slot_h);
-    } else {
-      grid_start_anim (grid, DrawerPhase::ClosingHeight, grid->drawer_slot_h,
-                       0.0, 120);
-    }
-  }
-}
-
-gboolean
-winome_quick_settings_close_menu (GtkWidget *quick_settings, gboolean animate)
-{
-  WinomeQuickSettingsGrid *grid = get_qs_grid (quick_settings);
-  if (grid == NULL)
-    return FALSE;
-
-  gboolean open_now = grid_is_opening_or_open (grid);
-  gboolean active_now =
-      grid->drawer_phase != DrawerPhase::Closed || grid->drawer_child != NULL;
-  if (!active_now && grid->drawer_anchor == NULL)
-    return FALSE;
-
-  grid_clear_pending (grid);
-  grid_set_dimmed (grid, NULL);
-
-  if (!animate) {
-    grid_stop_anim (grid);
-    grid_detach_drawer (grid);
-    grid->drawer_slot_h = 0.0;
-    grid->drawer_opacity = 0.0;
-    grid->drawer_phase = DrawerPhase::Closed;
-    gtk_widget_queue_resize (GTK_WIDGET (grid));
-    winome_shell_panel_sync_popover_size (GTK_WIDGET (grid));
-    return open_now;
-  }
-
-  if (!open_now)
-    return FALSE;
-
-  const int base_ms = winome::QUICK_SETTINGS_ANIMATION_TIME / 2;
-  if (grid->drawer_phase == DrawerPhase::OpeningHeight) {
-    double target = MAX (1.0, grid->anim_to);
-    int ms = MAX (80, (int)(base_ms * (grid->drawer_slot_h / target) + 0.5));
-    grid_start_anim (grid, DrawerPhase::ClosingHeight, grid->drawer_slot_h,
-                     0.0, ms);
-  } else {
-    if (grid->drawer_child != NULL && GTK_IS_WIDGET (grid->drawer_child))
-      gtk_widget_set_can_target (grid->drawer_child, FALSE);
-    int ms = MAX (60, (int)(base_ms * grid->drawer_opacity + 0.5));
-    grid_start_anim (grid, DrawerPhase::ClosingFade, grid->drawer_opacity,
-                     0.0, ms);
-  }
-  return TRUE;
-}
-
-static void
-quick_settings_notify_drawer_content_changed (GtkWidget *quick_settings,
-                                              GtkWidget *drawer_widget)
-{
-  WinomeQuickSettingsGrid *grid = get_qs_grid (quick_settings);
-  if (grid == NULL || grid->drawer_child == NULL)
-    return;
-  if (drawer_widget != NULL && grid->drawer_child != drawer_widget)
-    return;
-
-  int target_h = grid_target_slot_height (grid);
-  if (target_h <= 0)
-    return;
-
-  if (grid->drawer_phase == DrawerPhase::OpeningHeight) {
-    if (fabs ((double)target_h - grid->anim_to) > 2.0) {
-      const int base_ms = winome::QUICK_SETTINGS_ANIMATION_TIME / 2;
-      double ratio = fabs ((double)target_h - grid->drawer_slot_h) /
-                     MAX ((double)target_h, MAX (1.0, grid->drawer_slot_h));
-      int dur_ms = CLAMP ((int)(base_ms * ratio + 0.5), 120, base_ms);
-      grid_start_anim (grid, DrawerPhase::OpeningHeight, grid->drawer_slot_h,
-                       (double)target_h, dur_ms);
-    }
-  } else if (grid->drawer_phase == DrawerPhase::OpeningFade ||
-             grid->drawer_phase == DrawerPhase::Open ||
-             grid->drawer_phase == DrawerPhase::ResizingOpen) {
-    if (fabs ((double)target_h - grid->drawer_slot_h) > 2.0 &&
-        (grid->drawer_phase != DrawerPhase::ResizingOpen ||
-         fabs ((double)target_h - grid->anim_to) > 2.0)) {
-      gtk_widget_set_can_target (grid->drawer_child, TRUE);
-      grid_start_anim (grid, DrawerPhase::ResizingOpen, grid->drawer_slot_h,
-                       (double)target_h, 160);
-    }
-  }
-}
-
-static void
-on_grid_capture_pressed (GtkGestureClick *gesture, int n_press G_GNUC_UNUSED,
-                         double x, double y, gpointer user_data)
-{
-  GtkWidget *qs = GTK_WIDGET (user_data);
-  WinomeQuickSettingsGrid *grid = get_qs_grid (qs);
-  if (grid == NULL || grid->drawer_child == NULL ||
-      !grid_is_opening_or_open (grid))
-    return;
-
-  GtkWidget *picked =
-      gtk_widget_pick (GTK_WIDGET (grid), x, y, GTK_PICK_DEFAULT);
-  if (picked == grid->drawer_child ||
-      (picked != NULL &&
-       gtk_widget_is_ancestor (picked, grid->drawer_child)))
-    return;
-
-  if (winome_quick_settings_close_menu (qs, TRUE))
-    gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
 }
 
 // --- Panel widget ------------------------------------------------------------
@@ -3003,7 +985,7 @@ build_power_menu (gpointer user_data)
   items[n].user_data = GINT_TO_POINTER (POWER_ACTION_QUIT_SHELL);
   ++n;
 
-  return build_quick_menu_full (
+  return winome_quick_menu_new_full (
       items, n,
       has_updates ? "software-update-available-symbolic"
                   : "system-shutdown-symbolic",
@@ -3017,11 +999,11 @@ build_power_menu (gpointer user_data)
 static void
 open_settings_gear_menu_for_row (GtkWidget *row, GtkWidget *gear_btn)
 {
-  GtkWidget *qs = find_quick_settings_root (row);
+  GtkWidget *qs = winome_quick_settings_find_root (row);
   if (qs == nullptr || row == nullptr)
     return;
 
-  if (quick_settings_is_menu_open_for (qs, row)) {
+  if (winome_quick_settings_is_menu_open_for (qs, row)) {
     winome_quick_settings_close_menu (qs, TRUE);
     return;
   }
@@ -3096,11 +1078,11 @@ open_settings_gear_menu_for_row (GtkWidget *row, GtkWidget *gear_btn)
   };
   ++n;
 
-  GtkWidget *menu = build_quick_menu_full (
+  GtkWidget *menu = winome_quick_menu_new_full (
       items, n, "preferences-system-symbolic",
       tr ("Settings Shortcut", "设置快捷菜单"), nullptr, FALSE);
   if (menu != nullptr)
-    quick_settings_toggle_inline_menu (qs, row, menu, gear_btn);
+    winome_quick_settings_toggle_inline_menu (qs, row, menu, gear_btn);
 }
 
 static void
@@ -3136,7 +1118,7 @@ on_settings_gear_long_press (GtkGestureLongPress *gesture,
 static void
 on_power_item_clicked (GtkButton *button, gpointer user_data)
 {
-  GtkWidget *qs = find_quick_settings_root (GTK_WIDGET (button));
+  GtkWidget *qs = winome_quick_settings_find_root (GTK_WIDGET (button));
   GtkWidget *anchor = user_data != NULL
                           ? GTK_WIDGET (user_data)
                           : gtk_widget_get_parent (GTK_WIDGET (button));
@@ -3145,7 +1127,7 @@ on_power_item_clicked (GtkButton *button, gpointer user_data)
 
   GtkWidget *menu = build_power_menu (NULL);
   if (menu != NULL)
-    quick_settings_toggle_inline_menu (qs, anchor, menu, GTK_WIDGET (button));
+    winome_quick_settings_toggle_inline_menu (qs, anchor, menu, GTK_WIDGET (button));
 }
 
 // Each row needs its own target mode, so wrap it in a tiny heap struct kept
@@ -3709,7 +1691,7 @@ wifi_menu_populate_rows (WifiMenu *m, const WinomeWifiStatus &st,
     }
   }
 
-  const double prev_vpos = quick_menu_scroll_get_vpos (m->scroll);
+  const double prev_vpos = winome::scrolled_window_get_vpos (m->scroll);
 
   while (GtkWidget *ch = gtk_widget_get_first_child (m->items_box))
     gtk_box_remove (GTK_BOX (m->items_box), ch);
@@ -3727,13 +1709,13 @@ wifi_menu_populate_rows (WifiMenu *m, const WinomeWifiStatus &st,
     WinomeMenuEntry e{};
     e.label = tr ("Wi-Fi is Off", "无线网络已关闭");
     e.icon_name = "network-wireless-offline-symbolic";
-    gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&e));
+    gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&e));
   } else if (count == 0 || list == nullptr) {
     WinomeMenuEntry e{};
     e.label = scanning ? tr ("Scanning for networks…", "正在扫描无线网络…")
                        : tr ("No Networks Found", "未发现无线网络");
     e.icon_name = "network-wireless-acquiring-symbolic";
-    gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&e));
+    gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&e));
   } else {
     for (guint i = 0; i < count; ++i) {
       WinomeWifiNetwork *net = g_new0 (WinomeWifiNetwork, 1);
@@ -3755,7 +1737,7 @@ wifi_menu_populate_rows (WifiMenu *m, const WinomeWifiStatus &st,
       entry.checked = net->connected;
       entry.callback = on_wifi_network_activate;
       entry.user_data = row;
-      GtkWidget *item = make_quick_menu_item (&entry);
+      GtkWidget *item = winome_quick_menu_item_new (&entry);
       GtkWidget *lbl_w = nullptr;
       if (GtkWidget *inner = gtk_widget_get_first_child (item)) {
         for (GtkWidget *c = gtk_widget_get_first_child (inner); c != nullptr;
@@ -3774,21 +1756,21 @@ wifi_menu_populate_rows (WifiMenu *m, const WinomeWifiStatus &st,
 
   WinomeMenuEntry sep{};
   sep.label = nullptr;
-  gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&sep));
+  gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&sep));
 
   WinomeMenuEntry settings{};
   settings.label = tr ("All Networks", "无线网络设置");
   settings.icon_name = "preferences-system-symbolic";
   settings.callback = on_wifi_settings_activate;
-  gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&settings));
+  gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&settings));
 
   m->populated = true;
   m->last_enabled = enabled_now;
   m->last_scanning = scanning;
   gtk_widget_queue_resize (m->items_box);
-  quick_menu_scroll_restore_vpos (m->scroll, prev_vpos);
+  winome::scrolled_window_restore_vpos (m->scroll, prev_vpos);
   if (m->panel != nullptr)
-    quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
+    winome_quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
 }
 
 static void
@@ -3902,14 +1884,14 @@ build_wifi_menu (gpointer user_data)
                              : (st.ssid[0] != '\0'
                                     ? st.ssid
                                     : tr ("Scanning…", "正在扫描…"));
-  GtkWidget *header = build_quick_menu_header (
+  GtkWidget *header = winome_quick_menu_header_new (
       "network-wireless-symbolic", tr ("Wi-Fi", "无线网络"), init_sub,
       (st.enabled && st.connected) ? TRUE : FALSE);
   if (header != nullptr)
     gtk_box_append (GTK_BOX (menu), header);
 
   GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
+  GtkWidget *scroll = winome::make_touch_scrolled_window (items_box);
   gtk_box_append (GTK_BOX (menu), scroll);
 
   auto *m = new WifiMenu ();
@@ -3987,9 +1969,9 @@ sync_rotation_toggle_ui (GtkWidget *panel)
   const bool zh = winome::is_zh ();
   GCallback cb = reinterpret_cast<GCallback> (
       g_object_get_data (G_OBJECT (rot_toggle), "rotation-toggle-cb"));
-  // Always use set_toggle_active_blocked() so container + chevron button
+  // Always use winome_quick_toggle_set_active_blocked() so container + chevron button
   // stay in sync with GTK_STATE_FLAG_CHECKED (never stuck highlighted at 0°).
-  set_toggle_active_blocked (
+  winome_quick_toggle_set_active_blocked (
       rot_toggle, rot != winome::DisplayRotation::Deg0 ? TRUE : FALSE, cb,
       panel);
   MenuToggleParts *parts = static_cast<MenuToggleParts *> (
@@ -4011,8 +1993,8 @@ on_rotation_toggled (GtkToggleButton *button G_GNUC_UNUSED, gpointer user_data)
   // Display rotation repositions/resizes the popover so GTK4 never receives a
   // synthetic WM_MOUSELEAVE; clear transient :hover/:active immediately and
   // again after display geometry settles.
-  schedule_qs_post_action_unhover (panel, 0);
-  schedule_qs_post_action_unhover (panel, 180);
+  winome_quick_schedule_post_action_unhover (panel, 0);
+  winome_quick_schedule_post_action_unhover (panel, 180);
 }
 
 static void
@@ -4025,8 +2007,8 @@ on_rotation_menu_activate (gpointer user_data)
   winome::monitor_manager_set_display_rotation (mon, t->rotation);
   sync_rotation_toggle_ui (t->panel);
   winome_quick_settings_close_menu (t->panel, TRUE);
-  schedule_qs_post_action_unhover (t->panel, 0);
-  schedule_qs_post_action_unhover (t->panel, 180);
+  winome_quick_schedule_post_action_unhover (t->panel, 0);
+  winome_quick_schedule_post_action_unhover (t->panel, 180);
 }
 
 static void
@@ -4073,7 +2055,7 @@ build_rotation_menu (gpointer user_data)
   items[n].user_data = nullptr;
   ++n;
 
-  GtkWidget *menu = build_quick_menu_full (
+  GtkWidget *menu = winome_quick_menu_new_full (
       items, n, display_rotation_icon (cur),
       tr ("Screen Rotation", "屏幕旋转"),
       winome::display_rotation_label (cur, zh),
@@ -4127,7 +2109,7 @@ build_power_mode_menu (gpointer user_data)
   WinomePowerMode shown =
       (active == WINOME_POWER_MODE_COUNT) ? WINOME_POWER_BALANCED : active;
 
-  GtkWidget *menu = build_quick_menu_full (
+  GtkWidget *menu = winome_quick_menu_new_full (
       items, n, winome_power_mode_icon (shown),
       tr ("Power Mode", "电源模式"), winome_power_mode_label (shown),
       active != WINOME_POWER_MODE_COUNT);
@@ -4273,7 +2255,7 @@ audio_output_menu_populate_rows (AudioOutputMenu *m,
     e.label = loading ? tr ("Loading output devices…", "正在加载音频输出设备…")
                       : tr ("No Output Devices", "未发现音频输出设备");
     e.icon_name = "audio-speakers-symbolic";
-    gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&e));
+    gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&e));
   } else {
     for (int i = 0; i < count; ++i) {
       char *lbl = g_strdup (devs[i].name);
@@ -4291,23 +2273,23 @@ audio_output_menu_populate_rows (AudioOutputMenu *m,
       entry.checked = devs[i].is_default ? TRUE : FALSE;
       entry.callback = on_audio_output_device_activate;
       entry.user_data = target;
-      gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&entry));
+      gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&entry));
     }
   }
 
   WinomeMenuEntry sep{};
   sep.label = nullptr;
-  gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&sep));
+  gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&sep));
 
   WinomeMenuEntry settings{};
   settings.label = tr ("Sound Settings", "声音设置");
   settings.icon_name = "preferences-system-symbolic";
   settings.callback = on_sound_settings_activate;
-  gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&settings));
+  gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&settings));
 
   gtk_widget_queue_resize (m->items_box);
   if (m->panel != nullptr)
-    quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
+    winome_quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
 }
 
 static GtkWidget *
@@ -4317,14 +2299,14 @@ build_audio_output_menu (GtkWidget *panel)
   gtk_widget_add_css_class (menu, "quick-toggle-menu");
   gtk_widget_set_hexpand (menu, TRUE);
 
-  GtkWidget *header = build_quick_menu_header (
+  GtkWidget *header = winome_quick_menu_header_new (
       "audio-volume-high-symbolic", tr ("Sound Output", "声音输出"),
       tr ("Loading…", "正在加载…"), TRUE);
   if (header != nullptr)
     gtk_box_append (GTK_BOX (menu), header);
 
   GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
+  GtkWidget *scroll = winome::make_touch_scrolled_window (items_box);
   gtk_box_append (GTK_BOX (menu), scroll);
 
   auto *m = new AudioOutputMenu ();
@@ -4378,15 +2360,15 @@ on_volume_output_menu_clicked (GtkButton *button G_GNUC_UNUSED,
                                gpointer user_data)
 {
   GtkWidget *row = GTK_WIDGET (user_data);
-  GtkWidget *root = find_quick_settings_root (row);
+  GtkWidget *root = winome_quick_settings_find_root (row);
   if (root == nullptr)
     return;
-  if (quick_settings_is_menu_open_for (root, row)) {
+  if (winome_quick_settings_is_menu_open_for (root, row)) {
     winome_quick_settings_close_menu (root, TRUE);
     return;
   }
   GtkWidget *menu = build_audio_output_menu (root);
-  quick_settings_toggle_inline_menu (root, row, menu);
+  winome_quick_settings_toggle_inline_menu (root, row, menu);
 }
 
 // --- Bluetooth Menu ---------------------------------------------------------
@@ -4469,7 +2451,7 @@ on_bluetooth_device_activate (gpointer user_data)
             GtkWidget *p = GTK_WIDGET (ud);
             auto refresh_panel_and_drawer = [] (GtkWidget *qs) {
               winome_quick_settings_refresh (qs);
-              GtkWidget *drawer = quick_settings_open_drawer_child (qs);
+              GtkWidget *drawer = winome_quick_settings_open_drawer_child (qs);
               if (drawer != nullptr) {
                 auto *bm = static_cast<BluetoothMenu *> (
                     g_object_get_data (G_OBJECT (drawer), "bluetooth-menu"));
@@ -4486,7 +2468,7 @@ on_bluetooth_device_activate (gpointer user_data)
                 [] (gpointer ud2) -> gboolean {
                   GtkWidget *p2 = GTK_WIDGET (ud2);
                   winome_quick_settings_refresh (p2);
-                  GtkWidget *drawer = quick_settings_open_drawer_child (p2);
+                  GtkWidget *drawer = winome_quick_settings_open_drawer_child (p2);
                   if (drawer != nullptr) {
                     auto *bm = static_cast<BluetoothMenu *> (
                         g_object_get_data (G_OBJECT (drawer), "bluetooth-menu"));
@@ -4549,7 +2531,7 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
     return;
   m->last_digest = std::move (digest);
 
-  const double prev_vpos = quick_menu_scroll_get_vpos (m->scroll);
+  const double prev_vpos = winome::scrolled_window_get_vpos (m->scroll);
 
   while (GtkWidget *ch = gtk_widget_get_first_child (m->items_box))
     gtk_box_remove (GTK_BOX (m->items_box), ch);
@@ -4570,13 +2552,13 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
     WinomeMenuEntry e{};
     e.label = tr ("Bluetooth is Off", "蓝牙已关闭");
     e.icon_name = "bluetooth-disabled-symbolic";
-    gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&e));
+    gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&e));
   } else if (paired_count == 0) {
     WinomeMenuEntry e{};
     e.label = loading ? tr ("Loading paired devices…", "正在加载已配对设备…")
                       : tr ("No Paired Devices", "暂无已配对设备");
     e.icon_name = "bluetooth-active-symbolic";
-    gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&e));
+    gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&e));
   } else {
     // Match upstream GNOME Shell (js/ui/status/bluetooth.js): Quick Settings
     // lists only paired/known devices with explicit Connected / Paired status,
@@ -4601,7 +2583,7 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
       entry.checked = devs[i].connected ? TRUE : FALSE;
       entry.callback = on_bluetooth_device_activate;
       entry.user_data = target;
-      GtkWidget *row = make_quick_menu_item (&entry);
+      GtkWidget *row = winome_quick_menu_item_new (&entry);
       gtk_widget_add_css_class (row, "bt-device-item");
 
       // Append right-aligned state label inside the row's content box so
@@ -4624,18 +2606,18 @@ bluetooth_menu_populate_rows (BluetoothMenu *m,
 
   WinomeMenuEntry sep{};
   sep.label = nullptr;
-  gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&sep));
+  gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&sep));
 
   WinomeMenuEntry settings{};
   settings.label = tr ("Bluetooth Settings", "蓝牙设置");
   settings.icon_name = "preferences-system-symbolic";
   settings.callback = on_bluetooth_settings_activate;
-  gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&settings));
+  gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&settings));
 
   gtk_widget_queue_resize (m->items_box);
-  quick_menu_scroll_restore_vpos (m->scroll, prev_vpos);
+  winome::scrolled_window_restore_vpos (m->scroll, prev_vpos);
   if (m->panel != nullptr)
-    quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
+    winome_quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
 }
 
 static void
@@ -4726,14 +2708,14 @@ build_bluetooth_menu (gpointer user_data)
                              ? bt_name
                              : (bt_enabled ? tr ("On", "已开启")
                                            : tr ("Off", "已关闭"));
-  GtkWidget *header = build_quick_menu_header (
+  GtkWidget *header = winome_quick_menu_header_new (
       "bluetooth-active-symbolic", tr ("Bluetooth", "蓝牙"), subtitle,
       bt_enabled ? TRUE : FALSE);
   if (header != nullptr)
     gtk_box_append (GTK_BOX (menu), header);
 
   GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-  GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
+  GtkWidget *scroll = winome::make_touch_scrolled_window (items_box);
   gtk_box_append (GTK_BOX (menu), scroll);
 
   auto *m = new BluetoothMenu ();
@@ -5129,7 +3111,7 @@ background_apps_menu_populate (BackgroundAppsMenu *m,
   if (m->desc_label != nullptr)
     gtk_widget_set_visible (m->desc_label, entries.empty () ? FALSE : TRUE);
 
-  const double prev_vpos = quick_menu_scroll_get_vpos (m->scroll);
+  const double prev_vpos = winome::scrolled_window_get_vpos (m->scroll);
 
   while (GtkWidget *ch = gtk_widget_get_first_child (m->items_box))
     gtk_box_remove (GTK_BOX (m->items_box), ch);
@@ -5139,7 +3121,7 @@ background_apps_menu_populate (BackgroundAppsMenu *m,
     empty_e.label = tr ("No background or tray apps running",
                         "当前无运行中的后台或托盘应用");
     empty_e.icon_name = "background-app-ghost-symbolic";
-    GtkWidget *empty_row = make_quick_menu_item (&empty_e);
+    GtkWidget *empty_row = winome_quick_menu_item_new (&empty_e);
     gtk_widget_add_css_class (empty_row, "background-app-item");
     gtk_box_append (GTK_BOX (m->items_box), empty_row);
   } else {
@@ -5149,14 +3131,14 @@ background_apps_menu_populate (BackgroundAppsMenu *m,
 
   WinomeMenuEntry sep{};
   sep.label = nullptr;
-  gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&sep));
+  gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&sep));
 
   if (show_native_tray) {
     WinomeMenuEntry native_e{};
     native_e.label = tr ("Open Windows Native Tray", "打开 Windows 原生托盘");
     native_e.icon_name = "open-menu-symbolic";
     native_e.callback = on_bg_apps_native_tray_clicked;
-    gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&native_e));
+    gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&native_e));
   }
 
   // Plugin-contributed background_apps.actions slot (context actions + UI slots).
@@ -5168,7 +3150,7 @@ background_apps_menu_populate (BackgroundAppsMenu *m,
     if (!bg_actions.empty () || !bg_slots.empty ()) {
       WinomeMenuEntry bg_sep{};
       bg_sep.label = nullptr;
-      gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&bg_sep));
+      gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&bg_sep));
       struct BgPluginAct {
         std::string plugin_id;
         std::string action_id;
@@ -5188,7 +3170,7 @@ background_apps_menu_populate (BackgroundAppsMenu *m,
               c->plugin_id, "background_apps.actions", c->action_id, "", "");
         };
         pe.user_data = ctx;
-        GtkWidget *item = make_quick_menu_item (&pe);
+        GtkWidget *item = winome_quick_menu_item_new (&pe);
         g_object_set_data_full (
             G_OBJECT (item), "bg-plugin-act", ctx,
             [] (gpointer p) { delete static_cast<BgPluginAct *> (p); });
@@ -5213,12 +3195,12 @@ background_apps_menu_populate (BackgroundAppsMenu *m,
   settings_e.label = tr ("App & Tray Settings", "后台与托盘设置");
   settings_e.icon_name = "preferences-system-symbolic";
   settings_e.callback = on_bg_apps_settings_clicked;
-  gtk_box_append (GTK_BOX (m->items_box), make_quick_menu_item (&settings_e));
+  gtk_box_append (GTK_BOX (m->items_box), winome_quick_menu_item_new (&settings_e));
 
   gtk_widget_queue_resize (m->items_box);
-  quick_menu_scroll_restore_vpos (m->scroll, prev_vpos);
+  winome::scrolled_window_restore_vpos (m->scroll, prev_vpos);
   if (m->panel != nullptr)
-    quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
+    winome_quick_settings_notify_drawer_content_changed (m->panel, m->menu_root);
 }
 
 static GtkWidget *
@@ -5243,7 +3225,7 @@ build_background_apps_menu (gpointer user_data)
 
   const std::string hdr_sub = winome::format_background_apps_header_subtitle (
       tray_count, bg_count, winome::is_zh ());
-  GtkWidget *header = build_quick_menu_header (
+  GtkWidget *header = winome_quick_menu_header_new (
       "background-app-ghost-symbolic",
       tr ("Background Apps", "后台应用"),
       hdr_sub.c_str (), FALSE);
@@ -5273,7 +3255,7 @@ build_background_apps_menu (gpointer user_data)
   gtk_box_append (GTK_BOX (menu), desc_label);
 
   GtkWidget *items_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
-  GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
+  GtkWidget *scroll = winome::make_touch_scrolled_window (items_box);
   gtk_box_append (GTK_BOX (menu), scroll);
 
   auto *m = new BackgroundAppsMenu ();
@@ -5300,11 +3282,11 @@ on_bg_apps_toggle_clicked (GtkButton *button, gpointer user_data)
 {
   GtkWidget *root = GTK_WIDGET (user_data);
   if (root == nullptr)
-    root = find_quick_settings_root (GTK_WIDGET (button));
+    root = winome_quick_settings_find_root (GTK_WIDGET (button));
   if (root == nullptr)
     return;
   GtkWidget *menu = build_background_apps_menu (root);
-  quick_settings_toggle_inline_menu (root, GTK_WIDGET (button), menu);
+  winome_quick_settings_toggle_inline_menu (root, GTK_WIDGET (button), menu);
 }
 
 static GtkWidget *
@@ -5367,14 +3349,14 @@ sync_background_apps_toggle (GtkWidget *quick_settings)
   }
 
   const bool drawer_open =
-      quick_settings_is_menu_open_for (quick_settings, btn);
+      winome_quick_settings_is_menu_open_for (quick_settings, btn);
   const bool want_vis = drawer_open || !entries.empty ();
   const bool vis_changed =
       gtk_widget_get_visible (btn) != (want_vis ? TRUE : FALSE);
   if (vis_changed)
     gtk_widget_set_visible (btn, want_vis ? TRUE : FALSE);
 
-  if (GtkWidget *drawer = quick_settings_open_drawer_child (quick_settings)) {
+  if (GtkWidget *drawer = winome_quick_settings_open_drawer_child (quick_settings)) {
     if (auto *m = static_cast<BackgroundAppsMenu *> (
             g_object_get_data (G_OBJECT (drawer), "bg-apps-menu"))) {
       background_apps_menu_populate (m, entries, false);
@@ -5418,7 +3400,7 @@ winome_quick_settings_new (void)
   gtk_event_controller_set_propagation_phase (GTK_EVENT_CONTROLLER (grid_click),
                                               GTK_PHASE_CAPTURE);
   g_signal_connect (grid_click, "pressed",
-                    G_CALLBACK (on_grid_capture_pressed), root);
+                    G_CALLBACK (winome_quick_settings_grid_capture_pressed), root);
   gtk_widget_add_controller (grid, GTK_EVENT_CONTROLLER (grid_click));
 
   // --- Row 0: system item (battery + action buttons), full width ---
@@ -5429,7 +3411,7 @@ winome_quick_settings_new (void)
     // PowerToggle: non-toggling .quick-toggle.power-item with battery icon +
     // percentage as title (status/system.js); clicking opens the Power Off Menu
     // below Row 0.
-    GtkWidget *power = create_toggle_capsule (false,
+    GtkWidget *power = winome_quick_toggle_capsule_new (false,
                                               "battery-level-100-symbolic",
                                               "100%", NULL,
                                               &power_icon, &power_title, NULL);
@@ -5449,7 +3431,7 @@ winome_quick_settings_new (void)
     gtk_box_append (GTK_BOX (row), spacer);
 
     GtkWidget *btn;
-    btn = make_icon_button ("screenshooter-symbolic");
+    btn = winome_quick_icon_button_new ("screenshooter-symbolic");
     g_signal_connect (btn, "clicked", G_CALLBACK (on_screenshot_clicked), NULL);
     gtk_box_append (GTK_BOX (row), btn);
 
@@ -5457,7 +3439,7 @@ winome_quick_settings_new (void)
     // (YYYYMMDD-HHMMSS); formal tagged releases never display this button.
     if (winome::is_timestamp_build_version (WINOME_VERSION)) {
       persist_dev_repo_root_if_found ();
-      btn = make_icon_button ("view-refresh-symbolic");
+      btn = winome_quick_icon_button_new ("view-refresh-symbolic");
       const std::string tip =
           winome::is_zh ()
               ? (std::string ("一键构建新版并重启（开发版 ") + WINOME_VERSION +
@@ -5478,7 +3460,7 @@ winome_quick_settings_new (void)
         settings_icon = "cog-wheel-symbolic";
       }
     }
-    btn = make_icon_button (settings_icon);
+    btn = winome_quick_icon_button_new (settings_icon);
     g_signal_connect (btn, "clicked", G_CALLBACK (on_settings_clicked), NULL);
     {
       GtkGesture *rclick = gtk_gesture_click_new ();
@@ -5496,11 +3478,11 @@ winome_quick_settings_new (void)
     }
     gtk_box_append (GTK_BOX (row), btn);
 
-    btn = make_icon_button ("system-lock-screen-symbolic");
+    btn = winome_quick_icon_button_new ("system-lock-screen-symbolic");
     g_signal_connect (btn, "clicked", G_CALLBACK (on_lock_clicked), NULL);
     gtk_box_append (GTK_BOX (row), btn);
 
-    btn = make_icon_button ("system-shutdown-symbolic");
+    btn = winome_quick_icon_button_new ("system-shutdown-symbolic");
     g_signal_connect (btn, "clicked", G_CALLBACK (on_power_item_clicked), row);
     gtk_box_append (GTK_BOX (row), btn);
 
@@ -5516,7 +3498,7 @@ winome_quick_settings_new (void)
   // --- Row 1: volume slider, full width (with output device menu arrow) ---
   {
     GtkWidget *volume_menu_btn = NULL;
-    GtkWidget *row = make_quick_slider ("audio-volume-high-symbolic",
+    GtkWidget *row = winome_quick_slider_row_new ("audio-volume-high-symbolic",
                                         &volume_slider, &volume_icon,
                                         &volume_button, &volume_menu_btn);
     g_signal_connect (volume_button, "clicked",
@@ -5531,7 +3513,7 @@ winome_quick_settings_new (void)
   // --- Row 2: brightness slider, full width ---
   {
     GtkWidget *brightness_button = NULL;
-    GtkWidget *row = make_quick_slider ("display-brightness-symbolic",
+    GtkWidget *row = winome_quick_slider_row_new ("display-brightness-symbolic",
                                         &brightness_slider, NULL,
                                         &brightness_button);
     if (brightness_button != NULL)
@@ -5564,31 +3546,31 @@ winome_quick_settings_new (void)
     // because upstream registers those after night light and DND.
     char ssid[97] = "";
     bool have_name = winome::get_network_name (ssid, sizeof (ssid));
-    wlan = make_quick_menu_toggle ("network-wireless-symbolic",
+    wlan = winome_quick_menu_toggle_new ("network-wireless-symbolic",
                                    tr ("Wi-Fi", "无线网络"),
                                    have_name ? ssid : tr ("Not Connected", "未连接"),
                                    build_wifi_menu, root);
-    g_signal_connect (quick_menu_toggle_button (wlan), "toggled",
+    g_signal_connect (winome_quick_menu_toggle_get_button (wlan), "toggled",
                       G_CALLBACK (on_wlan_toggled), root);
     winome_quick_settings_grid_attach (grid, wlan, 1);
 
-    bluetooth = make_quick_menu_toggle ("bluetooth-active-symbolic",
+    bluetooth = winome_quick_menu_toggle_new ("bluetooth-active-symbolic",
                                         tr ("Bluetooth", "蓝牙"),
                                         tr ("Off", "已关闭"),
                                         build_bluetooth_menu, root);
-    g_signal_connect (quick_menu_toggle_button (bluetooth), "toggled",
+    g_signal_connect (winome_quick_menu_toggle_get_button (bluetooth), "toggled",
                       G_CALLBACK (on_bluetooth_toggled), root);
     winome_quick_settings_grid_attach (grid, bluetooth, 1);
 
-    powermode = make_quick_menu_toggle (winome_power_mode_icon (active_power),
+    powermode = winome_quick_menu_toggle_new (winome_power_mode_icon (active_power),
                                         tr ("Power Mode", "电源模式"),
                                         winome_power_mode_label (active_power),
                                         build_power_mode_menu, root);
-    g_signal_connect (quick_menu_toggle_button (powermode), "toggled",
+    g_signal_connect (winome_quick_menu_toggle_get_button (powermode), "toggled",
                       G_CALLBACK (on_power_mode_toggled), root);
     winome_quick_settings_grid_attach (grid, powermode, 1);
 
-    nightlight = make_quick_toggle ("night-light-symbolic",
+    nightlight = winome_quick_toggle_new ("night-light-symbolic",
                                     tr ("Night Light", "夜间模式"),
                                     NULL, NULL, NULL);
     g_signal_connect (nightlight, "toggled",
@@ -5597,18 +3579,18 @@ winome_quick_settings_new (void)
 
     bool apps_dark = false, sys_dark = false;
     winome::get_theme_modes (&apps_dark, &sys_dark);
-    darkmode = make_quick_menu_toggle ("dark-mode-symbolic",
+    darkmode = winome_quick_menu_toggle_new ("dark-mode-symbolic",
                                        tr ("Dark Style", "深色主题"),
                                        dark_mode_subtitle (apps_dark, sys_dark),
                                        build_dark_mode_menu, root);
     gtk_toggle_button_set_active (
-        GTK_TOGGLE_BUTTON (quick_menu_toggle_button (darkmode)),
+        GTK_TOGGLE_BUTTON (winome_quick_menu_toggle_get_button (darkmode)),
         (apps_dark && sys_dark) ? TRUE : FALSE);
-    g_signal_connect (quick_menu_toggle_button (darkmode), "toggled",
+    g_signal_connect (winome_quick_menu_toggle_get_button (darkmode), "toggled",
                       G_CALLBACK (on_dark_mode_toggled), root);
     winome_quick_settings_grid_attach (grid, darkmode, 1);
 
-    dnd = make_quick_toggle ("notifications-disabled-symbolic",
+    dnd = winome_quick_toggle_new ("notifications-disabled-symbolic",
                              tr ("Do Not Disturb", "勿扰模式"),
                              NULL, NULL, NULL);
     g_signal_connect (dnd, "toggled",
@@ -5617,16 +3599,16 @@ winome_quick_settings_new (void)
 
     const auto &qs_cfg = winome::get_config ();
     const std::string &cur_ws_mode = qs_cfg.multi_monitor_workspace_mode;
-    wsmode = make_quick_menu_toggle (
+    wsmode = winome_quick_menu_toggle_new (
         ws_mode_icon (cur_ws_mode),
         tr ("Workspaces", "副屏工作区"),
         ws_mode_pill_subtitle (qs_cfg.multi_monitor_overview_linked,
                                cur_ws_mode),
         build_ws_mode_menu, root);
     gtk_toggle_button_set_active (
-        GTK_TOGGLE_BUTTON (quick_menu_toggle_button (wsmode)),
+        GTK_TOGGLE_BUTTON (winome_quick_menu_toggle_get_button (wsmode)),
         qs_cfg.multi_monitor_overview_linked ? TRUE : FALSE);
-    g_signal_connect (quick_menu_toggle_button (wsmode), "toggled",
+    g_signal_connect (winome_quick_menu_toggle_get_button (wsmode), "toggled",
                       G_CALLBACK (on_ws_mode_toggled), root);
     gtk_widget_set_visible (
         wsmode, winome::ws::should_show_quick_settings_ws_mode_toggle (
@@ -5636,7 +3618,7 @@ winome_quick_settings_new (void)
     winome_quick_settings_grid_attach (grid, wsmode, 1);
 
     // keyboard_brightness and rfkill are the last two upstream registers.
-    keyboard = make_quick_menu_toggle ("input-keyboard-symbolic",
+    keyboard = winome_quick_menu_toggle_new ("input-keyboard-symbolic",
                                        tr ("Keyboard", "键盘"),
                                        NULL,
                                        NULL, NULL);
@@ -5644,14 +3626,14 @@ winome_quick_settings_new (void)
                             winome::has_keyboard_backlight () ? TRUE : FALSE);
     winome_quick_settings_grid_attach (grid, keyboard, 1);
 
-    airplane = make_quick_toggle ("airplane-mode-symbolic",
+    airplane = winome_quick_toggle_new ("airplane-mode-symbolic",
                                   tr ("Airplane Mode", "飞行模式"),
                                   NULL, NULL, NULL);
     g_signal_connect (airplane, "toggled",
                       G_CALLBACK (on_airplane_toggled), root);
     winome_quick_settings_grid_attach (grid, airplane, 1);
 
-    GtkWidget *cast_btn = make_quick_toggle ("video-display-symbolic",
+    GtkWidget *cast_btn = winome_quick_toggle_new ("video-display-symbolic",
                                              tr ("Cast", "无线显示器"),
                                              NULL, NULL, NULL);
     g_signal_connect (cast_btn, "toggled",
@@ -5661,7 +3643,7 @@ winome_quick_settings_new (void)
     const winome::DisplayRotation init_rot =
         winome::monitor_manager_get_display_rotation (
             winome::monitor_manager_active_monitor ());
-    GtkWidget *rotation = make_quick_menu_toggle (
+    GtkWidget *rotation = winome_quick_menu_toggle_new (
         display_rotation_icon (init_rot),
         tr ("Screen Rotation", "屏幕旋转"),
         winome::display_rotation_label (init_rot, winome::is_zh ()),
@@ -5669,18 +3651,18 @@ winome_quick_settings_new (void)
     g_object_set_data (G_OBJECT (rotation), "rotation-toggle-cb",
                        reinterpret_cast<gpointer> (on_rotation_toggled));
     gtk_toggle_button_set_active (
-        GTK_TOGGLE_BUTTON (quick_menu_toggle_button (rotation)),
+        GTK_TOGGLE_BUTTON (winome_quick_menu_toggle_get_button (rotation)),
         init_rot != winome::DisplayRotation::Deg0 ? TRUE : FALSE);
-    g_signal_connect (quick_menu_toggle_button (rotation), "toggled",
+    g_signal_connect (winome_quick_menu_toggle_get_button (rotation), "toggled",
                       G_CALLBACK (on_rotation_toggled), root);
     winome_quick_settings_grid_attach (grid, rotation, 1);
     g_object_set_data (G_OBJECT (root), "rotation-toggle", rotation);
   }
 
   // Volume and brightness sliders write to the system.
-  quick_slider_connect_value_changed (volume_slider,
+  winome_quick_slider_connect_value_changed (volume_slider,
                                       G_CALLBACK (on_volume_changed), NULL);
-  quick_slider_connect_value_changed (brightness_slider,
+  winome_quick_slider_connect_value_changed (brightness_slider,
                                       G_CALLBACK (on_brightness_changed), NULL);
 
   g_object_set_data (G_OBJECT (root), "power-toggle", power_toggle);
@@ -5813,7 +3795,7 @@ build_plugin_toggle_inline_menu (gpointer user_data)
   gtk_widget_add_css_class (menu, "quick-toggle-menu");
   gtk_widget_set_hexpand (menu, TRUE);
 
-  GtkWidget *header = build_quick_menu_header (
+  GtkWidget *header = winome_quick_menu_header_new (
       payload->icon.empty () ? "application-x-addon-symbolic"
                              : payload->icon.c_str (),
       payload->title.empty () ? payload->plugin_id.c_str ()
@@ -5836,7 +3818,7 @@ build_plugin_toggle_inline_menu (gpointer user_data)
   };
   winome::rebuild_plugin_slot_box_gtk (
       items_box, slot_name, mine, winome::PluginUiSurface::PopoverCard, emit_cb);
-  GtkWidget *scroll = make_quick_menu_scrolled_window (items_box);
+  GtkWidget *scroll = winome::make_touch_scrolled_window (items_box);
   gtk_box_append (GTK_BOX (menu), scroll);
   return menu;
 }
@@ -5958,11 +3940,11 @@ sync_quick_settings_plugins (GtkWidget *quick_settings)
     auto *payload =
         new QuickPluginTogglePayload{e.plugin_id, e.slot, e.title, e.icon};
     if (has_menu) {
-      row.container = make_quick_menu_toggle (
+      row.container = winome_quick_menu_toggle_new (
           e.icon.c_str (), e.title.c_str (),
           e.subtitle.empty () ? NULL : e.subtitle.c_str (),
           build_plugin_toggle_inline_menu, payload);
-      row.button = quick_menu_toggle_button (row.container);
+      row.button = winome_quick_menu_toggle_get_button (row.container);
       row.icon = GTK_WIDGET (
           g_object_get_data (G_OBJECT (row.container), "quick-toggle-icon"));
       row.title = GTK_WIDGET (
@@ -5970,7 +3952,7 @@ sync_quick_settings_plugins (GtkWidget *quick_settings)
       row.subtitle = GTK_WIDGET (
           g_object_get_data (G_OBJECT (row.container), "quick-toggle-subtitle"));
     } else {
-      row.button = create_toggle_capsule (
+      row.button = winome_quick_toggle_capsule_new (
           true,
           e.icon.c_str (),
           e.title.c_str (),
@@ -6249,10 +4231,10 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
   double volume = 0.0;
   bool muted = false;
   if (volume_slider && winome::get_volume (&volume)) {
-    if (!quick_slider_is_dragging (volume_slider)) {
+    if (!winome_quick_slider_is_dragging (volume_slider)) {
       g_signal_handlers_block_by_func (volume_slider,
           (gpointer) on_volume_changed, NULL);
-      quick_slider_set_value (volume_slider, volume);
+      winome_quick_slider_set_value (volume_slider, volume);
       g_signal_handlers_unblock_by_func (volume_slider,
           (gpointer) on_volume_changed, NULL);
     }
@@ -6271,10 +4253,10 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
     layout_changed = true;
   }
   if (brightness_slider && has_brightness &&
-      !quick_slider_is_dragging (brightness_slider)) {
+      !winome_quick_slider_is_dragging (brightness_slider)) {
     g_signal_handlers_block_by_func (brightness_slider,
         (gpointer) on_brightness_changed, NULL);
-    quick_slider_set_value (brightness_slider, brightness);
+    winome_quick_slider_set_value (brightness_slider, brightness);
     g_signal_handlers_unblock_by_func (brightness_slider,
         (gpointer) on_brightness_changed, NULL);
   }
@@ -6282,7 +4264,7 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
   if (wlan_toggle) {
     WinomeWifiStatus wifi_st = {};
     gboolean have_wifi = winome_wifi_get_status (&wifi_st);
-    set_toggle_active_blocked (wlan_toggle,
+    winome_quick_toggle_set_active_blocked (wlan_toggle,
                                have_wifi && wifi_st.enabled,
                                G_CALLBACK (on_wlan_toggled), quick_settings);
     if (have_wifi && wifi_st.enabled)
@@ -6309,7 +4291,7 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
       gtk_widget_set_visible (bluetooth_toggle, bt_present ? TRUE : FALSE);
       layout_changed = true;
     }
-    set_toggle_active_blocked (bluetooth_toggle,
+    winome_quick_toggle_set_active_blocked (bluetooth_toggle,
                                bt_enabled ? TRUE : FALSE,
                                G_CALLBACK (on_bluetooth_toggled), quick_settings);
 
@@ -6335,7 +4317,7 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
       g_object_set_data (G_OBJECT (quick_settings), "last-power-mode",
                          GINT_TO_POINTER ((int)active + 1));
     }
-    set_toggle_active_blocked (powermode_toggle,
+    winome_quick_toggle_set_active_blocked (powermode_toggle,
                                active != WINOME_POWER_BALANCED,
                                G_CALLBACK (on_power_mode_toggled), quick_settings);
     if (parts) {
@@ -6361,7 +4343,7 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
     bool apps_dark = false;
     bool sys_dark = false;
     if (winome::get_theme_modes (&apps_dark, &sys_dark)) {
-      set_toggle_active_blocked (darkmode_toggle,
+      winome_quick_toggle_set_active_blocked (darkmode_toggle,
                                  (apps_dark && sys_dark) ? TRUE : FALSE,
                                  G_CALLBACK (on_dark_mode_toggled), quick_settings);
       MenuToggleParts *parts = static_cast<MenuToggleParts *> (
@@ -6390,10 +4372,10 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
         winome::ws::should_show_quick_settings_ws_mode_toggle (
             winome::enumerate_monitors ().size ());
     if (!show_ws_mode) {
-      WinomeQuickSettingsGrid *g = WINOME_QUICK_SETTINGS_GRID (
-          g_object_get_data (G_OBJECT (quick_settings), "qs-grid"));
-      if (g != nullptr && g->drawer_anchor == wsmode_toggle)
+      if (winome_quick_settings_get_drawer_anchor (quick_settings) ==
+          wsmode_toggle) {
         winome_quick_settings_close_menu (quick_settings, FALSE);
+      }
     }
     if (gtk_widget_get_visible (wsmode_toggle) != (show_ws_mode ? TRUE : FALSE)) {
       gtk_widget_set_visible (wsmode_toggle, show_ws_mode ? TRUE : FALSE);
@@ -6402,7 +4384,7 @@ winome_quick_settings_refresh (GtkWidget *quick_settings)
     if (show_ws_mode) {
       const auto &cfg = winome::get_config ();
       const std::string &cur = cfg.multi_monitor_workspace_mode;
-      set_toggle_active_blocked (
+      winome_quick_toggle_set_active_blocked (
           wsmode_toggle,
           cfg.multi_monitor_overview_linked ? TRUE : FALSE,
           G_CALLBACK (on_ws_mode_toggled), quick_settings);
