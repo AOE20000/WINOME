@@ -57,6 +57,10 @@
 #include "overview-native-popups.h"
 #include "overview-wallpaper.h"
 #include "overview-window-activation.h"
+#include "overview-chrome-render.h"
+#include "overview-drag-ghost.h"
+#include "overview-live-watch.h"
+#include "overview-window-enum.h"
 #include "dcomp-wallpaper-layer.h"
 #include "plugin-host.h"
 #include "plugin-ui-gtk.h"
@@ -278,11 +282,6 @@ int g_dash_label_h_px = 0;
 
 // Floating click-through badge overlay above remote_mini_previews DWM
 // thumbnails so "2·1" screen/workspace badges are never occluded (#50).
-struct RemoteBadgeOverlayItem {
-  double x = 0.0;
-  double y = 0.0;
-  std::string label;
-};
 OverviewView *g_thumb_badges_owner_view = nullptr;
 std::vector<RemoteBadgeOverlayItem> g_thumb_badges_items;
 int g_thumb_badges_scale = 0;
@@ -297,13 +296,6 @@ l5_chrome_hwnd (void)
 
 // Floating cross-monitor DWM drag ghost HWND so dragging a window from screen 1
 // to screen 2 stays smoothly visible across monitor boundaries (#42).
-HWND g_drag_ghost_hwnd = nullptr;
-HTHUMBNAIL g_drag_ghost_thumb = nullptr;
-HWND g_drag_ghost_target = nullptr;
-bool g_drag_ghost_visible = false;
-RECT g_drag_ghost_last_rect{};
-BYTE g_drag_ghost_last_op = 0;
-bool g_drag_ghost_class_reg = false;
 
 // Shared runtime timers / drag tracking.
 bool g_last_overview_linked = false;
@@ -322,12 +314,8 @@ guint g_post_hide_workarea_timer = 0;
 guint g_app_index_defer_timer = 0;
 std::shared_ptr<std::atomic<bool>> g_overview_alive;
 
-static void sync_live_window_watch (bool refresh_if_already_watching = false);
-static void populate_deferred_live_stamps_if_needed (void);
 static void set_anim_high_res_timer (bool active);
 static void sync_anim_high_res_timer (void);
-static void stop_live_window_watch (void);
-static void refresh_live_window_stamps_if_watching (void);
 
 static inline AnimPolicy
 current_overview_anim_policy (void)
@@ -467,11 +455,6 @@ static void dash_label_show_for_view (OverviewView *v, const char *text,
                                       double root_cx, double root_tile_top);
 static void thumb_badges_hide (void);
 static void thumb_badges_update_for_view (OverviewView *v, double expand);
-static void drag_ghost_hide (void);
-static bool drag_ghost_update (HWND target_hwnd, const RECT &screen_rect,
-                               BYTE opacity, const RECT *source_rect,
-                               bool has_source_rect);
-static void drag_ghost_shutdown (void);
 static void overlay_hide_all (void);
 static void chrome_show_at (OverviewView *v, const RECT &preview_rect);
 static void icon_show_at (OverviewView *v, const RECT &preview_rect, HWND target);
@@ -501,8 +484,6 @@ static void on_overview_desktop_changed_global (HMONITOR monitor, int count,
 static void on_overview_config_changed_global (void *user_data);
 static void schedule_dynamic_workspaces_check (guint delay_ms = 250);
 static bool is_external_foreground_target (HWND fg);
-static void mark_ws_switch_settled_for_live_watch (void);
-static void sync_live_window_stamps_after_rebuild (void);
 
 // --- helpers -----------------------------------------------------------------
 
@@ -623,177 +604,6 @@ hwnd_process_name_utf8 (HWND hwnd)
   const wchar_t *base = wcsrchr (buf, L'\\');
   return wide_to_utf8 (base != nullptr ? base + 1 : buf);
 }
-
-// --- window enumeration (alt-tab eligible, DWM visible bounds) ---------------
-
-bool
-is_our_process (HWND hwnd)
-{
-  DWORD pid = 0;
-  GetWindowThreadProcessId (hwnd, &pid);
-  return pid == GetCurrentProcessId ();
-}
-
-bool
-is_alt_tab_window (HWND hwnd)
-{
-  const bool sw_hidden = winome::ws::is_software_hidden (hwnd);
-  if (!IsWindowVisible (hwnd) && !sw_hidden)
-    return false;
-
-  if (!sw_hidden) {
-    HWND try_ = GetAncestor (hwnd, GA_ROOTOWNER);
-    HWND walk = nullptr;
-    while (try_ != walk) {
-      walk = try_;
-      try_ = GetLastActivePopup (walk);
-      if (IsWindowVisible (try_))
-        break;
-    }
-    if (walk != hwnd)
-      return false;
-  }
-
-  if (GetWindowLong (hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW)
-    return false;
-
-  return true;
-}
-
-DWORD
-window_cloaked_flags (HWND hwnd)
-{
-  DWORD cloaked = 0;
-  DwmGetWindowAttribute (hwnd, DWMWA_CLOAKED, &cloaked, sizeof (cloaked));
-  return cloaked;
-}
-
-bool
-is_cloaked (HWND hwnd)
-{
-  return window_cloaked_flags (hwnd) != 0;
-}
-
-// The visible frame bounds (no invisible DWM resize borders); the restored
-// placement for minimized windows. Matches MetaWindow's frame rect usage in
-// workspace.js bounding boxes.
-RECT
-window_rect (HWND hwnd)
-{
-  RECT r = {0, 0, 0, 0};
-  if (IsIconic (hwnd)) {
-    WINDOWPLACEMENT wp {};
-    wp.length = sizeof (wp);
-    if (GetWindowPlacement (hwnd, &wp)) {
-      HMONITOR mon = MonitorFromWindow (hwnd, MONITOR_DEFAULTTONEAREST);
-      MONITORINFO mi {};
-      mi.cbSize = sizeof (mi);
-      if (mon != nullptr && GetMonitorInfoW (mon, &mi)) {
-        return compute_restored_window_rect (wp.rcNormalPosition, wp.flags,
-                                             mi.rcMonitor, mi.rcWork);
-      }
-      return wp.rcNormalPosition;
-    }
-  }
-
-  if (SUCCEEDED (DwmGetWindowAttribute (hwnd, DWMWA_EXTENDED_FRAME_BOUNDS,
-                                        &r, sizeof (r))))
-    return r;
-
-  GetWindowRect (hwnd, &r);
-  return r;
-}
-
-struct EnumContext {
-  HMONITOR monitor;
-  RECT monitor_rect;
-  std::vector<OvWindowInfo> *windows;
-  // Desktop-aware filtering (virtual-desktop.cpp). When the virtual desktop
-  // API is reachable, membership replaces the cloak filter: a window belongs
-  // in the picker when it is on the CURRENT desktop — this shows suspended
-  // (cloaked) apps on the active desktop exactly like Meta's workspace
-  // windows, and pinned windows too.
-  bool vd_filter = false;
-  // Include cloaked windows (every desktop): used for the thumbnail
-  // mini-previews, which bucket windows by their desktop GUID afterwards.
-  bool include_cloaked = false;
-  bool use_blacklist = true;
-  bool filter_monitor = true;
-};
-
-static HMONITOR
-resolve_window_monitor_for_overview (HWND hwnd, const RECT &r)
-{
-  // In Independent mode, trust the workspace model's authoritative monitor
-  // (critical during the 800ms SWP_ASYNCWINDOWPOS cross-monitor transfer grace
-  // window so fullscreen windows never vanish from Overview, #56).
-  if (HMONITOR model_mon = ws::window_model_monitor (hwnd))
-    return model_mon;
-  return MonitorFromRect (&r, MONITOR_DEFAULTTONEAREST);
-}
-
-static bool
-rects_intersect_nonempty (const RECT &a, const RECT &b)
-{
-  return a.left < b.right && a.right > b.left && a.top < b.bottom &&
-         a.bottom > b.top;
-}
-
-static void
-project_midflight_rect_onto_monitor (RECT *r, const RECT &mon_rect)
-{
-  if (r == nullptr || rects_intersect_nonempty (*r, mon_rect))
-    return;
-  const int mw = std::max<int> (mon_rect.right - mon_rect.left, 100);
-  const int mh = std::max<int> (mon_rect.bottom - mon_rect.top, 100);
-  const int w = std::min<int> (std::max<int> (r->right - r->left, 160), mw);
-  const int h = std::min<int> (std::max<int> (r->bottom - r->top, 120), mh);
-  const int x = mon_rect.left + (mw - w) / 2;
-  const int y = mon_rect.top + (mh - h) / 2;
-  *r = RECT{x, y, x + w, y + h};
-}
-
-BOOL CALLBACK
-collect_windows (HWND hwnd, LPARAM lparam)
-{
-  EnumContext *ctx = reinterpret_cast<EnumContext *> (lparam);
-
-  if (is_our_process (hwnd) || !is_alt_tab_window (hwnd))
-    return TRUE;
-
-  if (is_overview_default_blacklisted_hwnd (hwnd, ctx->use_blacklist))
-    return TRUE;
-
-  const DWORD cloaked = window_cloaked_flags (hwnd);
-  // App-cloaked (DWM_CLOAKED_APP = 0x1, e.g. suspended/pre-launched UWP) and
-  // inherited-cloaked (0x4) windows are never real user windows on any desktop.
-  if ((cloaked & (0x1u | 0x4u)) != 0)
-    return TRUE;
-
-  if (ctx->vd_filter) {
-    if (!ws::window_on_active_workspace (hwnd, ctx->monitor) || cloaked != 0)
-      return TRUE;
-  } else if (!ctx->include_cloaked) {
-    if (cloaked != 0 && !ws::is_window_in_move_grace (hwnd))
-      return TRUE;
-  }
-
-  RECT r = window_rect (hwnd);
-  if (r.right - r.left <= 0 || r.bottom - r.top <= 0)
-    return TRUE;
-
-  if (ctx->filter_monitor) {
-    if (resolve_window_monitor_for_overview (hwnd, r) != ctx->monitor)
-      return TRUE;
-    project_midflight_rect_onto_monitor (&r, ctx->monitor_rect);
-  }
-
-  OffsetRect (&r, -ctx->monitor_rect.left, -ctx->monitor_rect.top);
-  ctx->windows->push_back (OvWindowInfo{hwnd, r});
-  return TRUE;
-}
-
-
 
 // --- workspace background widget ----------------------------------------------
 
@@ -1370,329 +1180,6 @@ cursor_over_chrome_window (void)
 // - Always 1 trailing empty workspace at the end (if last workspace has a
 //   window, append a new empty workspace).
 // - Any empty intermediate or extra trailing workspace is removed.
-static bool g_in_dynamic_ws_sync = false;
-
-struct SharedOpenSnapshot {
-  bool valid = false;
-  ws::MultiMonitorWorkspaceMode mode = ws::MultiMonitorWorkspaceMode::Span;
-  std::vector<vd::DesktopInfo> desktops;
-  int active_index = -1;
-  std::vector<OvWindowInfo> global_windows;  // global screen coordinates
-  std::vector<HMONITOR> window_monitors;
-  std::vector<int> window_desktops;
-  std::vector<DWORD> window_cloaked;
-  std::unordered_map<HWND, int> hwnd_desktop_map;
-};
-
-static SharedOpenSnapshot
-capture_shared_open_snapshot (void)
-{
-  const gint64 snap_t0 = g_get_monotonic_time ();
-  SharedOpenSnapshot snap{};
-  snap.mode = ws::effective_mode ();
-  if (snap.mode == ws::MultiMonitorWorkspaceMode::Independent) {
-    // Reconcile Independent workspace model ONCE across all monitors and
-    // perform ONE global EnumWindows pass so linked multi-monitor opening
-    // avoids 2*N redundant EnumWindows + OpenProcess passes.
-    ws::sync_dynamic_workspaces_all ();
-    std::vector<OvWindowInfo> raw_global;
-    EnumContext ctx{nullptr, RECT{0, 0, 0, 0}, &raw_global, false, true,
-                    winome::get_config ().overview_window_blacklist, false};
-    EnumWindows (collect_windows, reinterpret_cast<LPARAM> (&ctx));
-    snap.global_windows.reserve (raw_global.size ());
-    snap.window_monitors.reserve (raw_global.size ());
-    snap.window_desktops.reserve (raw_global.size ());
-    snap.window_cloaked.reserve (raw_global.size ());
-    for (const OvWindowInfo &w : raw_global) {
-      HMONITOR mon = resolve_window_monitor_for_overview (w.hwnd, w.rect);
-      const int d = ws::window_workspace (w.hwnd, mon);
-      if (d < 0)
-        continue;
-      snap.global_windows.push_back (w);
-      snap.window_monitors.push_back (mon);
-      snap.window_desktops.push_back (d);
-      snap.window_cloaked.push_back (0);
-      snap.hwnd_desktop_map[w.hwnd] = d;
-    }
-    snap.valid = true;
-    return snap;
-  }
-
-  // Single global EnumWindows + single batched COM roundtrip across ALL
-  // monitors so linked multi-monitor opening never repeats N COM queries.
-  std::vector<OvWindowInfo> raw_global;
-  EnumContext ctx{nullptr, RECT{0, 0, 0, 0}, &raw_global, false, true,
-                  winome::get_config ().overview_window_blacklist, false};
-  EnumWindows (collect_windows, reinterpret_cast<LPARAM> (&ctx));
-  const gint64 snap_t_enum = g_get_monotonic_time ();
-
-  std::vector<HWND> hwnds;
-  hwnds.reserve (raw_global.size ());
-  for (const OvWindowInfo &w : raw_global)
-    hwnds.push_back (w.hwnd);
-
-  std::vector<vd::DesktopInfo> ds;
-  int active_idx = -1;
-  std::vector<int> raw_desks;
-  vd::query_desktops_and_windows_batch (hwnds, &ds, &active_idx, &raw_desks);
-  const gint64 snap_t_vd = g_get_monotonic_time ();
-
-  std::vector<int> global_counts (ds.size (), 0);
-  snap.global_windows.reserve (raw_global.size ());
-  snap.window_monitors.reserve (raw_global.size ());
-  snap.window_desktops.reserve (raw_global.size ());
-  snap.window_cloaked.reserve (raw_global.size ());
-  snap.hwnd_desktop_map.reserve (raw_global.size ());
-
-  for (size_t i = 0; i < raw_global.size (); ++i) {
-    const OvWindowInfo &w = raw_global[i];
-    const int d = (i < raw_desks.size () && !ds.empty ()) ? raw_desks[i] : -1;
-    const DWORD cloaked = window_cloaked_flags (w.hwnd);
-    if (cloaked != 0 && (ds.empty () || d < 0))
-      continue;
-    if (d >= 0 && d < static_cast<int> (global_counts.size ()))
-      ++global_counts[static_cast<size_t> (d)];
-    snap.global_windows.push_back (w);
-    snap.window_monitors.push_back (
-        resolve_window_monitor_for_overview (w.hwnd, w.rect));
-    snap.window_desktops.push_back (d);
-    snap.window_cloaked.push_back (cloaked);
-    if (d >= 0)
-      snap.hwnd_desktop_map[w.hwnd] = d;
-  }
-
-  const bool can_manage =
-      !ds.empty () &&
-      vd::vtable_slots_for_build (vd::windows_build_number ())
-          .can_manage_desktops;
-  bool changed = false;
-  if (can_manage) {
-    DynamicWorkspacePlan plan =
-        compute_dynamic_workspace_plan (global_counts, active_idx);
-    const bool defer_prune = ws::is_defer_dynamic_prune ();
-    g_in_dynamic_ws_sync = true;
-    for (int a = 0; a < plan.append_count; ++a) {
-      if (vd::create_desktop ())
-        changed = true;
-    }
-    if (!defer_prune) {
-      for (int rm_idx : plan.remove_indices) {
-        if (vd::remove_desktop (rm_idx))
-          changed = true;
-      }
-    } else {
-      plan.remove_indices.clear ();
-    }
-    g_in_dynamic_ws_sync = false;
-
-    if (changed) {
-      if (plan.remove_indices.empty ()) {
-        // Pure trailing desktop creation only appends empty workspaces; no
-        // existing window's desktop index changed, so skip per-HWND RPCs.
-        std::vector<vd::DesktopInfo> refreshed = vd::desktops ();
-        if (!refreshed.empty ())
-          ds = std::move (refreshed);
-      } else {
-        std::vector<HWND> kept_hwnds;
-        kept_hwnds.reserve (snap.global_windows.size ());
-        for (const OvWindowInfo &w : snap.global_windows)
-          kept_hwnds.push_back (w.hwnd);
-        std::vector<int> refreshed_desks;
-        vd::query_desktops_and_windows_batch (kept_hwnds, &ds, &active_idx,
-                                              &refreshed_desks);
-        if (refreshed_desks.size () == snap.window_desktops.size ()) {
-          snap.window_desktops = std::move (refreshed_desks);
-          snap.hwnd_desktop_map.clear ();
-          for (size_t i = 0; i < snap.global_windows.size (); ++i) {
-            if (snap.window_desktops[i] >= 0)
-              snap.hwnd_desktop_map[snap.global_windows[i].hwnd] =
-                  snap.window_desktops[i];
-          }
-        }
-      }
-    }
-  }
-  const gint64 snap_t_end = g_get_monotonic_time ();
-  const double total_ms = (snap_t_end - snap_t0) / 1000.0;
-  if (total_ms >= 35.0) {
-    g_print ("[ov-perf] shared_snap total=%.1fms enum=%.1fms vd=%.1fms "
-             "dyn=%.1fms win=%zu changed=%d\n",
-             total_ms, (snap_t_enum - snap_t0) / 1000.0,
-             (snap_t_vd - snap_t_enum) / 1000.0,
-             (snap_t_end - snap_t_vd) / 1000.0, raw_global.size (),
-             changed ? 1 : 0);
-  }
-
-  snap.desktops = std::move (ds);
-  snap.active_index = active_idx;
-  snap.valid = true;
-  return snap;
-}
-
-static bool
-sync_dynamic_workspaces (HMONITOR monitor, const RECT &monitor_rect,
-                         std::vector<OvWindowInfo> *out_all = nullptr,
-                         std::vector<int> *out_window_desktop = nullptr,
-                         std::vector<vd::DesktopInfo> *out_desktops = nullptr,
-                         int *out_active_index = nullptr,
-                         std::unordered_map<HWND, int> *out_hwnd_map = nullptr,
-                         const SharedOpenSnapshot *shared_snap = nullptr)
-{
-  const ws::MultiMonitorWorkspaceMode mode = ws::effective_mode ();
-  if (mode == ws::MultiMonitorWorkspaceMode::Independent) {
-    if (shared_snap != nullptr && shared_snap->valid &&
-        shared_snap->mode == ws::MultiMonitorWorkspaceMode::Independent) {
-      std::vector<vd::DesktopInfo> ds = ws::desktops_for_monitor (monitor);
-      std::vector<OvWindowInfo> all;
-      std::vector<int> win_desk;
-      all.reserve (shared_snap->global_windows.size ());
-      win_desk.reserve (shared_snap->global_windows.size ());
-      for (size_t i = 0; i < shared_snap->global_windows.size (); ++i) {
-        if (shared_snap->window_monitors[i] != monitor)
-          continue;
-        OvWindowInfo w = shared_snap->global_windows[i];
-        project_midflight_rect_onto_monitor (&w.rect, monitor_rect);
-        OffsetRect (&w.rect, -monitor_rect.left, -monitor_rect.top);
-        const int d = shared_snap->window_desktops[i];
-        all.push_back (w);
-        win_desk.push_back (d);
-        if (out_hwnd_map != nullptr)
-          (*out_hwnd_map)[w.hwnd] = d;
-      }
-      if (out_all != nullptr)
-        *out_all = std::move (all);
-      if (out_window_desktop != nullptr)
-        *out_window_desktop = std::move (win_desk);
-      if (out_desktops != nullptr)
-        *out_desktops = std::move (ds);
-      if (out_active_index != nullptr)
-        *out_active_index = ws::active_for_monitor (monitor);
-      return false;
-    }
-    const bool changed = ws::sync_dynamic_workspaces (monitor);
-    std::vector<OvWindowInfo> raw_mon;
-    EnumContext ctx{monitor, monitor_rect, &raw_mon, false, true,
-                    winome::get_config ().overview_window_blacklist, true};
-    EnumWindows (collect_windows, reinterpret_cast<LPARAM> (&ctx));
-
-    std::vector<vd::DesktopInfo> ds = ws::desktops_for_monitor (monitor);
-    std::vector<OvWindowInfo> all;
-    std::vector<int> win_desk;
-    all.reserve (raw_mon.size ());
-    win_desk.reserve (raw_mon.size ());
-    for (const OvWindowInfo &w : raw_mon) {
-      const int d = ws::window_workspace (w.hwnd, monitor);
-      if (d < 0)
-        continue;
-      all.push_back (w);
-      win_desk.push_back (d);
-      if (out_hwnd_map != nullptr)
-        (*out_hwnd_map)[w.hwnd] = d;
-    }
-    if (out_all != nullptr)
-      *out_all = std::move (all);
-    if (out_window_desktop != nullptr)
-      *out_window_desktop = std::move (win_desk);
-    if (out_desktops != nullptr)
-      *out_desktops = std::move (ds);
-    if (out_active_index != nullptr)
-      *out_active_index = ws::active_for_monitor (monitor);
-    return changed;
-  }
-
-  if (mode == ws::MultiMonitorWorkspaceMode::PrimaryOnly &&
-      monitor != monitor_manager_primary_monitor ()) {
-    // GNOME SecondaryMonitorDisplay: fixed secondary monitor without workspace
-    // switcher pills.
-    std::vector<OvWindowInfo> all;
-    if (shared_snap != nullptr && shared_snap->valid) {
-      for (size_t i = 0; i < shared_snap->global_windows.size (); ++i) {
-        if (shared_snap->window_monitors[i] != monitor)
-          continue;
-        if (shared_snap->window_cloaked[i] != 0 &&
-            !ws::is_window_in_move_grace (shared_snap->global_windows[i].hwnd)) {
-          continue;
-        }
-        OvWindowInfo w = shared_snap->global_windows[i];
-        project_midflight_rect_onto_monitor (&w.rect, monitor_rect);
-        OffsetRect (&w.rect, -monitor_rect.left, -monitor_rect.top);
-        all.push_back (w);
-      }
-      if (out_hwnd_map != nullptr)
-        *out_hwnd_map = shared_snap->hwnd_desktop_map;
-    } else {
-      EnumContext ctx{monitor, monitor_rect, &all, false, false,
-                      winome::get_config ().overview_window_blacklist, true};
-      EnumWindows (collect_windows, reinterpret_cast<LPARAM> (&ctx));
-    }
-    std::vector<vd::DesktopInfo> ds = ws::desktops_for_monitor (monitor);
-    std::vector<int> win_desk (all.size (), 0);
-    if (out_all != nullptr)
-      *out_all = std::move (all);
-    if (out_window_desktop != nullptr)
-      *out_window_desktop = std::move (win_desk);
-    if (out_desktops != nullptr)
-      *out_desktops = std::move (ds);
-    if (out_active_index != nullptr)
-      *out_active_index = 0;
-    return false;
-  }
-
-  // Fast path: reuse a single shared snapshot captured once for all monitors.
-  if (shared_snap != nullptr && shared_snap->valid && shared_snap->mode == mode) {
-    std::vector<OvWindowInfo> all;
-    std::vector<int> win_desk;
-    all.reserve (shared_snap->global_windows.size ());
-    win_desk.reserve (shared_snap->global_windows.size ());
-    for (size_t i = 0; i < shared_snap->global_windows.size (); ++i) {
-      if (shared_snap->window_monitors[i] != monitor)
-        continue;
-      OvWindowInfo w = shared_snap->global_windows[i];
-      OffsetRect (&w.rect, -monitor_rect.left, -monitor_rect.top);
-      all.push_back (w);
-      win_desk.push_back (shared_snap->window_desktops[i]);
-    }
-    if (out_all != nullptr)
-      *out_all = std::move (all);
-    if (out_window_desktop != nullptr)
-      *out_window_desktop = std::move (win_desk);
-    if (out_desktops != nullptr)
-      *out_desktops = shared_snap->desktops;
-    if (out_active_index != nullptr)
-      *out_active_index = shared_snap->active_index;
-    if (out_hwnd_map != nullptr)
-      *out_hwnd_map = shared_snap->hwnd_desktop_map;
-    return false;
-  }
-
-  // Single-monitor path: use ONE batched COM query instead of N per-window RPCs.
-  SharedOpenSnapshot local = capture_shared_open_snapshot ();
-  std::vector<OvWindowInfo> all;
-  std::vector<int> win_desk;
-  all.reserve (local.global_windows.size ());
-  win_desk.reserve (local.global_windows.size ());
-  for (size_t i = 0; i < local.global_windows.size (); ++i) {
-    if (local.window_monitors[i] != monitor)
-      continue;
-    OvWindowInfo w = local.global_windows[i];
-    OffsetRect (&w.rect, -monitor_rect.left, -monitor_rect.top);
-    all.push_back (w);
-    win_desk.push_back (local.window_desktops[i]);
-  }
-  if (out_all != nullptr)
-    *out_all = std::move (all);
-  if (out_window_desktop != nullptr)
-    *out_window_desktop = std::move (win_desk);
-  if (out_desktops != nullptr)
-    *out_desktops = std::move (local.desktops);
-  if (out_active_index != nullptr)
-    *out_active_index = local.active_index;
-  if (out_hwnd_map != nullptr)
-    *out_hwnd_map = std::move (local.hwnd_desktop_map);
-  return false;
-}
-
-
 // --- layout ----------------------------------------------------------------------
 
 static int
@@ -16296,7 +15783,7 @@ is_external_foreground_target (HWND fg)
     return false;
   if (is_any_overview_view_hwnd (fg) || is_any_panel_hwnd (fg) ||
       fg == g_chrome_hwnd || fg == l5_chrome_hwnd () ||
-      fg == g_drag_ghost_hwnd) {
+      fg == drag_ghost_hwnd ()) {
     return false;
   }
   DWORD fg_pid = 0;
@@ -16563,226 +16050,6 @@ chrome_show_at (OverviewView *v, const RECT &preview_rect)
 
 constexpr int kIconShadowPad = 6;
 
-static cairo_surface_t *
-render_icon_chrome_surface (GdkTexture *texture, int icon_px, int pad_px,
-                            int scale)
-{
-  const int total = icon_px + 2 * pad_px;
-  if (texture == nullptr || total <= 0)
-    return nullptr;
-  const int tw = gdk_texture_get_width (texture);
-  const int th = gdk_texture_get_height (texture);
-  if (tw <= 0 || th <= 0)
-    return nullptr;
-
-  cairo_surface_t *src =
-      cairo_image_surface_create (CAIRO_FORMAT_ARGB32, tw, th);
-  if (src == nullptr || cairo_surface_status (src) != CAIRO_STATUS_SUCCESS) {
-    if (src != nullptr)
-      cairo_surface_destroy (src);
-    return nullptr;
-  }
-  gdk_texture_download (texture, cairo_image_surface_get_data (src),
-                        static_cast<gsize> (cairo_image_surface_get_stride (src)));
-  cairo_surface_mark_dirty (src);
-
-  cairo_surface_t *dst =
-      cairo_image_surface_create (CAIRO_FORMAT_ARGB32, total, total);
-  if (dst == nullptr || cairo_surface_status (dst) != CAIRO_STATUS_SUCCESS) {
-    cairo_surface_destroy (src);
-    if (dst != nullptr)
-      cairo_surface_destroy (dst);
-    return nullptr;
-  }
-
-  cairo_t *cr = cairo_create (dst);
-  cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
-  cairo_set_source_rgba (cr, 0.0, 0.0, 0.0, 0.0);
-  cairo_paint (cr);
-  cairo_set_operator (cr, CAIRO_OPERATOR_OVER);
-
-  const double sx = static_cast<double> (icon_px) / static_cast<double> (tw);
-  const double sy = static_cast<double> (icon_px) / static_cast<double> (th);
-  const double sc = std::min (sx, sy);
-  const double dw = tw * sc;
-  const double dh = th * sc;
-  const double ox = pad_px + (icon_px - dw) * 0.5;
-  const double oy = pad_px + (icon_px - dh) * 0.5;
-
-  // Soft two-pass drop shadow matching GNOME `.icon-dropshadow`.
-  const double dy_off = 2.0 * std::max (scale, 1);
-  const double spread = 1.5 * std::max (scale, 1);
-  const struct ShadowPass {
-    double dx;
-    double dy;
-    double alpha;
-  } passes[] = {
-      {-spread, dy_off, 0.09},
-      {spread, dy_off, 0.09},
-      {0.0, dy_off + spread, 0.14},
-      {0.0, dy_off, 0.22},
-  };
-  for (const auto &sp : passes) {
-    cairo_save (cr);
-    cairo_translate (cr, ox + sp.dx, oy + sp.dy);
-    cairo_scale (cr, sc, sc);
-    cairo_set_source_rgba (cr, 0.0, 0.0, 0.0, sp.alpha);
-    cairo_mask_surface (cr, src, 0.0, 0.0);
-    cairo_restore (cr);
-  }
-
-  cairo_save (cr);
-  cairo_translate (cr, ox, oy);
-  cairo_scale (cr, sc, sc);
-  cairo_set_source_surface (cr, src, 0.0, 0.0);
-  cairo_pattern_set_filter (cairo_get_source (cr), CAIRO_FILTER_GOOD);
-  cairo_paint (cr);
-  cairo_restore (cr);
-
-  cairo_destroy (cr);
-  cairo_surface_destroy (src);
-  return dst;
-}
-
-static cairo_surface_t *
-render_pill_chrome_surface (const char *css_class, const std::string &text,
-                            int max_w_log, int scale, int *out_w_px,
-                            int *out_h_px)
-{
-  if (text.empty () || max_w_log <= 24)
-    return nullptr;
-
-  GdkRGBA bg = {0.0f, 0.0f, 0.0f, 0.90f};
-  GdkRGBA border = {1.0f, 1.0f, 1.0f, 0.10f};
-  GdkRGBA fg = {1.0f, 1.0f, 1.0f, 1.0f};
-  double pad_x = 12.0;
-  double pad_y = 6.0;
-  double font_px = 13.0;
-  double border_w = 1.0;
-
-  if (StEngine *eng = StEngine::get ()) {
-    StEngine::Node node (*eng, nullptr, "", css_class, "");
-    std::string col;
-    GdkRGBA parsed{};
-    if (node.lookup_color ("background-color", &col) &&
-        gdk_rgba_parse (&parsed, col.c_str ())) {
-      bg = parsed;
-    }
-    if (node.lookup_color ("border-color", &col) &&
-        gdk_rgba_parse (&parsed, col.c_str ())) {
-      border = parsed;
-    }
-    if (node.lookup_color ("color", &col) &&
-        gdk_rgba_parse (&parsed, col.c_str ())) {
-      fg = parsed;
-    }
-    double v = 0.0;
-    if (node.lookup_length ("padding-left", &v) && v > 0.0)
-      pad_x = v;
-    if (node.lookup_length ("padding-top", &v) && v > 0.0)
-      pad_y = v;
-    if (node.lookup_length ("font-size", &v) && v >= 8.0)
-      font_px = v;
-    if (node.lookup_length ("border-width", &v) && v >= 0.0)
-      border_w = v;
-  }
-
-  // Measure text via Pango-Cairo at logical resolution, then render crisp at
-  // physical @scale DPI.
-  cairo_surface_t *probe =
-      cairo_image_surface_create (CAIRO_FORMAT_ARGB32, 1, 1);
-  if (probe == nullptr)
-    return nullptr;
-  cairo_t *pcr = cairo_create (probe);
-  PangoLayout *play = pango_cairo_create_layout (pcr);
-  PangoFontDescription *fd = pango_font_description_from_string ("Sans");
-  pango_font_description_set_weight (fd, PANGO_WEIGHT_BOLD);
-  pango_font_description_set_absolute_size (
-      fd, font_px * static_cast<double> (PANGO_SCALE));
-  pango_layout_set_font_description (play, fd);
-  pango_layout_set_single_paragraph_mode (play, TRUE);
-  pango_layout_set_height (play, -1);
-  pango_layout_set_ellipsize (play, PANGO_ELLIPSIZE_END);
-  const int max_text_w = std::max (16, max_w_log - static_cast<int> (2.0 * pad_x + 4.0));
-  pango_layout_set_width (play, max_text_w * PANGO_SCALE);
-  pango_layout_set_text (play, text.c_str (), -1);
-
-  int tw = 0, th = 0;
-  pango_layout_get_pixel_size (play, &tw, &th);
-  g_object_unref (play);
-  cairo_destroy (pcr);
-  cairo_surface_destroy (probe);
-
-  if (tw <= 0 || th <= 0) {
-    pango_font_description_free (fd);
-    return nullptr;
-  }
-
-  const int pill_w_log = std::clamp (
-      static_cast<int> (std::ceil (tw + 2.0 * pad_x + 2.0)), 24, max_w_log);
-  const int pill_h_log =
-      std::max (18, static_cast<int> (std::ceil (th + 2.0 * pad_y + 2.0)));
-  const int w_px = pill_w_log * scale;
-  const int h_px = pill_h_log * scale;
-
-  cairo_surface_t *surf =
-      cairo_image_surface_create (CAIRO_FORMAT_ARGB32, w_px, h_px);
-  if (surf == nullptr || cairo_surface_status (surf) != CAIRO_STATUS_SUCCESS) {
-    pango_font_description_free (fd);
-    if (surf != nullptr)
-      cairo_surface_destroy (surf);
-    return nullptr;
-  }
-
-  cairo_t *cr = cairo_create (surf);
-  cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
-  cairo_set_source_rgba (cr, 0.0, 0.0, 0.0, 0.0);
-  cairo_paint (cr);
-  cairo_set_operator (cr, CAIRO_OPERATOR_OVER);
-  cairo_scale (cr, static_cast<double> (scale), static_cast<double> (scale));
-
-  const double inset = 0.5;
-  const double rw = static_cast<double> (pill_w_log) - 2.0 * inset;
-  const double rh = static_cast<double> (pill_h_log) - 2.0 * inset;
-
-  cairo_add_rounded_rect (cr, inset, inset, rw, rh, rh * 0.5);
-  cairo_set_source_rgba (cr, bg.red, bg.green, bg.blue, bg.alpha);
-  cairo_fill_preserve (cr);
-  if (border_w > 0.0 && border.alpha > 0.001f) {
-    cairo_set_source_rgba (cr, border.red, border.green, border.blue,
-                           border.alpha);
-    cairo_set_line_width (cr, border_w);
-    cairo_stroke (cr);
-  } else {
-    cairo_new_path (cr);
-  }
-
-  PangoLayout *lay = pango_cairo_create_layout (cr);
-  pango_layout_set_font_description (lay, fd);
-  pango_layout_set_single_paragraph_mode (lay, TRUE);
-  pango_layout_set_height (lay, -1);
-  pango_layout_set_ellipsize (lay, PANGO_ELLIPSIZE_END);
-  pango_layout_set_width (lay, max_text_w * PANGO_SCALE);
-  pango_layout_set_text (lay, text.c_str (), -1);
-  int ltw = 0, lth = 0;
-  pango_layout_get_pixel_size (lay, &ltw, &lth);
-  const double tx = (static_cast<double> (pill_w_log) - ltw) * 0.5;
-  const double ty = (static_cast<double> (pill_h_log) - lth) * 0.5;
-  cairo_move_to (cr, tx, ty);
-  cairo_set_source_rgba (cr, fg.red, fg.green, fg.blue, fg.alpha);
-  pango_cairo_show_layout (cr, lay);
-
-  g_object_unref (lay);
-  pango_font_description_free (fd);
-  cairo_destroy (cr);
-
-  if (out_w_px != nullptr)
-    *out_w_px = w_px;
-  if (out_h_px != nullptr)
-    *out_h_px = h_px;
-  return surf;
-}
-
 static void
 icon_hide (void)
 {
@@ -16979,59 +16246,6 @@ dash_label_show_for_view (OverviewView *v, const char *text, double root_cx,
   restack_locked ();
 }
 
-static cairo_surface_t *
-render_thumb_badges_surface (const std::vector<RemoteBadgeOverlayItem> &items,
-                             int box_w_log, int box_h_log, int scale)
-{
-  const int w_px = box_w_log * scale;
-  const int h_px = box_h_log * scale;
-  if (items.empty () || w_px <= 0 || h_px <= 0)
-    return nullptr;
-
-  cairo_surface_t *surf =
-      cairo_image_surface_create (CAIRO_FORMAT_ARGB32, w_px, h_px);
-  if (surf == nullptr || cairo_surface_status (surf) != CAIRO_STATUS_SUCCESS) {
-    if (surf != nullptr)
-      cairo_surface_destroy (surf);
-    return nullptr;
-  }
-
-  cairo_t *cr = cairo_create (surf);
-  cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
-  cairo_set_source_rgba (cr, 0.0, 0.0, 0.0, 0.0);
-  cairo_paint (cr);
-  cairo_set_operator (cr, CAIRO_OPERATOR_OVER);
-  cairo_scale (cr, static_cast<double> (scale), static_cast<double> (scale));
-
-  PangoLayout *lay = pango_cairo_create_layout (cr);
-  PangoFontDescription *fd = pango_font_description_from_string ("Sans Bold 8");
-  pango_layout_set_font_description (lay, fd);
-
-  for (const auto &it : items) {
-    pango_layout_set_text (lay, it.label.c_str (), -1);
-    int lw = 0, lh = 0;
-    pango_layout_get_pixel_size (lay, &lw, &lh);
-    const double bx = it.x;
-    const double by = it.y;
-    const double px = bx - 3.0;
-    const double py = by - 1.5;
-    const double pw = static_cast<double> (lw) + 6.0;
-    const double ph = static_cast<double> (lh) + 3.0;
-
-    cairo_add_rounded_rect (cr, px, py, pw, ph, 4.0);
-    cairo_set_source_rgba (cr, 0.08, 0.09, 0.11, 0.84);
-    cairo_fill (cr);
-
-    cairo_move_to (cr, bx, by);
-    cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, 0.98);
-    pango_cairo_show_layout (cr, lay);
-  }
-  pango_font_description_free (fd);
-  g_object_unref (lay);
-  cairo_destroy (cr);
-  return surf;
-}
-
 static void
 thumb_badges_hide (void)
 {
@@ -17141,134 +16355,6 @@ thumb_badges_update_for_view (OverviewView *v, double expand)
   g_l5_chrome.show_slot (DCompOverviewChromeHost::Slot::ThumbBadges, left, top,
                          box_w_log * scale, box_h_log * scale,
                          static_cast<float> (next_opacity));
-}
-
-static LRESULT CALLBACK
-drag_ghost_wndproc (HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
-{
-  if (msg == WM_NCHITTEST)
-    return HTTRANSPARENT;
-  if (msg == WM_MOUSEACTIVATE)
-    return MA_NOACTIVATE;
-  if (msg == WM_ERASEBKGND)
-    return 1;
-  return DefWindowProcW (hwnd, msg, wp, lp);
-}
-
-static bool
-drag_ghost_ensure_created (void)
-{
-  if (g_drag_ghost_hwnd != nullptr && IsWindow (g_drag_ghost_hwnd))
-    return true;
-  if (!g_drag_ghost_class_reg) {
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof (wc);
-    wc.lpfnWndProc = drag_ghost_wndproc;
-    wc.hInstance = GetModuleHandleW (nullptr);
-    wc.lpszClassName = L"WinomeCrossMonDragGhost";
-    if (RegisterClassExW (&wc) != 0 ||
-        GetLastError () == ERROR_CLASS_ALREADY_EXISTS) {
-      g_drag_ghost_class_reg = true;
-    }
-  }
-  if (!g_drag_ghost_class_reg)
-    return false;
-  g_drag_ghost_hwnd = CreateWindowExW (
-      WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
-      L"WinomeCrossMonDragGhost", L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr,
-      GetModuleHandleW (nullptr), nullptr);
-  if (g_drag_ghost_hwnd != nullptr) {
-    BOOL ncr = DWMNCRP_DISABLED;
-    DwmSetWindowAttribute (g_drag_ghost_hwnd, DWMWA_NCRENDERING_POLICY, &ncr,
-                           sizeof (ncr));
-    BOOL no_peek = TRUE;
-    DwmSetWindowAttribute (g_drag_ghost_hwnd, DWMWA_EXCLUDED_FROM_PEEK,
-                           &no_peek, sizeof (no_peek));
-  }
-  return g_drag_ghost_hwnd != nullptr;
-}
-
-static void
-drag_ghost_hide (void)
-{
-  if (g_drag_ghost_thumb != nullptr) {
-    DwmUnregisterThumbnail (g_drag_ghost_thumb);
-    g_drag_ghost_thumb = nullptr;
-  }
-  g_drag_ghost_target = nullptr;
-  if (g_drag_ghost_visible && g_drag_ghost_hwnd != nullptr &&
-      IsWindow (g_drag_ghost_hwnd)) {
-    ShowWindow (g_drag_ghost_hwnd, SW_HIDE);
-  }
-  g_drag_ghost_visible = false;
-  g_drag_ghost_last_rect = RECT{};
-  g_drag_ghost_last_op = 0;
-}
-
-static bool
-drag_ghost_update (HWND target_hwnd, const RECT &screen_rect, BYTE opacity,
-                   const RECT *source_rect, bool has_source_rect)
-{
-  if (target_hwnd == nullptr || !IsWindow (target_hwnd) ||
-      screen_rect.right <= screen_rect.left ||
-      screen_rect.bottom <= screen_rect.top) {
-    drag_ghost_hide ();
-    return false;
-  }
-  if (!drag_ghost_ensure_created ())
-    return false;
-  if (g_drag_ghost_thumb == nullptr || g_drag_ghost_target != target_hwnd) {
-    if (g_drag_ghost_thumb != nullptr) {
-      DwmUnregisterThumbnail (g_drag_ghost_thumb);
-      g_drag_ghost_thumb = nullptr;
-    }
-    if (FAILED (DwmRegisterThumbnail (g_drag_ghost_hwnd, target_hwnd,
-                                      &g_drag_ghost_thumb)) ||
-        g_drag_ghost_thumb == nullptr) {
-      g_drag_ghost_target = nullptr;
-      return false;
-    }
-    g_drag_ghost_target = target_hwnd;
-  }
-
-  const int w = screen_rect.right - screen_rect.left;
-  const int h = screen_rect.bottom - screen_rect.top;
-  if (!g_drag_ghost_visible || !EqualRect (&g_drag_ghost_last_rect, &screen_rect)) {
-    ShellLayerManager::instance ().place_and_commit (
-        g_drag_ghost_hwnd, ShellLayerBand::L1_EmergencyModal, nullptr,
-        &screen_rect, /*show_window=*/true, /*activate=*/false,
-        shell_layer_sub::kL1DragGhost, /*bump_activation=*/true);
-    g_drag_ghost_last_rect = screen_rect;
-  }
-  DWM_THUMBNAIL_PROPERTIES props{};
-  props.dwFlags = DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY |
-                  DWM_TNP_SOURCECLIENTAREAONLY;
-  props.fVisible = TRUE;
-  props.opacity = opacity;
-  props.rcDestination = RECT{0, 0, w, h};
-  props.fSourceClientAreaOnly = FALSE;
-  if (has_source_rect && source_rect != nullptr &&
-      source_rect->right > source_rect->left &&
-      source_rect->bottom > source_rect->top) {
-    props.dwFlags |= DWM_TNP_RECTSOURCE;
-    props.rcSource = *source_rect;
-  }
-  DwmUpdateThumbnailProperties (g_drag_ghost_thumb, &props);
-  g_drag_ghost_visible = true;
-  g_drag_ghost_last_op = opacity;
-  return true;
-}
-
-static void
-drag_ghost_shutdown (void)
-{
-  drag_ghost_hide ();
-  if (g_drag_ghost_hwnd != nullptr) {
-    ShellLayerManager::instance ().unregister_window (g_drag_ghost_hwnd);
-    if (IsWindow (g_drag_ghost_hwnd))
-      DestroyWindow (g_drag_ghost_hwnd);
-  }
-  g_drag_ghost_hwnd = nullptr;
 }
 
 static void
@@ -19454,7 +18540,7 @@ overview_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
             wp->hwndInsertAfter != folder_hwnd &&
             wp->hwndInsertAfter != g_chrome_hwnd &&
             wp->hwndInsertAfter != l5_h &&
-            wp->hwndInsertAfter != g_drag_ghost_hwnd &&
+            wp->hwndInsertAfter != drag_ghost_hwnd () &&
             !is_any_panel_hwnd (wp->hwndInsertAfter) &&
             !is_any_overview_view_hwnd (wp->hwndInsertAfter)) {
           wp->hwndInsertAfter = allowed_anchor;
@@ -19664,7 +18750,7 @@ is_popup_menu_window (HWND h)
     return false;
   if (is_any_panel_hwnd (h) || is_any_overview_view_hwnd (h) ||
       h == g_chrome_hwnd || h == l5_chrome_hwnd () ||
-      h == g_drag_ghost_hwnd)
+      h == drag_ghost_hwnd ())
     return false;
   if (is_touch_keyboard_hwnd (h))
     return true;
@@ -20282,7 +19368,7 @@ on_overview_desktop_changed_global (HMONITOR monitor, int count,
   // or CLI desktop creation such as Win+Ctrl+D or `shell.ws create`); otherwise
   // the newly created empty workspace is deleted 250ms later.
   const bool explicit_growth = (prev_count > 0 && count > prev_count);
-  if (!any_handled && g_global_initialized && !g_in_dynamic_ws_sync &&
+  if (!any_handled && g_global_initialized && !overview_in_dynamic_ws_sync () &&
       !explicit_growth) {
     schedule_dynamic_workspaces_check (250);
   }
@@ -20876,63 +19962,6 @@ on_panel_unhide_painted_global (void *hmonitor)
   }
 }
 
-// --- Live window watcher (active ONLY while at least one Overview is open) ---
-
-HWINEVENTHOOK g_live_hook_obj = nullptr;       // DESTROY..HIDE
-HWINEVENTHOOK g_live_hook_name = nullptr;      // NAMECHANGE (delayed title ready)
-HWINEVENTHOOK g_live_hook_cloak = nullptr;     // CLOAKED..UNCLOAKED
-HWINEVENTHOOK g_live_hook_min = nullptr;       // MINIMIZESTART..MINIMIZEEND
-HWINEVENTHOOK g_live_hook_movesize = nullptr;  // MOVESIZEEND (non-linked resize/snap)
-HWINEVENTHOOK g_live_hook_loc = nullptr;       // LOCATIONCHANGE (maximize/style/bounds)
-guint g_live_reconcile_timer = 0;
-guint g_live_poll_timer = 0;
-bool g_live_watch_active = false;
-std::vector<OverviewWindowStamp> g_live_window_stamps;
-
-static std::vector<OverviewWindowStamp>
-capture_live_window_stamps (void)
-{
-  std::vector<OvWindowInfo> windows;
-  EnumContext ctx{
-      nullptr, RECT{0, 0, 0, 0}, &windows,
-      /*vd_filter=*/false,
-      /*include_cloaked=*/true,
-      /*use_blacklist=*/get_config ().overview_window_blacklist,
-      /*filter_monitor=*/false,
-  };
-  EnumWindows (collect_windows, reinterpret_cast<LPARAM> (&ctx));
-
-  constexpr DWORD kFrameStyleMask =
-      WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_BORDER;
-  std::vector<OverviewWindowStamp> stamps;
-  stamps.reserve (windows.size ());
-  for (const OvWindowInfo &w : windows) {
-    OverviewWindowStamp s;
-    s.hwnd = w.hwnd;
-    s.monitor = MonitorFromWindow (w.hwnd, MONITOR_DEFAULTTONEAREST);
-    s.minimized = (IsIconic (w.hwnd) != FALSE);
-    s.cloaked = window_cloaked_flags (w.hwnd);
-    s.maximized = (IsZoomed (w.hwnd) != FALSE);
-    s.frame_style =
-        static_cast<DWORD> (GetWindowLongPtrW (w.hwnd, GWL_STYLE)) &
-        kFrameStyleMask;
-    s.workspace = ws::window_workspace (w.hwnd, s.monitor);
-    s.frame_rect = w.rect;
-    stamps.push_back (s);
-  }
-  return stamps;
-}
-
-static bool
-is_live_tracked_hwnd (HWND hwnd)
-{
-  for (const OverviewWindowStamp &s : g_live_window_stamps) {
-    if (s.hwnd == hwnd)
-      return true;
-  }
-  return false;
-}
-
 static bool
 any_open_view_busy_for_live_refresh (void)
 {
@@ -20945,27 +19974,6 @@ any_open_view_busy_for_live_refresh (void)
   return false;
 }
 
-static void reconcile_live_windows_now (void);
-
-static gboolean
-live_window_reconcile_cb (gpointer user_data G_GNUC_UNUSED)
-{
-  g_live_reconcile_timer = 0;
-  reconcile_live_windows_now ();
-  return G_SOURCE_REMOVE;
-}
-
-static void
-schedule_live_window_reconcile (guint delay_ms)
-{
-  if (!g_live_watch_active)
-    return;
-  if (g_live_reconcile_timer != 0)
-    g_source_remove (g_live_reconcile_timer);
-  g_live_reconcile_timer =
-      g_timeout_add (delay_ms, live_window_reconcile_cb, nullptr);
-}
-
 static bool
 any_view_visible_or_animating (void)
 {
@@ -20974,293 +19982,6 @@ any_view_visible_or_animating (void)
       return true;
   }
   return false;
-}
-
-static gboolean
-live_window_poll_cb (gpointer user_data G_GNUC_UNUSED)
-{
-  if (!g_live_watch_active) {
-    g_live_poll_timer = 0;
-    return G_SOURCE_REMOVE;
-  }
-  if (!overview_any_open ()) {
-    if (any_view_visible_or_animating ())
-      return G_SOURCE_CONTINUE;
-    g_live_poll_timer = 0;
-    stop_live_window_watch ();
-    return G_SOURCE_REMOVE;
-  }
-  if (g_live_reconcile_timer != 0)
-    return G_SOURCE_CONTINUE;
-  reconcile_live_windows_now ();
-  return G_SOURCE_CONTINUE;
-}
-
-static gint64 g_live_last_ws_switch_us = 0;
-static gint64 g_live_last_rebuild_us = 0;
-
-static void
-mark_ws_switch_settled_for_live_watch (void)
-{
-  g_live_last_ws_switch_us = g_get_monotonic_time ();
-  if (!g_live_watch_active)
-    return;
-  if (g_live_reconcile_timer != 0) {
-    g_source_remove (g_live_reconcile_timer);
-    g_live_reconcile_timer = 0;
-  }
-  g_live_window_stamps = capture_live_window_stamps ();
-}
-
-static bool g_live_stamps_deferred = false;
-
-static void
-populate_deferred_live_stamps_if_needed (void)
-{
-  if (g_live_watch_active && g_live_stamps_deferred && !any_view_animating ()) {
-    g_live_window_stamps = capture_live_window_stamps ();
-    g_live_stamps_deferred = false;
-  }
-}
-
-static void
-sync_live_window_stamps_after_rebuild (void)
-{
-  g_live_last_rebuild_us = g_get_monotonic_time ();
-  if (!g_live_watch_active)
-    return;
-  if (g_live_reconcile_timer != 0) {
-    g_source_remove (g_live_reconcile_timer);
-    g_live_reconcile_timer = 0;
-  }
-  g_live_stamps_deferred = false;
-  g_live_window_stamps = capture_live_window_stamps ();
-}
-
-static void
-reconcile_live_windows_now (void)
-{
-  if (!g_live_watch_active)
-    return;
-  if (!overview_any_open ()) {
-    if (!any_view_visible_or_animating ())
-      stop_live_window_watch ();
-    return;
-  }
-  if (any_open_view_busy_for_live_refresh ()) {
-    schedule_live_window_reconcile (120);
-    return;
-  }
-  std::vector<OverviewWindowStamp> current = capture_live_window_stamps ();
-  if (g_live_stamps_deferred) {
-    g_live_window_stamps = std::move (current);
-    g_live_stamps_deferred = false;
-    return;
-  }
-  if (!overview_window_stamps_changed (g_live_window_stamps, current))
-    return;
-  // Explorer flips DWM_CLOAKED_SHELL (0x2) on windows across desktops right
-  // after an Overview workspace switch or dynamic workspace rebuild. If ONLY
-  // shell-cloak bits changed within 1200ms of our own switch/rebuild, absorb
-  // the updated stamps without firing a spurious full overview rebuild.
-  const gint64 now_us = g_get_monotonic_time ();
-  const bool recent_ws_or_rebuild =
-      (g_live_last_ws_switch_us > 0 &&
-       (now_us - g_live_last_ws_switch_us) < 1200LL * 1000LL) ||
-      (g_live_last_rebuild_us > 0 &&
-       (now_us - g_live_last_rebuild_us) < 1200LL * 1000LL);
-  if (recent_ws_or_rebuild &&
-      !overview_window_stamps_changed_ignoring_shell_cloak (
-          g_live_window_stamps, current)) {
-    g_live_window_stamps = std::move (current);
-    return;
-  }
-  g_print ("[ov-live] refresh windows %zu -> %zu\n",
-           g_live_window_stamps.size (), current.size ());
-  g_live_window_stamps = std::move (current);
-  overview_refresh_all_open ();
-}
-
-static void CALLBACK
-on_overview_live_window_event (HWINEVENTHOOK hook G_GNUC_UNUSED,
-                               DWORD event,
-                               HWND hwnd,
-                               LONG idObject,
-                               LONG idChild,
-                               DWORD idEventThread G_GNUC_UNUSED,
-                               DWORD dwmsEventTime G_GNUC_UNUSED)
-{
-  if (!g_live_watch_active || !overview_any_open () || hwnd == nullptr ||
-      idObject != OBJID_WINDOW || idChild != CHILDID_SELF) {
-    return;
-  }
-
-  if (event == EVENT_OBJECT_DESTROY) {
-    if (is_live_tracked_hwnd (hwnd))
-      schedule_live_window_reconcile (120);
-    return;
-  }
-
-  if (is_our_process (hwnd))
-    return;
-  if ((GetWindowLongPtrW (hwnd, GWL_STYLE) & WS_CHILD) != 0)
-    return;
-
-  if (is_live_tracked_hwnd (hwnd)) {
-    // Routine title updates on already-tracked windows (e.g. browser tabs)
-    // do not alter window membership or preview layout.
-    if (event == EVENT_OBJECT_NAMECHANGE)
-      return;
-    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
-      // Only debounce geometry/style updates for windows on a monitor that is
-      // NOT covered by an open Overview (non-linked multi-monitor editing
-      // while another display is peeking/showing Overview).
-      HMONITOR wmon = MonitorFromWindow (hwnd, MONITOR_DEFAULTTONEAREST);
-      if (wmon != nullptr && find_open_view (wmon) == nullptr)
-        schedule_live_window_reconcile (180);
-      return;
-    }
-    if (event == EVENT_SYSTEM_MOVESIZEEND) {
-      schedule_live_window_reconcile (120);
-      return;
-    }
-    if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED)
-      restack_locked ();
-    schedule_live_window_reconcile (120);
-    return;
-  }
-
-  if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED ||
-      event == EVENT_OBJECT_NAMECHANGE || event == EVENT_SYSTEM_MINIMIZEEND) {
-    if (IsWindowVisible (hwnd) &&
-        (GetWindowLongPtrW (hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0) {
-      if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED)
-        restack_locked ();
-      schedule_live_window_reconcile (120);
-    }
-  }
-}
-
-static void
-start_live_window_watch (void)
-{
-  if (g_live_watch_active)
-    return;
-  g_live_watch_active = true;
-  if (any_view_animating ()) {
-    // Avoid a redundant synchronous EnumWindows + DWM attribute pass right
-    // inside Overview open setup; WinEvent hooks arm immediately and stamps
-    // materialize once the 250ms open animation settles.
-    g_live_window_stamps.clear ();
-    g_live_stamps_deferred = true;
-  } else {
-    g_live_window_stamps = capture_live_window_stamps ();
-    g_live_stamps_deferred = false;
-  }
-
-  const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
-  g_live_hook_obj = SetWinEventHook (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
-                                     nullptr, on_overview_live_window_event,
-                                     0, 0, flags);
-  g_live_hook_name = SetWinEventHook (EVENT_OBJECT_NAMECHANGE,
-                                      EVENT_OBJECT_NAMECHANGE, nullptr,
-                                      on_overview_live_window_event, 0, 0,
-                                      flags);
-  g_live_hook_cloak = SetWinEventHook (EVENT_OBJECT_CLOAKED,
-                                       EVENT_OBJECT_UNCLOAKED, nullptr,
-                                       on_overview_live_window_event, 0, 0,
-                                       flags);
-  g_live_hook_min = SetWinEventHook (EVENT_SYSTEM_MINIMIZESTART,
-                                     EVENT_SYSTEM_MINIMIZEEND, nullptr,
-                                     on_overview_live_window_event, 0, 0,
-                                     flags);
-  g_live_hook_movesize = SetWinEventHook (EVENT_SYSTEM_MOVESIZEEND,
-                                          EVENT_SYSTEM_MOVESIZEEND, nullptr,
-                                          on_overview_live_window_event, 0, 0,
-                                          flags);
-  g_live_hook_loc = SetWinEventHook (EVENT_OBJECT_LOCATIONCHANGE,
-                                     EVENT_OBJECT_LOCATIONCHANGE, nullptr,
-                                     on_overview_live_window_event, 0, 0,
-                                     flags);
-  if (g_live_poll_timer == 0)
-    g_live_poll_timer = g_timeout_add (750, live_window_poll_cb, nullptr);
-  g_print ("[ov-live] watch start windows=%zu hooks=%d%d%d%d%d%d\n",
-           g_live_window_stamps.size (),
-           g_live_hook_obj != nullptr ? 1 : 0,
-           g_live_hook_name != nullptr ? 1 : 0,
-           g_live_hook_cloak != nullptr ? 1 : 0,
-           g_live_hook_min != nullptr ? 1 : 0,
-           g_live_hook_movesize != nullptr ? 1 : 0,
-           g_live_hook_loc != nullptr ? 1 : 0);
-}
-
-static void
-stop_live_window_watch (void)
-{
-  const bool was_active = g_live_watch_active;
-  g_live_watch_active = false;
-  if (g_live_reconcile_timer != 0) {
-    g_source_remove (g_live_reconcile_timer);
-    g_live_reconcile_timer = 0;
-  }
-  if (g_live_poll_timer != 0) {
-    g_source_remove (g_live_poll_timer);
-    g_live_poll_timer = 0;
-  }
-  if (g_live_hook_obj != nullptr) {
-    UnhookWinEvent (g_live_hook_obj);
-    g_live_hook_obj = nullptr;
-  }
-  if (g_live_hook_name != nullptr) {
-    UnhookWinEvent (g_live_hook_name);
-    g_live_hook_name = nullptr;
-  }
-  if (g_live_hook_cloak != nullptr) {
-    UnhookWinEvent (g_live_hook_cloak);
-    g_live_hook_cloak = nullptr;
-  }
-  if (g_live_hook_min != nullptr) {
-    UnhookWinEvent (g_live_hook_min);
-    g_live_hook_min = nullptr;
-  }
-  if (g_live_hook_movesize != nullptr) {
-    UnhookWinEvent (g_live_hook_movesize);
-    g_live_hook_movesize = nullptr;
-  }
-  if (g_live_hook_loc != nullptr) {
-    UnhookWinEvent (g_live_hook_loc);
-    g_live_hook_loc = nullptr;
-  }
-  g_live_window_stamps.clear ();
-  g_live_stamps_deferred = false;
-  if (was_active)
-    g_print ("[ov-live] watch stop\n");
-}
-
-static void
-sync_live_window_watch (bool refresh_if_already_watching)
-{
-  if (overview_any_open ()) {
-    const bool was_active = g_live_watch_active;
-    start_live_window_watch ();
-    if (was_active && refresh_if_already_watching) {
-      if (any_view_animating ()) {
-        g_live_stamps_deferred = true;
-      } else {
-        g_live_stamps_deferred = false;
-        g_live_window_stamps = capture_live_window_stamps ();
-      }
-    }
-  } else if (!any_view_visible_or_animating ()) {
-    stop_live_window_watch ();
-  }
-}
-
-static void
-refresh_live_window_stamps_if_watching (void)
-{
-  if (g_live_watch_active)
-    g_live_window_stamps = capture_live_window_stamps ();
 }
 
 }  // namespace
@@ -21288,6 +20009,15 @@ overview_init (HWND panel_hwnd)
   add_config_listener (on_overview_config_changed_global, nullptr);
   winome_shell_panel_set_unhide_painted_cb (on_panel_unhide_painted_global);
 
+  overview_live_watch_set_host_callbacks (OverviewLiveWatchCallbacks{
+      overview_any_open,
+      any_view_visible_or_animating,
+      any_view_animating,
+      any_open_view_busy_for_live_refresh,
+      [] (HMONITOR mon) -> bool { return find_open_view (mon) != nullptr; },
+      restack_locked,
+      overview_refresh_all_open,
+  });
   overview_native_popups_set_reclaim_focus_cb (
       reclaim_overview_focus_after_taskview_dismiss);
   overview_wallpaper_set_host_callbacks (OverviewWallpaperHostCallbacks{
@@ -21715,7 +20445,7 @@ overview_is_hwnd (HWND hwnd)
   if (hwnd == nullptr)
     return false;
   return is_any_overview_view_hwnd (hwnd) || hwnd == g_chrome_hwnd ||
-         hwnd == l5_chrome_hwnd () || hwnd == g_drag_ghost_hwnd;
+         hwnd == l5_chrome_hwnd () || hwnd == drag_ghost_hwnd ();
 }
 
 bool
