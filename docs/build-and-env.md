@@ -12,7 +12,7 @@ WINOME 在 Windows 下使用 MSYS2（UCRT64 工具链 + GTK4）进行开发与�
 | Meson | 1.12.1 | `<MSYS2_ROOT>\ucrt64\bin\meson.exe` |
 | Ninja | 1.13.2 | `<MSYS2_ROOT>\ucrt64\bin\ninja.exe` |
 | pkg-config | 3.0.11 | `<MSYS2_ROOT>\ucrt64\bin\pkg-config.exe` |
-| sassc | 3.6.2 | `<MSYS2_ROOT>\ucrt64\bin\sassc.exe` |
+| Python 3 | 3.12+ | `<MSYS2_ROOT>\ucrt64\bin\python3.exe` |
 
 ### 推荐环境变量
 
@@ -26,9 +26,9 @@ WINOME 在 Windows 下使用 MSYS2（UCRT64 工具链 + GTK4）进行开发与�
 pacman -S mingw-w64-ucrt-x86_64-gtk4 mingw-w64-ucrt-x86_64-libadwaita \
           mingw-w64-ucrt-x86_64-pkgconf mingw-w64-ucrt-x86_64-meson \
           mingw-w64-ucrt-x86_64-ninja mingw-w64-ucrt-x86_64-gcc \
-          mingw-w64-ucrt-x86_64-libepoxy mingw-w64-ucrt-x86_64-librsvg \
-          mingw-w64-ucrt-x86_64-sqlite3 mingw-w64-ucrt-x86_64-adwaita-icon-theme \
-          mingw-w64-ucrt-x86_64-make
+          mingw-w64-ucrt-x86_64-python mingw-w64-ucrt-x86_64-libepoxy \
+          mingw-w64-ucrt-x86_64-librsvg mingw-w64-ucrt-x86_64-sqlite3 \
+          mingw-w64-ucrt-x86_64-adwaita-icon-theme mingw-w64-ucrt-x86_64-make
 ```
 
 ### 调用方式
@@ -46,7 +46,7 @@ C:\msys64\usr\bin\bash.exe -lc 'export PATH=/ucrt64/bin:$PATH && ...'
 ## 构建方案（`build.sh`）
 
 <!-- excerpt:start -->
-如果你想从源码编译或参与开发，只需准备 Windows 下的 MSYS2（UCRT64 + GTK4）环境，运行仓库根目录的 `./build.sh release` 即可一键编译约 4.8 MB 的发布版程序，并可通过 `./package.sh` 直接打出完整绿色便携包。
+如果你想从源码编译或参与开发，只需准备 Windows 下的 MSYS2（UCRT64 + GTK4）环境，运行仓库根目录的 `./build.sh release` 即可一键编译约 6.2 MB 的发布版主程序，并可通过 `./package.sh` 直接打出完整绿色便携包。
 <!-- excerpt:end -->
 
 仓库根目录即 Meson 主工程目录，统一使用根目录的交互式构建脚本 [build.sh](../build.sh)：
@@ -69,7 +69,7 @@ C:\msys64\usr\bin\bash.exe -lc 'export PATH=/ucrt64/bin:$PATH && ...'
 - **手动指定**：通过 `./build.sh <方案> -v <version>`、`./package.sh --version <version>` 或 `meson setup -Dwinome_version=<version>` 传入，允许任意语义化/自定义版本（可选前导 `v` 自动剥离，例如 `v0.4.0` → `0.4.0`）。
 - **GitHub 自动注入**：`.github/workflows/ci.yml` 在分支/PR 构建时解析一次时间戳写入 `WINOME_VERSION`，测试与发布两套构建共用同一版本；`v*` 标签触发 `.github/workflows/release.yml` 时，工作流会 checkout 该标签、剥离 `v` 前缀并把标签版本注入 `WINOME_VERSION`；`workflow_dispatch` 也可手动传入 `tag`。
 - **全链路同步位置**：`winome-version.h`、`winome.exe` / `winome-worker.exe` / `winome-settings.exe` / `winome-ctl.exe` 的 Win32 PE `VERSIONINFO` 资源、`--version` CLI 输出、IPC `ping` / `status` JSON、`Settings -> System -> About`、排障压缩包 `system-info.txt` 以及便携包 `VERSION.txt` / `README.txt`。
-- **自动校验**：`package.sh`（`./build.sh release` 的打包步骤）在生成 zip 前会自动调用 `tools/check-version-sync.sh <version>`，逐项比对头文件、两个 EXE 的 PE 资源、两个 CLI 输出与便携包元数据；CI 的两个 workflow 在打包后也执行同一脚本，任意位置不一致即失败。也可手动运行：
+- **自动校验**：`package.sh`（`./build.sh release` 的打包步骤）在生成 zip 前会自动调用 `tools/check-version-sync.sh <version>`，逐项比对头文件、全部 4 个 EXE（`winome.exe` / `winome-ctl.exe` / `winome-worker.exe` / `winome-settings.exe`）的 PE 资源与 `--version` CLI 输出及便携包元数据；CI 的两个 workflow 在打包后也执行同一脚本，任意位置不一致即失败。也可手动运行：
   ```bash
   bash tools/check-version-sync.sh 0.4.0
   bash tools/check-version-sync.sh 20261129-041103
@@ -77,8 +77,8 @@ C:\msys64\usr\bin\bash.exe -lc 'export PATH=/ucrt64/bin:$PATH && ...'
 
 | 方案 | 配置 | 构建目录 | 实测产物基线 | 说明 |
 |------|------|----------|--------------|------|
-| `release` | `release` + LTO + `NDEBUG` | `build-release/` | ~4.8MB | 最小体积、最快指令 |
-| `test` | `debugoptimized` | `build/` | ~43MB | 项目默认，保留 `g_print` 诊断日志与断言 |
+| `release` | `release` + LTO + `NDEBUG` | `build-release/` | ~6.2MB | 最小体积、最快指令 |
+| `test` | `debugoptimized` | `build/` | ~85MB | 项目默认，保留 `g_print` 诊断日志、断言与完整调试符号 |
 | `debug` | `debug` (`-O0 -g`) | `build-debug/` | — | GDB 友好 |
 
 三方案使用**独立构建目录**，切换互不触发重编；LTO 安全（COM 接口走运行时 `vcall` 裸函数指针，链接器无法去虚拟化）。
@@ -88,7 +88,7 @@ C:\msys64\usr\bin\bash.exe -lc 'export PATH=/ucrt64/bin:$PATH && ...'
 线上站点 `https://aoe20000.github.io/WINOME/` 的顶栏版本标签（`docs/index.html` 中的 `#brandVersionTag`）与构建版本使用同一套解析逻辑：
 
 - **部署时注入**：[.github/workflows/pages.yml](../.github/workflows/pages.yml) 先把 `docs/` 复制到 `_site/`，再调用 [.github/scripts/inject-site-version.py](../.github/scripts/inject-site-version.py) 把标签改写为 `v<version>`；`docs/index.html` 中的静态值仅作为分支 Pages / 本地直接打开的兜底。
-- **版本来源**：`release: published` 事件取 `github.event.release.tag_name`；`v*` 标签推送取 `github.ref_name`；`docs/**` 推送或手动触发时取 `git describe --tags --abbrev=0`（最近可达标签）。以上都交给 `resolve-version.py` 去 `v` 前缀后处理，仓库没有标签时显示 `dev`。
+- **版本来源**：`release: published` 事件取 `github.event.release.tag_name`；`v*` 标签推送取 `github.ref_name`；`docs/**` 推送或手动触发时优先取 `git tag -l 'v*' --sort=-v:refname | head -n 1`（按语义版本号最高 `v*` 标签，为空时再回退 `git describe --tags --abbrev=0`）。以上都交给 `resolve-version.py` 去 `v` 前缀后处理，仓库没有标签时显示 `dev`。
 - **触发时机**：`docs/**` 变更推送到 `main`、`v*` 标签推送（发布主路径）、GitHub Release 发布、`workflow_dispatch` 手动触发。注意：由 `GITHUB_TOKEN` 自动创建的 Release 不会再触发下游工作流，因此站点版本跟随发布的主路径是标签推送。
 - **一次性设置**：仓库 `Settings -> Pages -> Build and deployment -> Source` 需要选择 **GitHub Actions**（尚未启用 Pages 时先启用）；同时 `Settings -> Environments -> github-pages -> Deployment branches and tags` 需要允许 `main` 分支与 `v*` 标签，否则标签触发的部署会被环境保护规则拒绝。若仍是分支部署，工作流会检测到并在日志中给出 notice 后跳过部署（不会失败）；切换后手动运行一次该工作流即可发布。
 - **本地预览注入效果**：

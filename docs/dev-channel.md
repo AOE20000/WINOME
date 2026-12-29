@@ -7,13 +7,13 @@ WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、
 ## 1. 前置条件与接入入口
 
 <!-- excerpt:start -->
-在设置（`多任务与桌面`）开启 **Developer Mode** 后，即可通过 `winome-ctl.exe`、Looking Glass 控制台（`Alt+F2` 输入 `lg`）或独立/插件绑定的磁盘 DEV 模块，调用 36 项界面与系统调试原语（`dev.*`）、命名样式层（`gtk.css layer=...`）、自动化测试（`test.*`）以及后台服务直连命令（`service`）。
+在设置（`多任务与桌面`）开启 **Developer Mode** 后，即可通过 `winome-ctl.exe`、Looking Glass 控制台（`Alt+F2` 输入 `lg`）或独立/插件绑定的磁盘 DEV 模块，调用全通道界面与系统调试原语（`dev.help` 清单 37 项 + `shell.osd`）、命名样式层（`gtk.css layer=...`）、自动化测试（`test.*`）以及后台服务直连命令（`service`）。
 <!-- excerpt:end -->
 
 ### 1.1 启用开发者模式与安全门控
 
-- `dev.*`、`dev.module.*` 与 `test.*` 均受配置项 `developer_mode` 门控；当 `developer_mode` 为 `false` 时，调用将直接返回 `{"ok":false,"error":"developer_mode is disabled"}`。
-- **IPC 跨 IL 权限与插件 Job 围栏**：所有管理与写操作指令（`run.exec`、`config.set`、`config.reload`、`dev.*`、`dev.module.*`、`plugin.*`、`logs.clear`、`subsystem.trip`、`quit`）均强制校验调用方完整性级别或可信 `winome-settings.exe` 身份；同时通过内核 `IsProcessInJob` 拒绝任何插件沙盒内子进程绕过 stdio 宿主机直连 Named Pipe（返回 `plugin_ipc_bypass_denied`），且 `reload_config()` 在运行期锁存特权字段，防止磁盘篡改 `config.json` 自行开启 `developer_mode` 或授权 `dev_allowed_plugins`。
+- `dev.*`、`dev.module.run` 与 `test.*` 均受配置项 `developer_mode` 门控：当 `developer_mode` 为 `false` 时，`dev.*` 返回 `{"ok":false,"error":"developer_mode is disabled"}`，`test.*` 返回 `{"ok":false,"error":"developer_mode_required"}`，`dev.module.run` 返回 `{"ok":false,"error":"dev modules require developer_mode=true"}`（`dev.module.list` 只读查询不受该开关门控）。
+- **IPC 跨 IL 权限与插件 Job 围栏**：所有管理与写操作指令（`run.exec`、`config.set` 中的特权键 `developer_mode`/`deelevate_launched_apps`/`auto_elevate`、`config.reload`、`dev.*`、`dev.module.*` 写操作、`plugin.*`、`logs.clear`、`subsystem.trip`、`quit`）均强制校验调用方完整性级别或可信 `winome-settings.exe` 身份（普通配置键允许同会话非插件客户端修改）；同时通过内核 `IsProcessInJob` 拒绝任何插件沙盒内子进程绕过 stdio 宿主机直连 Named Pipe（返回 `plugin_ipc_bypass_denied`），且 `reload_config()` 在运行期锁存特权字段，防止磁盘篡改 `config.json` 自行开启 `developer_mode` 或授权 `dev_allowed_plugins`。
 - 开启方式：
   - UI：在独立设置应用 **多任务与桌面（Multitasking）** 中开启 **开发者模式（Developer Mode）**；
   - CLI（提权终端）：`winome-ctl.exe config set developer_mode true`。
@@ -25,7 +25,7 @@ WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、
 2. **Looking Glass Command 页**
    - 开启开发者模式后通过 `Alt+F2` 输入 `lg` 或运行 `winome-ctl.exe lg` 打开 Looking Glass，在 Command 页可直接输入 `dev.help`、`dev.op ...`、`dev.batch ...`、`test.trigger ...` 等指令。
 3. **磁盘 DEV 模块（独立或插件附带）**
-   - 统一存放于 `%LOCALAPPDATA%\WINOME\plugins\`：独立模块位于 `<id>/module.json`，插件附带模块位于 `<plugin-id>/modules/<mod-id>.json`。支持 `commands` + `cleanup_commands`、独立命名样式层（`gtk.css layer=<name>`）及触发器（`manual` / `startup` / `overview_open` / `wallpaper_changed` / `theme_changed` / `fullscreen_changed` / `session_unlock` / `power_changed`），可在 **设置 → 扩展** 一键启用、手动执行（`dev.module.run`）或停止并清理效果（`dev.module.stop`）。
+   - 统一存放于 `%LOCALAPPDATA%\WINOME\plugins\`：独立模块位于 `<id>/module.json`，插件附带模块位于 `<plugin-id>/modules/<mod-id>.json`。支持 `commands` + `cleanup_commands`、独立命名样式层（`gtk.css layer=<name>`）及 9 种触发器（`manual` / `startup` / `overview_open` / `desktop_changed` / `wallpaper_changed` / `theme_changed` / `fullscreen_changed` / `session_unlock` / `power_changed`），可在 **设置 → 扩展** 一键启用、手动执行（`dev.module.run`）或停止并清理效果（`dev.module.stop`）。
 4. **原始 JSON 透传**
    - 使用 `winome-ctl.exe cmd '{"cmd":"..."}'` 直接向 IPC 服务投递 JSON 请求。
 
@@ -42,7 +42,7 @@ WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、
 | `not_running` | `ERROR_FILE_NOT_FOUND` (2) / `ERROR_PATH_NOT_FOUND` (3) | `winome.exe` 未启动或管道尚未创建 |
 | `ipc_access_denied` | `ERROR_ACCESS_DENIED` (5) / `ERROR_PRIVILEGE_NOT_HELD` (1314) | 命令执行环境或沙箱禁止访问命名管道（并非壳体崩溃），请在沙箱外或同用户会话运行 |
 | `ipc_pipe_busy_timeout` | `ERROR_PIPE_BUSY` (231) 超出连接等待时间 | 并发请求排队超过连接期限 |
-| `ipc_reply_timeout` | 等待服务端响应超时（`dev` / `test` 超时 60s，常规命令 3s） | 主线程阻塞或批处理等待超时 |
+| `ipc_reply_timeout` | 等待服务端响应超时（连接超时 `dev`/`test` 60s、常规 3s；回复截止为连接超时 2 倍即 120s / 6s） | 主线程阻塞或批处理等待超时 |
 | `ipc_error` | 其它 Win32 错误（如 `ERROR_BROKEN_PIPE` 109） | 对端异常断开或读取失败，结合 `gle` 排查 |
 
 ### 2.2 `status` 进程识别与 `inspect panel`
@@ -147,7 +147,7 @@ winome-ctl.exe dev batch --file script.ops [--logs] [--stop-on-error] [--summary
 
 ---
 
-### 3.5 `shell`：WINOME 子系统直调（9 个 op）
+### 3.5 `shell`：WINOME 子系统直调（9 个标准 op + `shell.osd`）
 
 | op | 参数与默认值 | 说明 |
 |---|---|---|
@@ -160,14 +160,16 @@ winome-ctl.exe dev batch --file script.ops [--logs] [--stop-on-error] [--summary
 | `shell.flag` | `name=zorder_trace\|hotkey_trace\|ipc_trace\|frame_overlay` `[value=true]` | 动态开关调试追踪标志，并返回完整 `debug_flags` 状态 |
 | `shell.fullscreen` | `action=eval` | 立即触发一次全屏状态评估 `evaluate_fullscreen_state()` |
 | `shell.win_tap` | 无 | 触发一次内部裸 `Win` 键点击模拟 `simulate_bare_win_tap()` |
+| `shell.osd` | `kind=volume\|mute\|brightness\|workspace\|hide\|status` `[value=..]` `[muted=..]` `[active=.. count=..]` | 直接触发、隐藏或查询原生 OSD 弹窗状态 |
 
 ---
 
-### 3.6 `telemetry`：遥测与日志（4 个 op）
+### 3.6 `telemetry`：遥测、层级快照与日志（5 个 op）
 
 | op | 参数与默认值 | 说明 |
 |---|---|---|
 | `perf.snapshot` | 无 | 返回当前进程工作集/私有字节/GDI/USER 句柄计数、启动阶段耗时与概览帧率统计 |
+| `zorder.snapshot` | 无 | 返回 `ShellLayerManager` 实时窗口层级清单、`dcomp_anchor_order` 与自动契约违例诊断 |
 | `log.tail` | `[count=40]` `[tag=..]` | 读取环形缓冲区最近日志（`count` 1..512，可按 `tag` 过滤） |
 | `log.clear` | 无 | 清空内存调试日志环形缓冲区 |
 | `sleep` | `[ms=100]` | 同步等待指定毫秒（0..30000ms），常用于 `dev batch` 步骤间稳定等待 |
@@ -180,7 +182,7 @@ winome-ctl.exe dev batch --file script.ops [--logs] [--stop-on-error] [--summary
 
 | 子命令 | 用法与说明 |
 |---|---|
-| `test trigger` | `winome-ctl.exe test trigger <action> [--wait ms] [--tag T]`（默认 `wait_ms=450`）。内置动作：`win_tap_os`、`win_tap`、`esc_os`、`overview_open`、`overview_close`、`desktop_next`、`desktop_prev`、`desktop_switch:<index>` |
+| `test trigger` | `winome-ctl.exe test trigger <action> [--wait ms] [--tag T]`（默认 `wait_ms=450`）。内置动作：`win_tap_os`、`win_tap`、`esc_os`、`overview_open`、`overview_close`、`overview_toggle`、`overview_grid`（别名 `overview_app_grid`）、`hot_corner`、`desktop_next`、`desktop_prev`、`desktop_switch:<index>`、`sleep:<ms>` |
 | `test run` | `winome-ctl.exe test run (--steps CSV \| --preset P) [--gap ms] [--settle ms] [--repeat N] [--tag T]`。内置预设 P 包括：`slow-double-win`（默认间隔 380ms）、`slow-double-win-internal`（380ms）、`fast-double-win`（120ms）、`overview-cycle`（500ms）、`overview-bench`（450ms，打开并切换至应用网格后 `esc_os` 收起） |
 | `test begin` / `test end` | 跨多条外部命令开启与结束聚合追踪会话，在 `test end` 汇总整段增量遥测与日志 |
 

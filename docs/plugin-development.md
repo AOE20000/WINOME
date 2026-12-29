@@ -13,7 +13,7 @@ WINOME 采用 **进程外 stdio JSON 插件宿主**（`src/plugin-host.cpp`）�
    - 插件 **不能** 以常驻管理员身份运行；若扩展在用户主动点击后确需一次性提权操作（如写入受保护硬件参数），应由扩展拉起短生命周期的原生 UAC Helper（触发系统确认弹窗），或经由受控 DEV Broker 执行白名单原语。
    - 插件 **不能** 自行修改磁盘 `config.json` 将自己追加到 `dev_allowed_plugins`（`reload_config()` 运行期锁存特权字段，且内核级 `IsProcessInJob` 围栏会直接拒绝插件私连 `\\.\pipe\WINOME_Shell_IPC`）。所有 `dev.*` 调用必须同时满足：**用户在设置中心手动开启 Developer Mode** + **用户在「扩展」页显式授权该插件** + **插件 `manifest.json` 声明对应 `dev:<prefix>` 范围**。
 3. **限流与熔断**：
-   - 速率限制：单插件 stdin/stdout 入站限流 **30 msg/s**，超限返回 `{"type":"error","code":"rate_limited"}`。
+   - 速率限制：单插件 stdin/stdout 入站限流 **30 msg/s**，超限返回 `{"type":"error","code":"rate_limited","op":"<msg.type>"}`。
    - 崩溃熔断：60 秒内连续异常退出 **3 次** 自动进入 `Tripped` 熔断态，防止拖垮桌面壳层。
 
 ---
@@ -60,8 +60,10 @@ WINOME 采用 **进程外 stdio JSON 插件宿主**（`src/plugin-host.cpp`）�
 | `tray` | `tray.popover_header`、`tray.popover_footer` |
 | `settings` | `settings.panel`、`settings.prefs`、`settings.group:<panel_id>` |
 | `ui.slots` | 通用声明式 UI 槽位聚合权限 |
-| `shell.events` | 订阅只读宿主事件总线（含 `overview.changed`、`popover.changed`、`theme.changed`、`fullscreen.changed` 等） |
-| `desktop.read` / `overview.read` / `window.read` | 工作区、概览状态、前景窗口变化事件 |
+| `ui.dialog` | 弹出原生风格模态对话框（`ui.dialog.show`） |
+| `shell.events` | 订阅壳层只读事件总线（`overview.changed`、`popover.changed`、`wallpaper.changed`、`monitors.changed`、`theme.changed`、`fullscreen.changed`、`session.lock`） |
+| `system.events` | 订阅系统状态只读事件总线（`power.changed`、`network.changed`、`media.changed`；也可按需单独申请 `power.read` / `network.read` / `media.read`） |
+| `desktop.read` / `overview.read` / `window.read` / `wallpaper.read` / `monitors.read` / `theme.read` / `fullscreen.read` / `session.read` | 细粒度工作区、概览、前景窗口及壳层只读状态事件 |
 | `notify` | 发送原生桌面通知（`type: "notify"`） |
 | `dev` / `dev:<prefix>` | 声明所需 DEV 原语范围（如 `dev:gtk.css`、`dev:win.`），需用户在设置中心手动授权后生效；详见 [dev-channel.md](dev-channel.md) |
 
@@ -194,15 +196,15 @@ WINOME 采用 **进程外 stdio JSON 插件宿主**（`src/plugin-host.cpp`）�
 | `overview.changed` | `state` (`hidden` / `window_picker` / `app_grid` / `search`) | `shell.events` 或 `overview.read` |
 | `overview.search_changed` | `query`（100ms 防抖实时输入文本） | `search.query` / `search` / `shell.events` |
 | `popover.changed` | `popover` (`quick_settings` / `calendar` / `tray` / `ime` / `none`) | `shell.events` |
-| `wallpaper.changed` | `monitor`, `path`, `color` | `shell.events` |
-| `monitors.changed` | `count`, `primary_w`, `primary_h`, `panel_height` | `shell.events` |
-| `theme.changed` | `mode`, `follow_accent`, `accent_rgb` | `shell.events` |
-| `fullscreen.changed` | `active`, `game_quiet`, `process` | `shell.events` |
-| `session.lock_changed` | `locked` | `shell.events` |
-| `foreground.changed` | `hwnd`, `pid`, `process`, `class`, `title`, `maximized` | `window.read` |
-| `power.changed` | `has_battery`, `percent`, `charging`, `power_mode` | `shell.events` |
-| `network.changed` | `connected`, `wifi_enabled`, `wifi_connected`, `name`, `signal` | `shell.events` |
-| `media.changed` | `active`, `playing`, `title`, `artist`, `album`, `app_id` | `shell.events` |
+| `wallpaper.changed` | `monitor_id`, `path`, `color` | `shell.events` 或 `wallpaper.read` |
+| `monitors.changed` | `count`, `primary_width`, `primary_height`, `panel_height` | `shell.events` 或 `monitors.read` |
+| `theme.changed` | `mode`, `follow_accent`, `accent`（`#RRGGBB`） | `shell.events` 或 `theme.read` |
+| `fullscreen.changed` | `active`, `game_quiet`, `process_name` | `shell.events` 或 `fullscreen.read` |
+| `session.lock` | `locked` | `shell.events` 或 `session.read` |
+| `foreground.changed` | `hwnd`, `pid`, `process_name`, `class_name`, `title`, `maximized` | `window.read` |
+| `power.changed` | `has_battery`, `percent`, `charging`, `power_mode` | `system.events` 或 `power.read` |
+| `network.changed` | `connected`, `wifi_enabled`, `wifi_connected`, `name`, `signal` | `system.events` 或 `network.read` |
+| `media.changed` | `active`, `playing`, `title`, `artist`, `album`, `app_id` | `system.events` 或 `media.read` |
 
 ---
 

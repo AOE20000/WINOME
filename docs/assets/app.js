@@ -149,7 +149,7 @@
     req_perm_l: "Permissions",
     req_perm_v: "Administrator required to hide the taskbar and manage elevated windows",
     req_vd_l: "Workspaces",
-    req_vd_v: "Native virtual desktops on Win11 22621+; automatic built-in fallback on earlier builds",
+    req_vd_v: "Native virtual desktops on Win10 17763+ / Win11; automatic built-in fallback when unavailable",
     req_av_l: "SmartScreen",
     req_av_v:
       'Unsigned open-source binary; if SmartScreen prompts on first run, verify the GitHub Release and choose "Run anyway"',

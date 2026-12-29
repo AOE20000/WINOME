@@ -31,15 +31,15 @@
 | <kbd>Win</kbd> + <kbd>Tab</kbd> / <kbd>Ctrl</kbd> + <kbd>Esc</kbd> | Open Windows Start Menu |
 | <kbd>Win</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Switch to previous / next workspace |
 | <kbd>Win</kbd> + <kbd>Shift</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | Move current window to adjacent workspace and follow |
-| <kbd>Alt</kbd> + <kbd>F2</kbd> | Open GNOME Run dialog (<kbd>Ctrl</kbd> + <kbd>Enter</kbd> launches an always-on-top terminal; supports `lg` / `r` / `restart` / `quit`) |
-| <kbd>Win</kbd> + <kbd>X</kbd> | Open GNOME-style power & system menu (can switch back to native menu in Settings) |
+| <kbd>Alt</kbd> + <kbd>F2</kbd> | Open standalone GNOME Run dialog (<kbd>Ctrl</kbd> + <kbd>Enter</kbd> launches an always-on-top terminal; supports `r` / `restart` / `rt` / `reload` / `quit` / `debugexit` / `settings`, plus `lg` in Developer Mode) |
+| <kbd>Win</kbd> + <kbd>X</kbd> | Passes through to the native Windows menu by default (enable GNOME-style menu in Settings) |
 | <kbd>Shift</kbd> + Scroll / Two-finger swipe (in Overview) | Preview multi-monitor workspaces; click a window to move it to the current monitor |
 
 ---
 
 ## Building from Source
 
-Requirements: Windows 10/11 x64 + **MSYS2 UCRT64** (GTK4, libadwaita, GCC, Meson, Ninja, sassc). For detailed instructions and known build issues, see the [Development Environment & Build Guide](docs/build-and-env.md).
+Requirements: Windows 10/11 x64 + **MSYS2 UCRT64** (GTK4, libadwaita, GCC, Meson, Ninja, Python 3). For detailed instructions and known build issues, see the [Development Environment & Build Guide](docs/build-and-env.md).
 
 ```bash
 ./build.sh release                      # Production build (LTO + NDEBUG -> build-release/bin/)

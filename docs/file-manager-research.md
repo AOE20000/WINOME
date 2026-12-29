@@ -1,6 +1,6 @@
 # Windows 独立文件管理器技术调研与参考仓库索引
 
-> 本文归档「不依赖微软高层方案 / 避开导致卡顿的微软方案 / 借鉴 Go 家庭存储项目架构」的完整技术调研结论，并索引已拉取至 `upstream/` 的 8 个参考仓库。本文件为独立新增调研文档，未改动仓库现有代码与文档。
+> 本文归档「不依赖微软高层方案 / 避开导致卡顿的微软方案 / 借鉴 Go 家庭存储项目架构」的完整技术调研结论，并索引已拉取至 `upstream/` 的 8 个参考仓库。
 
 ---
 
@@ -71,8 +71,8 @@ Windows Vista 及以上在每个卷 `X:\$Recycle.Bin\<用户SID>\` 下存放成�
 
 基于本机 `E:\msys64\ucrt64` 实查结果（与 [package.sh](../package.sh) 打包链路一致）：
 
-- **已安装**：`gtk4` (`4.22.4-1`)、`glib2` (`2.88.3-1`)、`adwaita-icon-theme` (`50.0-1`)、`shared-mime-info` (`2.5.1-1`，数据位于 `/ucrt64/share/mime/`，含 `mime.cache`/`globs2`/`magic`/`subclasses`/`icons`)、`librsvg` (`2.62.3-1`)、`libwebp` (`1.6.0-1`)、`gstreamer` (`1.28.6-1`)、`sqlite3` (`3.53.4-1`)、`libcurl` (`8.21.0-1`)、`libssh2` (`1.11.1-1`)
-- **UCRT64 源内可直接安装**：`libadwaita` (`1.9.3-1`)、`libarchive` (`3.8.9-2`)、`poppler` (`26.07.0-1`)、`ffmpeg` (`9.0.1-1`)、`libheif` (`1.23.1-3`)、`libavif` (`1.4.2-1`)、`libraw` (`0.22.2-1`)、`libssh` (`0.12.2-1`)、`libpeas2` (`2.2.1-1`)、`file` (`5.48-1`)、`7zip` (`26.02-1`)
+- **已安装**：`gtk4` (`4.24.2`)、`libadwaita` (`1.10.0`，已由 `winome-settings.exe` 链接)、`glib2` (`2.90.2`)、`adwaita-icon-theme` (`50.0-1`)、`shared-mime-info` (`2.5.1-1`，数据位于 `/ucrt64/share/mime/`，含 `mime.cache`/`globs2`/`magic`/`subclasses`/`icons`)、`librsvg` (`2.62.3-1`)、`libwebp` (`1.6.0-1`)、`gstreamer` (`1.28.6-1`)、`sqlite3` (`3.54.1`)、`libcurl` (`8.21.0-1`)、`libssh2` (`1.11.1-1`)
+- **UCRT64 源内可直接安装**：`libarchive` (`3.8.9-2`)、`poppler` (`26.07.0-1`)、`ffmpeg` (`9.0.1-1`)、`libheif` (`1.23.1-3`)、`libavif` (`1.4.2-1`)、`libraw` (`0.22.2-1`)、`libssh` (`0.12.2-1`)、`libpeas2` (`2.2.1-1`)、`file` (`5.48-1`)、`7zip` (`26.02-1`)
 - **UCRT64 源内未预置（需源码引入或外置）**：`libsmb2`、`libmtp`、`WinFsp`、`glycin`、`tinysparql`
 
 ---

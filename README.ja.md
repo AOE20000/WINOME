@@ -31,15 +31,15 @@
 | <kbd>Win</kbd> + <kbd>Tab</kbd> / <kbd>Ctrl</kbd> + <kbd>Esc</kbd> | Windows スタートメニューを開く |
 | <kbd>Win</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | 前 / 次のワークスペースへ切り替え |
 | <kbd>Win</kbd> + <kbd>Shift</kbd> + <kbd>PgUp</kbd> / <kbd>PgDn</kbd> | 現在のウィンドウを隣接するワークスペースへ移動して追従 |
-| <kbd>Alt</kbd> + <kbd>F2</kbd> | GNOME 実行ダイアログを開く（<kbd>Ctrl</kbd> + <kbd>Enter</kbd> でターミナルを最前面起動；`lg` / `r` / `restart` / `quit` に対応） |
-| <kbd>Win</kbd> + <kbd>X</kbd> | GNOME 風の電源・システムメニューを開く（設定からネイティブメニューへ切替可能） |
+| <kbd>Alt</kbd> + <kbd>F2</kbd> | 独立した GNOME 実行ダイアログを開く（<kbd>Ctrl</kbd> + <kbd>Enter</kbd> でターミナルを最前面起動；`r` / `restart` / `rt` / `reload` / `quit` / `debugexit` / `settings`、開発者モードでは `lg` に対応） |
+| <kbd>Win</kbd> + <kbd>X</kbd> | 既定では Windows ネイティブメニューを透過（設定から GNOME 風メニューを有効化可能） |
 | <kbd>Shift</kbd> + ホイール / 2本指スワイプ（オーバービュー内） | マルチモニターのワークスペースをプレビューし、クリックでウィンドウを現在の画面へ移動 |
 
 ---
 
 ## ソースからのビルド
 
-動作・ビルド環境：Windows 10/11 x64 + **MSYS2 UCRT64**（GTK4、libadwaita、GCC、Meson、Ninja、sassc）。詳細な手順と既知のビルド問題については [開発環境・ビルドガイド](docs/build-and-env.md) を参照してください。
+動作・ビルド環境：Windows 10/11 x64 + **MSYS2 UCRT64**（GTK4、libadwaita、GCC、Meson、Ninja、Python 3）。詳細な手順と既知のビルド問題については [開発環境・ビルドガイド](docs/build-and-env.md) を参照してください。
 
 ```bash
 ./build.sh release                      # リリースビルド（LTO + NDEBUG -> build-release/bin/）
