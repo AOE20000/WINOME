@@ -116,6 +116,33 @@ inline void check_streq(const char* actual,
   }
 }
 
+struct ScopedEnvVar {
+  std::wstring name;
+  std::wstring prev;
+  bool had_prev = false;
+
+  ScopedEnvVar(const wchar_t* var_name, const wchar_t* new_val)
+      : name(var_name ? var_name : L"") {
+    if (!name.empty()) {
+      DWORD len = GetEnvironmentVariableW(name.c_str(), nullptr, 0);
+      if (len > 0) {
+        prev.resize(len);
+        DWORD got = GetEnvironmentVariableW(name.c_str(), &prev[0], len);
+        if (got > 0 && got < len) {
+          prev.resize(got);
+          had_prev = true;
+        }
+      }
+      SetEnvironmentVariableW(name.c_str(), new_val);
+    }
+  }
+  ~ScopedEnvVar() {
+    if (!name.empty()) {
+      SetEnvironmentVariableW(name.c_str(), had_prev ? prev.c_str() : nullptr);
+    }
+  }
+};
+
 struct ScopedTempConfigDir {
   std::wstring dir;
   ScopedTempConfigDir() {

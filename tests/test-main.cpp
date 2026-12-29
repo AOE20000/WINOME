@@ -20,6 +20,16 @@ int main() {
   winome_test::run_worker_and_phase_tests();
   winome_test::run_regression_and_touch_tests();
 
+  // Regression guard: ensure no test suite cleared or mutated WINOME_CONFIG_DIR
+  // (clearing it leaks subsequent update_config() writes onto the user's real
+  // %LOCALAPPDATA%\WINOME\config.json).
+  {
+    wchar_t cur_cfg_dir[MAX_PATH] = {};
+    DWORD got = GetEnvironmentVariableW(L"WINOME_CONFIG_DIR", cur_cfg_dir,
+                                        MAX_PATH);
+    CHECK(got > 0 && std::wstring(cur_cfg_dir) == temp_dir.dir);
+  }
+
   if (winome_test::g_failures == 0)
     std::printf("ALL WINOME UNIT TESTS PASSED\n");
   return winome_test::g_failures == 0 ? 0 : 1;

@@ -1449,36 +1449,37 @@ static void test_phase6_dev_modules() {
           std::wstring(tmp) + L"winome_cfglatch_test_" +
           std::to_wstring(GetCurrentProcessId());
       CreateDirectoryW(cfg_dir.c_str(), nullptr);
-      SetEnvironmentVariableW(L"WINOME_CONFIG_DIR", cfg_dir.c_str());
+      {
+        ScopedEnvVar scoped_cfg_dir(L"WINOME_CONFIG_DIR", cfg_dir.c_str());
 
-      winome::WinomeConfig locked_cfg{};
-      locked_cfg.developer_mode = false;
-      locked_cfg.deelevate_launched_apps = true;
-      locked_cfg.dev_allowed_plugins.clear();
-      winome::update_config(locked_cfg);
-      CHECK(!winome::get_config().developer_mode);
+        winome::WinomeConfig locked_cfg{};
+        locked_cfg.developer_mode = false;
+        locked_cfg.deelevate_launched_apps = true;
+        locked_cfg.dev_allowed_plugins.clear();
+        winome::update_config(locked_cfg);
+        CHECK(!winome::get_config().developer_mode);
 
-      // Tamper config.json on disk directly (simulating a malicious Medium-IL plugin).
-      const std::wstring tampered_path = cfg_dir + L"\\config.json";
-      const std::string tampered =
-          "{\"developer_mode\":true,\"deelevate_launched_apps\":false,"
-          "\"dev_allowed_plugins\":[\"evil-plugin\"],\"clock_show_seconds\":true}";
-      HANDLE f = CreateFileW(tampered_path.c_str(), GENERIC_WRITE, 0, nullptr,
-                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-      if (f != INVALID_HANDLE_VALUE) {
-        DWORD wr = 0;
-        WriteFile(f, tampered.data(), static_cast<DWORD>(tampered.size()), &wr, nullptr);
-        CloseHandle(f);
+        // Tamper config.json on disk directly (simulating a malicious Medium-IL plugin).
+        const std::wstring tampered_path = cfg_dir + L"\\config.json";
+        const std::string tampered =
+            "{\"developer_mode\":true,\"deelevate_launched_apps\":false,"
+            "\"dev_allowed_plugins\":[\"evil-plugin\"],\"clock_show_seconds\":true}";
+        HANDLE f = CreateFileW(tampered_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) {
+          DWORD wr = 0;
+          WriteFile(f, tampered.data(), static_cast<DWORD>(tampered.size()), &wr, nullptr);
+          CloseHandle(f);
+        }
+
+        CHECK(winome::reload_config());
+        CHECK(winome::get_config().clock_show_seconds == true);  // normal fields still reload
+        CHECK(winome::get_config().developer_mode == false);     // privilege latch held!
+        CHECK(winome::get_config().deelevate_launched_apps == true);
+        CHECK(winome::get_config().dev_allowed_plugins.empty());
+
+        DeleteFileW(tampered_path.c_str());
       }
-
-      CHECK(winome::reload_config());
-      CHECK(winome::get_config().clock_show_seconds == true);  // normal fields still reload
-      CHECK(winome::get_config().developer_mode == false);     // privilege latch held!
-      CHECK(winome::get_config().deelevate_launched_apps == true);
-      CHECK(winome::get_config().dev_allowed_plugins.empty());
-
-      SetEnvironmentVariableW(L"WINOME_CONFIG_DIR", nullptr);
-      DeleteFileW(tampered_path.c_str());
       RemoveDirectoryW(cfg_dir.c_str());
     }
 
