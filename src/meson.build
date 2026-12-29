@@ -6,6 +6,7 @@ winome_sources = files(
   'shell-theme.cpp',
   'shell-layer-manager.cpp',
   'shell-modal-lightbox.cpp',
+  'shell-touch-compat.cpp',
   'ui-scale.cpp',
   'fonts.cpp',
   'native-taskbar.cpp',

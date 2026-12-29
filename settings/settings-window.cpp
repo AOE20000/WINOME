@@ -5,6 +5,7 @@
 // AdwNavigationSplitView (libadwaita LGPL-2.1-or-later).
 
 #include "settings-window.h"
+#include "shell-touch-compat.h"
 
 #include "panel-registry.h"
 #include "host-utils.h"
@@ -262,6 +263,7 @@ void SettingsWindow::build_ui(AdwApplication* app) {
   gtk_window_set_default_size(GTK_WINDOW(window_), 960, 680);
   gtk_widget_set_size_request(window_, 360, 420);
   winome::fonts::apply_to_widget(window_);
+  winome::enable_gtk_window_touch_compat(window_);
 
   g_signal_connect(window_, "realize", G_CALLBACK(on_window_realize), this);
   g_signal_connect(window_, "map", G_CALLBACK(on_window_map), this);
@@ -340,8 +342,11 @@ void SettingsWindow::build_ui(AdwApplication* app) {
                    this);
 
   GtkWidget* sidebar_scroll = gtk_scrolled_window_new();
-  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sidebar_scroll),
-                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  winome::configure_touch_scrolled_window(sidebar_scroll, -1);
+  gtk_scrolled_window_set_propagate_natural_width(
+      GTK_SCROLLED_WINDOW(sidebar_scroll), FALSE);
+  gtk_scrolled_window_set_propagate_natural_height(
+      GTK_SCROLLED_WINDOW(sidebar_scroll), FALSE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sidebar_scroll),
                                 sidebar_list_);
   adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(sidebar_toolbar),

@@ -7,6 +7,7 @@
 #include "panels-extended.h"
 
 #include "panel-registry.h"
+#include "shell-touch-compat.h"
 #include "shell-client.h"
 
 #include <adwaita.h>
@@ -157,6 +158,7 @@ GtkWidget* create_mouse_panel(SettingsContext* ctx) {
                                   ctx->tr("Pointer Speed", "指针移动速度"));
     GtkWidget* scale =
         gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, 1.0, 20.0, 1.0);
+    winome::attach_touch_scale_compat(scale);
     gtk_widget_set_size_request(scale, 200, -1);
     gtk_widget_set_valign(scale, GTK_ALIGN_CENTER);
     gtk_scale_set_draw_value(GTK_SCALE(scale), TRUE);

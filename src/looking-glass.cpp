@@ -2,6 +2,7 @@
 // Copyright (C) 2026 WINOME contributors
 
 #include "looking-glass.h"
+#include "shell-touch-compat.h"
 
 #include "config.h"
 #include "debug-runtime.h"
@@ -1076,6 +1077,9 @@ GtkWidget* build_tests_page() {
   g_lg.test_buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
 
   GtkWidget* sc = gtk_scrolled_window_new();
+  configure_touch_scrolled_window(sc, -1);
+  gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(sc), FALSE);
+  gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(sc), FALSE);
   gtk_widget_set_vexpand(sc, TRUE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sc), tv);
   gtk_box_append(GTK_BOX(page), sc);
@@ -1125,6 +1129,9 @@ GtkWidget* build_console_page() {
   g_lg.cmd_buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
 
   GtkWidget* sc = gtk_scrolled_window_new();
+  configure_touch_scrolled_window(sc, -1);
+  gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(sc), FALSE);
+  gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(sc), FALSE);
   gtk_widget_set_vexpand(sc, TRUE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sc), tv);
   gtk_box_append(GTK_BOX(page), sc);
@@ -1161,6 +1168,9 @@ GtkWidget* build_logs_page() {
   g_lg.log_buf = gtk_text_view_get_buffer(GTK_TEXT_VIEW(tv));
 
   GtkWidget* sc = gtk_scrolled_window_new();
+  configure_touch_scrolled_window(sc, -1);
+  gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(sc), FALSE);
+  gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(sc), FALSE);
   gtk_widget_set_vexpand(sc, TRUE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sc), tv);
   gtk_box_append(GTK_BOX(page), sc);
@@ -1235,6 +1245,9 @@ GtkWidget* build_windows_page() {
   gtk_widget_set_name(g_lg.win_list_box, "winomeLgMono");
 
   GtkWidget* sc = gtk_scrolled_window_new();
+  configure_touch_scrolled_window(sc, -1);
+  gtk_scrolled_window_set_propagate_natural_width(GTK_SCROLLED_WINDOW(sc), FALSE);
+  gtk_scrolled_window_set_propagate_natural_height(GTK_SCROLLED_WINDOW(sc), FALSE);
   gtk_widget_set_vexpand(sc, TRUE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sc), g_lg.win_list_box);
   gtk_box_append(GTK_BOX(page), sc);
@@ -1325,6 +1338,7 @@ bool open_looking_glass() {
   gtk_window_set_default_size(GTK_WINDOW(win), 920, 580);
   gtk_window_set_resizable(GTK_WINDOW(win), TRUE);
   install_bundled_fonts(win);
+  enable_gtk_window_touch_compat(win);
 
   GtkWidget* root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
   gtk_window_set_child(GTK_WINDOW(win), root);

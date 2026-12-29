@@ -9,6 +9,7 @@
 #include "host-utils.h"
 #include "plugin-ui-adw.h"
 #include "shell-client.h"
+#include "shell-touch-compat.h"
 
 #include <adwaita.h>
 #include <shellapi.h>
@@ -544,6 +545,11 @@ void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
   gtk_text_view_set_monospace(GTK_TEXT_VIEW(cmd_view), TRUE);
   gtk_widget_set_size_request(cmd_view, -1, 130);
   GtkWidget* cmd_sc = gtk_scrolled_window_new();
+  winome::configure_touch_scrolled_window(cmd_sc, -1);
+  gtk_scrolled_window_set_propagate_natural_width(
+      GTK_SCROLLED_WINDOW(cmd_sc), FALSE);
+  gtk_scrolled_window_set_propagate_natural_height(
+      GTK_SCROLLED_WINDOW(cmd_sc), FALSE);
   gtk_widget_set_vexpand(cmd_sc, TRUE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(cmd_sc), cmd_view);
   gtk_box_append(GTK_BOX(box), cmd_sc);
@@ -558,6 +564,11 @@ void on_new_standalone_mod_clicked(GtkButton*, gpointer ud) {
   gtk_text_view_set_monospace(GTK_TEXT_VIEW(cln_view), TRUE);
   gtk_widget_set_size_request(cln_view, -1, 72);
   GtkWidget* cln_sc = gtk_scrolled_window_new();
+  winome::configure_touch_scrolled_window(cln_sc, -1);
+  gtk_scrolled_window_set_propagate_natural_width(
+      GTK_SCROLLED_WINDOW(cln_sc), FALSE);
+  gtk_scrolled_window_set_propagate_natural_height(
+      GTK_SCROLLED_WINDOW(cln_sc), FALSE);
   gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(cln_sc), cln_view);
   gtk_box_append(GTK_BOX(box), cln_sc);
 
@@ -807,6 +818,11 @@ void show_plugin_logs_dialog(ExtensionsPanelState* st,
   adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(tv), hb);
 
   GtkWidget* scroll = gtk_scrolled_window_new();
+  winome::configure_touch_scrolled_window(scroll, -1);
+  gtk_scrolled_window_set_propagate_natural_width(
+      GTK_SCROLLED_WINDOW(scroll), FALSE);
+  gtk_scrolled_window_set_propagate_natural_height(
+      GTK_SCROLLED_WINDOW(scroll), FALSE);
   gtk_widget_set_margin_top(scroll, 12);
   gtk_widget_set_margin_bottom(scroll, 12);
   gtk_widget_set_margin_start(scroll, 12);

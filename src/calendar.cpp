@@ -10,6 +10,7 @@
 #include "plugin-host.h"
 #include "plugin-ui-gtk.h"
 #include "shell-panel.h"
+#include "shell-touch-compat.h"
 #include "st-engine.h"
 #include "system-status.h"
 
@@ -425,15 +426,10 @@ schedule_calendar_popover_sync (GtkWidget *widget)
 }
 
 static void
-on_notif_close_clicked (GtkButton *btn, gpointer G_GNUC_UNUSED user_data)
+defer_dismiss_notification_key (uint64_t key)
 {
-  uint64_t *key = static_cast<uint64_t *> (
-      g_object_get_data (G_OBJECT (btn), "notif-key"));
-  if (key == nullptr || *key == 0)
+  if (key == 0)
     return;
-  const uint64_t k = *key;
-  // Defer dismissal out of GtkButton::clicked so rebuilding the message list
-  // never destroys @btn while its click signal is still dispatching.
   g_idle_add_full (
       G_PRIORITY_DEFAULT_IDLE,
       +[] (gpointer ud) -> gboolean {
@@ -442,8 +438,20 @@ on_notif_close_clicked (GtkButton *btn, gpointer G_GNUC_UNUSED user_data)
           winome::notifications_dismiss (*kp);
         return G_SOURCE_REMOVE;
       },
-      new uint64_t (k),
+      new uint64_t (key),
       +[] (gpointer p) { delete static_cast<uint64_t *> (p); });
+}
+
+static void
+on_notif_close_clicked (GtkButton *btn, gpointer G_GNUC_UNUSED user_data)
+{
+  uint64_t *key = static_cast<uint64_t *> (
+      g_object_get_data (G_OBJECT (btn), "notif-key"));
+  if (key == nullptr || *key == 0)
+    return;
+  // Defer dismissal out of GtkButton::clicked so rebuilding the message list
+  // never destroys @btn while its click signal is still dispatching.
+  defer_dismiss_notification_key (*key);
 }
 
 static void
@@ -573,31 +581,6 @@ on_notif_expand_clicked (GtkButton *btn, gpointer G_GNUC_UNUSED user_data)
   schedule_calendar_popover_sync (GTK_WIDGET (btn));
 }
 
-static void
-on_notif_card_clicked (GtkGestureClick *gesture,
-                       int n_press G_GNUC_UNUSED,
-                       double x,
-                       double y,
-                       gpointer user_data)
-{
-  GtkWidget *card = GTK_WIDGET (user_data);
-  if (card != nullptr) {
-    GtkWidget *picked = gtk_widget_pick (card, x, y, GTK_PICK_DEFAULT);
-    for (GtkWidget *w = picked; w != nullptr && w != card;
-         w = gtk_widget_get_parent (w)) {
-      if (GTK_IS_BUTTON (w))
-        return;
-    }
-  }
-  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-  auto *key = static_cast<uint64_t *> (
-      g_object_get_data (G_OBJECT (card), "notif-key"));
-  if (key != nullptr && *key != 0) {
-    winome::notifications_activate (*key, -1);
-    winome_shell_panel_close_popovers ();
-  }
-}
-
 struct NotifActionData {
   uint64_t key = 0;
   int action_index = -1;
@@ -675,22 +658,29 @@ on_notif_reply_submit (GtkWidget * /*w*/, gpointer ud)
 
 static GtkWidget *
 create_notification_card (const winome::ShellNotification &notif,
-                          int64_t now_unix)
+                          int64_t now_unix,
+                          bool stack_top = false)
 {
   GtkWidget *card = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
   gtk_widget_add_css_class (card, "message");
+  if (stack_top)
+    gtk_widget_add_css_class (card, "message-stack-top");
   g_object_set_data_full (G_OBJECT (card), "notif-key",
                           new uint64_t (notif.key), free_notif_key);
 
+  const uint64_t notif_key = notif.key;
   const bool activatable = notif.from_winrt || !notif.app_id.empty () ||
                            !notif.launch_args.empty () || !notif.url.empty ();
   if (activatable) {
-    GtkGesture *click = gtk_gesture_click_new ();
-    gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (click),
-                                   GDK_BUTTON_PRIMARY);
-    g_signal_connect (click, "released", G_CALLBACK (on_notif_card_clicked),
-                      card);
-    gtk_widget_add_controller (card, GTK_EVENT_CONTROLLER (click));
+    winome::attach_touch_safe_tap (
+        card,
+        [notif_key] (double /*x*/, double /*y*/) {
+          if (notif_key != 0) {
+            winome::notifications_activate (notif_key, -1);
+            winome_shell_panel_close_popovers ();
+          }
+        },
+        true);
     gtk_widget_set_cursor_from_name (card, "pointer");
   }
 
@@ -840,7 +830,11 @@ create_notification_card (const winome::ShellNotification &notif,
 
   gtk_box_append (GTK_BOX (body_row), content);
   gtk_box_append (GTK_BOX (card), body_row);
-  return card;
+
+  GtkWidget *slide_bin = winome::winome_touch_slide_bin_new (card);
+  winome::attach_touch_swipe_dismiss (
+      slide_bin, [notif_key] () { defer_dismiss_notification_key (notif_key); });
+  return slide_bin;
 }
 
 static void
@@ -1029,8 +1023,8 @@ rebuild_message_list (CalendarData *data, bool force = false)
       }
     } else {
       GtkWidget *stack_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
-      GtkWidget *top_card = create_notification_card (*grp.items[0], now_unix);
-      gtk_widget_add_css_class (top_card, "message-stack-top");
+      GtkWidget *top_card =
+          create_notification_card (*grp.items[0], now_unix, true);
       gtk_box_append (GTK_BOX (stack_box), top_card);
 
       const size_t hidden_count = grp.items.size () - 1;
@@ -1270,6 +1264,13 @@ winome_calendar_new (void)
   g_signal_connect (scroll_ctrl, "scroll", G_CALLBACK (on_calendar_scroll),
                     data);
   gtk_widget_add_controller (box, scroll_ctrl);
+  winome::attach_touch_swipe_step (
+      box, winome::TouchSwipeAxis::Horizontal, [data] (int step_delta) {
+        if (step_delta > 0)
+          on_next_month (nullptr, data);
+        else if (step_delta < 0)
+          on_prev_month (nullptr, data);
+      });
 
   data->grid = gtk_grid_new ();
   gtk_widget_add_css_class (data->grid, "calendar-grid");

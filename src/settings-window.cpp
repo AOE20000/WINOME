@@ -3,6 +3,7 @@
 // Native GTK4 WINOME Settings preferences window wired to live WinomeConfig.
 
 #include "settings-window.h"
+#include "shell-touch-compat.h"
 
 #include "config.h"
 #include "debug-runtime.h"
@@ -1879,6 +1880,7 @@ void open_settings_window() {
   gtk_window_set_default_size(GTK_WINDOW(win), 620, 520);
   gtk_window_set_resizable(GTK_WINDOW(win), TRUE);
   install_bundled_fonts(win);
+  enable_gtk_window_touch_compat(win);
 
   GtkWidget* root = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_window_set_child(GTK_WINDOW(win), root);
@@ -1892,8 +1894,11 @@ void open_settings_window() {
 
   auto wrap_scroll = [](GtkWidget* child) {
     GtkWidget* sc = gtk_scrolled_window_new();
-    gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sc),
-                                    GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+    configure_touch_scrolled_window(sc, -1);
+    gtk_scrolled_window_set_propagate_natural_width(
+        GTK_SCROLLED_WINDOW(sc), FALSE);
+    gtk_scrolled_window_set_propagate_natural_height(
+        GTK_SCROLLED_WINDOW(sc), FALSE);
     gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sc), child);
     return sc;
   };

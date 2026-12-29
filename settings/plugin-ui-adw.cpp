@@ -5,6 +5,7 @@
 // (P5-3 / P5-4 / P5-5). Clean-room GPL-2.0-only implementation.
 
 #include "plugin-ui-adw.h"
+#include "shell-touch-compat.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -238,6 +239,7 @@ GtkWidget* build_plugin_row_adw(const PluginWidgetSpec& spec,
       const double st = (spec.step > 0.0) ? spec.step : 1.0;
       GtkWidget* scale =
           gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL, lo, hi, st);
+      winome::attach_touch_scale_compat(scale);
       gtk_scale_set_draw_value(GTK_SCALE(scale), TRUE);
       gtk_scale_set_value_pos(GTK_SCALE(scale), GTK_POS_RIGHT);
       gtk_range_set_value(GTK_RANGE(scale), std::clamp(spec.value_num, lo, hi));

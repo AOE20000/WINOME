@@ -26,6 +26,7 @@
 #include "shell-context-menu.h"
 #include "shell-layer-manager.h"
 #include "shell-long-press-drag.h"
+#include "shell-touch-compat.h"
 #include "st-engine.h"
 #include "swipe-tracker.h"
 #include "ui-scale.h"
@@ -3893,17 +3894,8 @@ on_folder_drag_begin (GtkGestureDrag *gesture, double start_x,
     return;
   }
   cancel_folder_drag (self, false);
-  bool touch_input = false;
-  if (GdkEvent *ev = gtk_event_controller_get_current_event (
-          GTK_EVENT_CONTROLLER (gesture))) {
-    const GdkEventType et = gdk_event_get_event_type (ev);
-    touch_input = (et == GDK_TOUCH_BEGIN || et == GDK_TOUCH_UPDATE ||
-                   gdk_event_get_pointer_emulated (ev));
-  }
-  if (!touch_input) {
-    const ULONG_PTR extra = static_cast<ULONG_PTR> (GetMessageExtraInfo ());
-    touch_input = ((extra & 0xFFFFFF00UL) == 0xFF515700UL);
-  }
+  const bool touch_input =
+      winome::is_gesture_touch_input (GTK_GESTURE (gesture));
 
   GtkWidget *grid = get_active_folder_page_grid (self);
   if (grid == nullptr)
@@ -5583,23 +5575,7 @@ on_main_drag_edge_dwell (gpointer user_data)
 bool
 is_gesture_touch_input (GtkGesture *gesture)
 {
-  if (gesture != nullptr) {
-    GdkEventSequence *seq = gtk_gesture_get_last_updated_sequence (gesture);
-    GdkEvent *ev = gtk_gesture_get_last_event (gesture, seq);
-    if (ev != nullptr) {
-      const GdkEventType et = gdk_event_get_event_type (ev);
-      if (et == GDK_TOUCH_BEGIN || et == GDK_TOUCH_UPDATE ||
-          et == GDK_TOUCH_END || gdk_event_get_pointer_emulated (ev)) {
-        return true;
-      }
-      if (GdkDevice *dev = gdk_event_get_device (ev)) {
-        if (gdk_device_get_source (dev) == GDK_SOURCE_TOUCHSCREEN)
-          return true;
-      }
-    }
-  }
-  const ULONG_PTR extra = static_cast<ULONG_PTR> (GetMessageExtraInfo ());
-  return ((extra & 0xFFFFFF00UL) == 0xFF515700UL);
+  return winome::is_gesture_touch_input (gesture);
 }
 
 gboolean

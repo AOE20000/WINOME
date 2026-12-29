@@ -3,6 +3,7 @@
 
 #include "test-harness.h"
 #include "shell-long-press-drag.h"
+#include "shell-touch-compat.h"
 
 namespace winome_test {
 
@@ -2229,6 +2230,61 @@ static void test_regressions_30_to_31() {
           CHECK(lp.armed && !lp.menu_opened);
           CHECK(lp.classify_motion(false, 9.0, 0.0, 8.0) ==
                 winome::LongPressDragDecision::StartDrag);
+        }
+
+        // O. Unified Touch Compatibility Engine (shell-touch-compat.h):
+        {
+          // Win32 MI_WP_SIGNATURE touch extra-info detection.
+          CHECK(winome::is_win32_touch_extra_info_value(0xFF515700UL));
+          CHECK(winome::is_win32_touch_extra_info_value(0xFF515780UL));
+          CHECK(!winome::is_win32_touch_extra_info_value(0x00000000UL));
+          CHECK(!winome::is_win32_touch_extra_info_value(0x12345678UL));
+
+          // 1D Slider coordinate mapping & clamping.
+          CHECK(std::fabs(winome::compute_slider_fraction_from_x(9.0, 218.0, 9.0) - 0.0) < 1e-6);
+          CHECK(std::fabs(winome::compute_slider_fraction_from_x(109.0, 218.0, 9.0) - 0.5) < 1e-6);
+          CHECK(std::fabs(winome::compute_slider_fraction_from_x(209.0, 218.0, 9.0) - 1.0) < 1e-6);
+          CHECK(std::fabs(winome::compute_slider_fraction_from_x(-30.0, 218.0, 9.0) - 0.0) < 1e-6);
+          CHECK(std::fabs(winome::compute_slider_fraction_from_x(300.0, 218.0, 9.0) - 1.0) < 1e-6);
+          CHECK(std::fabs(winome::compute_slider_fraction_from_x(5.0, 10.0, 9.0) - 0.5) < 1e-6);
+
+          // Swipe-to-step (Calendar month swipe): pending below threshold,
+          // yields cross-axis, left -> StepNext, right -> StepPrev.
+          CHECK(winome::classify_touch_swipe_step(
+                    6.0, 2.0, winome::TouchSwipeAxis::Horizontal) ==
+                winome::TouchSwipeStepResult::Pending);
+          CHECK(winome::classify_touch_swipe_step(
+                    4.0, 28.0, winome::TouchSwipeAxis::Horizontal) ==
+                winome::TouchSwipeStepResult::YieldOtherAxis);
+          CHECK(winome::classify_touch_swipe_step(
+                    -45.0, 6.0, winome::TouchSwipeAxis::Horizontal) ==
+                winome::TouchSwipeStepResult::StepNext);
+          CHECK(winome::classify_touch_swipe_step(
+                    45.0, -5.0, winome::TouchSwipeAxis::Horizontal) ==
+                winome::TouchSwipeStepResult::StepPrev);
+
+          // Notification swipe-to-dismiss axis lock, opacity fade & commit.
+          CHECK(winome::classify_touch_swipe_dismiss(4.0, 3.0) ==
+                winome::TouchSwipeDismissDecision::Pending);
+          CHECK(winome::classify_touch_swipe_dismiss(5.0, 22.0) ==
+                winome::TouchSwipeDismissDecision::YieldVertical);
+          CHECK(winome::classify_touch_swipe_dismiss(20.0, 4.0) ==
+                winome::TouchSwipeDismissDecision::ActiveDrag);
+          CHECK(std::fabs(winome::compute_touch_swipe_dismiss_opacity(0.0, 320.0) - 1.0) < 1e-6);
+          CHECK(winome::compute_touch_swipe_dismiss_opacity(140.0, 320.0) < 0.65);
+          CHECK(std::fabs(winome::compute_touch_swipe_dismiss_opacity(900.0, 320.0) - 0.15) < 1e-6);
+          // Distance commit (>= 34% width / >= 96px) vs snapback.
+          CHECK(!winome::should_commit_touch_swipe_dismiss(50.0, 100.0, 320.0));
+          CHECK(winome::should_commit_touch_swipe_dismiss(120.0, 0.0, 320.0));
+          CHECK(winome::should_commit_touch_swipe_dismiss(-120.0, 0.0, 320.0));
+          // Fast flick commit in matching direction; reverse flick cancels.
+          CHECK(winome::should_commit_touch_swipe_dismiss(45.0, 800.0, 320.0));
+          CHECK(!winome::should_commit_touch_swipe_dismiss(45.0, -800.0, 320.0));
+
+          // Scroll-safe tap release guard.
+          CHECK(winome::is_touch_safe_tap_release(50.0, 20.0, 54.0, 23.0, 300, 80));
+          CHECK(!winome::is_touch_safe_tap_release(50.0, 20.0, 50.0, 45.0, 300, 80));
+          CHECK(!winome::is_touch_safe_tap_release(50.0, 20.0, -2.0, 20.0, 300, 80));
         }
       }
 }

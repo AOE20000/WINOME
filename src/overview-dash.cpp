@@ -27,6 +27,7 @@
 #include "shell-layer-manager.h"
 #include "shell-long-press-drag.h"
 #include "shell-panel.h"
+#include "shell-touch-compat.h"
 #include "st-engine.h"
 #include "system-status.h"
 #include "ui-scale.h"
@@ -686,27 +687,7 @@ ensure_dash_drag_anim_running (WinomeDash *self)
 bool
 is_dash_gesture_touch_input (GtkGesture *gesture)
 {
-  if (gesture != nullptr) {
-    GdkEvent *ev =
-        gtk_event_controller_get_current_event (GTK_EVENT_CONTROLLER (gesture));
-    if (ev != nullptr) {
-      GdkEventType et = gdk_event_get_event_type (ev);
-      if (et == GDK_TOUCH_BEGIN || et == GDK_TOUCH_UPDATE ||
-          et == GDK_TOUCH_END || et == GDK_TOUCH_CANCEL) {
-        return true;
-      }
-      if (gdk_event_get_pointer_emulated (ev))
-        return true;
-      GdkDevice *dev = gdk_event_get_device (ev);
-      if (dev != nullptr &&
-          gdk_device_get_source (dev) == GDK_SOURCE_TOUCHSCREEN) {
-        return true;
-      }
-      return false;
-    }
-  }
-  const ULONG_PTR extra = static_cast<ULONG_PTR> (GetMessageExtraInfo ());
-  return ((extra & 0xFFFFFF00UL) == 0xFF515700UL);
+  return winome::is_gesture_touch_input (gesture);
 }
 
 void
@@ -1502,21 +1483,7 @@ show_dash_context_menu (WinomeDash *self, int index)
 bool
 is_dash_motion_touch_input (GtkEventControllerMotion *motion)
 {
-  if (motion != nullptr) {
-    GdkEvent *ev =
-        gtk_event_controller_get_current_event (GTK_EVENT_CONTROLLER (motion));
-    if (ev != nullptr) {
-      if (gdk_event_get_pointer_emulated (ev))
-        return true;
-      GdkDevice *dev = gdk_event_get_device (ev);
-      if (dev != nullptr &&
-          gdk_device_get_source (dev) == GDK_SOURCE_TOUCHSCREEN) {
-        return true;
-      }
-    }
-  }
-  const ULONG_PTR extra = static_cast<ULONG_PTR> (GetMessageExtraInfo ());
-  return ((extra & 0xFFFFFF00UL) == 0xFF515700UL);
+  return winome::is_controller_touch_input (GTK_EVENT_CONTROLLER (motion));
 }
 
 void

@@ -4,6 +4,7 @@
 // GTK4 declarative GNOME Shell plugin UI renderer (P5-3).
 
 #include "plugin-ui-gtk.h"
+#include "shell-touch-compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -348,6 +349,7 @@ GtkWidget* build_plugin_widget_gtk(const PluginWidgetSpec& spec,
       const double st = (spec.step > 0.0) ? spec.step : 1.0;
       GtkWidget* scale = gtk_scale_new_with_range(GTK_ORIENTATION_HORIZONTAL,
                                                   lo, hi, st);
+      winome::attach_touch_scale_compat(scale);
       gtk_scale_set_draw_value(GTK_SCALE(scale), FALSE);
       gtk_range_set_value(GTK_RANGE(scale), std::clamp(spec.value_num, lo, hi));
       gtk_widget_set_hexpand(scale, TRUE);

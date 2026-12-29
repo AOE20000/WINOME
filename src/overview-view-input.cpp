@@ -2175,8 +2175,7 @@ if (pt.x >= m_search_rect.left && pt.x < m_search_rect.right &&
     pt.y >= m_search_rect.top && pt.y < m_search_rect.bottom) {
   g_print ("[ov] click (%d,%d) focus search entry\n", px, py);
   focus_overview_for_search ();
-  const ULONG_PTR extra = static_cast<ULONG_PTR> (GetMessageExtraInfo ());
-  const bool win_touch_sig = ((extra & 0xFFFFFF00UL) == 0xFF515700UL);
+  const bool win_touch_sig = winome::is_win32_touch_extra_info ();
   const bool recent_touch =
       (g_last_touch_input_us > 0 &&
        (g_get_monotonic_time () - g_last_touch_input_us) < 1500000);

@@ -11,6 +11,7 @@
 #include "i18n.h"
 #include "monitor-manager.h"
 #include "shell-layer-manager.h"
+#include "shell-touch-compat.h"
 #include "st-engine.h"
 #include "ui-scale.h"
 #include "system-status.h"
@@ -76,6 +77,7 @@ constexpr int kBannerTimeoutMs = 4500;
 
 GtkWidget* g_banner_window = nullptr;
 GtkWidget* g_banner_scale_bin = nullptr;
+GtkWidget* g_banner_slide_bin = nullptr;
 GtkWidget* g_banner_wrap = nullptr;
 GtkWidget* g_banner_app_label = nullptr;
 GtkWidget* g_banner_title_label = nullptr;
@@ -142,6 +144,10 @@ void dismiss_banner_immediately() {
   cancel_banner_hide_timer();
   g_banner_hovered = false;
   g_banner_show_pipeline.cancel(true);
+  if (g_banner_slide_bin != nullptr) {
+    winome_touch_slide_bin_set_offset(g_banner_slide_bin, 0.0, 0.0);
+    gtk_widget_set_opacity(g_banner_slide_bin, 1.0);
+  }
   if (g_banner_window != nullptr)
     gtk_widget_set_visible(g_banner_window, FALSE);
   g_banner_current_key = 0;
@@ -207,26 +213,6 @@ void on_banner_action_clicked(GtkButton* btn, gpointer user_data G_GNUC_UNUSED) 
   dismiss_banner_immediately();
   if (key != 0)
     notifications_activate(key, idx);
-}
-
-void on_banner_body_clicked(GtkGestureClick* gesture,
-                            int n_press G_GNUC_UNUSED,
-                            double x,
-                            double y,
-                            gpointer user_data G_GNUC_UNUSED) {
-  if (g_banner_wrap != nullptr) {
-    GtkWidget* picked = gtk_widget_pick(g_banner_wrap, x, y, GTK_PICK_DEFAULT);
-    for (GtkWidget* w = picked; w != nullptr && w != g_banner_wrap;
-         w = gtk_widget_get_parent(w)) {
-      if (GTK_IS_BUTTON(w))
-        return;
-    }
-  }
-  gtk_gesture_set_state(GTK_GESTURE(gesture), GTK_EVENT_SEQUENCE_CLAIMED);
-  const uint64_t key = g_banner_current_key;
-  dismiss_banner_immediately();
-  if (key != 0)
-    notifications_activate(key, -1);
 }
 
 int lookup_msg_length(const char* child1,
@@ -370,6 +356,7 @@ void ensure_banner_window() {
       }),
       nullptr);
   install_bundled_fonts(g_banner_window);
+  enable_gtk_window_touch_compat(g_banner_window);
 
   g_banner_wrap = gtk_box_new(GTK_ORIENTATION_VERTICAL, 4);
   gtk_widget_add_css_class(g_banner_wrap, "notification-banner");
@@ -380,10 +367,15 @@ void ensure_banner_window() {
   g_signal_connect(motion, "leave", G_CALLBACK(on_banner_motion_leave), nullptr);
   gtk_widget_add_controller(g_banner_wrap, motion);
 
-  GtkGesture* click = gtk_gesture_click_new();
-  gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(click), GDK_BUTTON_PRIMARY);
-  g_signal_connect(click, "released", G_CALLBACK(on_banner_body_clicked), nullptr);
-  gtk_widget_add_controller(g_banner_wrap, GTK_EVENT_CONTROLLER(click));
+  attach_touch_safe_tap(
+      g_banner_wrap,
+      [](double /*x*/, double /*y*/) {
+        const uint64_t key = g_banner_current_key;
+        dismiss_banner_immediately();
+        if (key != 0)
+          notifications_activate(key, -1);
+      },
+      true);
   gtk_widget_set_cursor_from_name(g_banner_wrap, "pointer");
 
   GtkWidget* header = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, banner_header_spacing());
@@ -469,7 +461,26 @@ void ensure_banner_window() {
   gtk_box_append(GTK_BOX(msg_box), content);
   gtk_box_append(GTK_BOX(g_banner_wrap), msg_box);
 
-  g_banner_scale_bin = winome_ui_scale_bin_new(g_banner_wrap);
+  g_banner_slide_bin = winome_touch_slide_bin_new(g_banner_wrap);
+  attach_touch_swipe_dismiss(
+      g_banner_slide_bin,
+      []() {
+        const uint64_t key = g_banner_current_key;
+        dismiss_banner_immediately();
+        if (key != 0)
+          notifications_dismiss(key);
+      },
+      [](bool active) {
+        g_banner_hovered = active;
+        if (active)
+          cancel_banner_hide_timer();
+        else if (g_banner_window != nullptr &&
+                 gtk_widget_get_visible(g_banner_window) &&
+                 g_banner_current_key != 0)
+          schedule_banner_hide();
+      });
+
+  g_banner_scale_bin = winome_ui_scale_bin_new(g_banner_slide_bin);
   gtk_window_set_child(GTK_WINDOW(g_banner_window), g_banner_scale_bin);
 }
 
@@ -482,6 +493,10 @@ void show_banner_main(const ShellNotification& notif) {
     return;
 
   ensure_banner_window();
+  if (g_banner_slide_bin != nullptr) {
+    winome_touch_slide_bin_set_offset(g_banner_slide_bin, 0.0, 0.0);
+    gtk_widget_set_opacity(g_banner_slide_bin, 1.0);
+  }
   g_banner_current_key = notif.key;
 
   gtk_label_set_text(GTK_LABEL(g_banner_app_label),

@@ -8,6 +8,7 @@
 #include "easing.h"
 #include "shell-panel.h"
 #include "shell-theme.h"
+#include "shell-touch-compat.h"
 #include "st-engine.h"
 
 #include <math.h>
@@ -659,16 +660,10 @@ static void
 winome_quick_slider_set_value_from_x (WinomeQuickSlider *self, double x)
 {
   const SliderTheme &st = get_slider_theme ();
-  int width = gtk_widget_get_width (GTK_WIDGET (self));
-  double min_x = st.handle_radius;
-  double max_x = width - st.handle_radius;
-  double value;
-
-  if (max_x <= min_x) {
-    value = 0.5;
-  } else {
-    value = CLAMP ((x - min_x) / (max_x - min_x), 0.0, 1.0);
-  }
+  const double width =
+      static_cast<double> (gtk_widget_get_width (GTK_WIDGET (self)));
+  const double value =
+      winome::compute_slider_fraction_from_x (x, width, st.handle_radius);
 
   if (value != self->value) {
     self->value = value;
@@ -677,46 +672,40 @@ winome_quick_slider_set_value_from_x (WinomeQuickSlider *self, double x)
   }
 }
 
-static void
-on_slider_drag_begin (GtkGestureDrag *gesture G_GNUC_UNUSED,
-                      double start_x,
-                      double start_y G_GNUC_UNUSED,
-                      gpointer user_data)
+static gboolean
+on_slider_scroll (GtkEventControllerScroll * /*ctrl*/,
+                  double /*dx*/,
+                  double dy,
+                  gpointer user_data)
 {
   WinomeQuickSlider *self = WINOME_QUICK_SLIDER (user_data);
-  self->dragging = TRUE;
-  winome_quick_slider_set_value_from_x (self, start_x);
+  if (self == nullptr || std::fabs (dy) < 1e-6)
+    return FALSE;
+  const double next = CLAMP (self->value - dy * 0.05, 0.0, 1.0);
+  if (next != self->value) {
+    self->value = next;
+    g_signal_emit (self, slider_signals[SLIDER_VALUE_CHANGED], 0);
+    gtk_widget_queue_draw (GTK_WIDGET (self));
+  }
+  return TRUE;
 }
 
 static void
-on_slider_drag_update (GtkGestureDrag *gesture G_GNUC_UNUSED,
-                       double offset_x G_GNUC_UNUSED,
-                       double offset_y G_GNUC_UNUSED,
-                       gpointer user_data)
+attach_slider_touch_drag (GtkWidget *hit_widget, WinomeQuickSlider *self)
 {
-  double x, y;
-  gtk_gesture_get_point (GTK_GESTURE (gesture), NULL, &x, &y);
-  winome_quick_slider_set_value_from_x (
-      WINOME_QUICK_SLIDER (user_data), x);
-}
-
-static void
-on_slider_drag_end (GtkGestureDrag *gesture G_GNUC_UNUSED,
-                    double offset_x G_GNUC_UNUSED,
-                    double offset_y G_GNUC_UNUSED,
-                    gpointer user_data)
-{
-  WINOME_QUICK_SLIDER (user_data)->dragging = FALSE;
-}
-
-static void
-on_slider_pressed (GtkGestureClick *gesture G_GNUC_UNUSED,
-                   int n_press G_GNUC_UNUSED,
-                   double x, double y G_GNUC_UNUSED,
-                   gpointer user_data)
-{
-  winome_quick_slider_set_value_from_x (
-      WINOME_QUICK_SLIDER (user_data), x);
+  winome::Touch1DDragCallbacks cb;
+  cb.on_begin = [self] (double x, double /*y*/) {
+    self->dragging = TRUE;
+    winome_quick_slider_set_value_from_x (self, x);
+  };
+  cb.on_update = [self] (double x, double /*y*/) {
+    winome_quick_slider_set_value_from_x (self, x);
+  };
+  cb.on_end = [self] (bool /*cancelled*/) {
+    self->dragging = FALSE;
+  };
+  winome::attach_touch_1d_drag (hit_widget, GTK_WIDGET (self), std::move (cb),
+                                true);
 }
 
 // Append a solid-color rounded rectangle (clip + color).
@@ -807,26 +796,20 @@ static void
 winome_quick_slider_init (WinomeQuickSlider *self)
 {
   GtkWidget *widget = GTK_WIDGET (self);
-  GtkGesture *gesture;
 
   self->value = 0.0;
   self->dragging = FALSE;
 
-  gesture = gtk_gesture_drag_new ();
-  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (gesture), 0);
-  g_signal_connect (gesture, "drag-begin",
-                    G_CALLBACK (on_slider_drag_begin), self);
-  g_signal_connect (gesture, "drag-update",
-                    G_CALLBACK (on_slider_drag_update), self);
-  g_signal_connect (gesture, "drag-end",
-                    G_CALLBACK (on_slider_drag_end), self);
-  gtk_widget_add_controller (widget, GTK_EVENT_CONTROLLER (gesture));
+  // Unified mouse + touch 1D drag controller (start_x + offset_x, capture-phase
+  // claim, cancel safety) + scroll wheel step support.
+  attach_slider_touch_drag (widget, self);
 
-  gesture = gtk_gesture_click_new ();
-  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (gesture), 0);
-  g_signal_connect (gesture, "pressed",
-                    G_CALLBACK (on_slider_pressed), self);
-  gtk_widget_add_controller (widget, GTK_EVENT_CONTROLLER (gesture));
+  GtkEventController *scroll = gtk_event_controller_scroll_new (
+      static_cast<GtkEventControllerScrollFlags> (
+          GTK_EVENT_CONTROLLER_SCROLL_VERTICAL |
+          GTK_EVENT_CONTROLLER_SCROLL_DISCRETE));
+  g_signal_connect (scroll, "scroll", G_CALLBACK (on_slider_scroll), self);
+  gtk_widget_add_controller (widget, scroll);
 
   gtk_widget_set_focusable (widget, TRUE);
   g_live_sliders.push_back (widget);
@@ -935,6 +918,16 @@ winome_quick_slider_row_new (const char *icon_name, GtkWidget **slider_out,
   gtk_widget_set_valign (slider, GTK_ALIGN_CENTER);
   gtk_widget_set_halign (slider, GTK_ALIGN_FILL);
   gtk_box_append (GTK_BOX (slider_bin), slider);
+
+  // Expand touch/mouse drag & tap hit target to the entire padded .slider-bin.
+  attach_slider_touch_drag (slider_bin, WINOME_QUICK_SLIDER (slider));
+  GtkEventController *bin_scroll = gtk_event_controller_scroll_new (
+      static_cast<GtkEventControllerScrollFlags> (
+          GTK_EVENT_CONTROLLER_SCROLL_VERTICAL |
+          GTK_EVENT_CONTROLLER_SCROLL_DISCRETE));
+  g_signal_connect (bin_scroll, "scroll", G_CALLBACK (on_slider_scroll),
+                    WINOME_QUICK_SLIDER (slider));
+  gtk_widget_add_controller (slider_bin, bin_scroll);
 
   gtk_box_append (GTK_BOX (box), slider_bin);
 

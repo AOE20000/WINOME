@@ -204,9 +204,7 @@ on_overview_touch_capture_event (GtkEventControllerLegacy *, GdkEvent *ev,
     self->m_ptr_swipe_swallowed = false;
     self->m_click_has_press = false;
     const bool is_emulated_touch =
-        gdk_event_get_pointer_emulated (ev) ||
-        ((static_cast<uint32_t> (GetMessageExtraInfo ()) & 0xFFFFFF00u) ==
-         0xFF515700u);
+        winome::is_gdk_event_touch (ev) || winome::is_win32_touch_extra_info ();
     return is_emulated_touch ? GDK_EVENT_STOP : GDK_EVENT_PROPAGATE;
   }
   if (is_touch_ev && self->m_touch_swallowed) {
@@ -642,9 +640,7 @@ on_overview_touch_capture_event (GtkEventControllerLegacy *, GdkEvent *ev,
     self->m_click_press_y = ey;
     self->m_click_has_press = true;
     const bool is_touch_src =
-        gdk_event_get_pointer_emulated (ev) ||
-        ((static_cast<uint32_t> (GetMessageExtraInfo ()) & 0xFFFFFF00u) ==
-         0xFF515700u);
+        winome::is_gdk_event_touch (ev) || winome::is_win32_touch_extra_info ();
     const bool on_int = is_on_interactive (ex, ey);
     if (!on_int && (!self->m_app_grid_mode || is_touch_src)) {
       self->m_ptr_swipe_active = true;
@@ -824,21 +820,12 @@ void OverviewView::init_window_and_widgets (HMONITOR monitor)
                        gpointer ud) {
         auto *self = static_cast<OverviewView *> (ud);
         self->set_search_dormant (false);
-        GdkEvent *ev = gtk_event_controller_get_current_event (
-            GTK_EVENT_CONTROLLER (g));
-        GdkDevice *dev = ev != nullptr ? gdk_event_get_device (ev) : nullptr;
-        const ULONG_PTR extra = static_cast<ULONG_PTR> (GetMessageExtraInfo ());
-        const bool win_touch_sig = ((extra & 0xFFFFFF00UL) == 0xFF515700UL);
         const gint64 now_us = g_get_monotonic_time ();
         const bool recent_touch =
             (g_last_touch_input_us > 0 &&
              (now_us - g_last_touch_input_us) < 1500000);
         const bool is_touch =
-            (ev != nullptr &&
-             gdk_event_get_event_type (ev) == GDK_TOUCH_BEGIN) ||
-            (dev != nullptr &&
-             gdk_device_get_source (dev) == GDK_SOURCE_TOUCHSCREEN) ||
-            win_touch_sig || recent_touch;
+            winome::is_gesture_touch_input (GTK_GESTURE (g)) || recent_touch;
         if (is_touch) {
           self->focus_overview_for_search ();
           invoke_native_touch_keyboard_best_effort ();

@@ -49,8 +49,10 @@ winome_settings_sources = files(
   '../src/config.cpp',
   '../src/dev-modules-store.cpp',
   '../src/diagnostics-export.cpp',
+  '../src/easing.cpp',
   '../src/host-utils.cpp',
   '../src/plugin-ui-schema.cpp',
+  '../src/shell-touch-compat.cpp',
 )
 winome_settings_inc = include_directories('.')
 winome_settings_src_inc = include_directories('../src')

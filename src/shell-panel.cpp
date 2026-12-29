@@ -16,6 +16,7 @@
 // true center), so a dedicated widget is used.
 
 #include "shell-panel.h"
+#include "shell-touch-compat.h"
 #include "gtk-win32-utils.h"
 #include "shell-layer-manager.h"
 #include "ui-scale.h"
@@ -1491,6 +1492,9 @@ popover_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
   if (msg == WM_ERASEBKGND)
     return 1;
+  LRESULT touch_res = 0;
+  if (winome::handle_win32_touch_wndproc_message (msg, &touch_res))
+    return touch_res;
   if (winome::should_filter_synthetic_unlock_key (msg, wParam))
     return 0;
   if (msg == WM_MOUSEACTIVATE)
@@ -1552,6 +1556,7 @@ ensure_popover_subclass (HWND hwnd, PanelPopover *pp)
 {
   if (hwnd == nullptr || !IsWindow (hwnd))
     return;
+  winome::disable_win32_touch_press_and_hold (hwnd);
   SetPropW (hwnd, kPopoverPtrProp, reinterpret_cast<HANDLE> (pp));
   if (GetPropW (hwnd, kPopoverOrigProcProp) != nullptr)
     return;
@@ -2309,9 +2314,7 @@ panel_popover_close_ex (PanelPopover *pp, const char *reason, gboolean immediate
   // Clear stale :hover/:active/:focus highlights GTK4 leaves on Windows panel
   // launcher buttons (especially after touch taps, outside clicks, Esc, or
   // toggle-clicks where GTK re-applies PRELIGHT after the "clicked" signal).
-  const bool closed_by_touch =
-      ((static_cast<ULONG_PTR> (GetMessageExtraInfo ()) & 0xFFFFFF00UL) ==
-       0xFF515700UL);
+  const bool closed_by_touch = winome::is_win32_touch_extra_info ();
   const bool closed_non_toggle =
       (reason == nullptr || std::strcmp (reason, "toggle") != 0);
   pp->closed_force_unhover = (closed_by_touch || closed_non_toggle) ? TRUE : FALSE;
@@ -6915,6 +6918,7 @@ build_shell_panel (bool primary)
 
   // Give the panel its own font map so the bundled Cantarell font is used.
   winome::install_bundled_fonts (panel);
+  winome::enable_gtk_window_touch_compat (panel);
 
   if (primary)
     winome_shell_theme_set_sync_hook (+[] () {

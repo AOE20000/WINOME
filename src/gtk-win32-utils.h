@@ -5,21 +5,25 @@
 
 #pragma once
 
-#include <dwmapi.h>
-#include <gdk/win32/gdkwin32.h>
 #include <gtk/gtk.h>
+#include <gdk/win32/gdkwin32.h>
+#include <dwmapi.h>
 #include <windows.h>
 
 #include <algorithm>
 
 namespace winome {
 
-// Returns the underlying Win32 HWND for a realized GtkNative (window/popover),
-// or nullptr if not realized or not a valid native window.
+// Returns the underlying Win32 HWND for a realized GtkNative (window/popover)
+// or any descendant widget inside one, or nullptr if not realized.
 inline HWND gtk_widget_win32_hwnd(GtkWidget* widget) {
-  if (widget == nullptr || !GTK_IS_NATIVE(widget))
+  if (widget == nullptr || !GTK_IS_WIDGET(widget))
     return nullptr;
-  GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(widget));
+  GtkNative* native =
+      GTK_IS_NATIVE(widget) ? GTK_NATIVE(widget) : gtk_widget_get_native(widget);
+  if (native == nullptr)
+    return nullptr;
+  GdkSurface* surf = gtk_native_get_surface(native);
   if (surf == nullptr)
     return nullptr;
   HWND hwnd = static_cast<HWND>(gdk_win32_surface_get_handle(surf));

@@ -44,6 +44,7 @@
 #include "cairo-utils.h"
 #include "gtk-win32-utils.h"
 #include "shell-long-press-drag.h"
+#include "shell-touch-compat.h"
 #include "shell-context-menu.h"
 #include "shell-layer-manager.h"
 #include "shell-panel.h"
