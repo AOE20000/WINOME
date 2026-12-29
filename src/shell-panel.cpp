@@ -3920,10 +3920,14 @@ typedef struct PanelStatus {
   bool deferred_notif;
   HWND last_external_fg;
   PanelPopover *win_x_pp;
-  char last_lang[16];
+  char last_lang[40];
+  uint64_t last_catalog_gen;
 } PanelStatus;
 
 static void rebuild_tray_views (PanelStatus *st);
+static void rebuild_declarative_panel_slots_for_status (
+    PanelStatus *st,
+    const std::vector<winome::PluginUiSlotSpec> &all_slots);
 static void update_messages_indicator (PanelStatus *st);
 static gboolean refresh_status (gpointer data);
 
@@ -5023,7 +5027,7 @@ create_tray_button (PanelStatus *st)
   gtk_widget_add_css_class (button, "tray-panel-button");
   gtk_widget_set_focus_on_click (button, FALSE);
   gtk_widget_set_vexpand (button, TRUE);
-  gtk_widget_set_tooltip_text (button, winome::tr ("System Tray", "系统托盘"));
+  winome::i18n_bind_tooltip (button, "System Tray", "系统托盘");
   gtk_widget_set_visible (
       button, winome::get_config ().tray_location == "panel" ? TRUE : FALSE);
   st->tray_button = button;
@@ -5051,7 +5055,8 @@ create_tray_button (PanelStatus *st)
   gtk_widget_set_hexpand (title_box, TRUE);
   gtk_widget_set_valign (title_box, GTK_ALIGN_CENTER);
 
-  GtkWidget *title = gtk_label_new (winome::tr ("System Tray", "系统托盘"));
+  GtkWidget *title = gtk_label_new ("");
+  winome::i18n_bind_label (title, "System Tray", "系统托盘");
   gtk_widget_add_css_class (title, "tray-menu-title");
   gtk_label_set_xalign (GTK_LABEL (title), 0.0f);
   gtk_box_append (GTK_BOX (title_box), title);
@@ -5066,7 +5071,7 @@ create_tray_button (PanelStatus *st)
   gtk_widget_add_css_class (refresh_btn, "tray-header-button");
   gtk_widget_add_css_class (refresh_btn, "icon-button");
   gtk_widget_set_focus_on_click (refresh_btn, FALSE);
-  gtk_widget_set_tooltip_text (refresh_btn, winome::tr ("Refresh", "刷新托盘"));
+  winome::i18n_bind_tooltip (refresh_btn, "Refresh", "刷新托盘");
   g_signal_connect (refresh_btn, "clicked",
                     G_CALLBACK (on_tray_refresh_clicked), nullptr);
 
@@ -5074,9 +5079,8 @@ create_tray_button (PanelStatus *st)
   gtk_widget_add_css_class (overflow_btn, "tray-header-button");
   gtk_widget_add_css_class (overflow_btn, "icon-button");
   gtk_widget_set_focus_on_click (overflow_btn, FALSE);
-  gtk_widget_set_tooltip_text (
-      overflow_btn,
-      winome::tr ("Open Windows native tray", "打开 Windows 原生托盘"));
+  winome::i18n_bind_tooltip (
+      overflow_btn, "Open Windows native tray", "打开 Windows 原生托盘");
   g_signal_connect (overflow_btn, "clicked",
                     G_CALLBACK (on_tray_native_overflow_clicked), nullptr);
 
@@ -5101,13 +5105,14 @@ create_tray_button (PanelStatus *st)
   gtk_widget_add_css_class (empty_icon, "tray-empty-icon");
   gtk_box_append (GTK_BOX (st->tray_empty_box), empty_icon);
 
-  GtkWidget *empty_lbl = gtk_label_new (
-      winome::tr ("No Tray Icons", "暂无托盘应用"));
+  GtkWidget *empty_lbl = gtk_label_new ("");
+  winome::i18n_bind_label (empty_lbl, "No Tray Icons", "暂无托盘应用");
   gtk_widget_add_css_class (empty_lbl, "tray-empty-title");
   gtk_box_append (GTK_BOX (st->tray_empty_box), empty_lbl);
 
-  GtkWidget *empty_native_btn = gtk_button_new_with_label (
-      winome::tr ("Open Windows Tray", "打开 Windows 原生托盘"));
+  GtkWidget *empty_native_btn = gtk_button_new ();
+  winome::i18n_bind_button_label (
+      empty_native_btn, "Open Windows Tray", "打开 Windows 原生托盘");
   gtk_widget_add_css_class (empty_native_btn, "tray-header-button");
   gtk_widget_set_focus_on_click (empty_native_btn, FALSE);
   gtk_widget_set_halign (empty_native_btn, GTK_ALIGN_CENTER);
@@ -5132,9 +5137,11 @@ create_tray_button (PanelStatus *st)
                                  st->tray_grid);
   gtk_box_append (GTK_BOX (st->tray_menu), st->tray_grid_scroll);
 
-  st->tray_hint_label = gtk_label_new (
-      winome::tr ("Left-click to open · Right-click for menu",
-                  "左键打开 · 右键弹出菜单"));
+  st->tray_hint_label = gtk_label_new ("");
+  winome::i18n_bind_label (
+      st->tray_hint_label,
+      "Left-click to open · Right-click for menu",
+      "左键打开 · 右键弹出菜单");
   gtk_widget_add_css_class (st->tray_hint_label, "tray-menu-hint");
   gtk_widget_set_halign (st->tray_hint_label, GTK_ALIGN_CENTER);
   gtk_box_append (GTK_BOX (st->tray_menu), st->tray_hint_label);
@@ -5354,14 +5361,18 @@ on_panel_config_changed (void *data)
   if (st == nullptr || st->destroyed)
     return;
   const char *cur_lang = winome::current_locale ();
+  const uint64_t cur_cat_gen = winome::i18n_catalog_generation ();
   const bool lang_changed =
       (cur_lang != nullptr && st->last_lang[0] != '\0' &&
-       std::strcmp (st->last_lang, cur_lang) != 0);
+       std::strcmp (st->last_lang, cur_lang) != 0) ||
+      (st->last_catalog_gen != 0 && st->last_catalog_gen != cur_cat_gen);
   if (cur_lang != nullptr)
     std::snprintf (st->last_lang, sizeof (st->last_lang), "%s", cur_lang);
+  st->last_catalog_gen = cur_cat_gen;
 
   if (lang_changed) {
     winome_shell_panel_close_popovers_immediate ();
+    winome::i18n_refresh_bound_widgets ();
     if (st->quick_settings != nullptr) {
       GtkWidget *fresh_qs = winome_quick_settings_new ();
       replace_panel_popover_child (st->quick_settings, fresh_qs);
@@ -5374,6 +5385,8 @@ on_panel_config_changed (void *data)
     }
     if (st->ime_list_box != nullptr)
       rebuild_ime_popover_list (st);
+    rebuild_declarative_panel_slots_for_status (
+        st, winome::plugin_host_snapshot_ui_slots ());
   }
 
   if (st->tray_button != nullptr) {
@@ -6309,9 +6322,9 @@ create_ime_button (PanelStatus *st)
   gtk_widget_add_css_class (btn, "ime-panel-button");
   gtk_widget_set_focus_on_click (btn, FALSE);
   gtk_widget_set_vexpand (btn, TRUE);
-  gtk_widget_set_tooltip_text (
-      btn, winome::tr ("Input Method / Keyboard Layout (scroll to switch)",
-                       "输入法与键盘布局（滚轮可快速切换）"));
+  winome::i18n_bind_tooltip (
+      btn, "Input Method / Keyboard Layout (scroll to switch)",
+      "输入法与键盘布局（滚轮可快速切换）");
 
   GtkWidget *pill_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_add_css_class (pill_box, "panel-status-indicators-box");
@@ -6384,8 +6397,8 @@ build_win_x_menu_box (void)
 
   GtkWidget *hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
   gtk_widget_add_css_class (hdr, "winome-menu-header");
-  GtkWidget *hdr_lbl = gtk_label_new (
-      winome::tr ("Power User Menu", "系统快捷菜单"));
+  GtkWidget *hdr_lbl = gtk_label_new ("");
+  winome::i18n_bind_label (hdr_lbl, "Power User Menu", "系统快捷菜单");
   gtk_widget_add_css_class (hdr_lbl, "winome-menu-title");
   gtk_label_set_xalign (GTK_LABEL (hdr_lbl), 0.0f);
   gtk_widget_set_hexpand (hdr_lbl, TRUE);
@@ -6436,7 +6449,8 @@ build_win_x_menu_box (void)
     gtk_widget_set_size_request (ic, 16, 16);
     gtk_box_append (GTK_BOX (row), ic);
 
-    GtkWidget *lbl = gtk_label_new (winome::tr (it.en, it.zh));
+    GtkWidget *lbl = gtk_label_new ("");
+    winome::i18n_bind_label (lbl, it.en, it.zh);
     gtk_label_set_xalign (GTK_LABEL (lbl), 0.0f);
     gtk_widget_set_hexpand (lbl, TRUE);
     gtk_box_append (GTK_BOX (row), lbl);
@@ -6825,6 +6839,7 @@ build_shell_panel (bool primary)
   status->active_desktop = -1;
   if (const char *loc = winome::current_locale ())
     std::snprintf (status->last_lang, sizeof (status->last_lang), "%s", loc);
+  status->last_catalog_gen = winome::i18n_catalog_generation ();
   g_object_set_data (G_OBJECT (panel), "panel-status", status);
   GtkWidget *activities_indicators = nullptr;
   GtkWidget *activities_btn =
@@ -6848,9 +6863,10 @@ build_shell_panel (bool primary)
     GtkWidget *exp_ic =
         gtk_image_new_from_icon_name ("dialog-warning-symbolic");
     gtk_image_set_pixel_size (GTK_IMAGE (exp_ic), 14);
-    GtkWidget *exp_lbl = gtk_label_new (
-        winome::tr ("Explorer stopped · Restart",
-                    "资源管理器已停止 · 点击重启"));
+    GtkWidget *exp_lbl = gtk_label_new ("");
+    winome::i18n_bind_label (
+        exp_lbl, "Explorer stopped · Restart",
+        "资源管理器已停止 · 点击重启");
     gtk_label_set_single_line_mode (GTK_LABEL (exp_lbl), TRUE);
     gtk_box_append (GTK_BOX (exp_row), exp_ic);
     gtk_box_append (GTK_BOX (exp_row), exp_lbl);

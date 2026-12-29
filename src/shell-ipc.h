@@ -45,6 +45,7 @@ struct IpcCallbacks {
                  const std::string& body,
                  const std::string& app) = nullptr;
   bool (*theme_reload)() = nullptr;
+  bool (*locales_reload)() = nullptr;
   bool (*looking_glass_open)() = nullptr;
   bool (*looking_glass_close)() = nullptr;
   std::string (*inspect_panel_json)() = nullptr;

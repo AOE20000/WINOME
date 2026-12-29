@@ -4,6 +4,7 @@
 
 #include "config.h"
 #include "host-utils.h"
+#include "winome-i18n.h"
 
 #include <windows.h>
 
@@ -257,10 +258,7 @@ bool skip_json_value(const std::string& s, size_t* pos) {
 }
 
 void sanitize_config(WinomeConfig* cfg) {
-  if (cfg->language != "auto" && cfg->language != "zh" &&
-      cfg->language != "en" && cfg->language != "zh-CN" &&
-      cfg->language != "zh-TW" && cfg->language != "ja" &&
-      cfg->language != "ko")
+  if (!winome::i18n::is_supported_config_language(cfg->language))
     cfg->language = "auto";
   if (cfg->clock_format != "auto" && cfg->clock_format != "24h" &&
       cfg->clock_format != "12h")
@@ -619,6 +617,19 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += "],";
   out += nl;
   out += ind;
+  out += "\"enabled_plugins\":";
+  out += sp;
+  out += "[";
+  for (size_t i = 0; i < cfg.enabled_plugins.size(); ++i) {
+    if (i > 0) {
+      out += ",";
+      out += sp;
+    }
+    append_escaped_json_string(cfg.enabled_plugins[i], &out);
+  }
+  out += "],";
+  out += nl;
+  out += ind;
   out += "\"disabled_plugins\":";
   out += sp;
   out += "[";
@@ -756,6 +767,8 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_string_array(json, &pos, &cfg.pinned_apps);
     else if (key == "pinned_tray_icons")
       ok = parse_json_string_array(json, &pos, &cfg.pinned_tray_icons);
+    else if (key == "enabled_plugins")
+      ok = parse_json_string_array(json, &pos, &cfg.enabled_plugins);
     else if (key == "disabled_plugins")
       ok = parse_json_string_array(json, &pos, &cfg.disabled_plugins);
     else if (key == "dev_allowed_plugins")
@@ -851,6 +864,10 @@ void remove_config_listener(ConfigListener listener, void* user_data) {
                        return e.fn == listener && e.user_data == user_data;
                      }),
       g_listeners.end());
+}
+
+void notify_config_listeners() {
+  notify_listeners();
 }
 
 bool is_safe_mode() {

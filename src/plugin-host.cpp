@@ -11,6 +11,7 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "json-lite.h"
+#include "winome-i18n.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -775,9 +776,9 @@ struct ActiveWorkerGuard {
   }
 };
 
-bool is_disabled_in_config(const std::string& id) {
-  const auto& dis = get_config().disabled_plugins;
-  return std::find(dis.begin(), dis.end(), id) != dis.end();
+bool is_enabled_in_config(const std::string& id) {
+  const auto& en = get_config().enabled_plugins;
+  return std::find(en.begin(), en.end(), id) != en.end();
 }
 
 bool is_dev_allowed_in_config(const std::string& id) {
@@ -844,23 +845,32 @@ void set_dev_allowed_in_config(const std::string& id, bool allow) {
   });
 }
 
-void set_disabled_in_config(const std::string& id, bool disabled) {
+void set_enabled_in_config(const std::string& id, bool enabled) {
   // Marshal update_config() to the GTK main thread (and never hold g_mu).
-  run_on_host_main_sync([id, disabled]() {
+  run_on_host_main_sync([id, enabled]() {
     WinomeConfig cfg = get_config();
-    auto it = std::find(cfg.disabled_plugins.begin(),
-                        cfg.disabled_plugins.end(), id);
-    if (disabled) {
-      if (it == cfg.disabled_plugins.end()) {
-        cfg.disabled_plugins.push_back(id);
-        update_config(cfg);
+    bool changed = false;
+    auto it = std::find(cfg.enabled_plugins.begin(),
+                        cfg.enabled_plugins.end(), id);
+    if (enabled) {
+      if (it == cfg.enabled_plugins.end()) {
+        cfg.enabled_plugins.push_back(id);
+        changed = true;
+      }
+      auto dit = std::find(cfg.disabled_plugins.begin(),
+                           cfg.disabled_plugins.end(), id);
+      if (dit != cfg.disabled_plugins.end()) {
+        cfg.disabled_plugins.erase(dit);
+        changed = true;
       }
     } else {
-      if (it != cfg.disabled_plugins.end()) {
-        cfg.disabled_plugins.erase(it);
-        update_config(cfg);
+      if (it != cfg.enabled_plugins.end()) {
+        cfg.enabled_plugins.erase(it);
+        changed = true;
       }
     }
+    if (changed)
+      update_config(cfg);
   });
 }
 
@@ -2167,7 +2177,7 @@ void on_run_unexpected_exit(const std::string& plugin_id,
                     rec.generation == r->generation &&
                     rec.state == PluginState::Stopped &&
                     rec.manifest.enabled &&
-                    !is_disabled_in_config(rec.manifest.id)) {
+                    is_enabled_in_config(rec.manifest.id)) {
                   std::string err;
                   ok = launch_plugin_locked(&rec, &err);
                   break;
@@ -2645,7 +2655,7 @@ bool plugin_host_reload(std::string* out_err) {
       PluginRecord rec;
       rec.manifest = std::move(m);
       const bool disabled = !rec.manifest.enabled ||
-                            is_disabled_in_config(rec.manifest.id);
+                            !is_enabled_in_config(rec.manifest.id);
       if (safe) {
         rec.state = PluginState::Disabled;
         rec.last_error = "disabled in safe mode";
@@ -2851,9 +2861,9 @@ bool plugin_host_action(const std::string& op,
   // BEFORE notifying the plugin process so its immediate DEV requests never race
   // ahead of is_dev_allowed_in_config().
   if (config_disable_delta > 0)
-    set_disabled_in_config(plugin_id, true);
+    set_enabled_in_config(plugin_id, false);
   else if (config_disable_delta < 0)
-    set_disabled_in_config(plugin_id, false);
+    set_enabled_in_config(plugin_id, true);
   if (config_dev_delta > 0)
     set_dev_allowed_in_config(plugin_id, true);
   else if (config_dev_delta < 0)
@@ -2942,7 +2952,7 @@ std::string plugin_host_list_json() {
     out += ",\"state\":";
     append_json_escaped(plugin_state_name(p.state), &out);
     out += ",\"enabled\":";
-    out += ((p.manifest.enabled && !is_disabled_in_config(p.manifest.id))
+    out += ((p.manifest.enabled && is_enabled_in_config(p.manifest.id))
                 ? "true"
                 : "false");
     out += ",\"pid\":" + std::to_string(static_cast<unsigned long>(p.pid));
@@ -3692,6 +3702,11 @@ std::vector<PluginSearchItemSpec> plugin_host_snapshot_search_items() {
     for (const auto& item : p.owned_search_items)
       out.push_back(item);
   }
+  (void)current_locale();
+  for (auto& item : out) {
+    item.title = i18n::resolve_text_tokens(item.title);
+    item.subtitle = i18n::resolve_text_tokens(item.subtitle);
+  }
   std::sort(out.begin(), out.end(),
             [](const PluginSearchItemSpec& a, const PluginSearchItemSpec& b) {
               if (a.priority != b.priority) return a.priority > b.priority;
@@ -3715,6 +3730,11 @@ std::vector<PluginSearchItemSpec> plugin_host_snapshot_dynamic_search_items(
       continue;
     for (const auto& item : p.dynamic_search_items)
       out.push_back(item);
+  }
+  (void)current_locale();
+  for (auto& item : out) {
+    item.title = i18n::resolve_text_tokens(item.title);
+    item.subtitle = i18n::resolve_text_tokens(item.subtitle);
   }
   std::sort(out.begin(), out.end(),
             [](const PluginSearchItemSpec& a, const PluginSearchItemSpec& b) {
@@ -3772,7 +3792,10 @@ std::vector<PluginContextActionSpec> plugin_host_get_context_actions(
           continue;
         }
       }
-      out.push_back(act);
+      PluginContextActionSpec resolved = act;
+      (void)current_locale();
+      resolved.title = i18n::resolve_text_tokens(act.title);
+      out.push_back(std::move(resolved));
     }
   }
   return out;

@@ -406,6 +406,12 @@ bool request_shell_theme_reload() {
          resp.find("\"ok\":true") != std::string::npos;
 }
 
+bool request_shell_locales_reload() {
+  std::string resp;
+  return shell_ipc_query("{\"cmd\":\"locales.reload\"}", &resp, 1500) &&
+         resp.find("\"ok\":true") != std::string::npos;
+}
+
 bool request_shell_looking_glass_open() {
   std::string resp;
   return shell_ipc_query("{\"cmd\":\"looking_glass.open\"}", &resp, 1500) &&
@@ -882,10 +888,10 @@ bool query_plugins_list(const WinomeConfig& cfg, PluginListSnapshot* out) {
     if (!parse_plugin_entry_obj(raw, &pos, &item))
       continue;
     item.dir_utf8 = wide_to_utf8_sc(pdir);
-    const bool cfg_disabled =
-        std::find(cfg.disabled_plugins.begin(), cfg.disabled_plugins.end(),
-                  item.id) != cfg.disabled_plugins.end();
-    item.enabled = item.enabled && !cfg_disabled;
+    const bool cfg_enabled =
+        std::find(cfg.enabled_plugins.begin(), cfg.enabled_plugins.end(),
+                  item.id) != cfg.enabled_plugins.end();
+    item.enabled = item.enabled && cfg_enabled;
     for (const auto& cap : item.capabilities) {
       if (cap == "dev" || cap.rfind("dev:", 0) == 0) {
         item.declares_dev = true;
@@ -1029,12 +1035,12 @@ bool request_plugin_action(WinomeConfig* cfg,
     if (out_via_ipc) *out_via_ipc = true;
     if (resp.find("\"ok\":true") != std::string::npos) {
       if (cfg != nullptr && (op == "enable" || op == "disable")) {
-        auto it = std::find(cfg->disabled_plugins.begin(),
-                            cfg->disabled_plugins.end(), plugin_id);
-        if (op == "disable" && it == cfg->disabled_plugins.end())
-          cfg->disabled_plugins.push_back(plugin_id);
-        else if (op == "enable" && it != cfg->disabled_plugins.end())
-          cfg->disabled_plugins.erase(it);
+        auto it = std::find(cfg->enabled_plugins.begin(),
+                            cfg->enabled_plugins.end(), plugin_id);
+        if (op == "enable" && it == cfg->enabled_plugins.end())
+          cfg->enabled_plugins.push_back(plugin_id);
+        else if (op == "disable" && it != cfg->enabled_plugins.end())
+          cfg->enabled_plugins.erase(it);
       } else if (cfg != nullptr && (op == "dev_allow" || op == "dev_revoke")) {
         auto it = std::find(cfg->dev_allowed_plugins.begin(),
                             cfg->dev_allowed_plugins.end(), plugin_id);
@@ -1064,13 +1070,13 @@ bool request_plugin_action(WinomeConfig* cfg,
       (op == "enable" || op == "disable" || op == "dev_allow" ||
        op == "dev_revoke")) {
     if (op == "enable" || op == "disable") {
-      auto it = std::find(cfg->disabled_plugins.begin(),
-                          cfg->disabled_plugins.end(), plugin_id);
-      if (op == "disable") {
-        if (it == cfg->disabled_plugins.end())
-          cfg->disabled_plugins.push_back(plugin_id);
-      } else if (it != cfg->disabled_plugins.end()) {
-        cfg->disabled_plugins.erase(it);
+      auto it = std::find(cfg->enabled_plugins.begin(),
+                          cfg->enabled_plugins.end(), plugin_id);
+      if (op == "enable") {
+        if (it == cfg->enabled_plugins.end())
+          cfg->enabled_plugins.push_back(plugin_id);
+      } else if (it != cfg->enabled_plugins.end()) {
+        cfg->enabled_plugins.erase(it);
       }
     } else {
       auto it = std::find(cfg->dev_allowed_plugins.begin(),

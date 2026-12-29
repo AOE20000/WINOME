@@ -886,10 +886,7 @@ on_overview_config_changed_global (void *user_data G_GNUC_UNUSED)
   for (auto &up : g_views) {
     if (!up)
       continue;
-    if (up->m_search != nullptr) {
-      g_object_set (up->m_search, "placeholder-text",
-                    winome::tr ("Type to search", "键入以搜索"), nullptr);
-    }
+    up->update_search_placeholder ();
     if (up->is_open ())
       up->refresh_dash_in_place ();
   }

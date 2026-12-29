@@ -806,9 +806,8 @@ void OverviewView::init_window_and_widgets (HMONITOR monitor)
   gtk_entry_set_icon_from_icon_name (GTK_ENTRY (m_search),
                                      GTK_ENTRY_ICON_PRIMARY,
                                      "edit-find-symbolic");
-  gtk_entry_set_placeholder_text (
-      GTK_ENTRY (m_search),
-      winome::tr ("Type to search", "输入以搜索"));
+  winome::i18n_bind_entry_placeholder (
+      m_search, "Type to search", "输入以搜索");
   GtkGesture *search_press = gtk_gesture_click_new ();
   gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (search_press), 0);
   gtk_event_controller_set_propagation_phase (

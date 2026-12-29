@@ -12,6 +12,7 @@
 #include "panels-hardware.h"
 #include "plugin-ui-adw.h"
 #include "shell-client.h"
+#include "shell-touch-compat.h"
 #include "winome-fonts.h"
 #include "winome-version.h"
 
@@ -177,6 +178,11 @@ void on_combo_row_selected(GObject* obj, GParamSpec* /*pspec*/, gpointer ud) {
       request_shell_theme_reload();
     if (bind->ctx->sync_theme)
       bind->ctx->sync_theme();
+  }
+  if (bind->key == "language") {
+    winome::i18n::reload_external_locales();
+    if (bind->ctx->sync_language)
+      bind->ctx->sync_language();
   }
   if (bind->ctx->show_toast) {
     bind->ctx->show_toast(
@@ -816,6 +822,341 @@ GtkWidget* make_info_row(SettingsContext* ctx,
   return row;
 }
 
+std::string format_current_language_summary(const SettingsContext* ctx) {
+  if (ctx == nullptr)
+    return "English";
+  const std::string& raw = ctx->config.language;
+  if (raw.empty() || raw == "auto") {
+    const std::string sys = winome::i18n::detect_system_locale();
+    const std::string sys_name = winome::i18n::locale_display_name(sys);
+    return std::string(ctx->tr("Follow Windows", "跟随 Windows 系统")) +
+           " (" + sys_name + ")";
+  }
+  return winome::i18n::locale_display_name(raw);
+}
+
+std::string to_lower_copy(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char ch : s)
+    out.push_back(static_cast<char>(std::tolower(ch)));
+  return out;
+}
+
+struct LanguageChooserState {
+  SettingsContext* ctx = nullptr;
+  AdwDialog* dialog = nullptr;
+  GtkWidget* list_box = nullptr;
+  GtkWidget* search_entry = nullptr;
+  GtkWidget* select_btn = nullptr;
+  std::string selected_value;
+  std::string filter_query;
+};
+
+void populate_language_chooser_rows(LanguageChooserState* st) {
+  if (st == nullptr || st->list_box == nullptr || st->ctx == nullptr)
+    return;
+  while (GtkWidget* child = gtk_widget_get_first_child(st->list_box))
+    gtk_list_box_remove(GTK_LIST_BOX(st->list_box), child);
+
+  const std::string q = to_lower_copy(st->filter_query);
+
+  auto append_choice_row = [&](const std::string& value,
+                               const std::string& title,
+                               const std::string& subtitle,
+                               const std::string& search_blob) {
+    if (!q.empty() && to_lower_copy(search_blob).find(q) == std::string::npos)
+      return;
+
+    GtkWidget* row = adw_action_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
+    adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row), title.c_str());
+    adw_action_row_set_subtitle(ADW_ACTION_ROW(row), subtitle.c_str());
+    gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(row), TRUE);
+
+    GtkWidget* check = gtk_image_new_from_icon_name("object-select-symbolic");
+    gtk_image_set_pixel_size(GTK_IMAGE(check), 16);
+    const bool is_sel = (st->selected_value == value);
+    gtk_widget_set_opacity(check, is_sel ? 1.0 : 0.0);
+    adw_action_row_add_suffix(ADW_ACTION_ROW(row), check);
+
+    g_object_set_data_full(G_OBJECT(row), "lang-value", g_strdup(value.c_str()),
+                           g_free);
+    g_object_set_data(G_OBJECT(row), "lang-check", check);
+
+    gtk_list_box_append(GTK_LIST_BOX(st->list_box), row);
+  };
+
+  // Top pinned GNOME-style "Follow Windows" option.
+  const std::string sys_code = winome::i18n::detect_system_locale();
+  const std::string sys_native = winome::i18n::locale_display_name(sys_code);
+  const std::string auto_title =
+      st->ctx->tr("Follow Windows", "跟随 Windows 系统");
+  const std::string auto_sub = sys_native + " · " + sys_code;
+  append_choice_row("auto", auto_title, auto_sub,
+                    "auto follow windows system " + auto_title + " " +
+                        sys_native + " " + sys_code);
+
+  const auto locales = winome::i18n::list_available_locales();
+  for (const auto& loc : locales) {
+    std::string sub;
+    if (!loc.english_name.empty() && loc.english_name != loc.native_name)
+      sub = loc.english_name + " · " + loc.code;
+    else
+      sub = loc.code;
+    if (loc.has_external) {
+      sub += " · ";
+      sub += st->ctx->tr("Custom Pack", "外部语言包");
+    }
+    const std::string blob =
+        loc.code + " " + loc.native_name + " " + loc.english_name;
+    append_choice_row(loc.code, loc.native_name, sub, blob);
+  }
+}
+
+void update_language_chooser_checkmarks(LanguageChooserState* st) {
+  if (st == nullptr || st->list_box == nullptr)
+    return;
+  for (GtkWidget* child = gtk_widget_get_first_child(st->list_box);
+       child != nullptr; child = gtk_widget_get_next_sibling(child)) {
+    const char* val = static_cast<const char*>(
+        g_object_get_data(G_OBJECT(child), "lang-value"));
+    auto* check = static_cast<GtkWidget*>(
+        g_object_get_data(G_OBJECT(child), "lang-check"));
+    if (val != nullptr && check != nullptr) {
+      gtk_widget_set_opacity(check, (st->selected_value == val) ? 1.0 : 0.0);
+    }
+  }
+}
+
+void commit_language_chooser_selection(LanguageChooserState* st) {
+  if (st == nullptr || st->ctx == nullptr)
+    return;
+  SettingsContext* ctx = st->ctx;
+  const std::string chosen = st->selected_value;
+  AdwDialog* dlg = st->dialog;
+
+  bool via_ipc = false;
+  std::string err;
+  if (!apply_config_key(&ctx->config, "language", chosen, &via_ipc, &err)) {
+    if (ctx->show_toast)
+      ctx->show_toast(ctx->tr("Failed to save setting", "保存设置失败"));
+    return;
+  }
+
+  // Close the dialog before rebuilding the underlying System panel.
+  if (dlg != nullptr)
+    adw_dialog_close(dlg);
+
+  winome::i18n::reload_external_locales();
+  winome::i18n::set_active_locale(ctx->config.language);
+  if (ctx->sync_language)
+    ctx->sync_language();
+  if (ctx->show_toast) {
+    ctx->show_toast(
+        via_ipc ? ctx->tr("Applied to running WINOME Shell",
+                          "已实时应用到 WINOME 桌面")
+                : ctx->tr("Saved to config.json", "已保存到 config.json"));
+  }
+}
+
+void open_language_chooser_dialog(SettingsContext* ctx, GtkWidget* anchor) {
+  if (ctx == nullptr || anchor == nullptr)
+    return;
+
+  // Pick up any newly dropped external *.json language packs immediately.
+  winome::i18n::reload_external_locales();
+
+  GtkRoot* root = gtk_widget_get_root(anchor);
+  GtkWidget* present_parent = root != nullptr ? GTK_WIDGET(root) : anchor;
+
+  auto* st = new LanguageChooserState();
+  st->ctx = ctx;
+  const std::string& cur = ctx->config.language;
+  if (cur.empty() || cur == "auto")
+    st->selected_value = "auto";
+  else
+    st->selected_value = winome::i18n::normalize_locale_tag(cur);
+
+  AdwDialog* dlg = adw_dialog_new();
+  st->dialog = dlg;
+  adw_dialog_set_title(dlg, ctx->tr("Select Language", "选择语言"));
+  adw_dialog_set_content_width(dlg, 430);
+  adw_dialog_set_content_height(dlg, 540);
+  g_object_set_data_full(
+      G_OBJECT(dlg), "lang-chooser-state", st,
+      +[](gpointer p) { delete static_cast<LanguageChooserState*>(p); });
+
+  GtkWidget* tv = adw_toolbar_view_new();
+
+  // Top HeaderBar: Cancel | Select Language | Select (GNOME CcLanguageChooser)
+  GtkWidget* hdr = adw_header_bar_new();
+  adw_header_bar_set_show_start_title_buttons(ADW_HEADER_BAR(hdr), FALSE);
+  adw_header_bar_set_show_end_title_buttons(ADW_HEADER_BAR(hdr), FALSE);
+  adw_header_bar_set_title_widget(
+      ADW_HEADER_BAR(hdr),
+      adw_window_title_new(ctx->tr("Select Language", "选择语言"), nullptr));
+
+  GtkWidget* cancel_btn =
+      gtk_button_new_with_label(ctx->tr("Cancel", "取消"));
+  g_signal_connect(
+      cancel_btn, "clicked",
+      G_CALLBACK(+[](GtkButton*, gpointer ud) {
+        auto* s = static_cast<LanguageChooserState*>(ud);
+        if (s != nullptr && s->dialog != nullptr)
+          adw_dialog_close(s->dialog);
+      }),
+      st);
+  adw_header_bar_pack_start(ADW_HEADER_BAR(hdr), cancel_btn);
+
+  GtkWidget* select_btn =
+      gtk_button_new_with_label(ctx->tr("Select", "选择"));
+  gtk_widget_add_css_class(select_btn, "suggested-action");
+  st->select_btn = select_btn;
+  g_signal_connect(
+      select_btn, "clicked",
+      G_CALLBACK(+[](GtkButton*, gpointer ud) {
+        commit_language_chooser_selection(
+            static_cast<LanguageChooserState*>(ud));
+      }),
+      st);
+  adw_header_bar_pack_end(ADW_HEADER_BAR(hdr), select_btn);
+  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(tv), hdr);
+
+  // Search box directly below the header bar.
+  GtkWidget* search_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_margin_start(search_box, 14);
+  gtk_widget_set_margin_end(search_box, 14);
+  gtk_widget_set_margin_top(search_box, 4);
+  gtk_widget_set_margin_bottom(search_box, 8);
+  GtkWidget* search = gtk_search_entry_new();
+  gtk_widget_set_hexpand(search, TRUE);
+  gtk_search_entry_set_placeholder_text(
+      GTK_SEARCH_ENTRY(search),
+      ctx->tr("Search languages…", "搜索语言或代码…"));
+  st->search_entry = search;
+  g_signal_connect(
+      search, "search-changed",
+      G_CALLBACK(+[](GtkSearchEntry* e, gpointer ud) {
+        auto* s = static_cast<LanguageChooserState*>(ud);
+        if (s == nullptr)
+          return;
+        const char* txt = gtk_editable_get_text(GTK_EDITABLE(e));
+        s->filter_query = txt != nullptr ? txt : "";
+        populate_language_chooser_rows(s);
+      }),
+      st);
+  gtk_box_append(GTK_BOX(search_box), search);
+  adw_toolbar_view_add_top_bar(ADW_TOOLBAR_VIEW(tv), search_box);
+
+  // Scrollable boxed-list of languages.
+  GtkWidget* sw = gtk_scrolled_window_new();
+  gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(sw),
+                                 GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_widget_set_vexpand(sw, TRUE);
+  winome::configure_touch_scrolled_window(sw, 0);
+
+  GtkWidget* list_box = gtk_list_box_new();
+  gtk_list_box_set_selection_mode(GTK_LIST_BOX(list_box), GTK_SELECTION_NONE);
+  gtk_widget_add_css_class(list_box, "boxed-list");
+  gtk_widget_set_margin_start(list_box, 14);
+  gtk_widget_set_margin_end(list_box, 14);
+  gtk_widget_set_margin_top(list_box, 4);
+  gtk_widget_set_margin_bottom(list_box, 12);
+  gtk_widget_set_valign(list_box, GTK_ALIGN_START);
+  st->list_box = list_box;
+
+  g_signal_connect(
+      list_box, "row-activated",
+      G_CALLBACK(+[](GtkListBox*, GtkListBoxRow* row, gpointer ud) {
+        auto* s = static_cast<LanguageChooserState*>(ud);
+        if (s == nullptr || row == nullptr)
+          return;
+        const char* val = static_cast<const char*>(
+            g_object_get_data(G_OBJECT(row), "lang-value"));
+        if (val == nullptr)
+          return;
+        const bool already_selected = (s->selected_value == val);
+        s->selected_value = val;
+        update_language_chooser_checkmarks(s);
+        if (already_selected)
+          commit_language_chooser_selection(s);
+      }),
+      st);
+
+  populate_language_chooser_rows(st);
+  gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sw), list_box);
+  adw_toolbar_view_set_content(ADW_TOOLBAR_VIEW(tv), sw);
+
+  // Bottom bar: Open Locales Folder + Hot-Reload Language Packs.
+  GtkWidget* footer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_widget_set_margin_start(footer, 12);
+  gtk_widget_set_margin_end(footer, 12);
+  gtk_widget_set_margin_top(footer, 8);
+  gtk_widget_set_margin_bottom(footer, 10);
+
+  GtkWidget* open_dir_btn = gtk_button_new();
+  gtk_widget_add_css_class(open_dir_btn, "flat");
+  GtkWidget* open_dir_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_box_append(GTK_BOX(open_dir_box),
+                 gtk_image_new_from_icon_name("folder-open-symbolic"));
+  gtk_box_append(GTK_BOX(open_dir_box),
+                 gtk_label_new(ctx->tr("Locales Folder", "语言文件目录")));
+  gtk_button_set_child(GTK_BUTTON(open_dir_btn), open_dir_box);
+  g_signal_connect(
+      open_dir_btn, "clicked",
+      G_CALLBACK(+[](GtkButton*, gpointer) {
+        const std::wstring dir = winome::i18n::user_locales_dir(true);
+        if (!dir.empty()) {
+          ShellExecuteW(nullptr, L"open", dir.c_str(), nullptr, nullptr,
+                        SW_SHOWNORMAL);
+        }
+      }),
+      nullptr);
+  gtk_box_append(GTK_BOX(footer), open_dir_btn);
+
+  GtkWidget* spacer = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_hexpand(spacer, TRUE);
+  gtk_box_append(GTK_BOX(footer), spacer);
+
+  GtkWidget* reload_btn = gtk_button_new();
+  gtk_widget_add_css_class(reload_btn, "flat");
+  GtkWidget* reload_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+  gtk_box_append(GTK_BOX(reload_box),
+                 gtk_image_new_from_icon_name("view-refresh-symbolic"));
+  gtk_box_append(GTK_BOX(reload_box),
+                 gtk_label_new(ctx->tr("Reload Packs", "热重载语言包")));
+  gtk_button_set_child(GTK_BUTTON(reload_btn), reload_box);
+  g_signal_connect(
+      reload_btn, "clicked",
+      G_CALLBACK(+[](GtkButton*, gpointer ud) {
+        auto* s = static_cast<LanguageChooserState*>(ud);
+        if (s == nullptr || s->ctx == nullptr)
+          return;
+        const size_t n = winome::i18n::reload_external_locales();
+        (void)request_shell_locales_reload();
+        populate_language_chooser_rows(s);
+        if (s->ctx->sync_language)
+          s->ctx->sync_language();
+        if (s->ctx->show_toast) {
+          char msg[128];
+          if (s->ctx->is_zh()) {
+            std::snprintf(msg, sizeof(msg), "已热重载 %zu 个外部语言包", n);
+          } else {
+            std::snprintf(msg, sizeof(msg),
+                          "Reloaded %zu external language pack(s)", n);
+          }
+          s->ctx->show_toast(msg);
+        }
+      }),
+      st);
+  gtk_box_append(GTK_BOX(footer), reload_btn);
+
+  adw_toolbar_view_add_bottom_bar(ADW_TOOLBAR_VIEW(tv), footer);
+  adw_dialog_set_child(dlg, tv);
+  adw_dialog_present(dlg, present_parent);
+}
+
 GtkWidget* create_system_panel(SettingsContext* ctx) {
   GtkWidget* page = adw_preferences_page_new();
   adw_preferences_page_set_title(ADW_PREFERENCES_PAGE(page),
@@ -823,27 +1164,40 @@ GtkWidget* create_system_panel(SettingsContext* ctx) {
   adw_preferences_page_set_icon_name(ADW_PREFERENCES_PAGE(page),
                                      "preferences-system-symbolic");
 
-  // Group 1: Language & Region
+  // Group 1: Region & Language (GNOME Control Center CcLanguageChooser style)
   GtkWidget* lang_group = adw_preferences_group_new();
   adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(lang_group),
                                   ctx->tr("Region & Language", "区域与语言"));
 
-  adw_preferences_group_add(
-      ADW_PREFERENCES_GROUP(lang_group),
-      make_combo_row(
-          ctx, "Interface Language", "界面语言",
-          "Language used by WINOME Shell and WINOME Settings",
-          "选择 WINOME 桌面与设置的界面显示语言",
-          "language",
-          {
-              {"auto", "Follow Windows", "跟随 Windows 系统"},
-              {"zh-CN", "简体中文", "简体中文"},
-              {"zh-TW", "繁體中文", "繁體中文"},
-              {"ja", "日本語", "日本語"},
-              {"ko", "한국어", "한국어"},
-              {"en", "English", "English"},
-          },
-          ctx->config.language == "zh" ? "zh-CN" : ctx->config.language));
+  GtkWidget* lang_row = adw_action_row_new();
+  adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(lang_row), FALSE);
+  adw_preferences_row_set_title(ADW_PREFERENCES_ROW(lang_row),
+                                ctx->tr("Language", "语言"));
+  adw_action_row_set_subtitle(
+      ADW_ACTION_ROW(lang_row),
+      ctx->tr("Interface language for WINOME Shell and Settings",
+              "选择 WINOME 桌面与设置的界面显示语言"));
+  gtk_list_box_row_set_activatable(GTK_LIST_BOX_ROW(lang_row), TRUE);
+
+  const std::string cur_lang_label = format_current_language_summary(ctx);
+  GtkWidget* lang_val = gtk_label_new(cur_lang_label.c_str());
+  gtk_widget_add_css_class(lang_val, "dim-label");
+  gtk_widget_set_valign(lang_val, GTK_ALIGN_CENTER);
+  adw_action_row_add_suffix(ADW_ACTION_ROW(lang_row), lang_val);
+
+  GtkWidget* lang_arrow = gtk_image_new_from_icon_name("go-next-symbolic");
+  gtk_widget_add_css_class(lang_arrow, "dim-label");
+  gtk_widget_set_valign(lang_arrow, GTK_ALIGN_CENTER);
+  adw_action_row_add_suffix(ADW_ACTION_ROW(lang_row), lang_arrow);
+
+  g_signal_connect(
+      lang_row, "activated",
+      G_CALLBACK(+[](AdwActionRow* row, gpointer ud) {
+        open_language_chooser_dialog(static_cast<SettingsContext*>(ud),
+                                     GTK_WIDGET(row));
+      }),
+      ctx);
+  adw_preferences_group_add(ADW_PREFERENCES_GROUP(lang_group), lang_row);
 
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(lang_group),

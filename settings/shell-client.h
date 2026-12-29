@@ -53,6 +53,10 @@ bool apply_config_key(WinomeConfig* cfg,
 // Triggers `theme.reload` on running winome.exe (no-op if offline).
 bool request_shell_theme_reload();
 
+// Triggers `locales.reload` on running winome.exe so external JSON language
+// packs are hot-reloaded across all shell surfaces (no-op if offline).
+bool request_shell_locales_reload();
+
 // Triggers `looking_glass.open` on running winome.exe (requires developer_mode).
 bool request_shell_looking_glass_open();
 

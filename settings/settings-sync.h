@@ -198,13 +198,14 @@ struct ShellEventsPollResult {
   uint64_t ui_slots_rev = 0;
   uint64_t theme_rev = 0;
   bool config_changed = false;
+  bool locales_changed = false;
   bool plugins_changed = false;
   bool ui_slots_changed = false;
   bool theme_changed = false;
 
   bool any() const {
-    return config_changed || plugins_changed || ui_slots_changed ||
-           theme_changed;
+    return config_changed || locales_changed || plugins_changed ||
+           ui_slots_changed || theme_changed;
   }
 };
 
@@ -233,6 +234,8 @@ inline bool parse_shell_events_poll_json(const std::string& resp_json,
   if (worker_json_get_raw(result_raw, "events", &events_raw)) {
     if (events_raw.find("\"topic\":\"config.changed\"") != std::string::npos)
       r.config_changed = true;
+    if (events_raw.find("\"detail\":\"locales.reload\"") != std::string::npos)
+      r.locales_changed = true;
     if (events_raw.find("\"topic\":\"plugins.changed\"") != std::string::npos)
       r.plugins_changed = true;
     if (events_raw.find("\"topic\":\"ui_slots.changed\"") != std::string::npos)

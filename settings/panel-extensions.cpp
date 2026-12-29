@@ -394,7 +394,7 @@ void run_plugin_action_async(ExtensionsPanelState* st,
     struct DonePayload {
       ExtensionsPanelState* st;
       std::shared_ptr<std::atomic<bool>> alive;
-      std::vector<std::string> disabled_plugins;
+      std::vector<std::string> enabled_plugins;
       std::vector<std::string> dev_allowed_plugins;
       bool ok;
       std::string ok_toast;
@@ -405,7 +405,7 @@ void run_plugin_action_async(ExtensionsPanelState* st,
     auto* done = new DonePayload{
         st,
         std::move(alive),
-        std::move(cfg_copy.disabled_plugins),
+        std::move(cfg_copy.enabled_plugins),
         std::move(cfg_copy.dev_allowed_plugins),
         ok,
         std::move(ok_toast),
@@ -421,7 +421,7 @@ void run_plugin_action_async(ExtensionsPanelState* st,
             return G_SOURCE_REMOVE;
           }
           if (d->ok) {
-            d->st->ctx->config.disabled_plugins = std::move(d->disabled_plugins);
+            d->st->ctx->config.enabled_plugins = std::move(d->enabled_plugins);
             d->st->ctx->config.dev_allowed_plugins =
                 std::move(d->dev_allowed_plugins);
           }

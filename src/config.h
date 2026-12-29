@@ -51,7 +51,8 @@ struct WinomeConfig {
   bool taskbar_pins_imported = false;
   std::vector<std::string> pinned_apps;
   std::vector<std::string> pinned_tray_icons;  // #2 tray items pinned inline on top bar
-  std::vector<std::string> disabled_plugins;
+  std::vector<std::string> enabled_plugins;    // opt-in whitelist: newly detected plugins stay disabled until enabled
+  std::vector<std::string> disabled_plugins;   // legacy field kept for backward-compatible parsing
   std::vector<std::string> dev_allowed_plugins;
 };
 
@@ -79,6 +80,10 @@ bool reload_config();
 // Register a callback invoked (on caller thread) when configuration changes.
 void add_config_listener(ConfigListener listener, void* user_data);
 void remove_config_listener(ConfigListener listener, void* user_data);
+
+// Re-invoke all registered config listeners without modifying config.json
+// (e.g. after hot-reloading external locale packs).
+void notify_config_listeners();
 
 // Pure serialization/parsing helpers exposed for automated unit testing.
 std::string serialize_config(const WinomeConfig& cfg, bool pretty = true);

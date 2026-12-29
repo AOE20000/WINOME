@@ -137,7 +137,7 @@ void test_config_sanitization_and_unknown_keys() {
 
   const std::string json = R"({
     "future_obj": {"nested": [1, true, null, "x"]},
-    "language": "fr",
+    "language": "../bad_locale!",
     "clock_format": "99h",
     "tray_location": "bottom_dock",
     "live_wallpaper_mode": "invalid_mode",
@@ -156,6 +156,13 @@ void test_config_sanitization_and_unknown_keys() {
   CHECK(out.pinned_apps.size() == 2);
   CHECK(out.pinned_apps[0] == "a.exe");
   CHECK(out.pinned_apps[1] == "b\\c.exe");
+
+  // Valid custom BCP-47 external language packs must be preserved as-is.
+  winome::WinomeConfig custom_lang;
+  CHECK(winome::parse_config(R"({"language": "fr"})", &custom_lang));
+  CHECK(custom_lang.language == "fr");
+  CHECK(winome::parse_config(R"({"language": "pt-BR"})", &custom_lang));
+  CHECK(custom_lang.language == "pt-BR");
 
   winome::WinomeConfig hi;
   CHECK(winome::parse_config(R"({"hot_corner_cooldown_ms": 99999})", &hi));
@@ -604,11 +611,13 @@ void test_crash_recovery_snapshot_and_state() {
 
   winome::WinomeConfig cfg;
   cfg.developer_mode = true;
-  cfg.disabled_plugins = {"com.example.cpu", "sample-weather"};
+  cfg.enabled_plugins = {"com.example.cpu", "sample-weather"};
+  cfg.disabled_plugins = {"legacy-disabled"};
   const std::string cjson = winome::serialize_config(cfg);
   winome::WinomeConfig cback;
   CHECK(winome::parse_config(cjson, &cback));
   CHECK(cback.developer_mode == true);
+  CHECK(cback.enabled_plugins == cfg.enabled_plugins);
   CHECK(cback.disabled_plugins == cfg.disabled_plugins);
 
   // Versioned JSON recovery snapshot roundtrip.

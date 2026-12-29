@@ -58,6 +58,7 @@ struct SettingsContext {
   // Callbacks wired by SettingsWindow.
   std::function<void(const std::string& message)> show_toast;
   std::function<void()> sync_theme;
+  std::function<void()> sync_language;
   std::function<void(const std::string& panel_id)> select_panel;
 
   bool is_zh() const {

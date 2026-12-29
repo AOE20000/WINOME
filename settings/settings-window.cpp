@@ -178,6 +178,7 @@ SettingsWindow::SettingsWindow(AdwApplication* app, SettingsContext* ctx)
     : ctx_(ctx), alive_token_(std::make_shared<std::atomic<bool>>(true)) {
   ctx_->show_toast = [this](const std::string& msg) { show_toast(msg); };
   ctx_->sync_theme = [this]() { sync_theme(); };
+  ctx_->sync_language = [this]() { sync_language(); };
   ctx_->select_panel = [this](const std::string& id) { select_panel(id); };
   build_ui(app);
   sync_theme();
@@ -415,7 +416,8 @@ void SettingsWindow::mount_plugin_panel_slots() {
                                     pdesc.id.c_str()) != nullptr) {
       continue;
     }
-    pdesc.title_en = ps.title.empty() ? ps.plugin_id : ps.title;
+    const std::string raw_title = ps.title.empty() ? ps.plugin_id : ps.title;
+    pdesc.title_en = winome::i18n::resolve_text_tokens(raw_title);
     pdesc.title_zh = pdesc.title_en;
     pdesc.icon_name = ps.icon.empty() ? "application-x-addon-symbolic" : ps.icon;
     pdesc.keywords = ps.plugin_id + " " + pdesc.title_en + " extension plugin";
@@ -1438,6 +1440,12 @@ void SettingsWindow::handle_shell_events_poll() {
   if (ev.theme_changed)
     sync_theme();
 
+  if (ev.locales_changed) {
+    winome::i18n::reload_external_locales();
+    sync_language();
+    return;
+  }
+
   if (ev.config_changed) {
     refresh_from_external_config(false);
     return;
@@ -1604,9 +1612,26 @@ void SettingsWindow::refresh_from_external_config(bool force_active_panel) {
   }
   ctx_->config = std::move(fresh);
   sync_theme();
-  if (lang_changed)
+  if (lang_changed) {
+    winome::i18n::reload_external_locales();
+    winome::i18n::set_active_locale(ctx_->config.language);
     rebuild_sidebar_for_language();
+  }
+  rebuild_cached_panels_preserving_scroll();
+}
 
+void SettingsWindow::sync_language() {
+  if (ctx_ == nullptr || content_stack_ == nullptr)
+    return;
+  winome::i18n::set_active_locale(ctx_->config.language);
+  rebuild_sidebar_for_language();
+  sync_plugin_panel_slots();
+  rebuild_cached_panels_preserving_scroll();
+}
+
+void SettingsWindow::rebuild_cached_panels_preserving_scroll() {
+  if (content_stack_ == nullptr)
+    return;
   // Capture current scroll offset on the active panel before rebuilding cached
   // panels so switches/combos/spins and IPC/Worker status stay 100% in sync
   // without jumping the user back to the top.

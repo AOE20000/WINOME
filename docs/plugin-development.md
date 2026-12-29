@@ -263,4 +263,17 @@ for line in sys.stdin:
             sys.stderr.flush()
 ```
 
+---
+
+## 共享多语言词库标记（`{{...}}`）
+
+声明式 UI 控件（`title`、`subtitle`、`text`、`tooltip`、`placeholder`、`badge_text`、`options`）、设置面板标题、对话框文案、搜索项与右键菜单项均支持轻量词库标记，自动复用 WINOME 内置词库与外部 `<locale>.json` 热重载语言包：
+
+- **`{{Rounded Corners}}` 或 `{{圆角}}`**：中英文均可直接命中内置通用桌面词库（涵盖动作、状态、顶栏/概览/圆角/模糊/不透明度/间隙/常规/高级等 100+ 高频术语），自动翻译为当前所有支持语种（`en`、`zh-CN`、`zh-TW`、`ja`、`ko` 以及用户自定义外部 `*.json`），且随语言切换与热重载实时刷新。
+- **`{{Corner Radius|圆角半径}}`**：优先按左侧英文 key 查询系统词库与外部语言包；若未命中，则中文环境回退右侧文案、其他语言回退左侧英文。适合插件自定义控件标题，零额外翻译文件即可同时支持双语和社区语言包覆盖。
+- **`\{{...}}`**：需要显示字面量双花括号时使用反斜杠转义。
+- **注意**：对于下拉项（`options`），WINOME 仅翻译显示文案，事件回调仍优先回传 `option_ids` 或原始 `options` 值，不受切换语言影响。此外，词库标记适合独立标签/按钮/配置标题，不建议用于长句中拼词。
+
+> **安全提示（默认禁用）**：新放入 `%LOCALAPPDATA%\WINOME\plugins\` 的扩展默认处于 `Disabled` 状态，需由用户在「设置 → 扩展」手动开启（写入 `enabled_plugins`）后才会启动。
+
 更多 DEV 通道原语与命名样式层说明，请参阅 [dev-channel.md](dev-channel.md) 与内置示例 `examples/plugins/sysmon-sample/`。

@@ -1415,6 +1415,14 @@ std::string ipc_dispatch_request_json(const std::string& req_json,
       ipc_publish_shell_event("theme.changed");
     return ok ? "{\"ok\":true}" : json_error("theme reload unavailable");
   }
+  if (req.cmd == "locales.reload") {
+    if (!caller_can_admin_settings)
+      return json_error("privileged_admin_denied: requires elevated client or WINOME Settings");
+    const bool ok = cbs.locales_reload ? cbs.locales_reload() : false;
+    if (ok)
+      ipc_publish_shell_event("config.changed", "locales.reload");
+    return ok ? "{\"ok\":true}" : json_error("locales reload unavailable");
+  }
   if (req.cmd == "diagnostics.export") {
     if (cbs.diagnostics_export_json == nullptr)
       return json_error("diagnostics export unavailable");

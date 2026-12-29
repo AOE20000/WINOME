@@ -427,6 +427,18 @@ void test_plugin_host_and_real_child_process() {
 
   winome::plugin_host_init(cbs);
 
+  // Opt-in security model: newly discovered plugins MUST start Disabled by
+  // default until explicitly enabled via config / plugin_host_action("enable").
+  {
+    const std::string init_list = winome::plugin_host_list_json();
+    CHECK(init_list.find("\"id\":\"good\"") != std::string::npos);
+    CHECK(init_list.find("\"state\":\"Disabled\"") != std::string::npos);
+    CHECK(init_list.find("\"state\":\"Running\"") == std::string::npos);
+  }
+  std::string enable_err;
+  CHECK(winome::plugin_host_action("enable", "good", &enable_err));
+  CHECK(winome::plugin_host_action("enable", "crasher", &enable_err));
+
   // Wait for good plugin startup & UI slots (\u4e2d decoded to UTF-8).
   CHECK(pump_until([&]() {
     return s_tb_text == "42%\xE4\xB8\xAD" && s_qs_active && s_qs_sub == "On";
@@ -487,20 +499,27 @@ void test_plugin_host_and_real_child_process() {
   CHECK(saw_stderr);
   CHECK(saw_cap_log);
 
-  // Verify disable clears UI slots and persists disabled_plugins, enable restores.
+  // Verify disable clears UI slots and removes from enabled_plugins, enable restores.
   CHECK(winome::plugin_host_action("disable", "good", &err));
   CHECK(pump_until([&]() { return s_tb_removed >= 1 && s_qs_removed >= 1; }, 2000));
-  const auto dis_list = winome::get_config().disabled_plugins;
-  CHECK(std::find(dis_list.begin(), dis_list.end(), "good") != dis_list.end());
+  {
+    const auto en_list = winome::get_config().enabled_plugins;
+    CHECK(std::find(en_list.begin(), en_list.end(), "good") == en_list.end());
+  }
 
   s_tb_text.clear();
   CHECK(winome::plugin_host_action("enable", "good", &err));
   CHECK(pump_until([&]() { return s_tb_text == "42%\xE4\xB8\xAD"; }, 3000));
+  {
+    const auto en_list = winome::get_config().enabled_plugins;
+    CHECK(std::find(en_list.begin(), en_list.end(), "good") != en_list.end());
+  }
 
   winome::plugin_host_shutdown();
 
   // Cleanup temp manifests & restore clean config state.
   winome::WinomeConfig clean_cfg = winome::get_config();
+  clean_cfg.enabled_plugins.clear();
   clean_cfg.disabled_plugins.clear();
   winome::update_config(clean_cfg);
   SetEnvironmentVariableW(L"WINOME_PLUGINS_DIR", nullptr);
@@ -998,6 +1017,8 @@ static void test_plugin_ui_kit_and_slots() {
     winome::PluginHostCallbacks scbs{};
     scbs.ui_slots_changed = +[]() { ++s_slots_changed_calls; };
     winome::plugin_host_init(scbs);
+    std::string slots_en_err;
+    CHECK(winome::plugin_host_action("enable", "slotsdemo", &slots_en_err));
 
     auto pump_slots = [](auto pred, int max_ms) -> bool {
       const ULONGLONG t0 = GetTickCount64();
@@ -1244,9 +1265,11 @@ static void test_phase6_dev_modules() {
     CHECK(winome::dev_style_list_json().find("\"module:standalone-mod:bg\"") !=
           std::string::npos);
 
-    // 4. Live child plugin ("devbridge") with automatic module binding, Job Object fence & DEV grant.
+    // 4. Live child plugin ("devdemo") with automatic module binding, Job Object fence & DEV grant.
     winome::PluginHostCallbacks dcbs{};
     winome::plugin_host_init(dcbs);
+    std::string dev_en_err;
+    CHECK(winome::plugin_host_action("enable", "devdemo", &dev_en_err));
 
     auto pump_dev = [](auto pred, int max_ms) -> bool {
       const ULONGLONG t0 = GetTickCount64();

@@ -6,6 +6,7 @@
 
 #include "plugin-ui-adw.h"
 #include "shell-touch-compat.h"
+#include "winome-i18n.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -32,6 +33,25 @@ void destroy_adw_ctx(gpointer p, GClosure*) {
 std::string json_quote(const std::string& s) {
   std::string out;
   plugin_ui_append_json_escaped(s, &out);
+  return out;
+}
+
+std::string resolve_adw_text(const std::string& raw) {
+  if (raw.find("{{") == std::string::npos)
+    return raw;
+  return winome::i18n::resolve_text_tokens(raw);
+}
+
+PluginWidgetSpec localize_adw_widget_display(const PluginWidgetSpec& in) {
+  PluginWidgetSpec out = in;
+  out.title = resolve_adw_text(in.title);
+  out.subtitle = resolve_adw_text(in.subtitle);
+  out.text = resolve_adw_text(in.text);
+  out.tooltip = resolve_adw_text(in.tooltip);
+  out.placeholder = resolve_adw_text(in.placeholder);
+  out.badge_text = resolve_adw_text(in.badge_text);
+  for (auto& opt : out.options)
+    opt = resolve_adw_text(opt);
   return out;
 }
 
@@ -91,10 +111,11 @@ struct MenuItemAdwCtx {
 
 }  // namespace
 
-GtkWidget* build_plugin_row_adw(const PluginWidgetSpec& spec,
+GtkWidget* build_plugin_row_adw(const PluginWidgetSpec& raw_spec,
                                 const std::string& plugin_id,
                                 const std::string& slot,
                                 AdwPluginEventCallback on_event) {
+  const PluginWidgetSpec spec = localize_adw_widget_display(raw_spec);
   GtkWidget* out = nullptr;
 
   switch (spec.type) {
@@ -148,7 +169,8 @@ GtkWidget* build_plugin_row_adw(const PluginWidgetSpec& spec,
       }
 
       auto* ctx = new AdwEventCtx{
-          plugin_id, slot, spec.id, on_event, spec.options, spec.option_ids};
+          plugin_id, slot, spec.id, on_event, raw_spec.options,
+          raw_spec.option_ids};
       g_signal_connect_data(
           row, "notify::selected",
           G_CALLBACK(+[](GObject* obj, GParamSpec*, gpointer ud) {
@@ -375,7 +397,10 @@ GtkWidget* build_plugin_row_adw(const PluginWidgetSpec& spec,
         GtkWidget* b = gtk_button_new_with_label(spec.options[i].c_str());
         gtk_widget_add_css_class(b, "flat");
         const std::string val =
-            (i < spec.option_ids.size()) ? spec.option_ids[i] : spec.options[i];
+            (i < raw_spec.option_ids.size())
+                ? raw_spec.option_ids[i]
+                : (i < raw_spec.options.size() ? raw_spec.options[i]
+                                               : spec.options[i]);
         auto* mctx = new MenuItemAdwCtx{
             plugin_id, slot, spec.id, static_cast<int>(i), val, on_event, pop};
         g_signal_connect_data(
@@ -470,8 +495,9 @@ void append_plugin_slot_to_preferences_page(AdwPreferencesPage* page,
     if (loose_group == nullptr) {
       loose_group = adw_preferences_group_new();
       if (!slot_spec.title.empty()) {
+        const std::string resolved_title = resolve_adw_text(slot_spec.title);
         adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(loose_group),
-                                        slot_spec.title.c_str());
+                                        resolved_title.c_str());
       }
       adw_preferences_page_add(page, ADW_PREFERENCES_GROUP(loose_group));
     }
@@ -481,12 +507,16 @@ void append_plugin_slot_to_preferences_page(AdwPreferencesPage* page,
   for (const auto& w : slot_spec.widgets) {
     if (w.type == PluginWidgetType::PreferencesGroup) {
       GtkWidget* grp = adw_preferences_group_new();
-      if (!w.title.empty())
+      if (!w.title.empty()) {
+        const std::string resolved_title = resolve_adw_text(w.title);
         adw_preferences_group_set_title(ADW_PREFERENCES_GROUP(grp),
-                                        w.title.c_str());
-      if (!w.subtitle.empty())
+                                        resolved_title.c_str());
+      }
+      if (!w.subtitle.empty()) {
+        const std::string resolved_sub = resolve_adw_text(w.subtitle);
         adw_preferences_group_set_description(ADW_PREFERENCES_GROUP(grp),
-                                              w.subtitle.c_str());
+                                              resolved_sub.c_str());
+      }
       for (const auto& ch : w.children) {
         GtkWidget* row =
             build_plugin_row_adw(ch, slot_spec.plugin_id, slot_spec.slot,

@@ -1407,6 +1407,16 @@ idle_ipc_theme_reload (gpointer G_GNUC_UNUSED data)
 }
 
 static gboolean
+idle_ipc_locales_reload (gpointer G_GNUC_UNUSED data)
+{
+  winome::i18n_reload_external_locales ();
+  // Notify all config listeners (panels, overview, quick settings, calendar)
+  // without rewriting config.json on disk.
+  winome::notify_config_listeners ();
+  return G_SOURCE_REMOVE;
+}
+
+static gboolean
 idle_ipc_lg_open (gpointer G_GNUC_UNUSED data)
 {
   winome::open_looking_glass ();
@@ -1510,6 +1520,7 @@ apply_config_set_kv (const std::string &key, const std::string &val)
     cfg.hot_corner_cooldown_ms = std::atoi (val.c_str ());
     ok = true;
   } else if (key == "language") {
+    winome::i18n_reload_external_locales ();
     cfg.language = val;
     ok = true;
   } else if (key == "clock_format") {
@@ -1731,6 +1742,10 @@ on_activate (GtkApplication      *app,
   };
   g_main_ipc_cbs.theme_reload = +[] () -> bool {
     g_idle_add (idle_ipc_theme_reload, nullptr);
+    return true;
+  };
+  g_main_ipc_cbs.locales_reload = +[] () -> bool {
+    g_idle_add (idle_ipc_locales_reload, nullptr);
     return true;
   };
   g_main_ipc_cbs.diagnostics_export_json = winome::export_live_diagnostics_bundle_json;

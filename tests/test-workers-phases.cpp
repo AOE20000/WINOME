@@ -825,13 +825,18 @@ static void test_roadmap_phases_0_to_5() {
   // Phase 1 (P1-0 ~ P1-4): libwinome-i18n, Notifications (ms-resource/images/
   // inline-reply), PWA identity/relaunch icons, Wi-Fi band/gen/WPA3, Systray.
   {
-    // P1-0: libwinome-i18n locale normalization, catalogs & hot overrides.
+    // P1-0: libwinome-i18n locale normalization, dynamic custom catalogs & hot reload.
     CHECK(winome::i18n::normalize_locale_tag("zh-TW") == "zh-TW");
     CHECK(winome::i18n::normalize_locale_tag("zh-Hant-HK") == "zh-TW");
     CHECK(winome::i18n::normalize_locale_tag("zh-CN") == "zh-CN");
     CHECK(winome::i18n::normalize_locale_tag("ja-JP") == "ja");
     CHECK(winome::i18n::normalize_locale_tag("ko-KR") == "ko");
     CHECK(winome::i18n::normalize_locale_tag("en-US") == "en");
+    CHECK(winome::i18n::normalize_locale_tag("fr") == "fr");
+    CHECK(winome::i18n::normalize_locale_tag("pt_br") == "pt-BR");
+    CHECK(winome::i18n::is_supported_config_language("fr"));
+    CHECK(winome::i18n::is_supported_config_language("pt-BR"));
+    CHECK(!winome::i18n::is_supported_config_language("../evil"));
     winome::i18n::set_active_locale("zh-TW");
     CHECK_STREQ(winome::i18n::translate("Settings", "设置"), "設定");
     winome::i18n::set_active_locale("ja");
@@ -843,6 +848,62 @@ static void test_roadmap_phases_0_to_5() {
     winome::i18n::set_active_locale("ja");
     CHECK_STREQ(winome::i18n::translate("Custom Phase1 Key", "自定义"),
                 "カスタムテスト");
+
+    // Dynamic custom language pack with `_meta` + external English override.
+    CHECK(winome::i18n::load_catalog_json_string(
+        "fr",
+        "{\"_meta\":{\"name\":\"Fran\xC3\xA7" "ais\",\"english_name\":\"French\"},"
+        "\"System Tray\":\"Zone de notification\"}"));
+    winome::i18n::set_active_locale("fr");
+    CHECK_STREQ(winome::i18n::translate("System Tray", "系统托盘"),
+                "Zone de notification");
+    // Unmapped key in custom language cleanly falls back to English.
+    CHECK_STREQ(winome::i18n::translate("Untranslated Key", "未翻译"),
+                "Untranslated Key");
+    CHECK(winome::i18n::locale_display_name("fr") == "Fran\xC3\xA7" "ais");
+    bool saw_fr = false;
+    for (const auto& info : winome::i18n::list_available_locales()) {
+      if (info.code == "fr" && info.has_external && !info.builtin)
+        saw_fr = true;
+    }
+    CHECK(saw_fr);
+
+    // Reload resets in-memory test-injected packs cleanly and bumps generation.
+    const uint64_t gen_before = winome::i18n::catalog_generation();
+    (void)winome::i18n::reload_external_locales();
+    CHECK(winome::i18n::catalog_generation() > gen_before);
+
+    // Shared UI glossary & `{{...}}` extension token resolution:
+    // Both English (`{{Rounded Corners}}`) and Chinese (`{{圆角}}`) keys resolve
+    // across all languages, plus inline fallback `{{English|中文}}` and escape `\{{`.
+    winome::i18n::set_active_locale("en");
+    CHECK(winome::i18n::resolve_text_tokens("{{Rounded Corners}}") == "Rounded Corners");
+    CHECK(winome::i18n::resolve_text_tokens("{{\xE5\x9C\x86\xE8\xA7\x92}}") == "Rounded Corners");
+    CHECK(winome::i18n::resolve_text_tokens("{{Blur Radius}} (px)") == "Blur Radius (px)");
+    CHECK(winome::i18n::resolve_text_tokens("{{Custom Knob|\xE8\x87\xAA\xE5\xAE\x9A\xE4\xB9\x89\xE6\x97\x8B\xE9\x92\xAE}}") == "Custom Knob");
+    CHECK(winome::i18n::resolve_text_tokens("\\{{Literal}}") == "{{Literal}}");
+
+    winome::i18n::set_active_locale("zh-CN");
+    CHECK(winome::i18n::resolve_text_tokens("{{Rounded Corners}}") == "\xE5\x9C\x86\xE8\xA7\x92");
+    CHECK(winome::i18n::resolve_text_tokens("{{Settings}}") == "\xE8\xAE\xBE\xE7\xBD\xAE");
+    CHECK(winome::i18n::resolve_text_tokens("{{Custom Knob|\xE8\x87\xAA\xE5\xAE\x9A\xE4\xB9\x89\xE6\x97\x8B\xE9\x92\xAE}}") ==
+          "\xE8\x87\xAA\xE5\xAE\x9A\xE4\xB9\x89\xE6\x97\x8B\xE9\x92\xAE");
+
+    winome::i18n::set_active_locale("ja");
+    CHECK(winome::i18n::resolve_text_tokens("{{\xE5\x9C\x86\xE8\xA7\x92}}") == "\xE8\xA7\x92\xE4\xB8\xB8");
+    CHECK(winome::i18n::resolve_text_tokens("{{Corner Radius|\xE5\x9C\x86\xE8\xA7\x92\xE5\x8D\x8A\xE5\xBE\x84}}") ==
+          "\xE8\xA7\x92\xE4\xB8\xB8\xE3\x81\xAE\xE5\x8D\x8A\xE5\xBE\x84");
+
+    winome::i18n::set_active_locale("ko");
+    CHECK(winome::i18n::resolve_text_tokens("{{Rounded Corners}}") ==
+          "\xEB\x91\xA5\xEA\xB7\xBC \xEB\xAA\xA8\xEC\x84\x9C\xEB\xA6\xAC");
+
+    // External override JSON also overrides shared glossary terms!
+    CHECK(winome::i18n::load_catalog_json_string(
+        "fr", "{\"Rounded Corners\":\"Coins arrondis\"}"));
+    winome::i18n::set_active_locale("fr");
+    CHECK(winome::i18n::resolve_text_tokens("{{\xE5\x9C\x86\xE8\xA7\x92}}") == "Coins arrondis");
+    (void)winome::i18n::reload_external_locales();
     winome::i18n::set_active_locale("auto");
 
     // P1-1: ms-resource resolution, image sanitization, and full XML parsing.

@@ -6,14 +6,17 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <deque>
 #include <fstream>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace winome::i18n {
@@ -28,12 +31,83 @@ extern const size_t kBuiltinLocaleBlobCount;
 
 namespace {
 
+std::atomic<uint64_t> g_catalog_generation{1};
+
 std::string to_lower_ascii(const std::string& s) {
   std::string out;
   out.reserve(s.size());
   for (unsigned char ch : s)
     out.push_back(static_cast<char>(std::tolower(ch)));
   return out;
+}
+
+std::string trim_ascii(const std::string& raw) {
+  size_t b = 0;
+  while (b < raw.size() && std::isspace(static_cast<unsigned char>(raw[b])))
+    ++b;
+  size_t e = raw.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(raw[e - 1])))
+    --e;
+  return raw.substr(b, e - b);
+}
+
+bool is_valid_bcp47_like(const std::string& raw) {
+  std::string s = trim_ascii(raw);
+  if (s.size() < 2 || s.size() > 35)
+    return false;
+  if (to_lower_ascii(s) == "auto")
+    return false;
+  std::replace(s.begin(), s.end(), '_', '-');
+  size_t pos = 0;
+  int subtag_idx = 0;
+  while (pos < s.size()) {
+    size_t dash = s.find('-', pos);
+    std::string part =
+        (dash == std::string::npos) ? s.substr(pos) : s.substr(pos, dash - pos);
+    if (part.empty() || part.size() > 8)
+      return false;
+    if (subtag_idx == 0) {
+      if (part.size() < 2 || part.size() > 3)
+        return false;
+      for (unsigned char ch : part) {
+        if (!std::isalpha(ch))
+          return false;
+      }
+    } else {
+      for (unsigned char ch : part) {
+        if (!std::isalnum(ch))
+          return false;
+      }
+    }
+    ++subtag_idx;
+    if (dash == std::string::npos)
+      break;
+    pos = dash + 1;
+    if (pos >= s.size())
+      return false;  // trailing dash
+  }
+  return subtag_idx >= 1;
+}
+
+bool is_builtin_code(const std::string& code) {
+  return code == "en" || code == "zh-CN" || code == "zh-TW" || code == "ja" ||
+         code == "ko";
+}
+
+void ensure_dir_chain(const std::wstring& dir) {
+  if (dir.empty())
+    return;
+  std::wstring cur;
+  cur.reserve(dir.size());
+  for (size_t i = 0; i < dir.size(); ++i) {
+    wchar_t c = dir[i];
+    cur.push_back(c);
+    if (c == L'\\' || c == L'/') {
+      if (cur.size() > 3)
+        CreateDirectoryW(cur.c_str(), nullptr);
+    }
+  }
+  CreateDirectoryW(dir.c_str(), nullptr);
 }
 
 std::string wide_to_utf8_local(const std::wstring& w) {
@@ -136,6 +210,60 @@ bool parse_json_str(const std::string& s, size_t* pos, std::string* out) {
   return false;
 }
 
+bool skip_json_value(const std::string& s, size_t* pos);
+
+bool skip_json_container(const std::string& s, size_t* pos, char open_ch,
+                         char close_ch) {
+  if (*pos >= s.size() || s[*pos] != open_ch)
+    return false;
+  ++(*pos);
+  int depth = 1;
+  while (*pos < s.size() && depth > 0) {
+    if (s[*pos] == '"') {
+      std::string dummy;
+      if (!parse_json_str(s, pos, &dummy))
+        return false;
+      continue;
+    }
+    if (s[*pos] == open_ch)
+      ++depth;
+    else if (s[*pos] == close_ch)
+      --depth;
+    ++(*pos);
+  }
+  return depth == 0;
+}
+
+bool skip_json_value(const std::string& s, size_t* pos) {
+  skip_ws(s, pos);
+  if (*pos >= s.size())
+    return false;
+  char ch = s[*pos];
+  if (ch == '"') {
+    std::string dummy;
+    return parse_json_str(s, pos, &dummy);
+  }
+  if (ch == '{')
+    return skip_json_container(s, pos, '{', '}');
+  if (ch == '[')
+    return skip_json_container(s, pos, '[', ']');
+  while (*pos < s.size()) {
+    char c = s[*pos];
+    if (c == ',' || c == '}' || c == ']' ||
+        std::isspace(static_cast<unsigned char>(c))) {
+      break;
+    }
+    ++(*pos);
+  }
+  return true;
+}
+
+struct CatalogMeta {
+  std::string native_name;
+  std::string english_name;
+  std::string fallback_locale;
+};
+
 struct I18nState {
   std::mutex mu;
   bool initialized = false;
@@ -145,6 +273,10 @@ struct I18nState {
   // locale -> (english_key -> interned const char*)
   std::unordered_map<std::string, std::unordered_map<std::string, const char*>>
       catalogs;
+  // locale -> optional metadata from `_meta` / `_name`
+  std::unordered_map<std::string, CatalogMeta> metas;
+  // locales that received at least one external JSON file
+  std::unordered_set<std::string> external_locales;
 };
 
 I18nState& state() {
@@ -157,9 +289,61 @@ const char* intern_locked(I18nState& st, const std::string& val) {
   return st.intern_pool.back().c_str();
 }
 
+bool parse_meta_object(const std::string& s, size_t* pos, CatalogMeta* meta) {
+  if (*pos >= s.size() || s[*pos] != '{')
+    return false;
+  ++(*pos);
+  while (*pos < s.size()) {
+    skip_ws(s, pos);
+    if (*pos >= s.size())
+      return false;
+    if (s[*pos] == '}') {
+      ++(*pos);
+      return true;
+    }
+    std::string key;
+    if (!parse_json_str(s, pos, &key))
+      return false;
+    skip_ws(s, pos);
+    if (*pos >= s.size() || s[*pos] != ':')
+      return false;
+    ++(*pos);
+    skip_ws(s, pos);
+    if (*pos < s.size() && s[*pos] == '"') {
+      std::string val;
+      if (!parse_json_str(s, pos, &val))
+        return false;
+      if (meta != nullptr && !val.empty()) {
+        if (key == "name" || key == "native_name")
+          meta->native_name = val;
+        else if (key == "english_name")
+          meta->english_name = val;
+        else if (key == "fallback")
+          meta->fallback_locale = normalize_locale_tag(val);
+      }
+    } else {
+      if (!skip_json_value(s, pos))
+        return false;
+    }
+    skip_ws(s, pos);
+    if (*pos < s.size() && s[*pos] == ',') {
+      ++(*pos);
+    } else if (*pos < s.size() && s[*pos] == '}') {
+      ++(*pos);
+      return true;
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
 bool parse_and_merge_locked(I18nState& st,
                             const std::string& locale,
-                            const std::string& json_text) {
+                            const std::string& json_text,
+                            bool mark_external) {
+  if (!is_valid_bcp47_like(locale))
+    return false;
   const std::string norm = normalize_locale_tag(locale);
   size_t pos = 0;
   // Skip UTF-8 BOM if present.
@@ -175,12 +359,16 @@ bool parse_and_merge_locked(I18nState& st,
   ++pos;
 
   auto& map = st.catalogs[norm];
+  auto& meta = st.metas[norm];
   while (pos < json_text.size()) {
     skip_ws(json_text, &pos);
     if (pos >= json_text.size())
       return false;
-    if (json_text[pos] == '}')
+    if (json_text[pos] == '}') {
+      if (mark_external)
+        st.external_locales.insert(norm);
       return true;
+    }
 
     std::string key;
     if (!parse_json_str(json_text, &pos, &key))
@@ -190,18 +378,36 @@ bool parse_and_merge_locked(I18nState& st,
       return false;
     ++pos;
     skip_ws(json_text, &pos);
-    std::string val;
-    if (!parse_json_str(json_text, &pos, &val))
-      return false;
 
-    if (!key.empty() && !val.empty()) {
-      map[key] = intern_locked(st, val);
+    if (key == "_meta" && pos < json_text.size() && json_text[pos] == '{') {
+      if (!parse_meta_object(json_text, &pos, &meta))
+        return false;
+    } else if (pos < json_text.size() && json_text[pos] == '"') {
+      std::string val;
+      if (!parse_json_str(json_text, &pos, &val))
+        return false;
+      if (!key.empty() && !val.empty()) {
+        if (key == "_name" || key == "_native_name") {
+          meta.native_name = val;
+        } else if (key == "_english_name") {
+          meta.english_name = val;
+        } else if (key == "_fallback") {
+          meta.fallback_locale = normalize_locale_tag(val);
+        } else if (key[0] != '_') {
+          map[key] = intern_locked(st, val);
+        }
+      }
+    } else {
+      if (!skip_json_value(json_text, &pos))
+        return false;
     }
 
     skip_ws(json_text, &pos);
     if (pos < json_text.size() && json_text[pos] == ',') {
       ++pos;
     } else if (pos < json_text.size() && json_text[pos] == '}') {
+      if (mark_external)
+        st.external_locales.insert(norm);
       return true;
     } else {
       return false;
@@ -227,56 +433,183 @@ size_t load_dir_locked(I18nState& st, const std::wstring& dir_path) {
       continue;
     const std::string stem =
         wide_to_utf8_local(fname.substr(0, fname.size() - 5));
+    // Skip template/schema files that are not locale tags (e.g. template.json).
+    if (!is_valid_bcp47_like(stem))
+      continue;
     const std::wstring full = dir_path + L"\\" + fname;
     std::ifstream ifs(full.c_str(), std::ios::binary);
     if (!ifs.is_open())
       continue;
     std::ostringstream oss;
     oss << ifs.rdbuf();
-    if (parse_and_merge_locked(st, stem, oss.str()))
+    if (parse_and_merge_locked(st, stem, oss.str(), /*mark_external=*/true))
       ++loaded;
   } while (FindNextFileW(h, &fd));
   FindClose(h);
   return loaded;
 }
 
-void ensure_initialized_locked(I18nState& st) {
-  if (st.initialized)
-    return;
-  st.initialized = true;
-  st.current_locale = detect_system_locale();
+std::wstring resolve_user_locales_dir() {
+  wchar_t env_buf[MAX_PATH] = {};
+  DWORD n = GetEnvironmentVariableW(L"WINOME_LOCALES_DIR", env_buf, MAX_PATH);
+  if (n > 0 && n < MAX_PATH)
+    return std::wstring(env_buf, n);
+
+  n = GetEnvironmentVariableW(L"WINOME_CONFIG_DIR", env_buf, MAX_PATH);
+  if (n > 0 && n < MAX_PATH)
+    return std::wstring(env_buf, n) + L"\\locales";
+
+  n = GetEnvironmentVariableW(L"LOCALAPPDATA", env_buf, MAX_PATH);
+  if (n > 0 && n < MAX_PATH)
+    return std::wstring(env_buf, n) + L"\\WINOME\\locales";
+
+  return {};
+}
+
+size_t load_all_catalogs_locked(I18nState& st) {
+  st.catalogs.clear();
+  st.metas.clear();
+  st.external_locales.clear();
 
   for (size_t i = 0; i < kBuiltinLocaleBlobCount; ++i) {
     parse_and_merge_locked(st, kBuiltinLocaleBlobs[i].locale,
-                           kBuiltinLocaleBlobs[i].json);
+                           kBuiltinLocaleBlobs[i].json,
+                           /*mark_external=*/false);
   }
 
-  // Hot-override search order: <exe_dir>\locales then %LOCALAPPDATA%\WINOME\locales
+  size_t loaded = 0;
+  // Hot-override search order:
+  // 1. <exe_dir>\locales
+  // 2. %LOCALAPPDATA%\WINOME\locales (or test WINOME_CONFIG_DIR/WINOME_LOCALES_DIR)
   wchar_t exe_buf[MAX_PATH] = {};
   if (GetModuleFileNameW(nullptr, exe_buf, MAX_PATH) > 0) {
     std::wstring exe_dir(exe_buf);
     const size_t sep = exe_dir.find_last_of(L"\\/");
     if (sep != std::wstring::npos) {
       exe_dir.resize(sep);
-      load_dir_locked(st, exe_dir + L"\\locales");
+      loaded += load_dir_locked(st, exe_dir + L"\\locales");
     }
   }
-  wchar_t local_app[MAX_PATH] = {};
-  const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, MAX_PATH);
-  if (n > 0 && n < MAX_PATH) {
-    load_dir_locked(st, std::wstring(local_app, n) + L"\\WINOME\\locales");
+  const std::wstring user_dir = resolve_user_locales_dir();
+  if (!user_dir.empty())
+    loaded += load_dir_locked(st, user_dir);
+  return loaded;
+}
+
+std::string detect_system_locale_locked(const I18nState& st) {
+  std::string raw_loc;
+  wchar_t loc[LOCALE_NAME_MAX_LENGTH] = {};
+  if (GetUserDefaultLocaleName(loc, LOCALE_NAME_MAX_LENGTH) > 0) {
+    raw_loc = normalize_locale_tag(wide_to_utf8_local(loc));
+  } else {
+    const LANGID lang = GetUserDefaultUILanguage();
+    if (PRIMARYLANGID(lang) == LANG_CHINESE) {
+      const WORD sub = SUBLANGID(lang);
+      if (sub == SUBLANG_CHINESE_TRADITIONAL ||
+          sub == SUBLANG_CHINESE_HONGKONG ||
+          sub == SUBLANG_CHINESE_MACAU) {
+        return "zh-TW";
+      }
+      return "zh-CN";
+    }
+    if (PRIMARYLANGID(lang) == LANG_JAPANESE)
+      return "ja";
+    if (PRIMARYLANGID(lang) == LANG_KOREAN)
+      return "ko";
+    return "en";
   }
+
+  if (is_builtin_code(raw_loc))
+    return raw_loc;
+  if (st.catalogs.find(raw_loc) != st.catalogs.end())
+    return raw_loc;
+  const size_t dash = raw_loc.find('-');
+  if (dash != std::string::npos) {
+    const std::string primary = raw_loc.substr(0, dash);
+    if (st.catalogs.find(primary) != st.catalogs.end())
+      return primary;
+  }
+  return "en";
+}
+
+void ensure_initialized_locked(I18nState& st) {
+  if (st.initialized)
+    return;
+  st.initialized = true;
+  load_all_catalogs_locked(st);
+  st.current_locale = detect_system_locale_locked(st);
+}
+
+std::string query_windows_locale_name(const std::string& code, LCTYPE lctype) {
+  const std::wstring wloc = utf8_to_wide_local(code);
+  if (wloc.empty())
+    return {};
+  wchar_t buf[128] = {};
+  const int n = GetLocaleInfoEx(wloc.c_str(), lctype, buf, 128);
+  if (n > 1)
+    return wide_to_utf8_local(std::wstring(buf, static_cast<size_t>(n - 1)));
+  return {};
+}
+
+void resolve_locale_names_locked(const I18nState& st,
+                                 const std::string& code,
+                                 std::string* out_native,
+                                 std::string* out_english) {
+  std::string nat;
+  std::string eng;
+  auto it = st.metas.find(code);
+  if (it != st.metas.end()) {
+    nat = it->second.native_name;
+    eng = it->second.english_name;
+  }
+  if (nat.empty() || eng.empty()) {
+    if (code == "en") {
+      if (nat.empty()) nat = "English";
+      if (eng.empty()) eng = "English";
+    } else if (code == "zh-CN") {
+      if (nat.empty()) nat = "\xE7\xAE\x80\xE4\xBD\x93\xE4\xB8\xAD\xE6\x96\x87";
+      if (eng.empty()) eng = "Simplified Chinese";
+    } else if (code == "zh-TW") {
+      if (nat.empty()) nat = "\xE7\xB9\x81\xE9\xAB\x94\xE4\xB8\xAD\xE6\x96\x87";
+      if (eng.empty()) eng = "Traditional Chinese";
+    } else if (code == "ja") {
+      if (nat.empty()) nat = "\xE6\x97\xA5\xE6\x9C\xAC\xE8\xAA\x9E";
+      if (eng.empty()) eng = "Japanese";
+    } else if (code == "ko") {
+      if (nat.empty()) nat = "\xED\x95\x9C\xEA\xB5\xAD\xEC\x96\xB4";
+      if (eng.empty()) eng = "Korean";
+    }
+  }
+  if (nat.empty())
+    nat = query_windows_locale_name(code, LOCALE_SNATIVEDISPLAYNAME);
+  if (eng.empty())
+    eng = query_windows_locale_name(code, LOCALE_SENGLISHDISPLAYNAME);
+  if (nat.empty())
+    nat = code;
+  if (eng.empty())
+    eng = code;
+  if (out_native) *out_native = std::move(nat);
+  if (out_english) *out_english = std::move(eng);
+}
+
+const char* lookup_catalog_locked(const I18nState& st,
+                                  const std::string& locale,
+                                  const char* key) {
+  auto it_cat = st.catalogs.find(locale);
+  if (it_cat == st.catalogs.end())
+    return nullptr;
+  auto it_str = it_cat->second.find(key);
+  if (it_str != it_cat->second.end() && it_str->second != nullptr)
+    return it_str->second;
+  return nullptr;
 }
 
 }  // namespace
 
 std::string normalize_locale_tag(const std::string& raw) {
-  std::string s = to_lower_ascii(raw);
+  std::string trimmed = trim_ascii(raw);
+  std::string s = to_lower_ascii(trimmed);
   std::replace(s.begin(), s.end(), '_', '-');
-  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
-    s.erase(s.begin());
-  while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
-    s.pop_back();
 
   if (s.rfind("zh-hant", 0) == 0 || s == "zh-tw" || s == "zh-hk" ||
       s == "zh-mo") {
@@ -291,33 +624,59 @@ std::string normalize_locale_tag(const std::string& raw) {
   if (s == "ko" || s.rfind("ko-", 0) == 0) {
     return "ko";
   }
-  return "en";
+  if (s == "en" || s.rfind("en-", 0) == 0) {
+    return "en";
+  }
+
+  if (!is_valid_bcp47_like(trimmed))
+    return "en";
+
+  // Canonical BCP-47 casing for custom external locales:
+  // primary=lower, 4-alpha script=Title, 2-alpha region=UPPER, else lower.
+  std::string out;
+  size_t pos = 0;
+  int idx = 0;
+  while (pos < s.size()) {
+    size_t dash = s.find('-', pos);
+    std::string part =
+        (dash == std::string::npos) ? s.substr(pos) : s.substr(pos, dash - pos);
+    if (idx > 0) {
+      bool all_alpha = true;
+      for (unsigned char ch : part) {
+        if (!std::isalpha(ch)) {
+          all_alpha = false;
+          break;
+        }
+      }
+      if (all_alpha && part.size() == 2) {
+        for (char& ch : part)
+          ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      } else if (all_alpha && part.size() == 4) {
+        part[0] =
+            static_cast<char>(std::toupper(static_cast<unsigned char>(part[0])));
+      }
+      out.push_back('-');
+    }
+    out += part;
+    ++idx;
+    if (dash == std::string::npos)
+      break;
+    pos = dash + 1;
+  }
+  return out;
 }
 
 bool is_supported_config_language(const std::string& raw) {
-  return raw == "auto" || raw == "en" || raw == "zh" || raw == "zh-CN" ||
-         raw == "zh-TW" || raw == "ja" || raw == "ko";
+  if (raw == "auto")
+    return true;
+  return is_valid_bcp47_like(raw);
 }
 
 std::string detect_system_locale() {
-  wchar_t loc[LOCALE_NAME_MAX_LENGTH] = {};
-  if (GetUserDefaultLocaleName(loc, LOCALE_NAME_MAX_LENGTH) > 0) {
-    return normalize_locale_tag(wide_to_utf8_local(loc));
-  }
-  const LANGID lang = GetUserDefaultUILanguage();
-  if (PRIMARYLANGID(lang) == LANG_CHINESE) {
-    const WORD sub = SUBLANGID(lang);
-    if (sub == SUBLANG_CHINESE_TRADITIONAL || sub == SUBLANG_CHINESE_HONGKONG ||
-        sub == SUBLANG_CHINESE_MACAU) {
-      return "zh-TW";
-    }
-    return "zh-CN";
-  }
-  if (PRIMARYLANGID(lang) == LANG_JAPANESE)
-    return "ja";
-  if (PRIMARYLANGID(lang) == LANG_KOREAN)
-    return "ko";
-  return "en";
+  auto& st = state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  ensure_initialized_locked(st);
+  return detect_system_locale_locked(st);
 }
 
 void set_active_locale(const std::string& config_lang) {
@@ -325,10 +684,23 @@ void set_active_locale(const std::string& config_lang) {
   std::lock_guard<std::mutex> lk(st.mu);
   ensure_initialized_locked(st);
   if (config_lang.empty() || config_lang == "auto") {
-    st.current_locale = detect_system_locale();
+    st.current_locale = detect_system_locale_locked(st);
   } else {
     st.current_locale = normalize_locale_tag(config_lang);
   }
+}
+
+size_t reload_external_locales() {
+  auto& st = state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  st.initialized = true;
+  const size_t n = load_all_catalogs_locked(st);
+  g_catalog_generation.fetch_add(1, std::memory_order_acq_rel);
+  return n;
+}
+
+uint64_t catalog_generation() {
+  return g_catalog_generation.load(std::memory_order_acquire);
 }
 
 const std::string& active_locale() {
@@ -350,16 +722,33 @@ const char* translate(const char* en, const char* zh_cn_fallback) {
   std::lock_guard<std::mutex> lk(st.mu);
   ensure_initialized_locked(st);
 
-  if (st.current_locale == "en")
-    return en;
+  // 1. Exact active locale match (also supports external en.json / zh-CN.json overrides!).
+  if (const char* hit = lookup_catalog_locked(st, st.current_locale, en))
+    return hit;
 
-  auto it_cat = st.catalogs.find(st.current_locale);
-  if (it_cat != st.catalogs.end()) {
-    auto it_str = it_cat->second.find(en);
-    if (it_str != it_cat->second.end() && it_str->second != nullptr)
-      return it_str->second;
+  // 2. Primary language subtag fallback for regional custom packs (e.g. pt-BR -> pt).
+  const size_t dash = st.current_locale.find('-');
+  if (dash != std::string::npos) {
+    const std::string primary = st.current_locale.substr(0, dash);
+    if (primary != st.current_locale && primary != "zh") {
+      if (const char* hit = lookup_catalog_locked(st, primary, en))
+        return hit;
+    }
   }
 
+  // 3. Optional `_meta.fallback` locale chain.
+  auto it_meta = st.metas.find(st.current_locale);
+  if (it_meta != st.metas.end() && !it_meta->second.fallback_locale.empty()) {
+    const std::string& fb = it_meta->second.fallback_locale;
+    if (const char* hit = lookup_catalog_locked(st, fb, en))
+      return hit;
+    if ((fb == "zh-CN" || fb == "zh-TW") && zh_cn_fallback != nullptr &&
+        zh_cn_fallback[0] != '\0') {
+      return zh_cn_fallback;
+    }
+  }
+
+  // 4. Built-in Chinese inline fallback, otherwise English.
   if ((st.current_locale == "zh-CN" || st.current_locale == "zh-TW") &&
       zh_cn_fallback != nullptr && zh_cn_fallback[0] != '\0') {
     return zh_cn_fallback;
@@ -372,14 +761,28 @@ bool load_catalog_json_string(const std::string& locale,
   auto& st = state();
   std::lock_guard<std::mutex> lk(st.mu);
   ensure_initialized_locked(st);
-  return parse_and_merge_locked(st, locale, json_text);
+  const bool ok =
+      parse_and_merge_locked(st, locale, json_text, /*mark_external=*/true);
+  if (ok)
+    g_catalog_generation.fetch_add(1, std::memory_order_acq_rel);
+  return ok;
 }
 
 size_t load_external_locales_dir(const std::wstring& dir_path) {
   auto& st = state();
   std::lock_guard<std::mutex> lk(st.mu);
   ensure_initialized_locked(st);
-  return load_dir_locked(st, dir_path);
+  const size_t n = load_dir_locked(st, dir_path);
+  if (n > 0)
+    g_catalog_generation.fetch_add(1, std::memory_order_acq_rel);
+  return n;
+}
+
+std::wstring user_locales_dir(bool create_if_missing) {
+  std::wstring dir = resolve_user_locales_dir();
+  if (create_if_missing && !dir.empty())
+    ensure_dir_chain(dir);
+  return dir;
 }
 
 std::string format_localized_date(const SYSTEMTIME& st_time,
@@ -398,8 +801,265 @@ std::string format_localized_date(const SYSTEMTIME& st_time,
   return fallback;
 }
 
+std::vector<LocaleInfo> list_available_locales() {
+  auto& st = state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  ensure_initialized_locked(st);
+
+  static const char* kBuiltins[] = {"en", "zh-CN", "zh-TW", "ja", "ko"};
+  std::vector<std::string> ordered;
+  std::set<std::string> seen;
+  for (const char* b : kBuiltins) {
+    ordered.push_back(b);
+    seen.insert(b);
+  }
+  std::vector<std::string> extras;
+  for (const auto& kv : st.catalogs) {
+    if (seen.find(kv.first) == seen.end()) {
+      extras.push_back(kv.first);
+      seen.insert(kv.first);
+    }
+  }
+  for (const auto& ext : st.external_locales) {
+    if (seen.find(ext) == seen.end()) {
+      extras.push_back(ext);
+      seen.insert(ext);
+    }
+  }
+  std::sort(extras.begin(), extras.end());
+  for (auto& e : extras)
+    ordered.push_back(std::move(e));
+
+  std::vector<LocaleInfo> out;
+  out.reserve(ordered.size());
+  for (const auto& code : ordered) {
+    LocaleInfo info;
+    info.code = code;
+    info.builtin = is_builtin_code(code);
+    info.has_external =
+        (st.external_locales.find(code) != st.external_locales.end());
+    resolve_locale_names_locked(st, code, &info.native_name, &info.english_name);
+    out.push_back(std::move(info));
+  }
+  return out;
+}
+
 std::vector<std::string> available_locales() {
-  return {"en", "zh-CN", "zh-TW", "ja", "ko"};
+  const auto infos = list_available_locales();
+  std::vector<std::string> codes;
+  codes.reserve(infos.size());
+  for (const auto& info : infos)
+    codes.push_back(info.code);
+  return codes;
+}
+
+std::string locale_display_name(const std::string& locale_code) {
+  auto& st = state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  ensure_initialized_locked(st);
+  const std::string code =
+      (locale_code.empty() || locale_code == "auto")
+          ? detect_system_locale_locked(st)
+          : normalize_locale_tag(locale_code);
+  std::string native;
+  resolve_locale_names_locked(st, code, &native, nullptr);
+  return native;
+}
+
+namespace {
+
+struct GlossaryEntry {
+  const char* en;
+  const char* zh;
+};
+
+// Curated shared desktop & extension UI glossary (English canonical key <->
+// Simplified Chinese). Overridable per-locale via external `<locale>.json`.
+const GlossaryEntry kBuiltinGlossary[] = {
+    // Common actions
+    {"Enable", "启用"},
+    {"Disable", "禁用"},
+    {"Apply", "应用"},
+    {"Reset", "重置"},
+    {"Reload", "重载"},
+    {"Refresh", "刷新"},
+    {"Save", "保存"},
+    {"Cancel", "取消"},
+    {"Close", "关闭"},
+    {"Open", "打开"},
+    {"Add", "添加"},
+    {"Remove", "移除"},
+    {"Delete", "删除"},
+    {"Edit", "编辑"},
+    {"Search", "搜索"},
+    {"Clear", "清除"},
+    {"Select", "选择"},
+    {"Restart", "重启"},
+    {"Quit", "退出"},
+    {"Restore Defaults", "恢复默认"},
+    // Common states
+    {"On", "开启"},
+    {"Off", "关闭"},
+    {"Enabled", "已启用"},
+    {"Disabled", "已禁用"},
+    {"Auto", "自动"},
+    {"Custom", "自定义"},
+    {"Default", "默认"},
+    {"Active", "激活"},
+    {"Running", "运行中"},
+    {"Stopped", "已停止"},
+    {"None", "无"},
+    {"All", "全部"},
+    // Shell & Desktop terms
+    {"Settings", "设置"},
+    {"Preferences", "首选项"},
+    {"Extensions", "扩展"},
+    {"Appearance", "外观"},
+    {"Behavior", "行为"},
+    {"Layout", "布局"},
+    {"Theme", "主题"},
+    {"Dark", "深色"},
+    {"Light", "浅色"},
+    {"Wallpaper", "壁纸"},
+    {"Overview", "概览"},
+    {"Activities", "活动"},
+    {"Top Bar", "顶栏"},
+    {"Dock", "程序坞"},
+    {"Dash", "程序坞"},
+    {"System Tray", "系统托盘"},
+    {"Quick Settings", "控制中心"},
+    {"Notifications", "通知"},
+    {"Calendar", "日历"},
+    {"Workspace", "工作区"},
+    {"Workspaces", "工作区"},
+    {"Window", "窗口"},
+    {"Windows", "窗口"},
+    {"Display", "显示器"},
+    {"Displays", "显示器"},
+    {"Monitor", "显示器"},
+    {"Screen", "屏幕"},
+    {"Desktop", "桌面"},
+    {"Apps", "应用"},
+    {"Shortcuts", "快捷键"},
+    {"Keyboard", "键盘"},
+    // Visual & Styling knobs
+    {"Rounded Corners", "圆角"},
+    {"Corner Radius", "圆角半径"},
+    {"Blur", "模糊"},
+    {"Blur Radius", "模糊半径"},
+    {"Opacity", "不透明度"},
+    {"Transparency", "透明度"},
+    {"Shadow", "阴影"},
+    {"Border", "边框"},
+    {"Padding", "内边距"},
+    {"Margin", "外边距"},
+    {"Gap", "间隙"},
+    {"Spacing", "间距"},
+    {"Width", "宽度"},
+    {"Height", "高度"},
+    {"Size", "大小"},
+    {"Scale", "缩放"},
+    {"Speed", "速度"},
+    {"Duration", "时长"},
+    {"Animation", "动画"},
+    {"Animations", "动画"},
+    {"Color", "颜色"},
+    {"Accent Color", "强调色"},
+    {"Font", "字体"},
+    {"Icon", "图标"},
+    {"Style", "样式"},
+    {"Position", "位置"},
+    {"Top", "顶部"},
+    {"Bottom", "底部"},
+    {"Left", "左侧"},
+    {"Right", "右侧"},
+    {"Center", "居中"},
+    // Common extension sections
+    {"General", "常规"},
+    {"Advanced", "高级"},
+    {"About", "关于"},
+    {"Version", "版本"},
+    {"Author", "作者"},
+    {"Logs", "日志"},
+    {"Debug", "调试"},
+    {"Excluded Apps", "排除的应用"},
+    {"Whitelist", "白名单"},
+    {"Blacklist", "黑名单"},
+    {"Filters", "过滤"},
+    {"Rules", "规则"},
+    {"Hotkeys", "快捷键"},
+    {"Actions", "操作"},
+};
+
+const GlossaryEntry* find_glossary_entry(const std::string& token) {
+  for (const auto& entry : kBuiltinGlossary) {
+    if (token == entry.en || token == entry.zh)
+      return &entry;
+  }
+  return nullptr;
+}
+
+}  // namespace
+
+std::vector<std::pair<std::string, std::string>> builtin_glossary() {
+  std::vector<std::pair<std::string, std::string>> out;
+  out.reserve(sizeof(kBuiltinGlossary) / sizeof(kBuiltinGlossary[0]));
+  for (const auto& e : kBuiltinGlossary)
+    out.emplace_back(e.en, e.zh);
+  return out;
+}
+
+std::string resolve_text_tokens(const std::string& raw) {
+  if (raw.find("{{") == std::string::npos)
+    return raw;
+
+  std::string out;
+  out.reserve(raw.size());
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    // Handle escaped literal `\{{` -> `{{`.
+    if (raw[pos] == '\\' && pos + 2 < raw.size() && raw[pos + 1] == '{' &&
+        raw[pos + 2] == '{') {
+      out += "{{";
+      pos += 3;
+      continue;
+    }
+    if (pos + 1 < raw.size() && raw[pos] == '{' && raw[pos + 1] == '{') {
+      const size_t close = raw.find("}}", pos + 2);
+      if (close == std::string::npos) {
+        out.append(raw, pos, raw.size() - pos);
+        break;
+      }
+      const std::string inner = trim_ascii(raw.substr(pos + 2, close - (pos + 2)));
+      pos = close + 2;
+      if (inner.empty())
+        continue;
+
+      const size_t bar = inner.find('|');
+      if (bar != std::string::npos) {
+        const std::string lhs = trim_ascii(inner.substr(0, bar));
+        const std::string rhs = trim_ascii(inner.substr(bar + 1));
+        if (lhs.empty()) {
+          out += rhs;
+        } else {
+          const GlossaryEntry* g = find_glossary_entry(lhs);
+          const char* canon_en = g ? g->en : lhs.c_str();
+          const char* fb_zh =
+              !rhs.empty() ? rhs.c_str() : (g ? g->zh : nullptr);
+          out += translate(canon_en, fb_zh);
+        }
+      } else {
+        if (const GlossaryEntry* g = find_glossary_entry(inner)) {
+          out += translate(g->en, g->zh);
+        } else {
+          out += translate(inner.c_str(), nullptr);
+        }
+      }
+      continue;
+    }
+    out.push_back(raw[pos++]);
+  }
+  return out;
 }
 
 }  // namespace winome::i18n

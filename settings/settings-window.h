@@ -32,6 +32,10 @@ class SettingsWindow {
   // Syncs AdwStyleManager color scheme + Win32 DWM dark titlebar from config.
   void sync_theme();
 
+  // Immediately re-translates the window chrome, sidebar, and cached panels
+  // after a language switch or external locale pack hot-reload.
+  void sync_language();
+
   // Displays a brief AdwToast notification inside the window.
   void show_toast(const std::string& message);
 
@@ -120,6 +124,7 @@ class SettingsWindow {
   void schedule_external_config_refresh(bool force_active_panel = false);
   void refresh_from_external_config(bool force_active_panel = false);
   void rebuild_sidebar_for_language();
+  void rebuild_cached_panels_preserving_scroll();
   void attach_header_drag_fix(GtkWidget* header);
   void cache_normal_geometry();
   void apply_dwm_dark_frame();

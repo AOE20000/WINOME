@@ -4,7 +4,9 @@
 // GTK4 declarative GNOME Shell plugin UI renderer (P5-3).
 
 #include "plugin-ui-gtk.h"
+#include "i18n.h"
 #include "shell-touch-compat.h"
+#include "winome-i18n.h"
 
 #include <algorithm>
 #include <cmath>
@@ -32,6 +34,26 @@ void destroy_ctx(gpointer p, GClosure*) {
 std::string json_quote(const std::string& s) {
   std::string out;
   plugin_ui_append_json_escaped(s, &out);
+  return out;
+}
+
+std::string resolve_plugin_text(const std::string& raw) {
+  if (raw.find("{{") == std::string::npos)
+    return raw;
+  (void)current_locale();
+  return i18n::resolve_text_tokens(raw);
+}
+
+PluginWidgetSpec localize_widget_display(const PluginWidgetSpec& in) {
+  PluginWidgetSpec out = in;
+  out.title = resolve_plugin_text(in.title);
+  out.subtitle = resolve_plugin_text(in.subtitle);
+  out.text = resolve_plugin_text(in.text);
+  out.tooltip = resolve_plugin_text(in.tooltip);
+  out.placeholder = resolve_plugin_text(in.placeholder);
+  out.badge_text = resolve_plugin_text(in.badge_text);
+  for (auto& opt : out.options)
+    opt = resolve_plugin_text(opt);
   return out;
 }
 
@@ -231,11 +253,12 @@ GtkWidget* make_row_chrome(const PluginWidgetSpec& spec,
 
 }  // namespace
 
-GtkWidget* build_plugin_widget_gtk(const PluginWidgetSpec& spec,
+GtkWidget* build_plugin_widget_gtk(const PluginWidgetSpec& raw_spec,
                                    const std::string& plugin_id,
                                    const std::string& slot,
                                    PluginUiSurface surface,
                                    PluginUiEventCallback on_event) {
+  const PluginWidgetSpec spec = localize_widget_display(raw_spec);
   GtkWidget* out = nullptr;
   const bool compact = (surface == PluginUiSurface::PanelCompact);
 
@@ -295,7 +318,10 @@ GtkWidget* build_plugin_widget_gtk(const PluginWidgetSpec& spec,
         gtk_widget_add_css_class(item, "flat");
         gtk_widget_set_halign(item, GTK_ALIGN_FILL);
         const std::string val =
-            (i < spec.option_ids.size()) ? spec.option_ids[i] : spec.options[i];
+            (i < raw_spec.option_ids.size())
+                ? raw_spec.option_ids[i]
+                : (i < raw_spec.options.size() ? raw_spec.options[i]
+                                               : spec.options[i]);
         auto* mctx = new MenuItemCtx{
             plugin_id, slot, spec.id, static_cast<int>(i), val, on_event, pop};
         g_signal_connect_data(
@@ -383,7 +409,8 @@ GtkWidget* build_plugin_widget_gtk(const PluginWidgetSpec& spec,
         gtk_drop_down_set_selected(GTK_DROP_DOWN(dd), idx);
       }
       auto* ctx = new WidgetEventCtx{
-          plugin_id, slot, spec.id, on_event, spec.option_ids, spec.options};
+          plugin_id, slot, spec.id, on_event, raw_spec.option_ids,
+          raw_spec.options};
       g_signal_connect_data(dd, "notify::selected",
                             G_CALLBACK(on_dropdown_selected), ctx, destroy_ctx,
                             static_cast<GConnectFlags>(0));
@@ -574,8 +601,14 @@ void rebuild_plugin_slot_box_gtk(GtkWidget* container,
   gtk_widget_set_visible(container, appended > 0 ? TRUE : FALSE);
 }
 
-void show_plugin_dialog_gtk(const PluginDialogSpec& spec,
+void show_plugin_dialog_gtk(const PluginDialogSpec& raw_spec,
                             PluginUiEventCallback on_event) {
+  PluginDialogSpec spec = raw_spec;
+  spec.title = resolve_plugin_text(raw_spec.title);
+  spec.body = resolve_plugin_text(raw_spec.body);
+  spec.confirm_label = resolve_plugin_text(raw_spec.confirm_label);
+  spec.cancel_label = resolve_plugin_text(raw_spec.cancel_label);
+
   GtkWidget* win = gtk_window_new();
   gtk_window_set_title(GTK_WINDOW(win),
                        spec.title.empty() ? "WINOME Extension"
