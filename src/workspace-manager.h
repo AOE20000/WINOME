@@ -360,6 +360,22 @@ class IndependentWorkspaceModel {
     return idx;
   }
 
+  // Insert a new empty workspace at @insert_index on @mon (shifting windows
+  // and active index >= insert_index up by 1). Returns the inserted index.
+  int insert_workspace(uintptr_t mon, int insert_index) {
+    ensure_monitor(mon);
+    MonitorWorkspaceState& ms = monitors_[mon];
+    const int idx = std::clamp(insert_index, 0, ms.count);
+    ++ms.count;
+    if (ms.active >= idx)
+      ++ms.active;
+    for (auto& kv : windows_) {
+      if (kv.second.monitor == mon && kv.second.workspace >= idx)
+        ++kv.second.workspace;
+    }
+    return idx;
+  }
+
   // Remove workspace @index on @mon, shifting its windows to an adjacent
   // fallback workspace and decrementing higher indices.
   std::vector<BatchMoveIntent> remove_workspace(uintptr_t mon, int index) {
@@ -609,6 +625,7 @@ bool switch_to_async(HMONITOR mon, int target_index);
 
 // Create or remove a workspace on @mon.
 bool create_workspace(HMONITOR mon);
+int insert_workspace(HMONITOR mon, int insert_index);
 bool remove_workspace(HMONITOR mon, int index);
 
 // Pure helper: whether Quick Settings should show the secondary-monitor

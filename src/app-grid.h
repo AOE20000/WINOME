@@ -88,6 +88,9 @@ void app_grid_set_host_bounds (GtkWidget *grid, int mon_x_px, int mon_y_px,
                                int mon_w_px, int mon_h_px, int panel_h_px,
                                int dash_top_px);
 void *app_grid_get_folder_hwnd (GtkWidget *grid);
+bool app_grid_folder_step_page (GtkWidget *grid, int delta);
+bool app_grid_navigate_key (GtkWidget *grid, guint keyval,
+                            GdkModifierType state);
 void app_grid_set_overview_animating_probe (bool (*probe) ());
 // Clear transient pointer/focus visual states (PRELIGHT/ACTIVE/FOCUSED/
 // FOCUS_VISIBLE) on all grid tiles before capturing a static GPU transition

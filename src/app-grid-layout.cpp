@@ -1833,4 +1833,106 @@ compute_app_grid_drag_nudge_slot (int slot_idx,
   return (slot_idx >= insert_idx) ? (slot_idx + 1) : slot_idx;
 }
 
+std::string
+suggest_app_folder_category_key (const AppEntry &entry)
+{
+  std::string hay;
+  hay.reserve (entry.name_lower.size () + entry.target_lower.size () +
+               entry.folder_name.size () + entry.id.size () + 8);
+  hay += entry.name_lower;
+  hay.push_back (' ');
+  hay += entry.target_lower;
+  hay.push_back (' ');
+  for (char c : entry.folder_name)
+    hay.push_back (static_cast<char> (std::tolower (static_cast<unsigned char> (c))));
+  hay.push_back (' ');
+  hay += entry.id;
+
+  auto has_any = [&hay] (std::initializer_list<const char *> needles) -> bool {
+    for (const char *n : needles) {
+      if (hay.find (n) != std::string::npos)
+        return true;
+    }
+    return false;
+  };
+
+  if (has_any ({"chrome", "firefox", "msedge", "edge", "brave", "opera", "vivaldi",
+                "safari", "browser", "浏览器", "thunderbird", "outlook", "mail"})) {
+    return "Internet";
+  }
+  if (has_any ({"wechat", "weixin", "qq", "telegram", "discord", "slack", "teams",
+                "zoom", "skype", "whatsapp", "signal", "feishu", "dingtalk", "钉钉",
+                "飞书", "微信"})) {
+    return "Communication";
+  }
+  if (has_any ({"vscode", "visual studio", "code.exe", "git", "github", "jetbrains",
+                "idea", "pycharm", "clion", "webstorm", "goland", "android studio",
+                "sublime", "notepad++", "cmake", "python", "node", "docker",
+                "powershell", "windowsterminal", "wt.exe", "cmd.exe", "terminal",
+                "msys", "wsl", "终端"})) {
+    return "Development";
+  }
+  if (has_any ({"winword", "excel", "powerpnt", "onenote", "libreoffice", "wps",
+                "word", "powerpoint", "visio", "publisher", "acrobat", "pdf",
+                "notion", "obsidian", "typora", "evernote", "office"})) {
+    return "Office";
+  }
+  if (has_any ({"steam", "epicgames", "battle.net", "ubisoft", "ea desktop",
+                "origin", "gog", "xbox", "minecraft", "genshin", "riot", "game",
+                "游戏"})) {
+    return "Games";
+  }
+  if (has_any ({"photoshop", "illustrator", "premiere", "after effects", "gimp",
+                "inkscape", "blender", "krita", "figma", "lightroom", "paint",
+                "photos", "draw", "cad", "画图", "照片"})) {
+    return "Graphics";
+  }
+  if (has_any ({"spotify", "vlc", "potplayer", "mpv", "foobar", "audacity",
+                "obs", "music", "video", "media", "player", "netflix", "bilibili",
+                "网易云", "酷狗", "音乐", "视频"})) {
+    return "Media";
+  }
+  if (has_any ({"calc", "calculator", "notepad", "snipping", "clock", "alarm",
+                "calendar", "weather", "7-zip", "7zfm", "winrar", "bandizip",
+                "everything", "tools", "utility", "utilities", "accessories",
+                "计算器", "记事本", "工具", "附件"})) {
+    return "Utilities";
+  }
+  if (has_any ({"control", "settings", "taskmgr", "regedit", "devmgmt", "services",
+                "diskmgmt", "eventvwr", "perfmon", "winver", "system", "admin",
+                "设置", "控制面板", "系统"})) {
+    return "System";
+  }
+  return {};
+}
+
+std::string
+suggest_app_folder_name (const AppEntry &a,
+                         const AppEntry &b,
+                         const std::string &fallback_name)
+{
+  auto norm_folder = [] (const std::string &s) -> std::string {
+    std::string t = trim_utf8 (s);
+    std::string low;
+    low.reserve (t.size ());
+    for (char c : t)
+      low.push_back (static_cast<char> (std::tolower (static_cast<unsigned char> (c))));
+    if (low.empty () || low == "programs" || low == "startup" ||
+        low == "windows" || low == "program files") {
+      return {};
+    }
+    return low;
+  };
+  const std::string fa = norm_folder (a.folder_name);
+  const std::string fb = norm_folder (b.folder_name);
+  if (!fa.empty () && fa == fb)
+    return trim_utf8 (a.folder_name);
+
+  const std::string ca = suggest_app_folder_category_key (a);
+  if (!ca.empty () && ca == suggest_app_folder_category_key (b))
+    return ca;
+
+  return fallback_name.empty () ? std::string ("Unnamed Folder") : fallback_name;
+}
+
 }  // namespace winome

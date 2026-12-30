@@ -9,6 +9,7 @@
 #include "host-utils.h"
 #include "monitor-manager.h"
 #include "native-taskbar.h"
+#include "perf-metrics.h"
 
 #include <dwmapi.h>
 #include <glib.h>
@@ -591,6 +592,8 @@ void sync_primary_only_secondary_pins() {
 }
 
 gboolean primary_only_sync_tick(gpointer G_GNUC_UNUSED data) {
+  if (perf_is_shell_animating())
+    return G_SOURCE_CONTINUE;
   sync_primary_only_secondary_pins();
   return G_SOURCE_CONTINUE;
 }
@@ -1225,6 +1228,30 @@ bool create_workspace(HMONITOR mon) {
     return false;
   }
   return vd::create_desktop();
+}
+
+int insert_workspace(HMONITOR mon, int insert_index) {
+  const MultiMonitorWorkspaceMode mode = effective_mode();
+  mon = resolve_monitor(mon);
+  if (mode == MultiMonitorWorkspaceMode::Independent) {
+    int inserted = -1;
+    MonitorWorkspaceState st{};
+    {
+      std::lock_guard<std::mutex> lk(g_ws.mu);
+      inserted = g_ws.model.insert_workspace(mon_key(mon), insert_index);
+      st = g_ws.model.state_for(mon_key(mon));
+    }
+    emit_change(mon, st.count, st.active);
+    return inserted;
+  }
+  if (mode == MultiMonitorWorkspaceMode::PrimaryOnly &&
+      mon != monitor_manager_primary_monitor()) {
+    return -1;
+  }
+  if (!vd::create_desktop())
+    return -1;
+  const int n = vd::count();
+  return n > 0 ? (n - 1) : -1;
 }
 
 bool remove_workspace(HMONITOR mon, int index) {

@@ -1518,6 +1518,10 @@ obs_fallback_tick_cb (gpointer user_data)
       return G_SOURCE_REMOVE;
     }
   }
+#ifndef WINOME_NO_GLIB
+  if (perf_is_shell_animating ())
+    return G_SOURCE_CONTINUE;
+#endif
   obs_request_probe_now ();
   return G_SOURCE_CONTINUE;
 }

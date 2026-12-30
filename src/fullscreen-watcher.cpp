@@ -11,6 +11,7 @@
 #include "native-taskbar.h"
 #include "overview-trigger.h"
 #include "overview.h"
+#include "perf-metrics.h"
 #include "plugin-host.h"
 #include "shell-layer-manager.h"
 #include "shell-panel.h"
@@ -648,6 +649,36 @@ bool strip_panel_resize_styles(HWND hwnd) {
 
 constexpr const wchar_t* kPanelOrigProcProp = L"WINOME_PanelOrigWndProc";
 guint g_panel_redraw_followup_id = 0;
+guint g_anim_defer_fs_eval_id = 0;
+
+void cancel_anim_deferred_fs_eval() {
+  safe_remove_source(&g_anim_defer_fs_eval_id);
+}
+
+gboolean anim_deferred_fs_eval_cb(gpointer G_GNUC_UNUSED data) {
+  if (winome::overview_is_animating())
+    return G_SOURCE_CONTINUE;
+  g_anim_defer_fs_eval_id = 0;
+  evaluate_fullscreen_state();
+  if (!is_overview_blocking_workarea()) {
+    if (!primary_panel_hidden_or_hiding()) {
+      reassert_primary_workarea_and_styles();
+    } else if (!fullscreen_watcher_is_game_quiet_active()) {
+      int sec_retry_ms = 0;
+      monitor_manager_apply_secondary_workareas(&sec_retry_ms);
+      if (sec_retry_ms > 0 && g_workarea_retry_id == 0)
+        schedule_workarea_retry(sec_retry_ms);
+    }
+  }
+  return G_SOURCE_REMOVE;
+}
+
+void schedule_anim_deferred_fs_eval() {
+  if (g_anim_defer_fs_eval_id == 0) {
+    g_anim_defer_fs_eval_id = g_timeout_add_full(
+        G_PRIORITY_LOW, 60, anim_deferred_fs_eval_cb, nullptr, nullptr);
+  }
+}
 
 void cancel_panel_redraw_followup() {
   safe_remove_source(&g_panel_redraw_followup_id);
@@ -1619,6 +1650,10 @@ gboolean on_bg_loc_event_idle(gpointer G_GNUC_UNUSED data) {
   if (g_loc_stopping.load(std::memory_order_acquire))
     return G_SOURCE_REMOVE;
   HWND hwnd = g_loc_pending_hwnd.exchange(nullptr, std::memory_order_acq_rel);
+  if (winome::overview_is_animating()) {
+    schedule_anim_deferred_fs_eval();
+    return G_SOURCE_REMOVE;
+  }
   if (hwnd != nullptr)
     handle_location_change_on_main(hwnd);
   return G_SOURCE_REMOVE;
@@ -1712,6 +1747,40 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
                                   LONG id_child,
                                   DWORD thread G_GNUC_UNUSED,
                                   DWORD time G_GNUC_UNUSED) {
+  if (event == EVENT_SYSTEM_MOVESIZESTART) {
+    if (id_object == OBJID_WINDOW && id_child == CHILDID_SELF)
+      overview_on_external_window_drag_start(hwnd);
+    return;
+  }
+  if (event == EVENT_SYSTEM_MOVESIZEEND) {
+    if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF)
+      return;
+    overview_on_external_window_drag_end(hwnd);
+    if (winome::overview_is_animating()) {
+      schedule_anim_deferred_fs_eval();
+      return;
+    }
+    evaluate_fullscreen_state();
+    if (!is_overview_blocking_workarea()) {
+      if (!primary_panel_hidden_or_hiding()) {
+        reassert_primary_workarea_and_styles();
+      } else if (!fullscreen_watcher_is_game_quiet_active()) {
+        int sec_retry_ms = 0;
+        monitor_manager_apply_secondary_workareas(&sec_retry_ms);
+        if (sec_retry_ms > 0 && g_workarea_retry_id == 0)
+          schedule_workarea_retry(sec_retry_ms);
+      }
+    }
+    return;
+  }
+  // Never run synchronous EnumWindows / DwmGetWindowAttribute / OpenProcess
+  // fullscreen scans on the GTK main thread while Overview is mid-animation
+  // (Item #68): Overview's own SetForegroundWindow fires EVENT_SYSTEM_FOREGROUND
+  // on every open/close; defer cleanly until after the animation settles.
+  if (winome::overview_is_animating()) {
+    schedule_anim_deferred_fs_eval();
+    return;
+  }
   if (event == EVENT_OBJECT_FOCUS) {
     if (!any_panel_currently_hidden() || hwnd == nullptr)
       return;
@@ -1751,27 +1820,6 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
         reassert_primary_workarea_and_styles();
       } else if (primary_panel_hidden_or_hiding() &&
                  !fullscreen_watcher_is_game_quiet_active()) {
-        int sec_retry_ms = 0;
-        monitor_manager_apply_secondary_workareas(&sec_retry_ms);
-        if (sec_retry_ms > 0 && g_workarea_retry_id == 0)
-          schedule_workarea_retry(sec_retry_ms);
-      }
-    }
-    return;
-  }
-  if (event == EVENT_SYSTEM_MOVESIZESTART) {
-    overview_on_external_window_drag_start(hwnd);
-    return;
-  }
-  if (event == EVENT_SYSTEM_MOVESIZEEND) {
-    overview_on_external_window_drag_end(hwnd);
-    // Evaluate fullscreen state FIRST so a window moved/resized into fullscreen
-    // immediately arms hide before any SPI_SETWORKAREA / restack can fire.
-    evaluate_fullscreen_state();
-    if (!is_overview_blocking_workarea()) {
-      if (!primary_panel_hidden_or_hiding()) {
-        reassert_primary_workarea_and_styles();
-      } else if (!fullscreen_watcher_is_game_quiet_active()) {
         int sec_retry_ms = 0;
         monitor_manager_apply_secondary_workareas(&sec_retry_ms);
         if (sec_retry_ms > 0 && g_workarea_retry_id == 0)
@@ -1864,6 +1912,12 @@ void on_appbar_pos_changed() {
 }
 
 gboolean maintenance_tick(gpointer G_GNUC_UNUSED user_data) {
+  // Never steal a 16.6ms VBlank frame during Overview / swipe animations (#68).
+  if (winome::overview_is_animating()) {
+    schedule_anim_deferred_fs_eval();
+    return G_SOURCE_CONTINUE;
+  }
+  const gint64 t0_us = g_get_monotonic_time();
   // Always evaluate fullscreen state BEFORE reasserting workarea/Z-order so a
   // newly-fullscreen window hides the panel first without a redundant DWM poke.
   evaluate_fullscreen_state();
@@ -1881,6 +1935,9 @@ gboolean maintenance_tick(gpointer G_GNUC_UNUSED user_data) {
   // Spotlight wallpaper changes that bypass WM_SETTINGCHANGE & registry keys.
   if (!g_session_locked)
     winome::overview_check_wallpaper_files_stat_changed();
+  winome::perf_note_main_thread_stall(
+      "fs-maintenance-tick",
+      static_cast<double>(g_get_monotonic_time() - t0_us) / 1000.0);
   return G_SOURCE_CONTINUE;
 }
 
@@ -2434,6 +2491,7 @@ void stop_fullscreen_watcher(void) {
   cancel_fg_refit_trailing();
   cancel_show_desktop_rechecks();
   cancel_panel_redraw_followup();
+  cancel_anim_deferred_fs_eval();
   g_pid_name_cache.clear();
   safe_remove_source(&g_fg_plugin_emit_timer);
   safe_remove_source(&g_tick_source);

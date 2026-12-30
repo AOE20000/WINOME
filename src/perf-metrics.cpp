@@ -8,6 +8,7 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 
@@ -238,6 +239,31 @@ FrameTimeTracker::Stats perf_get_overview_frame_stats() {
   auto& s = store();
   std::lock_guard<std::mutex> lock(s.mu);
   return s.overview_frames;
+}
+
+namespace {
+std::atomic<bool> g_shell_animating{false};
+std::atomic<int64_t> g_last_stall_log_us{0};
+}  // namespace
+
+void perf_set_shell_animating(bool animating) {
+  g_shell_animating.store(animating, std::memory_order_release);
+}
+
+bool perf_is_shell_animating() {
+  return g_shell_animating.load(std::memory_order_acquire);
+}
+
+void perf_note_main_thread_stall(const char* source, double elapsed_ms) {
+  if (source == nullptr || elapsed_ms < 8.0)
+    return;
+  const int64_t now_us = static_cast<int64_t>(g_get_monotonic_time());
+  const int64_t prev_us = g_last_stall_log_us.load(std::memory_order_relaxed);
+  if (prev_us > 0 && (now_us - prev_us) < 250000)
+    return;
+  g_last_stall_log_us.store(now_us, std::memory_order_relaxed);
+  g_print("[perf-stall] %s took %.2fms (anim=%d)\n", source, elapsed_ms,
+          perf_is_shell_animating() ? 1 : 0);
 }
 
 // --- Subsystem capability & circuit breaker ---------------------------------

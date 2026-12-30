@@ -1303,7 +1303,7 @@ create_control_window (void)
                               ? winome::swipe_const::kTouchpadBaseWidth
                               : winome::swipe_const::kTouchpadBaseHeight;
       return winome::overview_swipe_begin (nullptr, ori, true, dist,
-                                           initial_delta, time_ms, false);
+                                           initial_delta, time_ms, true);
     };
     tp_cbs.on_swipe_update = +[] (winome::SwipeOrientation ori,
                                   double delta, double time_ms) {

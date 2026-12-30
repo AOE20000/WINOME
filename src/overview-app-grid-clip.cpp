@@ -33,6 +33,15 @@ typedef struct {
   int cached_page0_h;
   int cached_page0_scale;
   double cached_page0_ui_scale;
+  GdkTexture *cached_exit_tex;
+  cairo_surface_t *cached_exit_cairo;
+  int cached_exit_page;
+  uint64_t cached_exit_version;
+  uint64_t cached_exit_upload_gen;
+  int cached_exit_w;
+  int cached_exit_h;
+  int cached_exit_scale;
+  double cached_exit_ui_scale;
   guint capture_idle_source;
 } WinomeAppGridClip;
 
@@ -183,6 +192,8 @@ winome_app_grid_clip_dispose (GObject *object)
   g_clear_pointer (&self->transition_cairo, cairo_surface_destroy);
   g_clear_object (&self->cached_page0_tex);
   g_clear_pointer (&self->cached_page0_cairo, cairo_surface_destroy);
+  g_clear_object (&self->cached_exit_tex);
+  g_clear_pointer (&self->cached_exit_cairo, cairo_surface_destroy);
   g_clear_pointer (&self->child, gtk_widget_unparent);
   G_OBJECT_CLASS (winome_app_grid_clip_parent_class)->dispose (object);
 }
@@ -219,6 +230,15 @@ winome_app_grid_clip_init (WinomeAppGridClip *self)
   self->cached_page0_h = 0;
   self->cached_page0_scale = 0;
   self->cached_page0_ui_scale = 1.0;
+  self->cached_exit_tex = nullptr;
+  self->cached_exit_cairo = nullptr;
+  self->cached_exit_page = -1;
+  self->cached_exit_version = 0;
+  self->cached_exit_upload_gen = 0;
+  self->cached_exit_w = 0;
+  self->cached_exit_h = 0;
+  self->cached_exit_scale = 0;
+  self->cached_exit_ui_scale = 1.0;
   self->capture_idle_source = 0;
   gtk_widget_set_overflow (GTK_WIDGET (self), GTK_OVERFLOW_VISIBLE);
 }
@@ -278,6 +298,11 @@ app_grid_clip_set_ui_scale (GtkWidget *clip_widget, double ui_scale)
   g_clear_pointer (&self->cached_page0_cairo, cairo_surface_destroy);
   self->cached_page0_version = 0;
   self->cached_page0_upload_gen = 0;
+  g_clear_object (&self->cached_exit_tex);
+  g_clear_pointer (&self->cached_exit_cairo, cairo_surface_destroy);
+  self->cached_exit_page = -1;
+  self->cached_exit_version = 0;
+  self->cached_exit_upload_gen = 0;
   gtk_widget_queue_resize (clip_widget);
   gtk_widget_queue_draw (clip_widget);
 }
@@ -307,6 +332,11 @@ app_grid_clip_set_bounds (GtkWidget *clip_widget, int w, int h)
   g_clear_pointer (&self->cached_page0_cairo, cairo_surface_destroy);
   self->cached_page0_version = 0;
   self->cached_page0_upload_gen = 0;
+  g_clear_object (&self->cached_exit_tex);
+  g_clear_pointer (&self->cached_exit_cairo, cairo_surface_destroy);
+  self->cached_exit_page = -1;
+  self->cached_exit_version = 0;
+  self->cached_exit_upload_gen = 0;
   gtk_widget_set_size_request (clip_widget, w, h);
   gtk_widget_queue_resize (clip_widget);
 }
@@ -315,7 +345,8 @@ app_grid_clip_set_bounds (GtkWidget *clip_widget, int w, int h)
 // subsequent transition slides & fades a single cached quad (on DirectComposition
 // GPU when active, or Pixman SSE2 fallback) with zero capture latency.
 bool
-app_grid_clip_capture_page0_now (GtkWidget *clip_widget, bool check_owner_idle)
+app_grid_clip_capture_page0_now (GtkWidget *clip_widget, bool check_owner_idle,
+                                 bool allow_any_page)
 {
   if (clip_widget == nullptr)
     return false;
@@ -332,12 +363,13 @@ app_grid_clip_capture_page0_now (GtkWidget *clip_widget, bool check_owner_idle)
     return false;
   }
   GtkWidget *widget = GTK_WIDGET (self);
+  const int cur_page = app_grid_current_page (self->child);
   if (!gtk_widget_get_visible (widget) ||
       !gtk_widget_get_visible (self->child) ||
       !gtk_widget_get_mapped (widget) ||
       !gtk_widget_get_mapped (self->child) ||
       gtk_widget_get_opacity (widget) < 0.995 ||
-      app_grid_current_page (self->child) != 0 ||
+      (!allow_any_page && cur_page != 0) ||
       !app_grid_is_ready_for_snapshot (self->child)) {
     return false;
   }
@@ -349,12 +381,23 @@ app_grid_clip_capture_page0_now (GtkWidget *clip_widget, bool check_owner_idle)
   }
   const int scale = std::clamp (gtk_widget_get_scale_factor (widget), 1, 2);
   const uint64_t ver = app_grid_visual_version (self->child);
-  if ((self->cached_page0_cairo != nullptr || self->cached_page0_tex != nullptr) &&
-      self->cached_page0_w == w && self->cached_page0_h == h &&
-      self->cached_page0_scale == scale &&
-      std::fabs (self->cached_page0_ui_scale - self->ui_scale) < 0.002 &&
-      self->cached_page0_version == ver) {
-    return true;
+  if (cur_page == 0) {
+    if ((self->cached_page0_cairo != nullptr || self->cached_page0_tex != nullptr) &&
+        self->cached_page0_w == w && self->cached_page0_h == h &&
+        self->cached_page0_scale == scale &&
+        std::fabs (self->cached_page0_ui_scale - self->ui_scale) < 0.002 &&
+        self->cached_page0_version == ver) {
+      return true;
+    }
+  } else {
+    if ((self->cached_exit_cairo != nullptr || self->cached_exit_tex != nullptr) &&
+        self->cached_exit_page == cur_page &&
+        self->cached_exit_w == w && self->cached_exit_h == h &&
+        self->cached_exit_scale == scale &&
+        std::fabs (self->cached_exit_ui_scale - self->ui_scale) < 0.002 &&
+        self->cached_exit_version == ver) {
+      return true;
+    }
   }
   GtkNative *native = gtk_widget_get_native (widget);
   GskRenderer *renderer =
@@ -362,7 +405,7 @@ app_grid_clip_capture_page0_now (GtkWidget *clip_widget, bool check_owner_idle)
   if (renderer == nullptr)
     return false;
 
-  // Strip any transient hover/focus flags before capturing the resting page-0
+  // Strip any transient hover/focus flags before capturing the resting page
   // texture so an incidental cursor hover or focus highlight is never baked
   // into future enter/exit App Grid transitions.
   app_grid_clear_transient_tile_states (self->child);
@@ -381,8 +424,14 @@ app_grid_clip_capture_page0_now (GtkWidget *clip_widget, bool check_owner_idle)
   if (tex == nullptr)
     return false;
 
-  g_clear_object (&self->cached_page0_tex);
-  g_clear_pointer (&self->cached_page0_cairo, cairo_surface_destroy);
+  GdkTexture **dst_tex =
+      (cur_page == 0) ? &self->cached_page0_tex : &self->cached_exit_tex;
+  cairo_surface_t **dst_cairo =
+      (cur_page == 0) ? &self->cached_page0_cairo : &self->cached_exit_cairo;
+  uint64_t *dst_upload_gen = (cur_page == 0) ? &self->cached_page0_upload_gen
+                                             : &self->cached_exit_upload_gen;
+  g_clear_object (dst_tex);
+  g_clear_pointer (dst_cairo, cairo_surface_destroy);
   const char *rtype = G_OBJECT_TYPE_NAME (renderer);
   const bool is_cairo =
       (rtype != nullptr && std::strstr (rtype, "Cairo") != nullptr);
@@ -400,25 +449,34 @@ app_grid_clip_capture_page0_now (GtkWidget *clip_widget, bool check_owner_idle)
       gdk_texture_download (tex, dst, static_cast<gsize> (stride));
       cairo_surface_mark_dirty (surf);
       cairo_surface_set_device_scale (surf, (double)scale, (double)scale);
-      self->cached_page0_cairo = surf;
+      *dst_cairo = surf;
       static uint64_t s_ag_upload_gen = 0;
-      self->cached_page0_upload_gen = ++s_ag_upload_gen;
+      *dst_upload_gen = ++s_ag_upload_gen;
       g_object_unref (tex);
     } else {
       if (surf != nullptr)
         cairo_surface_destroy (surf);
-      self->cached_page0_tex = tex;
-      self->cached_page0_upload_gen = 0;
+      *dst_tex = tex;
+      *dst_upload_gen = 0;
     }
   } else {
-    self->cached_page0_tex = tex;
-    self->cached_page0_upload_gen = 0;
+    *dst_tex = tex;
+    *dst_upload_gen = 0;
   }
-  self->cached_page0_w = w;
-  self->cached_page0_h = h;
-  self->cached_page0_scale = scale;
-  self->cached_page0_ui_scale = self->ui_scale;
-  self->cached_page0_version = ver;
+  if (cur_page == 0) {
+    self->cached_page0_w = w;
+    self->cached_page0_h = h;
+    self->cached_page0_scale = scale;
+    self->cached_page0_ui_scale = self->ui_scale;
+    self->cached_page0_version = ver;
+  } else {
+    self->cached_exit_page = cur_page;
+    self->cached_exit_w = w;
+    self->cached_exit_h = h;
+    self->cached_exit_scale = scale;
+    self->cached_exit_ui_scale = self->ui_scale;
+    self->cached_exit_version = ver;
+  }
   return true;
 }
 
@@ -431,24 +489,39 @@ app_grid_clip_get_cached_page0_cairo (GtkWidget *clip_widget,
   if (clip_widget == nullptr)
     return nullptr;
   WinomeAppGridClip *self = WINOME_APP_GRID_CLIP (clip_widget);
-  if (self->cached_page0_cairo == nullptr || self->child == nullptr ||
-      app_grid_current_page (self->child) != 0) {
+  if (self->child == nullptr)
     return nullptr;
-  }
+  const int cur_page = app_grid_current_page (self->child);
   const int scale =
       std::clamp (gtk_widget_get_scale_factor (clip_widget), 1, 2);
   const uint64_t ver = app_grid_visual_version (self->child);
-  if (self->cached_page0_w != self->target_w ||
-      self->cached_page0_h != self->target_h ||
-      self->cached_page0_scale != scale ||
-      std::fabs (self->cached_page0_ui_scale - self->ui_scale) >= 0.002 ||
-      self->cached_page0_version != ver ||
-      self->cached_page0_upload_gen == 0) {
+  if (cur_page == 0) {
+    if (self->cached_page0_cairo == nullptr ||
+        self->cached_page0_w != self->target_w ||
+        self->cached_page0_h != self->target_h ||
+        self->cached_page0_scale != scale ||
+        std::fabs (self->cached_page0_ui_scale - self->ui_scale) >= 0.002 ||
+        self->cached_page0_version != ver ||
+        self->cached_page0_upload_gen == 0) {
+      return nullptr;
+    }
+    if (out_version != nullptr)
+      *out_version = self->cached_page0_upload_gen;
+    return self->cached_page0_cairo;
+  }
+  if (self->cached_exit_cairo == nullptr ||
+      self->cached_exit_page != cur_page ||
+      self->cached_exit_w != self->target_w ||
+      self->cached_exit_h != self->target_h ||
+      self->cached_exit_scale != scale ||
+      std::fabs (self->cached_exit_ui_scale - self->ui_scale) >= 0.002 ||
+      self->cached_exit_version != ver ||
+      self->cached_exit_upload_gen == 0) {
     return nullptr;
   }
   if (out_version != nullptr)
-    *out_version = self->cached_page0_upload_gen;
-  return self->cached_page0_cairo;
+    *out_version = self->cached_exit_upload_gen;
+  return self->cached_exit_cairo;
 }
 
 void
@@ -491,27 +564,55 @@ app_grid_clip_begin_transition (GtkWidget *clip_widget, double opacity,
   g_clear_object (&self->transition_tex);
   g_clear_pointer (&self->transition_cairo, cairo_surface_destroy);
 
+  const int cur_page =
+      self->child != nullptr ? app_grid_current_page (self->child) : 0;
+  if (cur_page > 0 && self->child != nullptr &&
+      gtk_widget_get_visible (self->child)) {
+    app_grid_clip_capture_page0_now (clip_widget, false, true);
+  }
+
   const int scale =
       std::clamp (gtk_widget_get_scale_factor (clip_widget), 1, 2);
   const uint64_t ver =
       self->child != nullptr ? app_grid_visual_version (self->child) : 0;
-  const bool has_cached =
-      (self->cached_page0_cairo != nullptr || self->cached_page0_tex != nullptr);
-  const bool can_use_cache =
-      (has_cached && self->child != nullptr &&
-       app_grid_current_page (self->child) == 0 &&
-       self->cached_page0_w == self->target_w &&
-       self->cached_page0_h == self->target_h &&
-       self->cached_page0_scale == scale &&
-       self->cached_page0_version == ver &&
-       std::fabs (self->cached_page0_ui_scale - self->ui_scale) < 0.002);
-  if (can_use_cache) {
-    if (self->cached_page0_cairo != nullptr) {
-      self->transition_cairo =
-          cairo_surface_reference (self->cached_page0_cairo);
-    } else if (self->cached_page0_tex != nullptr) {
-      self->transition_tex =
-          GDK_TEXTURE (g_object_ref (self->cached_page0_tex));
+  if (cur_page == 0) {
+    const bool has_cached = (self->cached_page0_cairo != nullptr ||
+                             self->cached_page0_tex != nullptr);
+    const bool can_use_cache =
+        (has_cached && self->child != nullptr &&
+         self->cached_page0_w == self->target_w &&
+         self->cached_page0_h == self->target_h &&
+         self->cached_page0_scale == scale &&
+         self->cached_page0_version == ver &&
+         std::fabs (self->cached_page0_ui_scale - self->ui_scale) < 0.002);
+    if (can_use_cache) {
+      if (self->cached_page0_cairo != nullptr) {
+        self->transition_cairo =
+            cairo_surface_reference (self->cached_page0_cairo);
+      } else if (self->cached_page0_tex != nullptr) {
+        self->transition_tex =
+            GDK_TEXTURE (g_object_ref (self->cached_page0_tex));
+      }
+    }
+  } else {
+    const bool has_cached = (self->cached_exit_cairo != nullptr ||
+                             self->cached_exit_tex != nullptr);
+    const bool can_use_cache =
+        (has_cached && self->child != nullptr &&
+         self->cached_exit_page == cur_page &&
+         self->cached_exit_w == self->target_w &&
+         self->cached_exit_h == self->target_h &&
+         self->cached_exit_scale == scale &&
+         self->cached_exit_version == ver &&
+         std::fabs (self->cached_exit_ui_scale - self->ui_scale) < 0.002);
+    if (can_use_cache) {
+      if (self->cached_exit_cairo != nullptr) {
+        self->transition_cairo =
+            cairo_surface_reference (self->cached_exit_cairo);
+      } else if (self->cached_exit_tex != nullptr) {
+        self->transition_tex =
+            GDK_TEXTURE (g_object_ref (self->cached_exit_tex));
+      }
     }
   }
 
@@ -565,6 +666,11 @@ app_grid_clip_trim_idle_cache (GtkWidget *clip_widget, int64_t max_pixels)
     g_clear_pointer (&clip->cached_page0_cairo, cairo_surface_destroy);
     clip->cached_page0_version = 0;
   }
+  g_clear_object (&clip->cached_exit_tex);
+  g_clear_pointer (&clip->cached_exit_cairo, cairo_surface_destroy);
+  clip->cached_exit_page = -1;
+  clip->cached_exit_version = 0;
+  clip->cached_exit_upload_gen = 0;
 }
 
 }  // namespace winome

@@ -491,13 +491,15 @@ m_drag_thumbs_revealed = false;
 m_drag_last_sample_us = 0;
 m_drag_vx_px_s = 0.0;
 m_drag_vy_px_s = 0.0;
-if (m_drag_drop_ws_peek != -1) {
+if (m_drag_drop_ws_peek != -1 || m_icon_drag_active) {
   m_drag_drop_ws_peek = -1;
+  m_icon_drag_active = false;
   if (restore_visuals)
     redraw_ws_bg ();
 }
 if (m_thumbs != nullptr && GTK_IS_WIDGET (m_thumbs)) {
   overview_thumbs_set_drop_target (m_thumbs, -1);
+  overview_thumbs_set_insert_drop_slot (m_thumbs, -1);
   overview_thumbs_set_remote_drop_target (m_thumbs, -1);
   overview_thumbs_clear_remote_targets_immediate (m_thumbs);
 }
@@ -706,7 +708,7 @@ if (t >= 1.0) {
 return G_SOURCE_CONTINUE;
 }
 
-int OverviewView::resolve_drag_drop_workspace (int px, int py, int scale, int *out_thumb_pill, int *out_peek_ws)
+int OverviewView::resolve_drag_drop_workspace (int px, int py, int scale, int *out_thumb_pill, int *out_peek_ws, bool allow_active_ws)
 {
 if (out_thumb_pill != nullptr)
   *out_thumb_pill = -1;
@@ -742,7 +744,7 @@ const RECT dragged_rect =
 const int dragged_w = std::max<int> (dragged_rect.right - dragged_rect.left, 1);
 
 for (int d = 0; d < static_cast<int> (m_ws_cur_boxes.size ()); ++d) {
-  if (d == active_ws)
+  if (!allow_active_ws && d == active_ws)
     continue;
   const RECT &b = m_ws_cur_boxes[static_cast<size_t> (d)];
   if (b.right <= 0 || b.left >= m_monitor_w)
@@ -1187,6 +1189,7 @@ if (GetCursorPos (&screen_pt))
 if (cur_mon != nullptr && cur_mon != resolve_monitor ()) {
   if (m_thumbs != nullptr) {
     overview_thumbs_set_drop_target (m_thumbs, -1);
+    overview_thumbs_set_insert_drop_slot (m_thumbs, -1);
     overview_thumbs_set_remote_drop_target (m_thumbs, -1);
   }
   if (m_drag_drop_ws_peek != -1) {
@@ -1206,14 +1209,18 @@ int peek_ws = -1;
 resolve_drag_drop_workspace (m_drag_cur_px, m_drag_cur_py, scale, &thumb_pill,
                              &peek_ws);
 int remote_pill = -1;
+int insert_slot = -1;
 if (m_thumbs != nullptr && m_thumbs_has_pills) {
   const double lx =
       static_cast<double> (m_drag_cur_px - m_thumbs_rect.left) / scale;
   const double ly =
       static_cast<double> (m_drag_cur_py - m_thumbs_rect.top) / scale;
   remote_pill = overview_thumbs_remote_drop_target_at (m_thumbs, lx, ly);
-  overview_thumbs_set_drop_target (m_thumbs,
-                                   remote_pill >= 0 ? -1 : thumb_pill);
+  if (remote_pill < 0 && ws::can_manage_workspaces ())
+    insert_slot = overview_thumbs_insert_drop_slot_at (m_thumbs, lx, ly);
+  overview_thumbs_set_insert_drop_slot (m_thumbs, insert_slot);
+  overview_thumbs_set_drop_target (
+      m_thumbs, (remote_pill >= 0 || insert_slot >= 0) ? -1 : thumb_pill);
   overview_thumbs_set_remote_drop_target (m_thumbs, remote_pill);
 }
 
@@ -1334,6 +1341,7 @@ const gint64 last_sample_us = m_drag_last_sample_us;
 HMONITOR remote_thumb_mon = nullptr;
 int remote_thumb_ws = -1;
 bool remote_is_activate_orig = false;
+int insert_thumb_slot = -1;
 if (was_drag && m_thumbs != nullptr && m_thumbs_has_pills) {
   const double lx =
       static_cast<double> (end_px - m_thumbs_rect.left) / scale;
@@ -1342,6 +1350,10 @@ if (was_drag && m_thumbs != nullptr && m_thumbs_has_pills) {
   overview_thumbs_remote_drop_target_at (
       m_thumbs, lx, ly, &remote_thumb_mon, &remote_thumb_ws,
       &remote_is_activate_orig);
+  if (remote_thumb_mon == nullptr && !remote_is_activate_orig &&
+      ws::can_manage_workspaces ()) {
+    insert_thumb_slot = overview_thumbs_insert_drop_slot_at (m_thumbs, lx, ly);
+  }
 }
 
 m_drag_active = false;
@@ -1362,6 +1374,7 @@ if (m_drag_drop_ws_peek != -1) {
 }
 if (m_thumbs != nullptr) {
   overview_thumbs_set_drop_target (m_thumbs, -1);
+  overview_thumbs_set_insert_drop_slot (m_thumbs, -1);
   overview_thumbs_set_remote_drop_target (m_thumbs, -1);
 }
 clear_external_drop_highlight_all (this);
@@ -1429,6 +1442,13 @@ if (remote_thumb_mon != nullptr && remote_thumb_ws >= 0 &&
         target_hwnd, drop_mon, ws::active_for_monitor (drop_mon),
         screen_pt, true);
   }
+  g_suppress_ws_change_rebuild = false;
+} else if (insert_thumb_slot >= 0 && target_hwnd != nullptr &&
+           IsWindow (target_hwnd)) {
+  g_suppress_ws_change_rebuild = true;
+  const int created_ws = ws::insert_workspace (src_mon, insert_thumb_slot);
+  if (created_ws >= 0)
+    moved = ws::move_window_to_workspace (target_hwnd, src_mon, created_ws);
   g_suppress_ws_change_rebuild = false;
 } else {
   int thumb_pill = -1;
@@ -1708,6 +1728,8 @@ if (m_window_menu_popover != nullptr)
 if (m_app_grid != nullptr && app_grid_has_open_menu (m_app_grid))
   return true;
 if (m_dash != nullptr && overview_dash_has_open_menu (m_dash))
+  return true;
+if (m_search_view != nullptr && overview_search_view_has_open_menu (m_search_view))
   return true;
 return false;
 }
@@ -2450,11 +2472,25 @@ refresh_other_views_dash (this);
 
 bool OverviewView::on_app_grid_dash_drop (const std::string &app_id, double overlay_x, double overlay_y, GtkWidget *coord_widget, bool commit)
 {
+auto clear_icon_ws_highlights = [this] () {
+  if (m_thumbs != nullptr) {
+    overview_thumbs_set_drop_target (m_thumbs, -1);
+    overview_thumbs_set_insert_drop_slot (m_thumbs, -1);
+  }
+  if (m_drag_drop_ws_peek != -1 || m_icon_drag_active) {
+    m_drag_drop_ws_peek = -1;
+    m_icon_drag_active = false;
+    redraw_ws_bg ();
+  }
+};
+
 if (m_dash == nullptr || !m_show_dash || m_root == nullptr ||
     !gtk_widget_get_visible (m_dash)) {
+  clear_icon_ws_highlights ();
   return false;
 }
 if (app_id.empty () || coord_widget == nullptr) {
+  clear_icon_ws_highlights ();
   overview_dash_external_drag_cancel (m_dash);
   return false;
 }
@@ -2462,9 +2498,56 @@ graphene_point_t src_pt =
     GRAPHENE_POINT_INIT ((float)overlay_x, (float)overlay_y);
 graphene_point_t dst_pt = GRAPHENE_POINT_INIT (0.f, 0.f);
 if (!gtk_widget_compute_point (coord_widget, m_root, &src_pt, &dst_pt)) {
+  clear_icon_ws_highlights ();
   overview_dash_external_drag_cancel (m_dash);
   return false;
 }
+
+// Allow dragging an App Grid icon upward onto any top miniature workspace box
+// (matching upstream GNOME appDisplay.js / workspace.js drop-to-launch).
+if (m_app_grid_mode && m_window != nullptr && !m_search_mode &&
+    !m_desktops.empty ()) {
+  const int scale = std::max (gtk_widget_get_scale_factor (m_window), 1);
+  const int px = static_cast<int> (std::lround (dst_pt.x * scale));
+  const int py = static_cast<int> (std::lround (dst_pt.y * scale));
+  int thumb_pill = -1;
+  int peek_ws = -1;
+  const int tgt = resolve_drag_drop_workspace (px, py, scale, &thumb_pill,
+                                               &peek_ws,
+                                               /*allow_active_ws=*/true);
+  if (tgt >= 0) {
+    overview_dash_external_drag_cancel (m_dash);
+    const int hi_ws = (peek_ws >= 0) ? peek_ws : tgt;
+    if (!commit) {
+      if (m_thumbs != nullptr)
+        overview_thumbs_set_drop_target (m_thumbs, thumb_pill);
+      if (!m_icon_drag_active || m_drag_drop_ws_peek != hi_ws) {
+        m_icon_drag_active = true;
+        m_drag_drop_ws_peek = hi_ws;
+        redraw_ws_bg ();
+      }
+      return true;
+    }
+    clear_icon_ws_highlights ();
+    HMONITOR mon = resolve_monitor ();
+    int dest_ws = tgt;
+    if (dest_ws == static_cast<int> (m_desktops.size ())) {
+      if (ws::create_workspace (mon)) {
+        int n = ws::count_for_monitor (mon);
+        dest_ws = std::max (0, n - 1);
+      } else {
+        dest_ws = m_desktop_active;
+      }
+    }
+    if (dest_ws >= 0 && dest_ws != ws::active_for_monitor (mon))
+      ws::switch_to (mon, dest_ws);
+    overview_discard_restore_focus ();
+    if (app_index_launch_id (app_id, true, mon))
+      dismiss ("app-grid-drop-workspace");
+    return true;
+  }
+}
+clear_icon_ws_highlights ();
 if (commit)
   return overview_dash_external_drag_drop (m_dash, app_id, dst_pt.x, dst_pt.y);
 return overview_dash_external_drag_motion (m_dash, app_id, dst_pt.x, dst_pt.y);
@@ -2473,10 +2556,13 @@ return overview_dash_external_drag_motion (m_dash, app_id, dst_pt.x, dst_pt.y);
 bool OverviewView::on_dash_workspace_drop (const std::string &app_id, const std::wstring &exe_path, double root_x, double root_y, bool commit)
 {
 auto clear_highlights = [this] () {
-  if (m_thumbs != nullptr)
+  if (m_thumbs != nullptr) {
     overview_thumbs_set_drop_target (m_thumbs, -1);
-  if (m_drag_drop_ws_peek != -1) {
+    overview_thumbs_set_insert_drop_slot (m_thumbs, -1);
+  }
+  if (m_drag_drop_ws_peek != -1 || m_icon_drag_active) {
     m_drag_drop_ws_peek = -1;
+    m_icon_drag_active = false;
     redraw_ws_bg ();
   }
 };
@@ -2488,17 +2574,40 @@ if (app_id.empty ()) {
   return false;
 }
 
-// When App Grid is open, dragging a pinned Dash favorite upward onto the
-// App Grid unpins it from Dash and places it directly at the dropped slot or
-// folder (strict single-owner partition).
+const int scale =
+    m_window != nullptr ? std::max (gtk_widget_get_scale_factor (m_window), 1)
+                        : 1;
+const int px = static_cast<int> (std::lround (root_x * scale));
+const int py = static_cast<int> (std::lround (root_y * scale));
+int insert_slot = -1;
+if (!m_app_grid_mode && !m_search_mode && m_thumbs != nullptr &&
+    m_thumbs_has_pills && ws::can_manage_workspaces ()) {
+  const double lx = static_cast<double> (px - m_thumbs_rect.left) / scale;
+  const double ly = static_cast<double> (py - m_thumbs_rect.top) / scale;
+  insert_slot = overview_thumbs_insert_drop_slot_at (m_thumbs, lx, ly);
+}
+int thumb_pill = -1;
+int peek_ws = -1;
+const int tgt =
+    (insert_slot < 0 && m_window != nullptr && !m_search_mode &&
+     !m_desktops.empty ())
+        ? resolve_drag_drop_workspace (px, py, scale, &thumb_pill, &peek_ws,
+                                       /*allow_active_ws=*/true)
+        : -1;
+
+// When App Grid is open, prioritize top miniature workspace drops (launch on
+// that workspace); otherwise route to the App Grid to unpin & place at a slot.
 if (m_app_grid_mode && m_app_grid != nullptr && m_root != nullptr) {
-  clear_highlights ();
-  if (commit) {
-    return app_grid_external_drag_drop (m_app_grid, app_id, m_root, root_x,
-                                        root_y);
+  if (tgt < 0) {
+    clear_highlights ();
+    if (commit) {
+      return app_grid_external_drag_drop (m_app_grid, app_id, m_root, root_x,
+                                          root_y);
+    }
+    return app_grid_external_drag_motion (m_app_grid, app_id, m_root, root_x,
+                                          root_y);
   }
-  return app_grid_external_drag_motion (m_app_grid, app_id, m_root, root_x,
-                                        root_y);
+  app_grid_external_drag_cancel (m_app_grid);
 }
 
 if (m_window == nullptr || m_search_mode || m_desktops.empty ()) {
@@ -2506,31 +2615,32 @@ if (m_window == nullptr || m_search_mode || m_desktops.empty ()) {
   return false;
 }
 
-const int scale = std::max (gtk_widget_get_scale_factor (m_window), 1);
-const int px = static_cast<int> (std::lround (root_x * scale));
-const int py = static_cast<int> (std::lround (root_y * scale));
-int thumb_pill = -1;
-int peek_ws = -1;
-const int tgt =
-    resolve_drag_drop_workspace (px, py, scale, &thumb_pill, &peek_ws);
-
 if (!commit) {
-  if (m_thumbs != nullptr)
-    overview_thumbs_set_drop_target (m_thumbs, thumb_pill);
-  if (m_drag_drop_ws_peek != peek_ws) {
-    m_drag_drop_ws_peek = peek_ws;
+  if (m_thumbs != nullptr) {
+    overview_thumbs_set_insert_drop_slot (m_thumbs, insert_slot);
+    overview_thumbs_set_drop_target (m_thumbs,
+                                     insert_slot >= 0 ? -1 : thumb_pill);
+  }
+  const bool want_active = (insert_slot < 0 && peek_ws >= 0);
+  const int want_peek = want_active ? peek_ws : -1;
+  if (m_icon_drag_active != want_active || m_drag_drop_ws_peek != want_peek) {
+    m_icon_drag_active = want_active;
+    m_drag_drop_ws_peek = want_peek;
     redraw_ws_bg ();
   }
-  return tgt >= 0;
+  return insert_slot >= 0 || tgt >= 0;
 }
 
 clear_highlights ();
-if (tgt < 0)
+if (insert_slot < 0 && tgt < 0)
   return false;
 
 HMONITOR mon = resolve_monitor ();
 int dest_ws = tgt;
-if (dest_ws == static_cast<int> (m_desktops.size ())) {
+if (insert_slot >= 0) {
+  const int created = ws::insert_workspace (mon, insert_slot);
+  dest_ws = (created >= 0) ? created : m_desktop_active;
+} else if (dest_ws == static_cast<int> (m_desktops.size ())) {
   if (ws::create_workspace (mon)) {
     int n = ws::count_for_monitor (mon);
     dest_ws = std::max (0, n - 1);
@@ -3378,6 +3488,10 @@ bool OverviewView::handle_escape ()
     if (m_app_grid != nullptr && app_grid_close_open_folder (m_app_grid))
       return true;
     toggle_app_grid ();
+    return true;
+  }
+  if (is_remote_peek_active ()) {
+    exit_remote_monitor_peek (true);
     return true;
   }
   dismiss ("esc");

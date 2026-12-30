@@ -212,4 +212,18 @@ int compute_app_grid_drag_nudge_slot (int slot_idx,
                                       int insert_idx,
                                       bool same_page);
 
+// Pure GNOME-style category/metadata folder name derivation (unit-tested).
+// Returns a canonical English category key (e.g. "Internet", "Development",
+// "Office", "Media", "Games", "Graphics", "Utilities", "Communication",
+// "System") or empty string if unrecognized.
+std::string suggest_app_folder_category_key (const AppEntry &entry);
+
+// Suggest a default name when grouping two apps into a new folder:
+// 1. Shared non-generic Start Menu subfolder name (`entry.folder_name`),
+// 2. Shared canonical category key,
+// 3. @fallback_name (e.g. "Unnamed Folder").
+std::string suggest_app_folder_name (const AppEntry &a,
+                                     const AppEntry &b,
+                                     const std::string &fallback_name = "Unnamed Folder");
+
 }  // namespace winome

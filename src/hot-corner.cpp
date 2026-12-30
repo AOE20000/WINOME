@@ -76,7 +76,7 @@ gboolean invoke_open_overview(gpointer data) {
   if (!hidden) {
     g_print("[hot] corner trigger (event-driven mon=%p)\n",
             static_cast<void*>(target_mon));
-    open_overview_for_monitor("hot-corner", target_mon);
+    toggle_overview_for_monitor("hot-corner", target_mon);
   }
   return G_SOURCE_REMOVE;
 }

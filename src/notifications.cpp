@@ -10,6 +10,7 @@
 #include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
+#include "perf-metrics.h"
 #include "shell-layer-manager.h"
 #include "shell-touch-compat.h"
 #include "st-engine.h"
@@ -608,6 +609,13 @@ gboolean apply_poll_on_main(gpointer user_data) {
   auto* data = static_cast<PollApplyData*>(user_data);
   if (!g_running.load())
     return G_SOURCE_REMOVE;
+  if (perf_is_shell_animating()) {
+    auto* deferred = new PollApplyData(std::move(*data));
+    g_timeout_add_full(
+        G_PRIORITY_LOW, 80, apply_poll_on_main, deferred,
+        +[](gpointer ud) { delete static_cast<PollApplyData*>(ud); });
+    return G_SOURCE_REMOVE;
+  }
 
   bool changed = false;
   std::vector<ShellNotification> newly_arrived;

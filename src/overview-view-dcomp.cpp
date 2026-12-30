@@ -296,11 +296,10 @@ bool OverviewView::sync_dcomp_wallpaper_cards ()
       card.shadow_alpha = 0.0f;
     }
     card.backdrop_rgb = 0x222226u;
-    card.highlight_border =
-        !is_outgoing &&
-        ((m_drag_active && d == m_drag_drop_ws_peek &&
-          d != m_desktop_active) ||
-         (m_ext_drop_highlight_ws >= 0 && d == m_ext_drop_highlight_ws));
+    // Upstream GNOME never draws a drag-highlight border around the main
+    // workspace cards; drop target feedback lives on the workspace thumbnails
+    // strip (WinomeThumbs / m_thumbs).
+    card.highlight_border = false;
 
     const bool card_live_dwm =
         is_outgoing ? use_out_live_dwm : use_live_dwm_view;
@@ -1256,6 +1255,15 @@ gboolean OverviewView::hover_idle_hide_static_cb (gpointer ud)
   return static_cast<OverviewView *> (ud)->hover_idle_hide_cb (nullptr);
 }
 
+void OverviewView::on_overview_paint_cb (GdkFrameClock *c G_GNUC_UNUSED, gpointer ud)
+{
+  auto *v = static_cast<OverviewView *> (ud);
+  if (v != nullptr && v->m_anim.started && v->m_anim.source != 0) {
+    v->m_anim_paint_start_us = g_get_monotonic_time ();
+    ++v->m_anim_gtk_paint_count;
+  }
+}
+
 void OverviewView::on_overview_after_paint_cb (GdkFrameClock *c, gpointer ud)
 {
   static_cast<OverviewView *> (ud)->on_overview_after_paint (c, nullptr);
@@ -1604,6 +1612,7 @@ const bool chrome_changed =
      !is_visible_hwnd (g_chrome_hwnd));
 g_chrome_target = slot.target;
 chrome_show_at (this, disp);
+window_border_show_at (this, disp, m_kb_focus_slot == index);
 icon_show_at (this, disp, slot.target);
 caption_show_at (this, disp);
 // Skip expensive EnumDisplayMonitors + 48-HWND Z-order scans on pure
@@ -1822,6 +1831,7 @@ if (immediate) {
   }
   m_last_hovered_slot = -1;
   m_hover_index = -1;
+  m_kb_focus_slot = -1;
   m_overlay_opacity = 0.0;
   m_overlay_from = 0.0;
   m_overlay_to = 0.0;
@@ -1947,6 +1957,10 @@ void OverviewView::on_root_motion (GtkEventControllerMotion *motion, double x, d
       continue;
     const RECT r = slot_display_rect (i);
     if (px >= r.left && px < r.right && py >= r.top && py < r.bottom) {
+      if (m_kb_focus_slot >= 0) {
+        m_kb_focus_slot = -1;
+        hover_layout_chrome ();
+      }
       set_hover (i);
       return;
     }
@@ -2485,17 +2499,6 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
         gtk_snapshot_append_color (snapshot, &desktop_color, &rect);
       }
       gtk_snapshot_pop (snapshot);
-    }
-
-    if ((v->m_drag_active && d == v->m_drag_drop_ws_peek &&
-         d != v->m_desktop_active) ||
-        (v->m_ext_drop_highlight_ws >= 0 && d == v->m_ext_drop_highlight_ws)) {
-      float widths[4] = {3.0f, 3.0f, 3.0f, 3.0f};
-      GdkRGBA hi = {0.208f, 0.518f, 0.894f, 0.95f};
-      GdkRGBA colors[4] = {hi, hi, hi, hi};
-      if (!use_rounded)
-        gsk_rounded_rect_init_from_rect (&clip, &rect, 0.0f);
-      gtk_snapshot_append_border (snapshot, &clip, widths, colors);
     }
   };
 

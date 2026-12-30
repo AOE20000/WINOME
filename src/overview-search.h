@@ -30,6 +30,10 @@ struct OverviewSearchCallbacks {
   std::vector<SearchWindowCandidate> (*get_open_windows) (
       void *user_data) = nullptr;
   void (*on_open_settings) (const char *page, void *user_data) = nullptr;
+  void (*on_pins_changed) (void *user_data) = nullptr;
+  bool (*on_app_drop) (const std::string &app_id, double x, double y,
+                       GtkWidget *coord_widget, bool commit,
+                       void *user_data) = nullptr;
   void *user_data = nullptr;
 };
 
@@ -119,6 +123,8 @@ void overview_search_view_refresh_plugins (GtkWidget *view);
 
 // Cancel pending async searches and clear displayed results.
 void overview_search_view_reset (GtkWidget *view);
+bool overview_search_view_has_open_menu (GtkWidget *view);
+void overview_search_view_close_menu (GtkWidget *view);
 
 // Keyboard navigation (returns true if consumed).
 // Supports Up/Down/Tab/Shift+Tab and horizontal Left/Right across top grid.

@@ -95,6 +95,81 @@ render_icon_chrome_surface (GdkTexture *texture, int icon_px, int pad_px,
 }
 
 cairo_surface_t *
+render_window_border_surface (int inner_w_px, int inner_h_px, int pad_px,
+                              int scale, bool focused)
+{
+  const int sc = std::max (scale, 1);
+  const int total_w = inner_w_px + 2 * pad_px;
+  const int total_h = inner_h_px + 2 * pad_px;
+  if (inner_w_px <= 4 || inner_h_px <= 4 || total_w <= 4 || total_h <= 4)
+    return nullptr;
+
+  cairo_surface_t *surf =
+      cairo_image_surface_create (CAIRO_FORMAT_ARGB32, total_w, total_h);
+  if (surf == nullptr || cairo_surface_status (surf) != CAIRO_STATUS_SUCCESS) {
+    if (surf != nullptr)
+      cairo_surface_destroy (surf);
+    return nullptr;
+  }
+
+  cairo_t *cr = cairo_create (surf);
+  cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
+  cairo_set_source_rgba (cr, 0.0, 0.0, 0.0, 0.0);
+  cairo_paint (cr);
+  cairo_set_operator (cr, CAIRO_OPERATOR_OVER);
+
+  const double r_base =
+      std::min ({8.0 * sc, inner_w_px * 0.25, inner_h_px * 0.25});
+
+  GdkRGBA col = focused ? GdkRGBA{0.208f, 0.518f, 0.894f, 0.92f}
+                        : GdkRGBA{1.0f, 1.0f, 1.0f, 0.36f};
+  if (focused) {
+    if (StEngine *eng = StEngine::get ()) {
+      StEngine::Node node (*eng, nullptr, "", "workspace-thumbnail-indicator", "");
+      std::string parsed_s;
+      GdkRGBA parsed{};
+      if (node.lookup_color ("border-color", &parsed_s) &&
+          gdk_rgba_parse (&parsed, parsed_s.c_str ()) && parsed.alpha > 0.05f) {
+        col = parsed;
+        col.alpha = std::max (col.alpha, 0.88f);
+      }
+    }
+  }
+
+  const double stroke_w = (focused ? 2.5 : 1.75) * sc;
+  const double halo_w = (focused ? 5.5 : 4.0) * sc;
+  const double bx = static_cast<double> (pad_px) - stroke_w * 0.5;
+  const double by = static_cast<double> (pad_px) - stroke_w * 0.5;
+  const double bw = static_cast<double> (inner_w_px) + stroke_w;
+  const double bh = static_cast<double> (inner_h_px) + stroke_w;
+
+  // Soft outer glow halo around the preview frame.
+  cairo_add_rounded_rect (cr, bx, by, bw, bh, r_base + stroke_w * 0.5);
+  cairo_set_source_rgba (cr, col.red, col.green, col.blue,
+                         focused ? 0.26 : 0.11);
+  cairo_set_line_width (cr, halo_w);
+  cairo_stroke (cr);
+
+  // Crisp rounded border line.
+  cairo_add_rounded_rect (cr, bx, by, bw, bh, r_base + stroke_w * 0.5);
+  cairo_set_source_rgba (cr, col.red, col.green, col.blue, col.alpha);
+  cairo_set_line_width (cr, stroke_w);
+  cairo_stroke (cr);
+
+  // Punch out the interior so the DWM thumbnail stays 100% untouched.
+  cairo_set_operator (cr, CAIRO_OPERATOR_CLEAR);
+  cairo_add_rounded_rect (cr, static_cast<double> (pad_px),
+                          static_cast<double> (pad_px),
+                          static_cast<double> (inner_w_px),
+                          static_cast<double> (inner_h_px),
+                          std::max (r_base - 1.0 * sc, 2.0));
+  cairo_fill (cr);
+
+  cairo_destroy (cr);
+  return surf;
+}
+
+cairo_surface_t *
 render_pill_chrome_surface (const char *css_class, const std::string &text,
                             int max_w_log, int scale, int *out_w_px,
                             int *out_h_px)

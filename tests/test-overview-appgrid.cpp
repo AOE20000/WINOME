@@ -1632,6 +1632,60 @@ static void test_overview_inline_helpers() {
     CHECK(!winome::should_suppress_post_drag_click(99999, 100000));
   }
 
+  // Item 66: Smart folder naming, between-pill workspace insertion, and
+  // GNOME Super+Alt+Left/Right shortcut classification.
+  {
+    winome::AppEntry a{};
+    a.id = "chrome";
+    a.name = "Google Chrome";
+    a.name_lower = "google chrome";
+    a.target_lower = "chrome.exe";
+    winome::AppEntry b{};
+    b.id = "firefox";
+    b.name = "Firefox";
+    b.name_lower = "firefox";
+    b.target_lower = "firefox.exe";
+    CHECK(winome::suggest_app_folder_category_key(a) == "Internet");
+    CHECK(winome::suggest_app_folder_name(a, b) == "Internet");
+
+    // Shared non-generic Start Menu folder name beats category fallback.
+    a.folder_name = "JetBrains";
+    b.folder_name = "JetBrains";
+    CHECK(winome::suggest_app_folder_name(a, b) == "JetBrains");
+
+    // Unrelated apps fall back cleanly to caller fallback name.
+    winome::AppEntry c{};
+    c.id = "steam";
+    c.name_lower = "steam";
+    c.target_lower = "steam.exe";
+    a.folder_name.clear();
+    CHECK(winome::suggest_app_folder_name(a, c, "Unnamed Folder") ==
+          "Unnamed Folder");
+
+    // IndependentWorkspaceModel::insert_workspace inserts in the middle and
+    // shifts windows & active workspace indices >= insert_index up by 1.
+    winome::ws::IndependentWorkspaceModel model;
+    constexpr uintptr_t kMon = 1;
+    model.create_workspace(kMon);  // count becomes 3 (0, 1, 2)
+    model.move_window(100, kMon, 0, 1);
+    model.move_window(200, kMon, 1, 1);
+    model.switch_monitor(kMon, 1);
+    const int inserted = model.insert_workspace(kMon, 1);
+    CHECK(inserted == 1);
+    CHECK(model.state_for(kMon).count >= 4);
+    CHECK(model.state_for(kMon).active == 2);
+    CHECK(model.window_workspace(100, kMon) == 0);
+    CHECK(model.window_workspace(200, kMon) == 2);
+
+    // Super+Alt+Left/Right (+ optional Shift) maps to WorkspacePrev/Next.
+    CHECK(winome::classify_win_key_combo(VK_LEFT, false, false, false, true,
+                                         false) ==
+          winome::WinKeyComboAction::WorkspacePrev);
+    CHECK(winome::classify_win_key_combo(VK_RIGHT, false, false, true, true,
+                                         false) ==
+          winome::WinKeyComboAction::WorkspaceNext);
+  }
+
 }
 
 void run_overview_and_appgrid_tests() {

@@ -447,7 +447,8 @@ on_overview_touch_capture_event (GtkEventControllerLegacy *, GdkEvent *ev,
                  std::fabs (self->m_gdk_swipe_axis.cumulative_x ()) >=
                      std::fabs (self->m_gdk_swipe_axis.cumulative_y ()) * 1.25)) {
               const bool for_grid =
-                  (self->m_gdk_touch_max_fingers == 2 &&
+                  ((self->m_gdk_touch_max_fingers == 2 ||
+                    self->m_gdk_touch_max_fingers == 3) &&
                    self->m_app_grid_mode);
               const double dist_w =
                   for_grid
@@ -877,6 +878,8 @@ void OverviewView::init_window_and_widgets (HMONITOR monitor)
   search_cbs.on_activate_window = on_search_view_activate_cb;
   search_cbs.get_open_windows = on_search_view_get_windows_cb;
   search_cbs.on_open_settings = on_search_view_open_settings_cb;
+  search_cbs.on_pins_changed = on_app_grid_pins_changed_cb;
+  search_cbs.on_app_drop = on_app_grid_dash_drop_cb;
   search_cbs.user_data = this;
   m_search_view = overview_search_view_new (search_cbs);
   gtk_widget_set_visible (m_search_view, FALSE);

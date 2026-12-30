@@ -5,6 +5,7 @@
 #include "config.h"
 #include "overview-layout.h"
 #include "overview-window-enum.h"
+#include "perf-metrics.h"
 #include "workspace-manager.h"
 
 #include <glib.h>
@@ -175,7 +176,11 @@ reconcile_live_windows_now (void)
     schedule_live_window_reconcile (120);
     return;
   }
+  const gint64 t0_us = g_get_monotonic_time ();
   std::vector<OverviewWindowStamp> current = capture_live_window_stamps ();
+  perf_note_main_thread_stall (
+      "ov-live-capture",
+      static_cast<double> (g_get_monotonic_time () - t0_us) / 1000.0);
   if (!overview_window_stamps_changed (g_live_window_stamps, current))
     return;
   // Explorer flips DWM_CLOAKED_SHELL (0x2) on windows across desktops right

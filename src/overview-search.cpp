@@ -9,12 +9,14 @@
 
 #include "app-index.h"
 #include "config.h"
+#include "dcomp-wallpaper-layer.h"
 #include "end-session-dialog.h"
 #include "gtk-win32-utils.h"
 #include "host-utils.h"
 #include "i18n.h"
 #include "monitor-manager.h"
 #include "plugin-host.h"
+#include "shell-context-menu.h"
 #include "system-status.h"
 
 #include <shlobj.h>
@@ -942,6 +944,7 @@ struct SearchItem {
   SearchItemKind kind = SearchItemKind::App;
   bool is_grid = false;
   GtkWidget *button = nullptr;
+  GtkWidget *provider_button = nullptr;
   AppEntry app_entry;
   HWND window_hwnd = nullptr;
   int window_desktop = -1;
@@ -970,6 +973,8 @@ struct WinomeSearchView {
   std::vector<SearchItem> items;
   int grid_count = 0;
   int selected_idx = -1;
+  bool provider_focused = false;
+  GtkWidget *active_menu = nullptr;
   bool async_files_pending = false;
   guint sync_debounce_timer = 0;
   guint async_debounce_timer = 0;
@@ -1029,21 +1034,42 @@ ensure_selected_visible (WinomeSearchView *self, GtkWidget *btn)
 }
 
 static void
+clear_provider_focus (WinomeSearchView *self)
+{
+  if (self == nullptr || !self->provider_focused)
+    return;
+  self->provider_focused = false;
+  if (self->selected_idx >= 0 &&
+      self->selected_idx < static_cast<int> (self->items.size ())) {
+    const SearchItem &it = self->items[static_cast<size_t> (self->selected_idx)];
+    if (it.provider_button != nullptr)
+      gtk_widget_remove_css_class (it.provider_button, "selected");
+    if (it.button != nullptr)
+      gtk_widget_add_css_class (it.button, "selected");
+  }
+}
+
+static void
 set_selected_index (WinomeSearchView *self, int idx)
 {
   if (self == nullptr || self->items.empty ()) {
-    if (self != nullptr)
+    if (self != nullptr) {
+      self->provider_focused = false;
       self->selected_idx = -1;
+    }
     return;
   }
+  clear_provider_focus (self);
   int clamped =
       std::clamp (idx, 0, static_cast<int> (self->items.size ()) - 1);
   if (self->selected_idx >= 0 &&
       self->selected_idx < static_cast<int> (self->items.size ())) {
-    GtkWidget *old_btn =
-        self->items[static_cast<size_t> (self->selected_idx)].button;
-    if (old_btn != nullptr)
-      gtk_widget_remove_css_class (old_btn, "selected");
+    const SearchItem &old_it =
+        self->items[static_cast<size_t> (self->selected_idx)];
+    if (old_it.button != nullptr)
+      gtk_widget_remove_css_class (old_it.button, "selected");
+    if (old_it.provider_button != nullptr)
+      gtk_widget_remove_css_class (old_it.provider_button, "selected");
   }
   self->selected_idx = clamped;
   GtkWidget *btn = self->items[static_cast<size_t> (self->selected_idx)].button;
@@ -1232,7 +1258,351 @@ on_item_btn_clicked (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
   auto *ctx = static_cast<ItemBtnCtx *> (user_data);
   if (ctx == nullptr || ctx->self == nullptr)
     return;
-  activate_item (ctx->self, ctx->idx, false);
+  const bool new_instance = (GetKeyState (VK_CONTROL) & 0x8000) != 0;
+  activate_item (ctx->self, ctx->idx, new_instance);
+}
+
+static void
+on_item_btn_middle_pressed (GtkGestureClick *gesture,
+                            int n_press G_GNUC_UNUSED,
+                            double x G_GNUC_UNUSED, double y G_GNUC_UNUSED,
+                            gpointer user_data)
+{
+  auto *ctx = static_cast<ItemBtnCtx *> (user_data);
+  if (ctx == nullptr || ctx->self == nullptr)
+    return;
+  gtk_gesture_set_state (GTK_GESTURE (gesture), GTK_EVENT_SEQUENCE_CLAIMED);
+  activate_item (ctx->self, ctx->idx, true);
+}
+
+static void
+attach_search_item_clicks (GtkWidget *btn, ItemBtnCtx *ctx)
+{
+  g_object_set_data_full (
+      G_OBJECT (btn), "winome-item-ctx", ctx,
+      [] (gpointer p) { delete static_cast<ItemBtnCtx *> (p); });
+  g_signal_connect (btn, "clicked", G_CALLBACK (on_item_btn_clicked), ctx);
+  GtkGesture *mclick = gtk_gesture_click_new ();
+  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (mclick),
+                                 GDK_BUTTON_MIDDLE);
+  g_signal_connect (mclick, "pressed",
+                    G_CALLBACK (on_item_btn_middle_pressed), ctx);
+  gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (mclick));
+}
+
+struct SearchAppMenuCtx {
+  WinomeSearchView *self = nullptr;
+  AppEntry app;
+};
+
+static GtkWidget *
+make_search_menu_row (const char *label_text)
+{
+  GtkWidget *btn = gtk_button_new ();
+  gtk_widget_add_css_class (btn, "popup-menu-item");
+  gtk_widget_set_focus_on_click (btn, FALSE);
+  GtkWidget *lbl = gtk_label_new (label_text);
+  gtk_label_set_xalign (GTK_LABEL (lbl), 0.0f);
+  gtk_button_set_child (GTK_BUTTON (btn), lbl);
+  return btn;
+}
+
+static void
+show_search_app_context_menu (GtkWidget *tile, WinomeSearchView *self,
+                              const AppEntry &app)
+{
+  if (tile == nullptr || self == nullptr)
+    return;
+  overview_search_view_close_menu (GTK_WIDGET (self));
+
+  GtkWidget *pop = gtk_popover_new ();
+  gtk_popover_set_has_arrow (GTK_POPOVER (pop), FALSE);
+  gtk_popover_set_autohide (GTK_POPOVER (pop), TRUE);
+  gtk_popover_set_position (GTK_POPOVER (pop), GTK_POS_BOTTOM);
+  gtk_widget_add_css_class (pop, "popup-menu");
+  gtk_widget_set_parent (pop, tile);
+  attach_context_popover_keyboard_nav (pop);
+  attach_context_popover_map_effects (pop);
+
+  GtkWidget *box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+  gtk_widget_add_css_class (box, "popup-menu-content");
+
+  auto *mctx = new SearchAppMenuCtx{self, app};
+  g_object_set_data_full (
+      G_OBJECT (pop), "winome-search-menu-ctx", mctx,
+      [] (gpointer p) { delete static_cast<SearchAppMenuCtx *> (p); });
+
+  GtkWidget *new_win = make_search_menu_row (tr ("New Window", "新建窗口"));
+  g_signal_connect (
+      new_win, "clicked",
+      G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+        auto *c = static_cast<SearchAppMenuCtx *> (ud);
+        if (c == nullptr || c->self == nullptr)
+          return;
+        WinomeSearchView *sv = c->self;
+        AppEntry a = c->app;
+        overview_search_view_close_menu (GTK_WIDGET (sv));
+        HMONITOR mon = monitor_manager_monitor_for_widget (GTK_WIDGET (sv));
+        if (app_index_launch (a, false, mon) &&
+            sv->cbs.on_close_overview != nullptr) {
+          sv->cbs.on_close_overview ("search-menu-new", true, sv->cbs.user_data);
+        }
+      }),
+      mctx);
+  gtk_box_append (GTK_BOX (box), new_win);
+
+  if (!app.is_uwp) {
+    GtkWidget *admin =
+        make_search_menu_row (tr ("Run as Administrator", "以管理员身份运行"));
+    g_signal_connect (
+        admin, "clicked",
+        G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+          auto *c = static_cast<SearchAppMenuCtx *> (ud);
+          if (c == nullptr || c->self == nullptr)
+            return;
+          WinomeSearchView *sv = c->self;
+          AppEntry a = c->app;
+          overview_search_view_close_menu (GTK_WIDGET (sv));
+          HMONITOR mon = monitor_manager_monitor_for_widget (GTK_WIDGET (sv));
+          if (app_index_launch (a, true, mon) &&
+              sv->cbs.on_close_overview != nullptr) {
+            sv->cbs.on_close_overview ("search-menu-admin", true,
+                                       sv->cbs.user_data);
+          }
+        }),
+        mctx);
+    gtk_box_append (GTK_BOX (box), admin);
+  }
+
+  const bool pinned = is_app_id_pinned (get_config ().pinned_apps, app.id);
+  GtkWidget *pin_btn = make_search_menu_row (
+      pinned ? tr ("Unpin from Dash", "从程序坞取消固定")
+             : tr ("Pin to Dash", "固定到程序坞"));
+  g_signal_connect (
+      pin_btn, "clicked",
+      G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+        auto *c = static_cast<SearchAppMenuCtx *> (ud);
+        if (c == nullptr || c->self == nullptr)
+          return;
+        WinomeSearchView *sv = c->self;
+        const std::string aid = c->app.id;
+        const bool was_pinned =
+            is_app_id_pinned (get_config ().pinned_apps, aid);
+        overview_search_view_close_menu (GTK_WIDGET (sv));
+        set_app_id_pinned (aid, !was_pinned);
+        if (sv->cbs.on_pins_changed != nullptr)
+          sv->cbs.on_pins_changed (sv->cbs.user_data);
+      }),
+      mctx);
+  gtk_box_append (GTK_BOX (box), pin_btn);
+
+  if (!app.launch_path.empty () || !app.target_exe.empty ()) {
+    GtkWidget *loc =
+        make_search_menu_row (tr ("Open File Location", "打开文件所在位置"));
+    g_signal_connect (
+        loc, "clicked",
+        G_CALLBACK (+[] (GtkButton *, gpointer ud) {
+          auto *c = static_cast<SearchAppMenuCtx *> (ud);
+          if (c == nullptr || c->self == nullptr)
+            return;
+          WinomeSearchView *sv = c->self;
+          std::wstring p = !c->app.target_exe.empty () ? c->app.target_exe
+                                                       : c->app.launch_path;
+          overview_search_view_close_menu (GTK_WIDGET (sv));
+          if (!p.empty ()) {
+            std::wstring args = L"/select,\"" + p + L"\"";
+            ShellExecuteW (nullptr, L"open", L"explorer.exe", args.c_str (),
+                           nullptr, SW_SHOWNORMAL);
+            if (sv->cbs.on_close_overview != nullptr) {
+              sv->cbs.on_close_overview ("search-menu-location", true,
+                                         sv->cbs.user_data);
+            }
+          }
+        }),
+        mctx);
+    gtk_box_append (GTK_BOX (box), loc);
+  }
+
+  gtk_popover_set_child (GTK_POPOVER (pop), box);
+  g_signal_connect (
+      pop, "closed",
+      G_CALLBACK (+[] (GtkPopover *p, gpointer ud) {
+        auto *sv = WINOME_SEARCH_VIEW (ud);
+        if (sv != nullptr && sv->active_menu == GTK_WIDGET (p))
+          sv->active_menu = nullptr;
+        g_idle_add_full (
+            G_PRIORITY_DEFAULT_IDLE,
+            [] (gpointer w) -> gboolean {
+              GtkWidget *pw = GTK_WIDGET (w);
+              if (GTK_IS_WIDGET (pw) && gtk_widget_get_parent (pw) != nullptr)
+                gtk_widget_unparent (pw);
+              g_object_unref (pw);
+              return G_SOURCE_REMOVE;
+            },
+            g_object_ref (p), nullptr);
+      }),
+      self);
+  self->active_menu = pop;
+  gtk_popover_popup (GTK_POPOVER (pop));
+}
+
+struct SearchAppDragCtx {
+  WinomeSearchView *self = nullptr;
+  GtkWidget *btn = nullptr;
+  std::string app_id;
+  bool active = false;
+  bool using_dcomp_ghost = false;
+  double start_x = 0.0;
+  double start_y = 0.0;
+};
+
+static bool
+search_widget_pt_to_screen (GtkWidget *w, double lx, double ly, POINT *out)
+{
+  if (w == nullptr || out == nullptr)
+    return false;
+  GtkRoot *root = gtk_widget_get_root (w);
+  if (root == nullptr || !GTK_IS_NATIVE (root))
+    return false;
+  HWND hwnd = gtk_widget_win32_hwnd (GTK_WIDGET (root));
+  if (hwnd == nullptr || !IsWindow (hwnd))
+    return false;
+  graphene_point_t in =
+      GRAPHENE_POINT_INIT (static_cast<float> (lx), static_cast<float> (ly));
+  graphene_point_t pt{};
+  if (!gtk_widget_compute_point (w, GTK_WIDGET (root), &in, &pt))
+    return false;
+  const int sc = std::max (gtk_widget_get_scale_factor (GTK_WIDGET (root)), 1);
+  POINT cp{static_cast<LONG> (std::lround (pt.x * sc)),
+           static_cast<LONG> (std::lround (pt.y * sc))};
+  if (!ClientToScreen (hwnd, &cp))
+    return false;
+  *out = cp;
+  return true;
+}
+
+static void
+attach_search_app_context_and_drag (GtkWidget *btn, WinomeSearchView *self,
+                                    const AppEntry &app)
+{
+  auto *rctx = new SearchAppMenuCtx{self, app};
+  g_object_set_data_full (
+      G_OBJECT (btn), "winome-search-app-rctx", rctx,
+      [] (gpointer p) { delete static_cast<SearchAppMenuCtx *> (p); });
+
+  GtkGesture *rclick = gtk_gesture_click_new ();
+  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (rclick),
+                                 GDK_BUTTON_SECONDARY);
+  g_signal_connect (
+      rclick, "pressed",
+      G_CALLBACK (+[] (GtkGestureClick *g, int, double, double, gpointer ud) {
+        auto *c = static_cast<SearchAppMenuCtx *> (ud);
+        if (c == nullptr || c->self == nullptr)
+          return;
+        gtk_gesture_set_state (GTK_GESTURE (g), GTK_EVENT_SEQUENCE_CLAIMED);
+        GtkWidget *w =
+            gtk_event_controller_get_widget (GTK_EVENT_CONTROLLER (g));
+        show_search_app_context_menu (w, c->self, c->app);
+      }),
+      rctx);
+  gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (rclick));
+
+  auto *dctx = new SearchAppDragCtx{self, btn, app.id, false, false, 0.0, 0.0};
+  g_object_set_data_full (
+      G_OBJECT (btn), "winome-search-app-dctx", dctx,
+      [] (gpointer p) { delete static_cast<SearchAppDragCtx *> (p); });
+
+  GtkGesture *drag = gtk_gesture_drag_new ();
+  gtk_gesture_single_set_button (GTK_GESTURE_SINGLE (drag), GDK_BUTTON_PRIMARY);
+  g_signal_connect (
+      drag, "drag-begin",
+      G_CALLBACK (+[] (GtkGestureDrag *, double sx, double sy, gpointer ud) {
+        auto *c = static_cast<SearchAppDragCtx *> (ud);
+        if (c == nullptr)
+          return;
+        c->active = false;
+        c->using_dcomp_ghost = false;
+        c->start_x = sx;
+        c->start_y = sy;
+      }),
+      dctx);
+  g_signal_connect (
+      drag, "drag-update",
+      G_CALLBACK (+[] (GtkGestureDrag *g, double dx, double dy, gpointer ud) {
+        auto *c = static_cast<SearchAppDragCtx *> (ud);
+        if (c == nullptr || c->self == nullptr ||
+            c->self->cbs.on_app_drop == nullptr) {
+          return;
+        }
+        if (!c->active) {
+          if (std::hypot (dx, dy) < 10.0)
+            return;
+          c->active = true;
+          gtk_gesture_set_state (GTK_GESTURE (g), GTK_EVENT_SEQUENCE_CLAIMED);
+          gtk_widget_set_opacity (c->btn, 0.55);
+          if (dcomp_drag_icon_ghost_is_available ()) {
+            const int sc =
+                std::max (gtk_widget_get_scale_factor (c->btn), 1);
+            const int load_px = (sc >= 2) ? 256 : 128;
+            GdkTexture *tex = app_icon_cache_lookup (c->app_id, load_px);
+            if (tex == nullptr)
+              tex = app_icon_cache_lookup (c->app_id,
+                                           load_px == 256 ? 128 : 256);
+            if (tex != nullptr) {
+              c->using_dcomp_ghost =
+                  dcomp_drag_icon_ghost_set_texture (tex, 48 * sc, sc);
+              g_object_unref (tex);
+            }
+          }
+        }
+        if (c->using_dcomp_ghost) {
+          POINT scr{};
+          if (search_widget_pt_to_screen (c->btn, c->start_x + dx,
+                                          c->start_y + dy, &scr)) {
+            dcomp_drag_icon_ghost_show (scr.x, scr.y, 0, 0, 1.0f);
+          }
+        }
+        c->self->cbs.on_app_drop (c->app_id, c->start_x + dx, c->start_y + dy,
+                                  c->btn, false, c->self->cbs.user_data);
+      }),
+      dctx);
+  g_signal_connect (
+      drag, "drag-end",
+      G_CALLBACK (+[] (GtkGestureDrag *, double dx, double dy, gpointer ud) {
+        auto *c = static_cast<SearchAppDragCtx *> (ud);
+        if (c == nullptr || c->self == nullptr || !c->active)
+          return;
+        c->active = false;
+        if (c->using_dcomp_ghost) {
+          dcomp_drag_icon_ghost_hide ();
+          c->using_dcomp_ghost = false;
+        }
+        gtk_widget_set_opacity (c->btn, 1.0);
+        if (c->self->cbs.on_app_drop != nullptr) {
+          c->self->cbs.on_app_drop (c->app_id, c->start_x + dx, c->start_y + dy,
+                                    c->btn, true, c->self->cbs.user_data);
+        }
+      }),
+      dctx);
+  g_signal_connect (
+      drag, "cancel",
+      G_CALLBACK (+[] (GtkGesture *, GdkEventSequence *, gpointer ud) {
+        auto *c = static_cast<SearchAppDragCtx *> (ud);
+        if (c == nullptr || c->self == nullptr || !c->active)
+          return;
+        c->active = false;
+        if (c->using_dcomp_ghost) {
+          dcomp_drag_icon_ghost_hide ();
+          c->using_dcomp_ghost = false;
+        }
+        gtk_widget_set_opacity (c->btn, 1.0);
+        if (c->self->cbs.on_app_drop != nullptr) {
+          c->self->cbs.on_app_drop (std::string{}, -10000.0, -10000.0, c->btn,
+                                    false, c->self->cbs.user_data);
+        }
+      }),
+      dctx);
+  gtk_widget_add_controller (btn, GTK_EVENT_CONTROLLER (drag));
 }
 
 struct ProviderLaunchCtx {
@@ -1246,15 +1616,39 @@ on_provider_info_clicked (GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
   auto *ctx = static_cast<ProviderLaunchCtx *> (user_data);
   if (ctx == nullptr || ctx->self == nullptr || ctx->launch_cmd.empty ())
     return;
-  if (ctx->self->cbs.on_close_overview != nullptr) {
-    ctx->self->cbs.on_close_overview ("search-provider-launch", true,
-                                      ctx->self->cbs.user_data);
+  WinomeSearchView *self = ctx->self;
+  const std::string q = trim_utf8 (self->raw_query);
+  const std::string cmd = ctx->launch_cmd;
+  std::string first_settings_page;
+  if (cmd == "winome:settings") {
+    for (const SearchItem &it : self->items) {
+      if (it.kind == SearchItemKind::Setting &&
+          it.payload.rfind ("winome:settings:", 0) == 0) {
+        first_settings_page = it.payload.substr (16);
+        break;
+      }
+    }
   }
-  if (ctx->launch_cmd == "winome:settings") {
-    if (ctx->self->cbs.on_open_settings != nullptr)
-      ctx->self->cbs.on_open_settings (nullptr, ctx->self->cbs.user_data);
+  if (self->cbs.on_close_overview != nullptr) {
+    self->cbs.on_close_overview ("search-provider-launch", true,
+                                 self->cbs.user_data);
+  }
+  if (cmd == "winome:settings") {
+    if (self->cbs.on_open_settings != nullptr) {
+      self->cbs.on_open_settings (
+          first_settings_page.empty () ? nullptr : first_settings_page.c_str (),
+          self->cbs.user_data);
+    }
+  } else if (cmd.rfind ("winome:settings:", 0) == 0) {
+    if (self->cbs.on_open_settings != nullptr) {
+      std::string pg = cmd.substr (16);
+      self->cbs.on_open_settings (pg.empty () ? nullptr : pg.c_str (),
+                                  self->cbs.user_data);
+    }
+  } else if (cmd == "explorer.exe" && !q.empty ()) {
+    shell_open_utf8 ("search-ms:query=" + url_encode_utf8 (q));
   } else {
-    shell_open_utf8 (ctx->launch_cmd);
+    shell_open_utf8 (cmd);
   }
 }
 
@@ -1262,7 +1656,8 @@ static GtkWidget *
 make_provider_section_card (WinomeSearchView *self, const char *icon_name,
                             const char *provider_title, int more_count,
                             const std::string &provider_launch_cmd,
-                            GtkWidget **out_list_box)
+                            GtkWidget **out_list_box,
+                            GtkWidget **out_prov_btn = nullptr)
 {
   GtkWidget *section = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_add_css_class (section, "search-section");
@@ -1330,6 +1725,8 @@ make_provider_section_card (WinomeSearchView *self, const char *icon_name,
   gtk_box_append (GTK_BOX (section), card);
   if (out_list_box != nullptr)
     *out_list_box = list_box;
+  if (out_prov_btn != nullptr)
+    *out_prov_btn = provider_launch_cmd.empty () ? nullptr : prov_btn;
   return section;
 }
 
@@ -1388,10 +1785,7 @@ make_list_row_button (WinomeSearchView *self, GdkTexture *tex,
   gtk_button_set_child (GTK_BUTTON (btn), content);
 
   auto *ctx = new ItemBtnCtx{self, item_idx};
-  g_object_set_data_full (
-      G_OBJECT (btn), "winome-item-ctx", ctx,
-      [] (gpointer p) { delete static_cast<ItemBtnCtx *> (p); });
-  g_signal_connect (btn, "clicked", G_CALLBACK (on_item_btn_clicked), ctx);
+  attach_search_item_clicks (btn, ctx);
   return btn;
 }
 
@@ -1416,9 +1810,11 @@ on_async_file_search_done (gpointer user_data)
       const int more =
           std::max (0, res->total_matches - static_cast<int> (res->hits.size ()));
       GtkWidget *list_box = nullptr;
+      GtkWidget *prov_btn = nullptr;
       GtkWidget *card = make_provider_section_card (
           self, "system-file-manager-symbolic",
-          winome::tr ("Files", "文件"), more, "explorer.exe", &list_box);
+          winome::tr ("Files", "文件"), more, "explorer.exe", &list_box,
+          &prov_btn);
       const size_t insert_at =
           std::min (self->files_insert_idx, self->items.size ());
       std::vector<SearchItem> file_items;
@@ -1438,6 +1834,7 @@ on_async_file_search_done (gpointer user_data)
         item.kind = SearchItemKind::File;
         item.is_grid = false;
         item.button = row_btn;
+        item.provider_button = prov_btn;
         item.wide_path = hit.full_path;
         file_items.push_back (std::move (item));
       }
@@ -1705,10 +2102,8 @@ rebuild_sync_providers (WinomeSearchView *self)
 
       gtk_button_set_child (GTK_BUTTON (btn), overlay);
       auto *ctx = new ItemBtnCtx{self, item_idx};
-      g_object_set_data_full (
-          G_OBJECT (btn), "winome-item-ctx", ctx,
-          [] (gpointer p) { delete static_cast<ItemBtnCtx *> (p); });
-      g_signal_connect (btn, "clicked", G_CALLBACK (on_item_btn_clicked), ctx);
+      attach_search_item_clicks (btn, ctx);
+      attach_search_app_context_and_drag (btn, self, app);
       gtk_box_append (GTK_BOX (grid_row), btn);
 
       SearchItem item;
@@ -1765,10 +2160,7 @@ rebuild_sync_providers (WinomeSearchView *self)
 
       gtk_button_set_child (GTK_BUTTON (btn), box);
       auto *ctx = new ItemBtnCtx{self, item_idx};
-      g_object_set_data_full (
-          G_OBJECT (btn), "winome-item-ctx", ctx,
-          [] (gpointer p) { delete static_cast<ItemBtnCtx *> (p); });
-      g_signal_connect (btn, "clicked", G_CALLBACK (on_item_btn_clicked), ctx);
+      attach_search_item_clicks (btn, ctx);
       gtk_box_append (GTK_BOX (grid_row), btn);
 
       SearchItem item;
@@ -1787,9 +2179,11 @@ rebuild_sync_providers (WinomeSearchView *self)
   std::string calc_res;
   if (try_eval_search_math (trimmed, &calc_res)) {
     GtkWidget *list_box = nullptr;
+    GtkWidget *prov_btn = nullptr;
     GtkWidget *sec = make_provider_section_card (
         self, "accessories-calculator-symbolic",
-        winome::tr ("Calculator", "计算器"), 0, "calc.exe", &list_box);
+        winome::tr ("Calculator", "计算器"), 0, "calc.exe", &list_box,
+        &prov_btn);
     int item_idx = static_cast<int> (self->items.size ());
     std::string expr_line = trimmed + "  =  " + calc_res;
     GtkWidget *row = make_list_row_button (
@@ -1802,6 +2196,7 @@ rebuild_sync_providers (WinomeSearchView *self)
     SearchItem item;
     item.kind = SearchItemKind::Calculator;
     item.button = row;
+    item.provider_button = prov_btn;
     item.payload = calc_res;
     self->items.push_back (std::move (item));
   }
@@ -1989,9 +2384,10 @@ rebuild_sync_providers (WinomeSearchView *self)
         std::min<size_t> (matched_settings.size (), kMaxListResults);
     const int more = static_cast<int> (matched_settings.size () - shown);
     GtkWidget *list_box = nullptr;
+    GtkWidget *prov_btn = nullptr;
     GtkWidget *sec = make_provider_section_card (
         self, "emblem-system-symbolic", winome::tr ("Settings", "设置"), more,
-        "winome:settings", &list_box);
+        "winome:settings", &list_box, &prov_btn);
     for (size_t i = 0; i < shown; ++i) {
       const SettingSpec *sp = matched_settings[i];
       int item_idx = static_cast<int> (self->items.size ());
@@ -2003,6 +2399,7 @@ rebuild_sync_providers (WinomeSearchView *self)
       SearchItem item;
       item.kind = SearchItemKind::Setting;
       item.button = row;
+      item.provider_button = prov_btn;
       item.payload = sp->cmd;
       self->items.push_back (std::move (item));
     }
@@ -2035,10 +2432,11 @@ rebuild_sync_providers (WinomeSearchView *self)
           std::min<size_t> (matched_plugins.size (), kMaxListResults);
       const int more = static_cast<int> (matched_plugins.size () - shown);
       GtkWidget *list_box = nullptr;
+      GtkWidget *prov_btn = nullptr;
       GtkWidget *sec = make_provider_section_card (
           self, "application-x-addon-symbolic",
           winome::tr ("Extensions", "扩展"), more, "winome:settings:extensions",
-          &list_box);
+          &list_box, &prov_btn);
       for (size_t i = 0; i < shown; ++i) {
         const PluginSearchItemSpec &pi = matched_plugins[i];
         int item_idx = static_cast<int> (self->items.size ());
@@ -2053,6 +2451,7 @@ rebuild_sync_providers (WinomeSearchView *self)
         SearchItem item;
         item.kind = SearchItemKind::PluginResult;
         item.button = row;
+        item.provider_button = prov_btn;
         item.plugin_id = pi.plugin_id;
         item.payload = pi.item_id;
         self->items.push_back (std::move (item));
@@ -2511,11 +2910,33 @@ overview_search_view_refresh_plugins (GtkWidget *view)
 }
 
 void
+overview_search_view_close_menu (GtkWidget *view)
+{
+  if (view == nullptr)
+    return;
+  WinomeSearchView *self = WINOME_SEARCH_VIEW (view);
+  if (self->active_menu != nullptr) {
+    GtkWidget *pop = self->active_menu;
+    self->active_menu = nullptr;
+    safe_popdown_context_popover (pop);
+  }
+}
+
+bool
+overview_search_view_has_open_menu (GtkWidget *view)
+{
+  if (view == nullptr)
+    return false;
+  return WINOME_SEARCH_VIEW (view)->active_menu != nullptr;
+}
+
+void
 overview_search_view_reset (GtkWidget *view)
 {
   if (view == nullptr)
     return;
   WinomeSearchView *self = WINOME_SEARCH_VIEW (view);
+  overview_search_view_close_menu (view);
   cancel_async_search (self);
   self->raw_query.clear ();
   self->terms.clear ();
@@ -2525,6 +2946,7 @@ overview_search_view_reset (GtkWidget *view)
   self->grid_count = 0;
   self->files_insert_idx = 0;
   self->selected_idx = -1;
+  self->provider_focused = false;
   clear_box_children (self->content);
   self->files_section_host = nullptr;
   update_status_visibility (self);
@@ -2568,15 +2990,31 @@ overview_search_view_navigate (GtkWidget *view, guint keyval,
       set_selected_index (self, (cur - 1 + n) % n);
     return true;
   }
-  if (keyval == GDK_KEY_Right && self->grid_count > 1 &&
-      cur < self->grid_count && (entry_caret_at_end || cur > 0)) {
-    set_selected_index (self, (cur + 1) % self->grid_count);
-    return true;
+  if (keyval == GDK_KEY_Left) {
+    if (cur >= self->grid_count && !self->provider_focused &&
+        self->items[static_cast<size_t> (cur)].provider_button != nullptr) {
+      const SearchItem &it = self->items[static_cast<size_t> (cur)];
+      self->provider_focused = true;
+      if (it.button != nullptr)
+        gtk_widget_remove_css_class (it.button, "selected");
+      gtk_widget_add_css_class (it.provider_button, "selected");
+      return true;
+    }
+    if (self->grid_count > 1 && cur > 0 && cur < self->grid_count) {
+      set_selected_index (self, cur - 1);
+      return true;
+    }
   }
-  if (keyval == GDK_KEY_Left && self->grid_count > 1 &&
-      cur > 0 && cur < self->grid_count) {
-    set_selected_index (self, cur - 1);
-    return true;
+  if (keyval == GDK_KEY_Right) {
+    if (self->provider_focused) {
+      clear_provider_focus (self);
+      return true;
+    }
+    if (self->grid_count > 1 && cur < self->grid_count &&
+        (entry_caret_at_end || cur > 0)) {
+      set_selected_index (self, (cur + 1) % self->grid_count);
+      return true;
+    }
   }
   return false;
 }
@@ -2591,6 +3029,13 @@ overview_search_view_activate_selected (GtkWidget *view, bool new_instance)
   if (self->items.empty ())
     return false;
   int idx = self->selected_idx >= 0 ? self->selected_idx : 0;
+  if (self->provider_focused && idx >= 0 &&
+      idx < static_cast<int> (self->items.size ()) &&
+      self->items[static_cast<size_t> (idx)].provider_button != nullptr) {
+    gtk_widget_activate (
+        self->items[static_cast<size_t> (idx)].provider_button);
+    return true;
+  }
   activate_item (self, idx, new_instance);
   return true;
 }

@@ -685,6 +685,9 @@ void chrome_shutdown (void);
 void chrome_apply_want (void);
 void chrome_hide (void);
 void chrome_show_at (OverviewView *v, const RECT &preview_rect);
+void window_border_hide (void);
+void window_border_show_at (OverviewView *v, const RECT &preview_rect,
+                            bool focused);
 void icon_hide (void);
 void icon_show_at (OverviewView *v, const RECT &preview_rect, HWND target);
 void caption_hide (void);
@@ -811,6 +814,7 @@ struct OverviewView {
   int m_drag_drop_ws_peek = -1;
   GtkGesture *m_drag_gesture = nullptr;
   bool m_drag_active = false;
+  bool m_icon_drag_active = false;
   bool m_drag_is_mouse = false;
   bool m_drag_polling_lmb = false;
   winome::LongPressDragState m_drag_lp;
@@ -983,12 +987,16 @@ struct OverviewView {
   guint m_settle_hover_timer = 0;
   guint m_focus_verify_timer = 0;
   GdkFrameClock *m_overview_clock = nullptr;
+  gulong m_overview_paint_id = 0;
   gulong m_overview_after_paint_id = 0;
   bool m_dwm_frame_pending = false;
   bool m_dwm_pending_has_mini = false;
   BYTE m_dwm_pending_mini_opacity = 0;
   gint64 m_anim_tick_cpu_max_us = 0;
   gint64 m_anim_dwm_flush_max_us = 0;
+  gint64 m_anim_paint_start_us = 0;
+  gint64 m_anim_paint_max_us = 0;
+  int m_anim_gtk_paint_count = 0;
   gint64 m_anim_last_cairo_us = 0;
   gint64 m_anim_last_step_us = 0;
   bool m_defer_dcomp_commit = false;
@@ -1041,6 +1049,7 @@ struct OverviewView {
   std::vector<SlotEntry> m_slots;
   HTHUMBNAIL m_top_registered_thumb = nullptr;
   int m_hover_index = -1;
+  int m_kb_focus_slot = -1;
   struct RemoteMiniSlot {
     HTHUMBNAIL thumb = nullptr;
     int remote_index = -1;
@@ -1253,6 +1262,7 @@ struct OverviewView {
   static gboolean post_switch_prune_static_cb (gpointer ud);
   static gboolean hover_anim_tick_cb (GtkWidget *w, GdkFrameClock *c, gpointer ud);
   static gboolean hover_idle_hide_static_cb (gpointer ud);
+  static void on_overview_paint_cb (GdkFrameClock *c, gpointer ud);
   static void on_overview_after_paint_cb (GdkFrameClock *c, gpointer ud);
   static gboolean settle_hover_static_cb (gpointer ud);
   static gboolean overview_place_idle_cb (gpointer ud);
@@ -1573,7 +1583,7 @@ struct OverviewView {
 
   gboolean drag_snapback_tick (GtkWidget *widget G_GNUC_UNUSED, GdkFrameClock *clock, gpointer user_data G_GNUC_UNUSED);
 
-  int resolve_drag_drop_workspace (int px, int py, int scale, int *out_thumb_pill, int *out_peek_ws);
+  int resolve_drag_drop_workspace (int px, int py, int scale, int *out_thumb_pill, int *out_peek_ws, bool allow_active_ws = false);
 
   static gboolean slot_drag_long_press_timeout_cb (gpointer ud);
 
@@ -1696,6 +1706,8 @@ struct OverviewView {
   void on_search_activate (GtkEntry *entry G_GNUC_UNUSED, gpointer user_data G_GNUC_UNUSED);
 
   bool handle_overview_nav_key (guint keyval, GdkModifierType state);
+
+  bool navigate_window_picker_key (guint keyval);
 
   gboolean on_overview_key_pressed (GtkEventControllerKey *controller G_GNUC_UNUSED, guint keyval, guint keycode G_GNUC_UNUSED, GdkModifierType state, gpointer user_data G_GNUC_UNUSED);
 

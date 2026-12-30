@@ -4079,6 +4079,10 @@ on_clock_second_tick (gpointer data)
       st->clock_timer_id = 0;
     return G_SOURCE_REMOVE;
   }
+  if (winome::overview_is_animating ()) {
+    schedule_deferred_panel_refresh (st, true, false, false);
+    return G_SOURCE_CONTINUE;
+  }
   update_clock (st->clock_label);
   if (!winome::get_config ().clock_show_seconds) {
     st->clock_timer_id = 0;
@@ -4096,6 +4100,10 @@ on_clock_minute_tick (gpointer data)
       !GTK_IS_LABEL (st->clock_label)) {
     if (st != nullptr)
       st->clock_timer_id = 0;
+    return G_SOURCE_REMOVE;
+  }
+  if (winome::overview_is_animating ()) {
+    st->clock_timer_id = g_timeout_add (150, on_clock_minute_tick, st);
     return G_SOURCE_REMOVE;
   }
   st->clock_timer_id = 0;
@@ -5415,6 +5423,10 @@ on_panel_volume_event (void *data)
   auto *st = static_cast<PanelStatus *> (data);
   if (st == nullptr || st->destroyed)
     return;
+  if (winome::overview_is_animating ()) {
+    schedule_deferred_panel_refresh (st, true, false, false);
+    return;
+  }
   if (st->volume_icon != nullptr)
     update_volume_icon (st->volume_icon);
   if (st->quick_settings != nullptr &&
@@ -5429,6 +5441,10 @@ on_panel_wifi_event (void *data)
   auto *st = static_cast<PanelStatus *> (data);
   if (st == nullptr || st->destroyed)
     return;
+  if (winome::overview_is_animating ()) {
+    schedule_deferred_panel_refresh (st, true, false, false);
+    return;
+  }
   if (st->network_icon != nullptr)
     update_network_icon (st->network_icon);
   if (st->quick_settings != nullptr &&
@@ -6251,7 +6267,8 @@ struct SharedImeProbeWorker {
                 if (!gtk_widget_get_visible (ps->ime_button))
                   gtk_widget_set_visible (ps->ime_button, TRUE);
                 if (g_strcmp0 (gtk_label_get_text (GTK_LABEL (ps->ime_label)),
-                               txt.c_str ()) != 0) {
+                               txt.c_str ()) != 0 &&
+                    !winome::overview_is_animating ()) {
                   gtk_label_set_text (GTK_LABEL (ps->ime_label), txt.c_str ());
                 }
               }

@@ -28,7 +28,8 @@ void app_grid_clip_set_ui_scale (GtkWidget *clip_widget, double ui_scale);
 double app_grid_clip_get_ui_scale (GtkWidget *clip_widget);
 void app_grid_clip_set_bounds (GtkWidget *clip_widget, int w, int h);
 bool app_grid_clip_capture_page0_now (GtkWidget *clip_widget,
-                                      bool check_owner_idle);
+                                      bool check_owner_idle,
+                                      bool allow_any_page = false);
 cairo_surface_t *app_grid_clip_get_cached_page0_cairo (GtkWidget *clip_widget,
                                                        uint64_t *out_version);
 void app_grid_clip_schedule_page0_capture (GtkWidget *clip_widget);

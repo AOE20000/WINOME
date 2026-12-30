@@ -81,6 +81,9 @@ if (first_frame) {
   anim.start_us = now - half_frame_us;
   m_anim_tick_cpu_max_us = 0;
   m_anim_dwm_flush_max_us = 0;
+  m_anim_paint_start_us = 0;
+  m_anim_paint_max_us = 0;
+  m_anim_gtk_paint_count = 0;
   m_anim_last_cairo_us = 0;
   m_anim_cairo_skip_ticks = 0;
   m_anim_panel_dirty_frames = 0;
@@ -378,13 +381,15 @@ if (t >= 1.0) {
     g_print ("[perf] overview anim frames=%llu dropped=%llu "
              "(>%.1fms @ %.0fHz) avg=%.2fms "
              "p95=%.2fms max=%.2fms tick_max=%.2fms dwm_max=%.2fms "
-             "panel_draws=%d\n",
+             "paint_max=%.2fms gtk_paints=%d panel_draws=%d\n",
              static_cast<unsigned long long> (fstats.frames),
              static_cast<unsigned long long> (fstats.dropped_frames),
              fstats.drop_threshold_ms, fstats.target_refresh_hz,
              fstats.avg_frame_ms, fstats.p95_frame_ms, fstats.max_frame_ms,
              m_anim_tick_cpu_max_us / 1000.0,
              m_anim_dwm_flush_max_us / 1000.0,
+             m_anim_paint_max_us / 1000.0,
+             m_anim_gtk_paint_count,
              m_anim_panel_dirty_frames);
   }
   if (anim.to_state == ControlsState::HIDDEN) {
@@ -1311,9 +1316,11 @@ if (is_open () && m_placed) {
 bool OverviewView::begin_horizontal_swipe (bool is_touchpad, double distance_units, double initial_delta, double time_ms, bool for_app_grid)
 {
 if (!is_open () || !m_placed || m_target_state == ControlsState::HIDDEN ||
-    m_search_mode || m_folder_dialog_open) {
+    m_search_mode) {
   return false;
 }
+if (m_folder_dialog_open && !(for_app_grid && m_app_grid_mode && m_app_grid != nullptr))
+  return false;
 if (m_swipe_v_active)
   end_vertical_swipe (time_ms, true);
 if (m_swipe_peek_active)
@@ -1322,14 +1329,16 @@ if (m_peek_snap_source != 0)
   cancel_peek_snap (true);
 
 if (for_app_grid && m_app_grid_mode && m_app_grid != nullptr) {
-  if (!app_grid_swipe_begin (m_app_grid, is_touchpad, distance_units, time_ms))
+  if (app_grid_swipe_begin (m_app_grid, is_touchpad, distance_units, time_ms)) {
+    m_swipe_h_active = true;
+    m_swipe_h_is_touchpad = is_touchpad;
+    m_swipe_h_app_grid = true;
+    if (std::fabs (initial_delta) > 1e-6)
+      app_grid_swipe_update (m_app_grid, initial_delta, time_ms);
+    return true;
+  }
+  if (m_folder_dialog_open)
     return false;
-  m_swipe_h_active = true;
-  m_swipe_h_is_touchpad = is_touchpad;
-  m_swipe_h_app_grid = true;
-  if (std::fabs (initial_delta) > 1e-6)
-    app_grid_swipe_update (m_app_grid, initial_delta, time_ms);
-  return true;
 }
 
 const int ws_count = static_cast<int> (m_desktops.size ());
@@ -2327,6 +2336,8 @@ if (g_focused_view == this)
                                      std::memory_order_release);
 
 close_window_slot_context_menu ();
+if (m_search_view != nullptr)
+  overview_search_view_close_menu (m_search_view);
 if (m_dash != nullptr) {
   overview_dash_close_menu (m_dash);
   overview_dash_clear_transient_states (m_dash);
@@ -2360,6 +2371,22 @@ if (m_clear_dcomp_app_grid_on_after_paint) {
 if (m_clear_dcomp_thumbs_on_after_paint) {
   m_clear_dcomp_thumbs_on_after_paint = false;
   m_dcomp_thumbs_active = true;
+}
+
+// Match GNOME Shell overviewControls.js on HIDDEN -> WINDOW_PICKER when
+// L6a DCompWallpaperLayer is active: place m_thumbs stationary at opacity 1.0
+// behind the shrinking fullscreen workspace card so it is revealed naturally
+// with ZERO per-frame full-screen GTK4 Cairo redraws during open (#68).
+if (prev_target == ControlsState::HIDDEN &&
+    to_state == ControlsState::WINDOW_PICKER &&
+    is_dcomp_wallpaper_active () && m_thumbs != nullptr &&
+    m_thumbs_has_pills && m_thumbs_cur_opacity <= 0.01) {
+  m_thumbs_cur_opacity = 1.0;
+  m_thumbs_cur_scale = 1.0;
+  m_thumbs_cur_ty = 0.0;
+  overview_thumbs_set_transform (m_thumbs, 1.0, 0.0);
+  gtk_widget_set_opacity (m_thumbs, 1.0);
+  gtk_widget_set_visible (m_thumbs, TRUE);
 }
 
 // Snapshot live visual state so mid-flight interruptions are completely
@@ -2471,7 +2498,7 @@ if (to_state == ControlsState::WINDOW_PICKER) {
        (m_dcomp_app_grid_active || gtk_widget_get_visible (m_app_grid_clip)));
   if (leaving_grid) {
     if (can_use_dcomp_app_grid && gtk_widget_get_visible (m_app_grid))
-      app_grid_clip_capture_page0_now (m_app_grid_clip, false);
+      app_grid_clip_capture_page0_now (m_app_grid_clip, false, true);
     if (can_use_dcomp_app_grid && m_grid_cur_opacity > 0.01 &&
         sync_dcomp_app_grid_overlay (true)) {
       m_dcomp_app_grid_active = true;
@@ -2577,7 +2604,7 @@ if (to_state == ControlsState::WINDOW_PICKER) {
        (m_dcomp_app_grid_active || gtk_widget_get_visible (m_app_grid_clip)));
   if (closing_grid) {
     if (can_use_dcomp_app_grid && gtk_widget_get_visible (m_app_grid))
-      app_grid_clip_capture_page0_now (m_app_grid_clip, false);
+      app_grid_clip_capture_page0_now (m_app_grid_clip, false, true);
     if (can_use_dcomp_app_grid && m_grid_cur_opacity > 0.01 &&
         sync_dcomp_app_grid_overlay (true)) {
       m_dcomp_app_grid_active = true;
@@ -2862,6 +2889,8 @@ m_drag_end_us = 0;
 m_press_slot_hwnd = nullptr;
 m_press_slot_ws = -1;
 close_window_slot_context_menu ();
+if (m_search_view != nullptr)
+  overview_search_view_close_menu (m_search_view);
 if (m_dash != nullptr) {
   overview_dash_close_menu (m_dash);
   overview_dash_clear_transient_states (m_dash);
@@ -2895,6 +2924,8 @@ if (m_search != nullptr) {
   gtk_widget_set_can_target (m_search, TRUE);
 }
 close_window_slot_context_menu ();
+if (m_search_view != nullptr)
+  overview_search_view_close_menu (m_search_view);
 if (m_dash != nullptr) {
   cancel_tween (m_dash, TweenTarget::Kind::opacity);
   gtk_widget_set_opacity (m_dash, 1.0);

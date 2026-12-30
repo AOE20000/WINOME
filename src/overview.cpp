@@ -808,6 +808,7 @@ static bool g_high_res_timer_active = false;
 void
 set_anim_high_res_timer (bool active)
 {
+  perf_set_shell_animating (active);
   if (active == g_high_res_timer_active)
     return;
   using TimePeriodFn = UINT (WINAPI *) (UINT);
@@ -839,7 +840,9 @@ set_anim_high_res_timer (bool active)
 void
 sync_anim_high_res_timer (void)
 {
-  set_anim_high_res_timer (any_view_animating ());
+  const bool animating = any_view_animating ();
+  set_anim_high_res_timer (animating);
+  perf_set_shell_animating (animating);
 }
 
 void

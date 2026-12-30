@@ -233,7 +233,8 @@ handle_overview_win32_touch_pointer (OverviewView *v,
              std::fabs (v->m_wmptr_swipe_axis.cumulative_x ()) >=
                  std::fabs (v->m_wmptr_swipe_axis.cumulative_y ()) * 1.25)) {
           const bool for_grid =
-              (v->m_touch_max_fingers == 2 && v->m_app_grid_mode);
+              ((v->m_touch_max_fingers == 2 || v->m_touch_max_fingers == 3) &&
+               v->m_app_grid_mode);
           const int win_scale =
               v->m_window != nullptr
                   ? std::max (gtk_widget_get_scale_factor (v->m_window), 1)

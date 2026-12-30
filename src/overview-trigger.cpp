@@ -1221,6 +1221,27 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
           g_win_needs_mask = FALSE;
           break;
       }
+    } else if (state->vkCode == VK_F1) {
+      if (down && !g_win_down &&
+          g_win_key_overview_enabled.load(std::memory_order_acquire) &&
+          !fullscreen_watcher_is_game_quiet_active()) {
+        const bool alt_held =
+            (wParam == WM_SYSKEYDOWN) ||
+            ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+        const bool ctrl_held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (alt_held && !ctrl_held && !shift_held) {
+          if (g_swallowed_combo_vk != VK_F1) {
+            g_swallowed_combo_vk = VK_F1;
+            g_combo_swallow_tick = GetTickCount64();
+            TriggerAction act{};
+            act.kind = TriggerActionKind::BareWinUp;
+            act.timestamp_us = g_get_monotonic_time();
+            enqueue_trigger_action(act);
+          }
+          return 1;
+        }
+      }
     } else if (state->vkCode == VK_F2) {
       if (up) {
         g_alt_f2_down = FALSE;

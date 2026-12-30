@@ -222,6 +222,15 @@ void overview_thumbs_set_transform (GtkWidget *thumbs, double scale,
 // count = '+' new-desktop pill).
 void overview_thumbs_set_drop_target (GtkWidget *thumbs, int target_index);
 
+// Highlight a between-pill insertion slot during window drag (-1 = none,
+// 0..count = insert a new workspace before pill @slot_index).
+void overview_thumbs_set_insert_drop_slot (GtkWidget *thumbs, int slot_index);
+
+// Hit test between-pill insertion gaps in widget-local LOGICAL coords:
+// returns 0..count-1 when pointer is inside the narrow gap before pill @i,
+// or -1 if pointer is over a pill body or outside the strip.
+int overview_thumbs_insert_drop_slot_at (GtkWidget *thumbs, double x, double y);
+
 // Hit test in widget-local LOGICAL coords for drag-and-drop: returns
 // 0..count-1 for an existing desktop, @count for the '+' new-desktop pill,
 // or -1 on miss.

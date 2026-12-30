@@ -59,6 +59,7 @@ struct WinomeThumbs {
   int hover_index = -1;     // 0..pills.size()-1, or pills.size() for '+'
   bool hover_close = false; // cursor inside top-right close badge
   int drop_target = -1;     // -1 none, 0..pills.size()-1, or pills.size() for '+'
+  int insert_drop_slot = -1;  // -1 none, 0..pills.size() = insert new ws before pill
   double scale = 0;         // pill px per porthole px
 
   // Continuous indicator position (workspacesView.js _scrollAdjustment.value
@@ -263,6 +264,41 @@ winome_thumbs_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
     }
     GdkRGBA colors[4] = {hi, hi, hi, hi};
     gtk_snapshot_append_border (snapshot, &outline, widths, colors);
+  }
+
+  // Between-pill insertion slot indicator (workspaceThumbnail.js drag-between).
+  if (self->insert_drop_slot >= 0 &&
+      self->insert_drop_slot <= (int)self->pills.size () &&
+      !self->pills.empty ()) {
+    double bar_x = 0.0;
+    const double pill_y = self->pills[0].y;
+    const double pill_h = self->pills[0].h;
+    if (self->insert_drop_slot == 0) {
+      bar_x = self->pills[0].x - self->spacing * 0.5;
+    } else if (self->insert_drop_slot < (int)self->pills.size ()) {
+      const ThumbRect &prev = self->pills[self->insert_drop_slot - 1];
+      const ThumbRect &next = self->pills[self->insert_drop_slot];
+      bar_x = 0.5 * ((prev.x + prev.w) + next.x);
+    } else {
+      const ThumbRect &last = self->pills.back ();
+      bar_x = last.x + last.w + self->spacing * 0.5;
+    }
+    constexpr double kBarW = 4.0;
+    graphene_rect_t bar_rc;
+    graphene_rect_init (&bar_rc, static_cast<float> (bar_x - kBarW * 0.5),
+                        static_cast<float> (pill_y - 2.0),
+                        static_cast<float> (kBarW),
+                        static_cast<float> (pill_h + 4.0));
+    GskRoundedRect bar_clip;
+    gsk_rounded_rect_init_from_rect (&bar_clip, &bar_rc, 2.0f);
+    gtk_snapshot_push_rounded_clip (snapshot, &bar_clip);
+    GdkRGBA accent = self->indicator_color;
+    GdkRGBA active_accent{};
+    if (winome_shell_active_accent_rgba (&active_accent))
+      accent = active_accent;
+    accent.alpha = 1.0f;
+    gtk_snapshot_append_color (snapshot, &accent, &bar_rc);
+    gtk_snapshot_pop (snapshot);
   }
 
   // .workspace-thumbnail-indicator: 3px accent frame allocated AROUND the
@@ -1229,6 +1265,48 @@ overview_thumbs_set_drop_target (GtkWidget *thumbs, int target_index)
     self->drop_target = target_index;
     gtk_widget_queue_draw (thumbs);
   }
+}
+
+void
+overview_thumbs_set_insert_drop_slot (GtkWidget *thumbs, int slot_index)
+{
+  if (thumbs == nullptr)
+    return;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  if (self->insert_drop_slot != slot_index) {
+    self->insert_drop_slot = slot_index;
+    gtk_widget_queue_draw (thumbs);
+  }
+}
+
+int
+overview_thumbs_insert_drop_slot_at (GtkWidget *thumbs, double x, double y)
+{
+  if (thumbs == nullptr)
+    return -1;
+  WinomeThumbs *self = WINOME_THUMBS (thumbs);
+  if (!self->can_manage || self->pills.empty ())
+    return -1;
+  const double v_top = self->pills[0].y - self->padding - 6.0;
+  const double v_bot =
+      self->pills[0].y + self->pills[0].h + self->padding + 6.0;
+  if (y < v_top || y > v_bot)
+    return -1;
+
+  // Narrow gap band before pill 0 or between adjacent pills [i-1, i].
+  const double half_gap = std::max (self->spacing * 0.5 + 4.0, 9.0);
+  if (x >= self->pills[0].x - self->padding - 12.0 &&
+      x <= self->pills[0].x + 5.0) {
+    return 0;
+  }
+  for (int i = 1; i < static_cast<int> (self->pills.size ()); ++i) {
+    const ThumbRect &prev = self->pills[i - 1];
+    const ThumbRect &next = self->pills[i];
+    const double mid = 0.5 * ((prev.x + prev.w) + next.x);
+    if (std::abs (x - mid) <= half_gap)
+      return i;
+  }
+  return -1;
 }
 
 int

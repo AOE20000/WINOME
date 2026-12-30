@@ -389,9 +389,16 @@ if (!m_gl_backing_sanitized) {
   m_gl_backing_sanitized = true;
   winome::sanitize_gdk_gl_backing_windows ();
 }
+const gint64 ap_now_us = g_get_monotonic_time ();
+if (m_anim.started && m_anim.source != 0 && m_anim_paint_start_us > 0) {
+  const gint64 paint_dt = ap_now_us - m_anim_paint_start_us;
+  if (paint_dt >= 0 && paint_dt < 250000 && paint_dt > m_anim_paint_max_us)
+    m_anim_paint_max_us = paint_dt;
+  m_anim_paint_start_us = 0;
+}
 if (m_open_perf_pending && m_open_perf_tick0_exit_us != 0 &&
     m_open_perf_paint0_us == 0) {
-  m_open_perf_paint0_us = g_get_monotonic_time ();
+  m_open_perf_paint0_us = ap_now_us;
 }
 flush_pending_dwm_frame ();
 if (m_clear_dcomp_app_grid_on_after_paint ||
@@ -422,10 +429,14 @@ if (m_uncloak_on_after_paint && m_window != nullptr &&
 
 void OverviewView::disconnect_after_paint_hook (void)
 {
-if (m_overview_clock != nullptr && m_overview_after_paint_id != 0) {
-  g_signal_handler_disconnect (m_overview_clock, m_overview_after_paint_id);
+if (m_overview_clock != nullptr) {
+  if (m_overview_paint_id != 0)
+    g_signal_handler_disconnect (m_overview_clock, m_overview_paint_id);
+  if (m_overview_after_paint_id != 0)
+    g_signal_handler_disconnect (m_overview_clock, m_overview_after_paint_id);
 }
 m_overview_clock = nullptr;
+m_overview_paint_id = 0;
 m_overview_after_paint_id = 0;
 }
 
@@ -437,6 +448,8 @@ if (m_overview_clock == clock && m_overview_after_paint_id != 0)
   return;
 disconnect_after_paint_hook ();
 m_overview_clock = clock;
+m_overview_paint_id = g_signal_connect (
+    clock, "paint", G_CALLBACK (on_overview_paint_cb), this);
 m_overview_after_paint_id = g_signal_connect (
     clock, "after-paint", G_CALLBACK (on_overview_after_paint_cb), this);
 }

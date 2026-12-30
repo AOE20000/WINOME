@@ -13,6 +13,7 @@
 #include "anim-driver.h"
 #include "app-index.h"
 #include "config.h"
+#include "dcomp-wallpaper-layer.h"
 #include "easing.h"
 #include "fonts.h"
 #include "host-utils.h"
@@ -101,6 +102,15 @@ struct DashTileRect {
   double x, y, w, h; // widget-relative
 };
 
+// Outgoing Dash icon snapshot that smoothly scales & fades out over 200ms
+// (GNOME dash.js DashIcon.animateOutAndDestroy) after an app closes or unpins.
+struct LeavingDashIcon {
+  GdkTexture *icon = nullptr;
+  double cx_from_center = 0.0;
+  double tile_size = 76.0;
+  double progress = 1.0; // 1.0 -> 0.0 over 200ms
+};
+
 struct WinomeDash {
   GtkWidget parent_instance;
 
@@ -131,12 +141,23 @@ struct WinomeDash {
   int drag_drop_slot = -1;
   bool drag_over_show_apps_unpin = false;
   GtkWidget *drag_ghost = nullptr;
+  bool drag_ghost_dcomp = false;
   int drag_ghost_size = 48;
   GtkGesture *click_gesture = nullptr;
   GtkGesture *drag_gesture = nullptr;
 
-  // Live sibling-slide & source vacate animation state (mirrors App Grid).
+  // Live sibling-slide, source vacate, and GNOME Dash transition animations (#69).
+  bool has_initial_layout = false;
+  double pill_w_cur = 0.0;
+  double pill_h_cur = 0.0;
+  double icon_size_cur = 64.0;
   std::vector<double> tile_anim_dx;
+  std::vector<double> tile_appear_progress;
+  std::vector<double> tile_hover_alpha;
+  std::vector<double> tile_dot_alpha;
+  std::vector<double> tile_badge_alpha;
+  double show_apps_active_alpha = 0.0;
+  std::vector<LeavingDashIcon> leaving_icons;
   double sep_anim_dx = 0.0;
   double ext_gap_cur = 0.0;
   double ext_gap_target = 0.0;
@@ -492,6 +513,16 @@ clear_apps (WinomeDash *self)
   self->apps.clear ();
 }
 
+void
+clear_leaving_icons (WinomeDash *self)
+{
+  for (LeavingDashIcon &li : self->leaving_icons) {
+    if (li.icon != nullptr)
+      g_object_unref (li.icon);
+  }
+  self->leaving_icons.clear ();
+}
+
 int
 dash_total_width_for (int n_apps, int icon_size, int item_gap, bool has_split)
 {
@@ -551,6 +582,15 @@ recompute_layout (WinomeDash *self)
     x += tile + self->item_gap;
   }
   self->tile_anim_dx.assign (self->tile_rects.size (), 0.0);
+  self->tile_appear_progress.assign (self->tile_rects.size (), 1.0);
+  self->tile_hover_alpha.assign (self->tile_rects.size (), 0.0);
+  self->tile_dot_alpha.assign (self->tile_rects.size (), 0.0);
+  self->tile_badge_alpha.assign (self->tile_rects.size (), 0.0);
+  for (size_t i = 0; i < self->apps.size () && i < self->tile_rects.size ();
+       ++i) {
+    self->tile_dot_alpha[i] = !self->apps[i].windows.empty () ? 1.0 : 0.0;
+    self->tile_badge_alpha[i] = (self->apps[i].unread_count > 0) ? 1.0 : 0.0;
+  }
   self->sep_anim_dx = 0.0;
   self->ext_gap_cur = 0.0;
   self->ext_gap_target = 0.0;
@@ -589,10 +629,50 @@ dash_drag_anim_tick_cb (GtkWidget *widget, GdkFrameClock *clock G_GNUC_UNUSED,
   const AnimPolicy pol =
       AnimPolicy::make (cfg.animations_enabled, cfg.animation_speed_percent);
   const double alpha =
-      pol.enabled ? (1.0 - std::exp (-dt_ms / (42.0 / pol.speed_scale))) : 1.0;
+      pol.enabled ? (1.0 - std::exp (-dt_ms / (46.0 / pol.speed_scale))) : 1.0;
+  const double appear_step =
+      pol.enabled ? (dt_ms / std::max (200.0 / pol.speed_scale, 1.0)) : 1.0;
+  const double hover_step =
+      pol.enabled ? (dt_ms / std::max (140.0 / pol.speed_scale, 1.0)) : 1.0;
+  const double badge_step =
+      pol.enabled ? (dt_ms / std::max (160.0 / pol.speed_scale, 1.0)) : 1.0;
 
   bool dirty = false;
   bool moving = false;
+
+  // Smooth pill width / height & icon size tier transitions (GNOME dash.js 200ms).
+  const double target_pill_w = static_cast<double> (self->pill_w);
+  const double d_pw = target_pill_w - self->pill_w_cur;
+  if (std::abs (d_pw) > 0.35) {
+    self->pill_w_cur += d_pw * alpha;
+    dirty = true;
+    moving = true;
+  } else if (self->pill_w_cur != target_pill_w) {
+    self->pill_w_cur = target_pill_w;
+    dirty = true;
+  }
+
+  const double target_pill_h = static_cast<double> (self->pill_h);
+  const double d_ph = target_pill_h - self->pill_h_cur;
+  if (std::abs (d_ph) > 0.35) {
+    self->pill_h_cur += d_ph * alpha;
+    dirty = true;
+    moving = true;
+  } else if (self->pill_h_cur != target_pill_h) {
+    self->pill_h_cur = target_pill_h;
+    dirty = true;
+  }
+
+  const double target_icon_sz = static_cast<double> (self->icon_size);
+  const double d_isz = target_icon_sz - self->icon_size_cur;
+  if (std::abs (d_isz) > 0.25) {
+    self->icon_size_cur += d_isz * alpha;
+    dirty = true;
+    moving = true;
+  } else if (self->icon_size_cur != target_icon_sz) {
+    self->icon_size_cur = target_icon_sz;
+    dirty = true;
+  }
 
   const double d_gap = self->ext_gap_target - self->ext_gap_cur;
   if (std::abs (d_gap) > 0.25) {
@@ -621,6 +701,14 @@ dash_drag_anim_tick_cb (GtkWidget *widget, GdkFrameClock *clock G_GNUC_UNUSED,
   const size_t n_tiles = self->tile_rects.size ();
   if (self->tile_anim_dx.size () != n_tiles)
     self->tile_anim_dx.assign (n_tiles, 0.0);
+  if (self->tile_appear_progress.size () != n_tiles)
+    self->tile_appear_progress.assign (n_tiles, 1.0);
+  if (self->tile_hover_alpha.size () != n_tiles)
+    self->tile_hover_alpha.assign (n_tiles, 0.0);
+  if (self->tile_dot_alpha.size () != n_tiles)
+    self->tile_dot_alpha.assign (n_tiles, 0.0);
+  if (self->tile_badge_alpha.size () != n_tiles)
+    self->tile_badge_alpha.assign (n_tiles, 0.0);
 
   const double stride = dash_slot_stride (self);
   const int ext_slot =
@@ -628,6 +716,10 @@ dash_drag_anim_tick_cb (GtkWidget *widget, GdkFrameClock *clock G_GNUC_UNUSED,
        self->ext_drag_drop_slot >= 0)
           ? self->ext_drag_drop_slot
           : self->ext_gap_last_slot;
+  const bool unpin_highlight =
+      self->drag_over_show_apps_unpin || self->ext_drag_over_unpin;
+  const size_t show_apps_idx = self->apps.size ();
+
   for (size_t i = 0; i < n_tiles; ++i) {
     const double target_dx = compute_dash_drag_tile_target_dx (
         static_cast<int> (i), self->pinned_count, stride, self->drag_active,
@@ -642,6 +734,112 @@ dash_drag_anim_tick_cb (GtkWidget *widget, GdkFrameClock *clock G_GNUC_UNUSED,
       self->tile_anim_dx[i] = target_dx;
       dirty = true;
     }
+
+    // Pop-in scale/opacity for newly added apps (200ms EASE_OUT_QUAD).
+    if (self->tile_appear_progress[i] < 1.0) {
+      self->tile_appear_progress[i] =
+          std::min (1.0, self->tile_appear_progress[i] + appear_step);
+      dirty = true;
+      if (self->tile_appear_progress[i] < 1.0)
+        moving = true;
+    }
+
+    // Smooth hover highlight fade (~140ms).
+    const bool want_hover =
+        (static_cast<int> (i) == self->hover_index) ||
+        (i == show_apps_idx && unpin_highlight);
+    const double target_hover = want_hover ? 1.0 : 0.0;
+    const double d_hv = target_hover - self->tile_hover_alpha[i];
+    if (std::abs (d_hv) > 0.005) {
+      if (d_hv > 0.0)
+        self->tile_hover_alpha[i] =
+            std::min (target_hover, self->tile_hover_alpha[i] + hover_step);
+      else
+        self->tile_hover_alpha[i] =
+            std::max (target_hover, self->tile_hover_alpha[i] - hover_step);
+      dirty = true;
+      if (std::abs (target_hover - self->tile_hover_alpha[i]) > 0.005)
+        moving = true;
+    } else if (self->tile_hover_alpha[i] != target_hover) {
+      self->tile_hover_alpha[i] = target_hover;
+      dirty = true;
+    }
+
+    // Smooth running-dot & unread-badge fade (~160ms).
+    if (i < self->apps.size ()) {
+      const double target_dot = !self->apps[i].windows.empty () ? 1.0 : 0.0;
+      const double d_dt = target_dot - self->tile_dot_alpha[i];
+      if (std::abs (d_dt) > 0.005) {
+        if (d_dt > 0.0)
+          self->tile_dot_alpha[i] =
+              std::min (target_dot, self->tile_dot_alpha[i] + badge_step);
+        else
+          self->tile_dot_alpha[i] =
+              std::max (target_dot, self->tile_dot_alpha[i] - badge_step);
+        dirty = true;
+        if (std::abs (target_dot - self->tile_dot_alpha[i]) > 0.005)
+          moving = true;
+      } else if (self->tile_dot_alpha[i] != target_dot) {
+        self->tile_dot_alpha[i] = target_dot;
+        dirty = true;
+      }
+
+      const double target_badge =
+          (self->apps[i].unread_count > 0) ? 1.0 : 0.0;
+      const double d_bg = target_badge - self->tile_badge_alpha[i];
+      if (std::abs (d_bg) > 0.005) {
+        if (d_bg > 0.0)
+          self->tile_badge_alpha[i] =
+              std::min (target_badge, self->tile_badge_alpha[i] + badge_step);
+        else
+          self->tile_badge_alpha[i] =
+              std::max (target_badge, self->tile_badge_alpha[i] - badge_step);
+        dirty = true;
+        if (std::abs (target_badge - self->tile_badge_alpha[i]) > 0.005)
+          moving = true;
+      } else if (self->tile_badge_alpha[i] != target_badge) {
+        self->tile_badge_alpha[i] = target_badge;
+        dirty = true;
+      }
+    }
+  }
+
+  // Smooth Show Apps active checked background fade (~150ms).
+  const double target_sa = self->show_apps_active ? 1.0 : 0.0;
+  const double d_sa = target_sa - self->show_apps_active_alpha;
+  if (std::abs (d_sa) > 0.005) {
+    if (d_sa > 0.0)
+      self->show_apps_active_alpha =
+          std::min (target_sa, self->show_apps_active_alpha + hover_step);
+    else
+      self->show_apps_active_alpha =
+          std::max (target_sa, self->show_apps_active_alpha - hover_step);
+    dirty = true;
+    if (std::abs (target_sa - self->show_apps_active_alpha) > 0.005)
+      moving = true;
+  } else if (self->show_apps_active_alpha != target_sa) {
+    self->show_apps_active_alpha = target_sa;
+    dirty = true;
+  }
+
+  // Outgoing removed/unpinned icons shrink & fade out over 200ms.
+  if (!self->leaving_icons.empty ()) {
+    size_t write_idx = 0;
+    for (size_t i = 0; i < self->leaving_icons.size (); ++i) {
+      LeavingDashIcon &li = self->leaving_icons[i];
+      li.progress = std::max (0.0, li.progress - appear_step);
+      dirty = true;
+      if (li.progress > 0.01) {
+        if (write_idx != i)
+          self->leaving_icons[write_idx] = li;
+        ++write_idx;
+        moving = true;
+      } else {
+        if (li.icon != nullptr)
+          g_object_unref (li.icon);
+      }
+    }
+    self->leaving_icons.resize (write_idx);
   }
 
   double sep_target = 0.0;
@@ -816,9 +1014,46 @@ dash_pinned_tile_centers (WinomeDash *self)
   return centers;
 }
 
+bool
+dash_widget_point_to_screen (WinomeDash *self, double lx, double ly,
+                             POINT *out_pt, int *out_scale)
+{
+  if (self == nullptr || out_pt == nullptr)
+    return false;
+  GtkRoot *root = gtk_widget_get_root (GTK_WIDGET (self));
+  if (root == nullptr || !GTK_IS_NATIVE (root))
+    return false;
+  GdkSurface *surf = gtk_native_get_surface (GTK_NATIVE (root));
+  if (surf == nullptr)
+    return false;
+  HWND hwnd = static_cast<HWND> (gdk_win32_surface_get_handle (surf));
+  if (hwnd == nullptr || !IsWindow (hwnd))
+    return false;
+  graphene_point_t in =
+      GRAPHENE_POINT_INIT (static_cast<float> (lx), static_cast<float> (ly));
+  graphene_point_t out{};
+  if (!gtk_widget_compute_point (GTK_WIDGET (self), GTK_WIDGET (root), &in,
+                                 &out)) {
+    return false;
+  }
+  const int scale = std::max (gtk_widget_get_scale_factor (GTK_WIDGET (root)), 1);
+  POINT pt{static_cast<LONG> (std::lround (out.x * scale)),
+           static_cast<LONG> (std::lround (out.y * scale))};
+  if (!ClientToScreen (hwnd, &pt))
+    return false;
+  *out_pt = pt;
+  if (out_scale != nullptr)
+    *out_scale = scale;
+  return true;
+}
+
 void
 clear_dash_drag_ghost (WinomeDash *self)
 {
+  if (self->drag_ghost_dcomp) {
+    dcomp_drag_icon_ghost_hide ();
+    self->drag_ghost_dcomp = false;
+  }
   if (self->drag_ghost != nullptr) {
     GtkWidget *ghost = self->drag_ghost;
     g_object_remove_weak_pointer (
@@ -1498,7 +1733,7 @@ on_dash_motion_enter (GtkEventControllerMotion *motion, double x, double y,
   int index = tile_at (self, x, y);
   if (index != self->hover_index) {
     self->hover_index = index;
-    gtk_widget_queue_draw (GTK_WIDGET (self));
+    ensure_dash_drag_anim_running (self);
 
     if (self->label_timeout != 0) {
       g_source_remove (self->label_timeout);
@@ -1541,7 +1776,7 @@ on_dash_motion_leave (GtkEventControllerMotion *motion, gpointer user_data)
     return;
   if (self->hover_index != -1) {
     self->hover_index = -1;
-    gtk_widget_queue_draw (GTK_WIDGET (self));
+    ensure_dash_drag_anim_running (self);
   }
   hide_label (self);
   if (self->label_showing && self->label_reset_timeout == 0) {
@@ -1888,29 +2123,47 @@ on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
           dash_scale = d / 100.0;
       }
       // Match App Grid / GNOME AppIcon.getDragActor(): bare shrunken icon
-      // centered cleanly under cursor with zero background box or extra glow.
+      // centered cleanly under cursor on L1 GPU DragIcon layer (above L6a/L6b/L6c/L5).
       const int ghost_css = std::clamp (
           static_cast<int> (std::lround (self->icon_size * 0.68)), 36, 56);
       const int ghost_root_sz = std::max (
           24, static_cast<int> (std::lround (ghost_css * dash_scale)));
       self->drag_ghost_size = ghost_root_sz;
 
-      GtkWidget *pic = gtk_picture_new_for_paintable (
-          GDK_PAINTABLE (self->apps[self->drag_src_index].icon));
-      gtk_picture_set_content_fit (GTK_PICTURE (pic), GTK_CONTENT_FIT_CONTAIN);
-      gtk_widget_set_size_request (pic, ghost_root_sz, ghost_root_sz);
-      gtk_widget_set_can_target (pic, FALSE);
-      gtk_widget_set_opacity (pic, 1.0);
-      gtk_fixed_put (GTK_FIXED (self->root_fixed), pic, 0, 0);
-      gtk_widget_insert_before (pic, self->root_fixed, nullptr);
-      self->drag_ghost = pic;
-      g_object_add_weak_pointer (
-          G_OBJECT (pic), reinterpret_cast<gpointer *> (&self->drag_ghost));
+      POINT scr{};
+      int win_scale = 1;
+      if (dcomp_drag_icon_ghost_is_available () &&
+          dash_widget_point_to_screen (self, self->drag_start_x,
+                                       self->drag_start_y, &scr, &win_scale) &&
+          dcomp_drag_icon_ghost_set_texture (
+              self->apps[self->drag_src_index].icon,
+              std::max (24, ghost_root_sz * win_scale), win_scale) &&
+          dcomp_drag_icon_ghost_show (scr.x, scr.y, 0, 0, 1.0f)) {
+        self->drag_ghost_dcomp = true;
+      } else {
+        GtkWidget *pic = gtk_picture_new_for_paintable (
+            GDK_PAINTABLE (self->apps[self->drag_src_index].icon));
+        gtk_picture_set_content_fit (GTK_PICTURE (pic), GTK_CONTENT_FIT_CONTAIN);
+        gtk_widget_set_size_request (pic, ghost_root_sz, ghost_root_sz);
+        gtk_widget_set_can_target (pic, FALSE);
+        gtk_widget_set_opacity (pic, 1.0);
+        gtk_fixed_put (GTK_FIXED (self->root_fixed), pic, 0, 0);
+        gtk_widget_insert_before (pic, self->root_fixed, nullptr);
+        self->drag_ghost = pic;
+        g_object_add_weak_pointer (
+            G_OBJECT (pic), reinterpret_cast<gpointer *> (&self->drag_ghost));
+      }
     }
   }
 
   const double cur_x = self->drag_start_x + dx;
   const double cur_y = self->drag_start_y + dy;
+
+  if (self->drag_ghost_dcomp) {
+    POINT scr{};
+    if (dash_widget_point_to_screen (self, cur_x, cur_y, &scr, nullptr))
+      dcomp_drag_icon_ghost_show (scr.x, scr.y, 0, 0, 1.0f);
+  }
 
   double root_x = cur_x;
   double root_y = cur_y;
@@ -1921,7 +2174,7 @@ on_dash_drag_update (GtkGestureDrag *gesture, double dx, double dy,
                                   &src_pt, &dst_pt)) {
       root_x = dst_pt.x;
       root_y = dst_pt.y;
-      if (self->drag_ghost != nullptr) {
+      if (!self->drag_ghost_dcomp && self->drag_ghost != nullptr) {
         gtk_fixed_move (GTK_FIXED (self->root_fixed), self->drag_ghost,
                         root_x - self->drag_ghost_size * 0.5,
                         root_y - self->drag_ghost_size * 0.5);
@@ -2073,14 +2326,28 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
   if (w <= 0 || h <= 0)
     return;
 
-  // .dash-background pill with subtle 1px GNOME border (expands symmetrically
-  // during external App Grid drag-over to open a clean drop slot).
+  const double live_pill_w =
+      (self->pill_w_cur > 1.0) ? self->pill_w_cur : static_cast<double> (self->pill_w);
+  const double live_pill_h =
+      (self->pill_h_cur > 1.0) ? self->pill_h_cur : static_cast<double> (self->pill_h);
+  const double live_icon_sz =
+      (self->icon_size_cur > 1.0) ? self->icon_size_cur
+                                  : static_cast<double> (self->icon_size);
+  const double live_tile_sz = live_icon_sz + 2.0 * kTilePad;
+  const double pill_cx = self->pill_x + self->pill_w * 0.5;
+  const double pill_y_draw = self->pill_y + (self->pill_h - live_pill_h);
+  const double tile_y_draw = pill_y_draw + kDashPadV;
+
+  // .dash-background pill with subtle 1px GNOME border (smoothly animates
+  // width/height around widget center & bottom anchor during icon add/remove,
+  // size tier shifts, and external App Grid drag-over).
   graphene_rect_t pill_rect;
-  graphene_rect_init (&pill_rect,
-                      static_cast<float> (self->pill_x - self->ext_gap_cur * 0.5),
-                      static_cast<float> (self->pill_y),
-                      static_cast<float> (self->pill_w + self->ext_gap_cur),
-                      static_cast<float> (self->pill_h));
+  graphene_rect_init (
+      &pill_rect,
+      static_cast<float> (pill_cx - (live_pill_w + self->ext_gap_cur) * 0.5),
+      static_cast<float> (pill_y_draw),
+      static_cast<float> (live_pill_w + self->ext_gap_cur),
+      static_cast<float> (live_pill_h));
   GskRoundedRect pill;
   gsk_rounded_rect_init_from_rect (&pill, &pill_rect, (float)kDashPillRadius);
   gtk_snapshot_push_rounded_clip (snapshot, &pill);
@@ -2094,30 +2361,82 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
   // Separator between Pinned Favorites and Unpinned Running Apps.
   if (self->separator_x >= 0) {
     graphene_rect_t sep_rect;
-    graphene_rect_init (&sep_rect,
-                        static_cast<float> (self->separator_x + self->sep_anim_dx),
-                        (float)(self->pill_y + kDashPadV + 6), 1.0f,
-                        (float)std::max (self->pill_h - 2 * kDashPadV - 12, 8));
+    graphene_rect_init (
+        &sep_rect,
+        static_cast<float> (self->separator_x + self->sep_anim_dx),
+        static_cast<float> (pill_y_draw + kDashPadV + 6.0), 1.0f,
+        static_cast<float> (std::max (live_pill_h - 2.0 * kDashPadV - 12.0, 8.0)));
     gtk_snapshot_append_color (snapshot, &self->sep_color, &sep_rect);
   }
 
-  // Tiles (with smooth live sibling-shift offsets and scaleAndFade source vacate).
-  const bool unpin_highlight =
-      self->drag_over_show_apps_unpin || self->ext_drag_over_unpin;
+  // Outgoing removed/unpinned icons scaling & fading out cleanly (200ms).
+  for (const LeavingDashIcon &li : self->leaving_icons) {
+    if (li.icon == nullptr || li.progress <= 0.01)
+      continue;
+    const double lp =
+        ease_sample (Ease::ease_out_quad, std::clamp (li.progress, 0.0, 1.0));
+    const double cx = pill_cx + li.cx_from_center;
+    const double cy = tile_y_draw + live_tile_sz * 0.5;
+    const float sc = static_cast<float> (0.35 + 0.65 * lp);
+    const double icon_box = std::max (16.0, li.tile_size - 2.0 * kTilePad);
+    const double tw = gdk_texture_get_width (li.icon);
+    const double th = gdk_texture_get_height (li.icon);
+    if (tw <= 0.0 || th <= 0.0)
+      continue;
+    const double fit = std::min (icon_box / tw, icon_box / th);
+    const double dw = tw * fit;
+    const double dh = th * fit;
+    graphene_rect_t icon_rect;
+    graphene_rect_init (&icon_rect, static_cast<float> (cx - dw * 0.5),
+                        static_cast<float> (cy - dh * 0.5),
+                        static_cast<float> (dw), static_cast<float> (dh));
+    gtk_snapshot_push_opacity (snapshot, lp);
+    graphene_point_t p_in =
+        GRAPHENE_POINT_INIT (static_cast<float> (cx), static_cast<float> (cy));
+    graphene_point_t p_out = GRAPHENE_POINT_INIT (static_cast<float> (-cx),
+                                                  static_cast<float> (-cy));
+    gtk_snapshot_save (snapshot);
+    gtk_snapshot_translate (snapshot, &p_in);
+    gtk_snapshot_scale (snapshot, sc, sc);
+    gtk_snapshot_translate (snapshot, &p_out);
+    gtk_snapshot_append_scaled_texture (snapshot, li.icon,
+                                        GSK_SCALING_FILTER_LINEAR, &icon_rect);
+    gtk_snapshot_restore (snapshot);
+    gtk_snapshot_pop (snapshot);
+  }
+
+  // Tiles (with smooth FLIP sibling-shift, pop-in scale, hover/active fade,
+  // icon size tier interpolation, and scaleAndFade source vacate).
   for (int i = 0; i < (int)self->tile_rects.size (); ++i) {
     const double anim_dx =
         (i < (int)self->tile_anim_dx.size ()) ? self->tile_anim_dx[i] : 0.0;
-    DashTileRect r = self->tile_rects[i];
-    r.x += anim_dx;
-    bool is_show_apps = (i == (int)self->apps.size ());
+    const double tile_cx =
+        self->tile_rects[i].x + anim_dx + self->tile_rects[i].w * 0.5;
+    DashTileRect r{tile_cx - live_tile_sz * 0.5, tile_y_draw, live_tile_sz,
+                   live_tile_sz};
+    const bool is_show_apps = (i == (int)self->apps.size ());
     const bool is_anim_src =
         (i == self->drag_anim_src_index && self->drag_src_scale_cur < 0.995);
-    if (is_anim_src && self->drag_src_scale_cur <= 0.01)
+    const double appear_raw =
+        (i < (int)self->tile_appear_progress.size ())
+            ? self->tile_appear_progress[i]
+            : 1.0;
+    const double appear_eased =
+        (appear_raw < 0.999)
+            ? ease_sample (Ease::ease_out_quad,
+                           std::clamp (appear_raw, 0.0, 1.0))
+            : 1.0;
+    const double src_factor = is_anim_src ? self->drag_src_scale_cur : 1.0;
+    const double combined_opacity = src_factor * appear_eased;
+    if (combined_opacity <= 0.01)
       continue;
 
-    if (is_anim_src) {
-      gtk_snapshot_push_opacity (snapshot, self->drag_src_scale_cur);
-      const float s = static_cast<float> (0.5 + 0.5 * self->drag_src_scale_cur);
+    const bool need_xform = (combined_opacity < 0.995);
+    if (need_xform) {
+      gtk_snapshot_push_opacity (snapshot, combined_opacity);
+      const float s = static_cast<float> (
+          (is_anim_src ? (0.5 + 0.5 * self->drag_src_scale_cur) : 1.0) *
+          (0.35 + 0.65 * appear_eased));
       const float cx = static_cast<float> (r.x + r.w * 0.5);
       const float cy = static_cast<float> (r.y + r.h * 0.5);
       graphene_point_t p_in = GRAPHENE_POINT_INIT (cx, cy);
@@ -2128,24 +2447,33 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       gtk_snapshot_translate (snapshot, &p_out);
     }
 
-    // .overview-icon tile background (active / hover / unpin target / checked).
-    const GdkRGBA *bg_tile = nullptr;
-    if (is_show_apps && unpin_highlight)
-      bg_tile = &self->tile_hover_color;
-    else if (i == self->pressed_index)
-      bg_tile = &self->tile_active_color;
-    else if (is_show_apps && self->show_apps_active && i != self->hover_index)
-      bg_tile = &self->tile_checked_color;
-    else if (i == self->hover_index)
-      bg_tile = &self->tile_hover_color;
-
-    if (bg_tile != nullptr) {
+    // .overview-icon tile background (smoothly blended hover / checked / active).
+    const double hover_a =
+        (i < (int)self->tile_hover_alpha.size ()) ? self->tile_hover_alpha[i] : 0.0;
+    const double checked_a = is_show_apps ? self->show_apps_active_alpha : 0.0;
+    const bool is_pressed = (i == self->pressed_index);
+    if (is_pressed || hover_a > 0.01 || checked_a > 0.01) {
       graphene_rect_t rect;
-      graphene_rect_init (&rect, r.x, r.y, r.w, r.h);
+      graphene_rect_init (&rect, static_cast<float> (r.x),
+                          static_cast<float> (r.y), static_cast<float> (r.w),
+                          static_cast<float> (r.h));
       GskRoundedRect rounded;
       gsk_rounded_rect_init_from_rect (&rounded, &rect, (float)kTileRadius);
       gtk_snapshot_push_rounded_clip (snapshot, &rounded);
-      gtk_snapshot_append_color (snapshot, bg_tile, &rect);
+      if (is_pressed) {
+        gtk_snapshot_append_color (snapshot, &self->tile_active_color, &rect);
+      } else {
+        if (checked_a > 0.01) {
+          GdkRGBA c = self->tile_checked_color;
+          c.alpha *= static_cast<float> (checked_a);
+          gtk_snapshot_append_color (snapshot, &c, &rect);
+        }
+        if (hover_a > 0.01) {
+          GdkRGBA hcol = self->tile_hover_color;
+          hcol.alpha *= static_cast<float> (hover_a);
+          gtk_snapshot_append_color (snapshot, &hcol, &rect);
+        }
+      }
       gtk_snapshot_pop (snapshot);
     }
 
@@ -2155,25 +2483,25 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       texture = self->apps[i].icon;
 
     if (texture != nullptr) {
-      graphene_rect_t icon_rect;
-      graphene_rect_init (&icon_rect, r.x + kTilePad, r.y + kTilePad,
-                          self->icon_size, self->icon_size);
-      // Letterbox the texture inside the square.
       double tw = gdk_texture_get_width (texture);
       double th = gdk_texture_get_height (texture);
-      double scale = std::min (self->icon_size / tw, self->icon_size / th);
+      double scale = std::min (live_icon_sz / tw, live_icon_sz / th);
       double dw = tw * scale, dh = th * scale;
-      graphene_rect_init (&icon_rect, r.x + kTilePad + (self->icon_size - dw) / 2,
-                          r.y + kTilePad + (self->icon_size - dh) / 2, dw, dh);
+      graphene_rect_t icon_rect;
+      graphene_rect_init (
+          &icon_rect,
+          static_cast<float> (r.x + kTilePad + (live_icon_sz - dw) / 2.0),
+          static_cast<float> (r.y + kTilePad + (live_icon_sz - dh) / 2.0),
+          static_cast<float> (dw), static_cast<float> (dh));
       gtk_snapshot_append_scaled_texture (snapshot, texture,
                                           GSK_SCALING_FILTER_LINEAR,
                                           &icon_rect);
-    } else if (i == (int)self->apps.size ()) {
+    } else if (is_show_apps) {
       // Show Apps: view-app-grid-symbolic as a crisp 3x3 dot grid in a single
       // bounded Cairo node (avoiding 9 per-dot GskRoundedClipNode allocations
       // on every full-redraw animation frame).
-      double pad = self->icon_size * 0.16;
-      double grid = self->icon_size - 2 * pad;
+      double pad = live_icon_sz * 0.16;
+      double grid = live_icon_sz - 2.0 * pad;
       double dot_r = grid / 8.5;
       double step = grid / 3.0;
       double x0 = r.x + kTilePad + pad, y0 = r.y + kTilePad + pad;
@@ -2196,21 +2524,34 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
     }
 
     // Running dot: centered cleanly in the bottom padding BELOW the tile
-    // (upstream _dash.scss .app-grid-running-dot), never overlapping the icon.
-    if (i < (int)self->apps.size () && !self->apps[i].windows.empty ()) {
+    // (upstream _dash.scss .app-grid-running-dot), smoothly faded in/out.
+    const double dot_a =
+        (i < (int)self->apps.size () && i < (int)self->tile_dot_alpha.size ())
+            ? self->tile_dot_alpha[i]
+            : 0.0;
+    if (dot_a > 0.01) {
       double cx = r.x + r.w / 2.0;
       double dy = r.y + r.h + 2.5;
       graphene_rect_t dot;
-      graphene_rect_init (&dot, cx - kDotSize / 2.0, dy, kDotSize, kDotSize);
+      graphene_rect_init (&dot, static_cast<float> (cx - kDotSize / 2.0),
+                          static_cast<float> (dy), (float)kDotSize,
+                          (float)kDotSize);
       GskRoundedRect rr;
       gsk_rounded_rect_init_from_rect (&rr, &dot, (float)(kDotSize / 2.0));
+      GdkRGBA dcol = self->fg_color;
+      dcol.alpha *= static_cast<float> (dot_a);
       gtk_snapshot_push_rounded_clip (snapshot, &rr);
-      gtk_snapshot_append_color (snapshot, &self->fg_color, &dot);
+      gtk_snapshot_append_color (snapshot, &dcol, &dot);
       gtk_snapshot_pop (snapshot);
     }
 
     // Zero-injection unread numeric badge pill (#17) at top-right of icon.
-    if (i < (int)self->apps.size () && self->apps[i].unread_count > 0) {
+    const double badge_a =
+        (i < (int)self->apps.size () && i < (int)self->tile_badge_alpha.size ())
+            ? self->tile_badge_alpha[i]
+            : 0.0;
+    if (i < (int)self->apps.size () && self->apps[i].unread_count > 0 &&
+        badge_a > 0.01) {
       const int cnt = self->apps[i].unread_count;
       char btxt[12];
       if (cnt > 99)
@@ -2230,6 +2571,9 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       const float bx = static_cast<float> (r.x + r.w) - bw - 1.0f;
       const float by = static_cast<float> (r.y) + 1.0f;
 
+      if (badge_a < 0.995)
+        gtk_snapshot_push_opacity (snapshot, badge_a);
+
       graphene_rect_t br;
       graphene_rect_init (&br, bx, by, bw, bh);
       GskRoundedRect brr;
@@ -2246,10 +2590,12 @@ winome_dash_snapshot (GtkWidget *widget, GtkSnapshot *snapshot)
       gtk_snapshot_translate (snapshot, &pt);
       gtk_snapshot_append_layout (snapshot, pl, &badge_fg);
       gtk_snapshot_restore (snapshot);
+      if (badge_a < 0.995)
+        gtk_snapshot_pop (snapshot);
       g_object_unref (pl);
     }
 
-    if (is_anim_src) {
+    if (need_xform) {
       gtk_snapshot_restore (snapshot);
       gtk_snapshot_pop (snapshot);
     }
@@ -2282,6 +2628,16 @@ winome_dash_init (WinomeDash *self)
   new (&self->apps) std::vector<DashApp> ();
   new (&self->tile_rects) std::vector<DashTileRect> ();
   new (&self->tile_anim_dx) std::vector<double> ();
+  new (&self->tile_appear_progress) std::vector<double> ();
+  new (&self->tile_hover_alpha) std::vector<double> ();
+  new (&self->tile_dot_alpha) std::vector<double> ();
+  new (&self->tile_badge_alpha) std::vector<double> ();
+  new (&self->leaving_icons) std::vector<LeavingDashIcon> ();
+  self->has_initial_layout = false;
+  self->pill_w_cur = 0.0;
+  self->pill_h_cur = 0.0;
+  self->icon_size_cur = 64.0;
+  self->show_apps_active_alpha = 0.0;
   self->active_menu_index = -1;
   self->drag_src_index = -1;
   self->drag_drop_slot = -1;
@@ -2355,6 +2711,7 @@ winome_dash_dispose (GObject *object)
         reinterpret_cast<gpointer *> (&self->root_fixed));
     self->root_fixed = nullptr;
   }
+  clear_leaving_icons (self);
   clear_apps (self);
   G_OBJECT_CLASS (winome_dash_parent_class)->dispose (object);
 }
@@ -2366,8 +2723,14 @@ winome_dash_finalize (GObject *object)
   using DashAppVecT = std::vector<DashApp>;
   using RectVecT = std::vector<DashTileRect>;
   using DoubleVecT = std::vector<double>;
+  using LeavingVecT = std::vector<LeavingDashIcon>;
   using StrT = std::string;
   using WStrT = std::wstring;
+  self->leaving_icons.~LeavingVecT ();
+  self->tile_badge_alpha.~DoubleVecT ();
+  self->tile_dot_alpha.~DoubleVecT ();
+  self->tile_hover_alpha.~DoubleVecT ();
+  self->tile_appear_progress.~DoubleVecT ();
   self->tile_anim_dx.~DoubleVecT ();
   self->tile_rects.~RectVecT ();
   self->apps.~DashAppVecT ();
@@ -2540,7 +2903,13 @@ overview_dash_set_apps_active (GtkWidget *dash, bool active)
   WinomeDash *self = WINOME_DASH (dash);
   if (self->show_apps_active != active) {
     self->show_apps_active = active;
-    gtk_widget_queue_draw (dash);
+    const WinomeConfig &cfg = get_config ();
+    if (gtk_widget_get_mapped (dash) && cfg.animations_enabled) {
+      ensure_dash_drag_anim_running (self);
+    } else {
+      self->show_apps_active_alpha = active ? 1.0 : 0.0;
+      gtk_widget_queue_draw (dash);
+    }
   }
 }
 
@@ -2926,6 +3295,8 @@ overview_dash_clear_transient_states (GtkWidget *dash)
   if (self->hover_index != -1 || self->pressed_index != -1) {
     self->hover_index = -1;
     self->pressed_index = -1;
+    std::fill (self->tile_hover_alpha.begin (), self->tile_hover_alpha.end (),
+               0.0);
     gtk_widget_queue_draw (dash);
   }
 }
@@ -2954,6 +3325,11 @@ static gboolean
 apply_async_dash_icons_idle (gpointer user_data)
 {
   auto *holder = static_cast<std::shared_ptr<DashAsyncIconBatch> *> (user_data);
+  if (overview_is_animating ()) {
+    g_timeout_add_full (G_PRIORITY_LOW, 60, apply_async_dash_icons_idle, holder,
+                        nullptr);
+    return G_SOURCE_REMOVE;
+  }
   std::shared_ptr<DashAsyncIconBatch> batch = std::move (*holder);
   delete holder;
   if (!batch)
@@ -3018,6 +3394,78 @@ overview_dash_repopulate (
   hide_label (self);
   self->hover_index = -1;
   self->pressed_index = -1;
+
+  // Snapshot previous Dash geometry & icons BEFORE clearing so live
+  // repopulates (pin/unpin, app launch/close, icon-size tier shift) animate
+  // smoothly (200ms GNOME dash.js transitions) instead of hard-cutting (#69).
+  const WinomeConfig &anim_cfg = get_config ();
+  const bool can_animate =
+      self->has_initial_layout && gtk_widget_get_mapped (dash) &&
+      self->last_monitor == monitor && anim_cfg.animations_enabled;
+  struct OldDashItem {
+    std::string id;
+    double cx_rel = 0.0;
+    double tile_size = 76.0;
+    double appear_progress = 1.0;
+    double hover_alpha = 0.0;
+    double dot_alpha = 0.0;
+    double badge_alpha = 0.0;
+    GdkTexture *icon_ref = nullptr;
+    bool matched = false;
+  };
+  std::vector<OldDashItem> old_items;
+  double old_pill_w_cur =
+      (self->pill_w_cur > 1.0) ? self->pill_w_cur : static_cast<double> (self->pill_w);
+  double old_pill_h_cur =
+      (self->pill_h_cur > 1.0) ? self->pill_h_cur : static_cast<double> (self->pill_h);
+  double old_icon_size_cur =
+      (self->icon_size_cur > 1.0) ? self->icon_size_cur
+                                  : static_cast<double> (self->icon_size);
+  const double old_pill_cx = self->pill_x + self->pill_w * 0.5;
+  double old_sep_rel = -1e9;
+  double old_show_apps_cx_rel = 0.0;
+  bool has_old_show_apps = false;
+  if (can_animate) {
+    if (self->separator_x >= 0)
+      old_sep_rel = self->separator_x + self->sep_anim_dx - old_pill_cx;
+    old_items.reserve (self->apps.size ());
+    for (size_t i = 0; i < self->apps.size () && i < self->tile_rects.size ();
+         ++i) {
+      OldDashItem oi;
+      oi.id = self->apps[i].id;
+      const double dx =
+          (i < self->tile_anim_dx.size ()) ? self->tile_anim_dx[i] : 0.0;
+      oi.cx_rel = self->tile_rects[i].x + dx + self->tile_rects[i].w * 0.5 -
+                  old_pill_cx;
+      oi.tile_size = self->tile_rects[i].w;
+      oi.appear_progress = (i < self->tile_appear_progress.size ())
+                               ? self->tile_appear_progress[i]
+                               : 1.0;
+      oi.hover_alpha = (i < self->tile_hover_alpha.size ())
+                           ? self->tile_hover_alpha[i]
+                           : 0.0;
+      oi.dot_alpha = (i < self->tile_dot_alpha.size ())
+                         ? self->tile_dot_alpha[i]
+                         : (!self->apps[i].windows.empty () ? 1.0 : 0.0);
+      oi.badge_alpha = (i < self->tile_badge_alpha.size ())
+                           ? self->tile_badge_alpha[i]
+                           : ((self->apps[i].unread_count > 0) ? 1.0 : 0.0);
+      if (self->apps[i].icon != nullptr)
+        oi.icon_ref = GDK_TEXTURE (g_object_ref (self->apps[i].icon));
+      old_items.push_back (std::move (oi));
+    }
+    if (!self->tile_rects.empty () &&
+        self->tile_rects.size () > self->apps.size ()) {
+      const size_t sa = self->apps.size ();
+      const double dx =
+          (sa < self->tile_anim_dx.size ()) ? self->tile_anim_dx[sa] : 0.0;
+      old_show_apps_cx_rel =
+          self->tile_rects[sa].x + dx + self->tile_rects[sa].w * 0.5 -
+          old_pill_cx;
+      has_old_show_apps = true;
+    }
+  }
+
   self->last_monitor = monitor;
   self->last_max_height = max_height;
   self->last_active_desktop = active_desktop;
@@ -3452,7 +3900,110 @@ overview_dash_repopulate (
   const int prev_pill_w = self->pill_w;
   const int prev_pill_h = self->pill_h;
   recompute_layout (self);
+  self->has_initial_layout = true;
   self->pressed_index = -1;
+
+  bool need_anim = false;
+  if (!can_animate) {
+    self->pill_w_cur = static_cast<double> (self->pill_w);
+    self->pill_h_cur = static_cast<double> (self->pill_h);
+    self->icon_size_cur = static_cast<double> (self->icon_size);
+    self->show_apps_active_alpha = self->show_apps_active ? 1.0 : 0.0;
+    clear_leaving_icons (self);
+  } else {
+    self->pill_w_cur = old_pill_w_cur;
+    self->pill_h_cur = old_pill_h_cur;
+    self->icon_size_cur = old_icon_size_cur;
+    if (std::abs (self->pill_w_cur - self->pill_w) > 0.35 ||
+        std::abs (self->pill_h_cur - self->pill_h) > 0.35 ||
+        std::abs (self->icon_size_cur - self->icon_size) > 0.25) {
+      need_anim = true;
+    }
+
+    const double new_pill_cx = self->pill_x + self->pill_w * 0.5;
+    for (size_t i = 0; i < self->apps.size () && i < self->tile_rects.size ();
+         ++i) {
+      OldDashItem *match = nullptr;
+      for (OldDashItem &oi : old_items) {
+        if (!oi.matched && oi.id == self->apps[i].id) {
+          oi.matched = true;
+          match = &oi;
+          break;
+        }
+      }
+      if (match != nullptr) {
+        const double new_cx_rel =
+            self->tile_rects[i].x + self->tile_rects[i].w * 0.5 - new_pill_cx;
+        const double flip_dx = match->cx_rel - new_cx_rel;
+        if (std::abs (flip_dx) > 0.35) {
+          self->tile_anim_dx[i] = flip_dx;
+          need_anim = true;
+        }
+        self->tile_appear_progress[i] = match->appear_progress;
+        self->tile_hover_alpha[i] = match->hover_alpha;
+        self->tile_dot_alpha[i] = match->dot_alpha;
+        self->tile_badge_alpha[i] = match->badge_alpha;
+        const double target_dot = !self->apps[i].windows.empty () ? 1.0 : 0.0;
+        const double target_badge =
+            (self->apps[i].unread_count > 0) ? 1.0 : 0.0;
+        if (match->appear_progress < 0.999 || match->hover_alpha > 0.005 ||
+            std::abs (match->dot_alpha - target_dot) > 0.005 ||
+            std::abs (match->badge_alpha - target_badge) > 0.005) {
+          need_anim = true;
+        }
+      } else {
+        // Brand-new app entering the Dash: smooth 200ms scale & fade in.
+        self->tile_appear_progress[i] = 0.0;
+        self->tile_dot_alpha[i] = !self->apps[i].windows.empty () ? 1.0 : 0.0;
+        self->tile_badge_alpha[i] =
+            (self->apps[i].unread_count > 0) ? 1.0 : 0.0;
+        need_anim = true;
+      }
+    }
+
+    // FLIP glide for the trailing Show Apps button.
+    const size_t sa = self->apps.size ();
+    if (has_old_show_apps && sa < self->tile_rects.size ()) {
+      const double new_sa_rel =
+          self->tile_rects[sa].x + self->tile_rects[sa].w * 0.5 - new_pill_cx;
+      const double sa_dx = old_show_apps_cx_rel - new_sa_rel;
+      if (std::abs (sa_dx) > 0.35) {
+        self->tile_anim_dx[sa] = sa_dx;
+        need_anim = true;
+      }
+    }
+
+    // FLIP glide for the pinned/running separator.
+    if (self->separator_x >= 0 && old_sep_rel > -1e8) {
+      const double new_sep_rel = self->separator_x - new_pill_cx;
+      const double sep_dx = old_sep_rel - new_sep_rel;
+      if (std::abs (sep_dx) > 0.35) {
+        self->sep_anim_dx = sep_dx;
+        need_anim = true;
+      }
+    }
+
+    // Any unmatched previous app becomes a 200ms shrinking LeavingDashIcon.
+    for (OldDashItem &oi : old_items) {
+      if (!oi.matched && oi.icon_ref != nullptr) {
+        LeavingDashIcon li;
+        li.icon = oi.icon_ref;
+        oi.icon_ref = nullptr;
+        li.cx_from_center = oi.cx_rel;
+        li.tile_size = oi.tile_size;
+        li.progress = std::max (0.1, oi.appear_progress);
+        self->leaving_icons.push_back (li);
+        need_anim = true;
+      }
+      if (oi.icon_ref != nullptr) {
+        g_object_unref (oi.icon_ref);
+        oi.icon_ref = nullptr;
+      }
+    }
+    if (!self->leaving_icons.empty ())
+      need_anim = true;
+  }
+
   if (self->hover_index >= static_cast<int> (self->tile_rects.size ()) ||
       self->pill_w != prev_pill_w || self->pill_h != prev_pill_h) {
     self->hover_index = -1;
@@ -3460,7 +4011,9 @@ overview_dash_repopulate (
   }
   if (self->pill_w != prev_pill_w || self->pill_h != prev_pill_h)
     gtk_widget_queue_resize (dash);
-  else
+  if (need_anim)
+    ensure_dash_drag_anim_running (self);
+  else if (self->pill_w == prev_pill_w && self->pill_h == prev_pill_h)
     gtk_widget_queue_draw (dash);
 }
 

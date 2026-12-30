@@ -226,6 +226,14 @@ inline WinKeyComboAction classify_win_key_combo(unsigned vk,
                         : WinKeyComboAction::WorkspaceNext;
   }
 
+  // GNOME Shell 40+ horizontal workspace shortcut: Super+Alt+Left/Right
+  // (plus optional Shift to carry the focused window; unused by Windows).
+  if (!win_already_injected && !ctrl_held && alt_held &&
+      (vk == 0x25 /* VK_LEFT */ || vk == 0x27 /* VK_RIGHT */)) {
+    return (vk == 0x25) ? WinKeyComboAction::WorkspacePrev
+                        : WinKeyComboAction::WorkspaceNext;
+  }
+
   if (ctrl_held && !alt_held &&
       (vk == 0x25 /* VK_LEFT */ || vk == 0x27 /* VK_RIGHT */ ||
        vk == 'D' || vk == 0x73 /* VK_F4 */)) {

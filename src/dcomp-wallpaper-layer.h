@@ -19,9 +19,12 @@
 
 #ifndef WINOME_NO_GLIB
 #include <cairo.h>
+#include <gdk/gdk.h>
 #else
 struct _cairo_surface;
 using cairo_surface_t = _cairo_surface;
+struct _GdkTexture;
+using GdkTexture = _GdkTexture;
 #endif
 
 namespace winome {
@@ -345,11 +348,13 @@ inline std::vector<DCompRootLayerAnchor> dcomp_root_layer_anchor_order() {
 class DCompOverviewChromeHost {
  public:
   enum class Slot : uint8_t {
-    ThumbBadges = 0,
-    DashLabel = 1,
-    Caption = 2,
-    Icon = 3,
-    Count = 4,
+    WindowBorder = 0,
+    ThumbBadges = 1,
+    DashLabel = 2,
+    Caption = 3,
+    Icon = 4,
+    DragIcon = 5,
+    Count = 6,
   };
 
   DCompOverviewChromeHost();
@@ -408,6 +413,24 @@ class DCompFadeOverlay {
   struct Impl;
   Impl* impl_ = nullptr;
 };
+
+// Global L1/L5 GPU icon drag-ghost helpers backed by DCompOverviewChromeHost
+// (Item #67 Scheme 1): renders dragged App Grid / Dash / Search icons strictly
+// above L6a (workspace cards & main DWM thumbnails), L6b (live wallpaper),
+// L6c (top thumbs & mini DWM thumbnails), and L5 (folder dialogs) across all
+// monitors with zero extra HWNDs.
+void dcomp_chrome_register_global_host(DCompOverviewChromeHost* host);
+bool dcomp_drag_icon_ghost_set_surface(cairo_surface_t* cairo_surface);
+bool dcomp_drag_icon_ghost_set_texture(GdkTexture* texture,
+                                       int icon_px,
+                                       int scale);
+bool dcomp_drag_icon_ghost_show(int screen_cx,
+                                int screen_cy,
+                                int phys_w,
+                                int phys_h,
+                                float opacity = 1.0f);
+void dcomp_drag_icon_ghost_hide();
+bool dcomp_drag_icon_ghost_is_available();
 
 // Commit pending DirectComposition visual updates across all monitors in one
 // atomic GPU call (used after batched update_cards(..., /*commit=*/false)).

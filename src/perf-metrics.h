@@ -141,6 +141,17 @@ class FrameTimeTracker {
 void perf_record_overview_frame_stats(const FrameTimeTracker::Stats& stats);
 FrameTimeTracker::Stats perf_get_overview_frame_stats();
 
+// Lock-free global indicator set while any Overview / App Grid / swipe
+// animation is active on the GTK main thread, allowing low-level modules
+// (including those linked into unit tests) to defer non-urgent periodic work
+// without depending on overview.h.
+void perf_set_shell_animating(bool animating);
+bool perf_is_shell_animating();
+
+// Lightweight diagnostic hook: records and logs main-thread callbacks whose
+// synchronous duration exceeds 8ms (rate-limited to avoid log storms).
+void perf_note_main_thread_stall(const char* source, double elapsed_ms);
+
 // --- Subsystem ABI probe & circuit-breaker registry --------------------------
 
 enum class SubsystemId {

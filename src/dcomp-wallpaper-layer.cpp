@@ -2566,6 +2566,7 @@ struct DCompOverviewChromeHost::Impl {
   HWND hwnd = nullptr;
   RECT bounds{};
   bool hwnd_visible = false;
+  bool promoted_to_l1 = false;
   IDCompositionTarget* target = nullptr;
   IDCompositionVisual* root_visual = nullptr;
   SlotState slots[kSlotCount]{};
@@ -2699,16 +2700,23 @@ struct DCompOverviewChromeHost::Impl {
 
     sd.dcomp_dev->Commit();
 
+    const bool want_l1 =
+        slots[static_cast<size_t>(DCompOverviewChromeHost::Slot::DragIcon)].visible;
     const bool bounds_changed = !EqualRect(&bounds, &u);
     const bool need_show = !hwnd_visible || !IsWindowVisible(hwnd);
+    const bool band_changed = (want_l1 != promoted_to_l1);
     bounds = u;
-    if (allow_layer_commit && need_show) {
+    if ((allow_layer_commit && need_show) || band_changed) {
       HMONITOR mon = MonitorFromRect(&u, MONITOR_DEFAULTTONEAREST);
       ShellLayerManager::instance().place_and_commit(
-          hwnd, ShellLayerBand::L5_OverviewChrome, mon, &u,
-          /*show_window=*/true, /*activate=*/false,
-          shell_layer_sub::kL5Icon, /*bump_activation=*/false);
+          hwnd,
+          want_l1 ? ShellLayerBand::L1_EmergencyModal
+                  : ShellLayerBand::L5_OverviewChrome,
+          mon, &u, /*show_window=*/true, /*activate=*/false,
+          want_l1 ? shell_layer_sub::kL1DragGhost : shell_layer_sub::kL5Icon,
+          /*bump_activation=*/want_l1);
       hwnd_visible = true;
+      promoted_to_l1 = want_l1;
     } else if (bounds_changed || need_show) {
       UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
       if (need_show)
@@ -2735,6 +2743,7 @@ struct DCompOverviewChromeHost::Impl {
       hwnd = nullptr;
     }
     hwnd_visible = false;
+    promoted_to_l1 = false;
     bounds = RECT{};
   }
 };
@@ -2886,6 +2895,157 @@ HWND DCompOverviewChromeHost::hwnd() const {
 void DCompOverviewChromeHost::destroy() {
   if (impl_ != nullptr)
     impl_->destroy_all();
+}
+
+namespace {
+DCompOverviewChromeHost* g_global_chrome_host = nullptr;
+int g_drag_icon_surf_w = 0;
+int g_drag_icon_surf_h = 0;
+}  // namespace
+
+void dcomp_chrome_register_global_host(DCompOverviewChromeHost* host) {
+  g_global_chrome_host = host;
+  if (host == nullptr) {
+    g_drag_icon_surf_w = 0;
+    g_drag_icon_surf_h = 0;
+  }
+}
+
+bool dcomp_drag_icon_ghost_is_available() {
+  return g_global_chrome_host != nullptr;
+}
+
+bool dcomp_drag_icon_ghost_set_surface(cairo_surface_t* cairo_surface) {
+  if (g_global_chrome_host == nullptr || cairo_surface == nullptr)
+    return false;
+#ifndef WINOME_NO_GLIB
+  const int sw = cairo_image_surface_get_width(cairo_surface);
+  const int sh = cairo_image_surface_get_height(cairo_surface);
+  if (sw <= 0 || sh <= 0)
+    return false;
+  if (!g_global_chrome_host->set_slot_surface(
+          DCompOverviewChromeHost::Slot::DragIcon, cairo_surface)) {
+    return false;
+  }
+  g_drag_icon_surf_w = sw;
+  g_drag_icon_surf_h = sh;
+  return true;
+#else
+  (void)cairo_surface;
+  return false;
+#endif
+}
+
+bool dcomp_drag_icon_ghost_set_texture(GdkTexture* texture,
+                                       int icon_px,
+                                       int scale) {
+#ifndef WINOME_NO_GLIB
+  if (g_global_chrome_host == nullptr || texture == nullptr || icon_px <= 0)
+    return false;
+  const int tw = gdk_texture_get_width(texture);
+  const int th = gdk_texture_get_height(texture);
+  if (tw <= 0 || th <= 0)
+    return false;
+  const int sc = std::max(scale, 1);
+  const int pad = 6 * sc;
+  const int total = icon_px + 2 * pad;
+
+  cairo_surface_t* src =
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, tw, th);
+  if (src == nullptr || cairo_surface_status(src) != CAIRO_STATUS_SUCCESS) {
+    if (src != nullptr)
+      cairo_surface_destroy(src);
+    return false;
+  }
+  gdk_texture_download(texture, cairo_image_surface_get_data(src),
+                       static_cast<gsize>(cairo_image_surface_get_stride(src)));
+  cairo_surface_mark_dirty(src);
+
+  cairo_surface_t* dst =
+      cairo_image_surface_create(CAIRO_FORMAT_ARGB32, total, total);
+  if (dst == nullptr || cairo_surface_status(dst) != CAIRO_STATUS_SUCCESS) {
+    cairo_surface_destroy(src);
+    if (dst != nullptr)
+      cairo_surface_destroy(dst);
+    return false;
+  }
+
+  cairo_t* cr = cairo_create(dst);
+  cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+  cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.0);
+  cairo_paint(cr);
+  cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+
+  const double sx = static_cast<double>(icon_px) / static_cast<double>(tw);
+  const double sy = static_cast<double>(icon_px) / static_cast<double>(th);
+  const double fit = std::min(sx, sy);
+  const double dw = tw * fit;
+  const double dh = th * fit;
+  const double ox = pad + (icon_px - dw) * 0.5;
+  const double oy = pad + (icon_px - dh) * 0.5;
+
+  // Soft GNOME-style lift drop shadow under the dragged icon.
+  const double dy_off = 2.0 * sc;
+  const double spread = 1.5 * sc;
+  const struct {
+    double dx, dy, alpha;
+  } passes[] = {
+      {-spread, dy_off, 0.09},
+      {spread, dy_off, 0.09},
+      {0.0, dy_off + spread, 0.14},
+      {0.0, dy_off, 0.22},
+  };
+  for (const auto& sp : passes) {
+    cairo_save(cr);
+    cairo_translate(cr, ox + sp.dx, oy + sp.dy);
+    cairo_scale(cr, fit, fit);
+    cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, sp.alpha);
+    cairo_mask_surface(cr, src, 0.0, 0.0);
+    cairo_restore(cr);
+  }
+
+  cairo_save(cr);
+  cairo_translate(cr, ox, oy);
+  cairo_scale(cr, fit, fit);
+  cairo_set_source_surface(cr, src, 0.0, 0.0);
+  cairo_pattern_set_filter(cairo_get_source(cr), CAIRO_FILTER_GOOD);
+  cairo_paint(cr);
+  cairo_restore(cr);
+
+  cairo_destroy(cr);
+  cairo_surface_destroy(src);
+
+  const bool ok = dcomp_drag_icon_ghost_set_surface(dst);
+  cairo_surface_destroy(dst);
+  return ok;
+#else
+  (void)texture;
+  (void)icon_px;
+  (void)scale;
+  return false;
+#endif
+}
+
+bool dcomp_drag_icon_ghost_show(int screen_cx,
+                                int screen_cy,
+                                int phys_w,
+                                int phys_h,
+                                float opacity) {
+  if (g_global_chrome_host == nullptr)
+    return false;
+  const int w = (phys_w > 0) ? phys_w : g_drag_icon_surf_w;
+  const int h = (phys_h > 0) ? phys_h : g_drag_icon_surf_h;
+  if (w <= 0 || h <= 0)
+    return false;
+  return g_global_chrome_host->show_slot(
+      DCompOverviewChromeHost::Slot::DragIcon,
+      screen_cx - w / 2, screen_cy - h / 2, w, h, opacity);
+}
+
+void dcomp_drag_icon_ghost_hide() {
+  if (g_global_chrome_host != nullptr) {
+    g_global_chrome_host->hide_slot(DCompOverviewChromeHost::Slot::DragIcon);
+  }
 }
 
 void dcomp_wallpaper_clear_surface_cache() {

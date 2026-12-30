@@ -323,6 +323,9 @@ if (m_search_mode) {
   return;
 }
 if (m_app_grid_mode && m_app_grid != nullptr) {
+  // Never launch a background main-grid app while an App Folder dialog is open.
+  if (m_folder_dialog_open)
+    return;
   AllowSetForegroundWindow (ASFW_ANY);
   if (app_grid_launch_first (m_app_grid)) {
     overview_discard_restore_focus ();
@@ -331,10 +334,126 @@ if (m_app_grid_mode && m_app_grid != nullptr) {
   return;
 }
 if (!m_slots.empty ()) {
+  const int active_ws = std::max (m_desktop_active, 0);
+  int pick = -1;
+  if (m_kb_focus_slot >= 0 &&
+      m_kb_focus_slot < static_cast<int> (m_slots.size ()) &&
+      m_slots[m_kb_focus_slot].desktop_index == active_ws &&
+      IsWindow (m_slots[m_kb_focus_slot].target)) {
+    pick = m_kb_focus_slot;
+  } else if (m_hover_index >= 0 &&
+             m_hover_index < static_cast<int> (m_slots.size ()) &&
+             m_slots[m_hover_index].desktop_index == active_ws &&
+             IsWindow (m_slots[m_hover_index].target)) {
+    pick = m_hover_index;
+  } else {
+    for (int i = 0; i < static_cast<int> (m_slots.size ()); ++i) {
+      if (m_slots[i].desktop_index == active_ws && IsWindow (m_slots[i].target)) {
+        pick = i;
+        break;
+      }
+    }
+    if (pick < 0)
+      pick = 0;
+  }
   overview_activate_window_and_close (
-      m_slots[0].target, m_slots[0].desktop_index, "search-enter-window");
+      m_slots[pick].target, m_slots[pick].desktop_index, "search-enter-window");
   return;
 }
+}
+
+bool OverviewView::navigate_window_picker_key (guint keyval)
+{
+if (m_search_mode || m_app_grid_mode || !m_search_raw_text.empty () ||
+    m_search_preedit_active || m_target_state != ControlsState::WINDOW_PICKER ||
+    m_anim.source != 0 || m_switch_source != 0 || is_any_swipe_active () ||
+    m_slots.empty ()) {
+  return false;
+}
+const bool is_arrow =
+    keyval == GDK_KEY_Left || keyval == GDK_KEY_Right ||
+    keyval == GDK_KEY_Up || keyval == GDK_KEY_Down;
+if (!is_arrow)
+  return false;
+
+const int active_ws = std::max (m_desktop_active, 0);
+std::vector<int> candidates;
+candidates.reserve (m_slots.size ());
+for (int i = 0; i < static_cast<int> (m_slots.size ()); ++i) {
+  if (m_slots[i].desktop_index == active_ws && IsWindow (m_slots[i].target))
+    candidates.push_back (i);
+}
+if (candidates.empty ())
+  return false;
+
+auto slot_center = [this] (int idx, double *cx, double *cy) {
+  const RECT &r = m_slots[idx].rect;
+  *cx = 0.5 * (static_cast<double> (r.left) + r.right);
+  *cy = 0.5 * (static_cast<double> (r.top) + r.bottom);
+};
+
+int cur = -1;
+if (m_kb_focus_slot >= 0 &&
+    m_kb_focus_slot < static_cast<int> (m_slots.size ()) &&
+    m_slots[m_kb_focus_slot].desktop_index == active_ws) {
+  cur = m_kb_focus_slot;
+} else if (m_hover_index >= 0 &&
+           m_hover_index < static_cast<int> (m_slots.size ()) &&
+           m_slots[m_hover_index].desktop_index == active_ws) {
+  cur = m_hover_index;
+}
+
+int best = -1;
+if (cur < 0) {
+  // First arrow press: select top-leftmost (Right/Down) or bottom-rightmost (Left/Up).
+  const bool want_last = (keyval == GDK_KEY_Left || keyval == GDK_KEY_Up);
+  best = candidates[0];
+  double bx = 0.0, by = 0.0;
+  slot_center (best, &bx, &by);
+  for (int idx : candidates) {
+    double cx = 0.0, cy = 0.0;
+    slot_center (idx, &cx, &cy);
+    const double bscore = by * 10.0 + bx;
+    const double cscore = cy * 10.0 + cx;
+    if (want_last ? (cscore > bscore) : (cscore < bscore)) {
+      best = idx;
+      bx = cx;
+      by = cy;
+    }
+  }
+} else {
+  double cx = 0.0, cy = 0.0;
+  slot_center (cur, &cx, &cy);
+  double best_score = 1e18;
+  for (int idx : candidates) {
+    if (idx == cur)
+      continue;
+    double tx = 0.0, ty = 0.0;
+    slot_center (idx, &tx, &ty);
+    const double dx = tx - cx;
+    const double dy = ty - cy;
+    double score = 1e18;
+    if (keyval == GDK_KEY_Right && dx > 8.0)
+      score = dx + 2.2 * std::abs (dy);
+    else if (keyval == GDK_KEY_Left && dx < -8.0)
+      score = -dx + 2.2 * std::abs (dy);
+    else if (keyval == GDK_KEY_Down && dy > 8.0)
+      score = dy + 2.2 * std::abs (dx);
+    else if (keyval == GDK_KEY_Up && dy < -8.0)
+      score = -dy + 2.2 * std::abs (dx);
+    if (score < best_score) {
+      best_score = score;
+      best = idx;
+    }
+  }
+  if (best < 0)
+    best = cur;
+}
+
+m_kb_focus_slot = best;
+set_hover (best, false);
+hover_layout_chrome ();
+return true;
 }
 
 bool OverviewView::handle_overview_nav_key (guint keyval, GdkModifierType state)
@@ -353,13 +472,31 @@ if (m_search_mode && m_search_view != nullptr) {
   }
 }
 if (m_app_grid_mode && m_app_grid != nullptr && m_search_raw_text.empty () &&
-    !m_search_preedit_active &&
-    (keyval == GDK_KEY_Home || keyval == GDK_KEY_End)) {
-  if (keyval == GDK_KEY_Home)
-    app_grid_first_page (m_app_grid);
-  else
-    app_grid_last_page (m_app_grid);
-  return true;
+    !m_search_preedit_active) {
+  if (app_grid_navigate_key (m_app_grid, keyval, state))
+    return true;
+  if (!m_folder_dialog_open && keyval == GDK_KEY_Up) {
+    // Stepping Up off the top App Grid row returns focus cleanly to search.
+    focus_overview_window (false);
+    return true;
+  }
+  if (m_folder_dialog_open) {
+    if (keyval == GDK_KEY_Home || keyval == GDK_KEY_End)
+      return true;
+    return false;
+  }
+  if (keyval == GDK_KEY_Home || keyval == GDK_KEY_End) {
+    if (keyval == GDK_KEY_Home)
+      app_grid_first_page (m_app_grid);
+    else
+      app_grid_last_page (m_app_grid);
+    return true;
+  }
+}
+if (!m_search_mode && !m_app_grid_mode && m_search_raw_text.empty () &&
+    !m_search_preedit_active) {
+  if (navigate_window_picker_key (keyval))
+    return true;
 }
 return false;
 }
@@ -391,6 +528,21 @@ if (keyval == GDK_KEY_Escape) {
 }
 if (handle_overview_nav_key (keyval, state))
   return GDK_EVENT_STOP;
+if (!m_search_mode && !m_app_grid_mode && m_search_raw_text.empty () &&
+    !m_search_preedit_active && keyval == GDK_KEY_Delete) {
+  const int active_ws = std::max (m_desktop_active, 0);
+  int idx = (m_kb_focus_slot >= 0) ? m_kb_focus_slot : m_hover_index;
+  if (idx >= 0 && idx < static_cast<int> (m_slots.size ()) &&
+      m_slots[idx].desktop_index == active_ws &&
+      IsWindow (m_slots[idx].target)) {
+    HWND target = m_slots[idx].target;
+    if (!PostMessageW (target, WM_CLOSE, 0, 0))
+      PostMessageW (target, WM_SYSCOMMAND, SC_CLOSE, 0);
+    set_hover (-1, true);
+    schedule_delayed_rebuild (250, target);
+    return GDK_EVENT_STOP;
+  }
+}
 if ((state & GDK_CONTROL_MASK) && (state & GDK_SHIFT_MASK) &&
     (keyval == GDK_KEY_n || keyval == GDK_KEY_N)) {
   on_thumb_add_desktop (nullptr);
@@ -400,6 +552,11 @@ if (keyval == GDK_KEY_Page_Up || keyval == GDK_KEY_Page_Down) {
   if (m_search_mode || m_search_preedit_active)
     return GDK_EVENT_PROPAGATE;
   if (m_app_grid_mode && m_app_grid != nullptr) {
+    if (m_folder_dialog_open) {
+      app_grid_folder_step_page (m_app_grid,
+                                 keyval == GDK_KEY_Page_Up ? -1 : 1);
+      return GDK_EVENT_STOP;
+    }
     if (keyval == GDK_KEY_Page_Up)
       app_grid_prev_page (m_app_grid);
     else
