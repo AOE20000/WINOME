@@ -517,6 +517,8 @@ if (t >= 1.0) {
         m_switch_source == 0) {
       m_pending_post_anim_rebuild = false;
       rebuild_now ();
+    } else if (m_anim.source == 0 && m_switch_source == 0) {
+      request_live_window_reconcile_soon (40);
     }
     recheck_overview_search_focus_on_settle ("app-grid");
     return G_SOURCE_REMOVE;
@@ -587,6 +589,8 @@ if (t >= 1.0) {
       m_switch_source == 0) {
     m_pending_post_anim_rebuild = false;
     rebuild_now ();
+  } else if (m_anim.source == 0 && m_switch_source == 0) {
+    request_live_window_reconcile_soon (40);
   }
   if (m_anim.source == 0 && m_switch_source == 0 && !m_search_mode)
     if (g_live_wallpaper_owner == this) live_wallpaper_set_paused (false);

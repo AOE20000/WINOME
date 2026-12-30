@@ -1303,7 +1303,7 @@ if (m_window == nullptr || !gtk_widget_get_visible (m_window) || !m_placed ||
   return G_SOURCE_REMOVE;
 }
 set_hover (slot_at_cursor ());
-populate_deferred_live_stamps_if_needed ();
+request_live_window_reconcile_soon (40);
 recheck_overview_search_focus_on_settle ("settle-hover");
 return G_SOURCE_REMOVE;
 }
@@ -2335,10 +2335,18 @@ if (opening) {
       set_hover (slot_at_cursor ());
   }
 }
+const bool can_reuse_local_global =
+    (shared_snap == nullptr && !is_remote_peek_active () &&
+     enumerate_monitors ().size () <= 1);
+const std::vector<OvWindowInfo> *known_win_ptr =
+    can_reuse_local_global ? &all_windows : nullptr;
+const RECT *known_rect_off =
+    can_reuse_local_global ? &mi.rcMonitor : nullptr;
 if (opening) {
-  sync_live_window_watch (true);
+  sync_live_window_watch (true, shared_snap, known_win_ptr, known_rect_off);
 } else {
-  sync_live_window_stamps_after_rebuild ();
+  sync_live_window_stamps_after_rebuild (shared_snap, known_win_ptr,
+                                         known_rect_off);
 }
 if (debug_get_flags ().zorder_trace)
   dump_zorder (this, "placed");
@@ -2367,6 +2375,10 @@ gboolean OverviewView::overview_place_idle (gpointer user_data)
 {
 (void)user_data;
 m_place_idle_source = 0;
+if (m_window == nullptr || !gtk_widget_get_visible (m_window) || !m_placed ||
+    m_target_state == ControlsState::HIDDEN || !overview_active ()) {
+  return G_SOURCE_REMOVE;
+}
 if (is_open_animating ()) {
   m_pending_post_anim_rebuild = true;
   return G_SOURCE_REMOVE;
@@ -2383,6 +2395,10 @@ gboolean OverviewView::overview_place_opening_idle (gpointer user_data)
 {
 (void)user_data;
 m_place_opening_source = 0;
+if (m_window == nullptr || !gtk_widget_get_visible (m_window) ||
+    !overview_active ()) {
+  return G_SOURCE_REMOVE;
+}
 if (!m_placed)
   place_overview_locked (true);
 else

@@ -8,7 +8,12 @@
 
 #include <windows.h>
 
+#include <vector>
+
 namespace winome {
+
+struct OvWindowInfo;
+struct SharedOpenSnapshot;
 
 struct OverviewLiveWatchCallbacks {
   bool (*any_open) (void) = nullptr;
@@ -23,12 +28,22 @@ struct OverviewLiveWatchCallbacks {
 void overview_live_watch_set_host_callbacks (
     const OverviewLiveWatchCallbacks &cbs);
 
-void start_live_window_watch (void);
+void start_live_window_watch (
+    const SharedOpenSnapshot *shared_snap = nullptr,
+    const std::vector<OvWindowInfo> *known_global_windows = nullptr,
+    const RECT *known_rect_offset = nullptr);
 void stop_live_window_watch (void);
-void sync_live_window_watch (bool refresh_if_already_watching = false);
+void sync_live_window_watch (
+    bool refresh_if_already_watching = false,
+    const SharedOpenSnapshot *shared_snap = nullptr,
+    const std::vector<OvWindowInfo> *known_global_windows = nullptr,
+    const RECT *known_rect_offset = nullptr);
 void mark_ws_switch_settled_for_live_watch (void);
-void populate_deferred_live_stamps_if_needed (void);
-void sync_live_window_stamps_after_rebuild (void);
+void request_live_window_reconcile_soon (unsigned int delay_ms = 60);
+void sync_live_window_stamps_after_rebuild (
+    const SharedOpenSnapshot *shared_snap = nullptr,
+    const std::vector<OvWindowInfo> *known_global_windows = nullptr,
+    const RECT *known_rect_offset = nullptr);
 void refresh_live_window_stamps_if_watching (void);
 
 }  // namespace winome

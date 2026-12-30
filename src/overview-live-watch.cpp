@@ -29,13 +29,14 @@ HWINEVENTHOOK g_live_hook_name = nullptr;      // NAMECHANGE (delayed title read
 HWINEVENTHOOK g_live_hook_cloak = nullptr;     // CLOAKED..UNCLOAKED
 HWINEVENTHOOK g_live_hook_min = nullptr;       // MINIMIZESTART..MINIMIZEEND
 HWINEVENTHOOK g_live_hook_movesize = nullptr;  // MOVESIZEEND (non-linked resize/snap)
-HWINEVENTHOOK g_live_hook_loc = nullptr;       // LOCATIONCHANGE (maximize/style/bounds)
+// Note: NEVER hook EVENT_OBJECT_LOCATIONCHANGE on the GTK main thread — Windows
+// delivers 500-1000Hz OBJID_CURSOR mouse-move events into the UI thread's Win32
+// message queue, starving GdkFrameClock during hot-corner/mouse Overview anims.
 guint g_live_reconcile_timer = 0;
 guint g_live_poll_timer = 0;
 bool g_live_watch_active = false;
 gint64 g_live_last_ws_switch_us = 0;
 gint64 g_live_last_rebuild_us = 0;
-bool g_live_stamps_deferred = false;
 std::vector<OverviewWindowStamp> g_live_window_stamps;
 
 bool
@@ -52,12 +53,6 @@ lw_any_visible_or_animating (void)
 }
 
 bool
-lw_any_animating (void)
-{
-  return g_live_host.any_animating != nullptr && g_live_host.any_animating ();
-}
-
-bool
 lw_any_busy (void)
 {
   return g_live_host.any_busy_for_live_refresh != nullptr &&
@@ -65,18 +60,9 @@ lw_any_busy (void)
 }
 
 std::vector<OverviewWindowStamp>
-capture_live_window_stamps (void)
+build_stamps_from_windows (const std::vector<OvWindowInfo> &windows,
+                           const RECT *rect_offset = nullptr)
 {
-  std::vector<OvWindowInfo> windows;
-  EnumContext ctx{
-      nullptr, RECT{0, 0, 0, 0}, &windows,
-      /*vd_filter=*/false,
-      /*include_cloaked=*/true,
-      /*use_blacklist=*/get_config ().overview_window_blacklist,
-      /*filter_monitor=*/false,
-  };
-  EnumWindows (collect_windows, reinterpret_cast<LPARAM> (&ctx));
-
   constexpr DWORD kFrameStyleMask =
       WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME | WS_POPUP | WS_BORDER;
   std::vector<OverviewWindowStamp> stamps;
@@ -93,9 +79,35 @@ capture_live_window_stamps (void)
         kFrameStyleMask;
     s.workspace = ws::window_workspace (w.hwnd, s.monitor);
     s.frame_rect = w.rect;
+    if (rect_offset != nullptr)
+      OffsetRect (&s.frame_rect, rect_offset->left, rect_offset->top);
     stamps.push_back (s);
   }
   return stamps;
+}
+
+std::vector<OverviewWindowStamp>
+capture_live_window_stamps (
+    const SharedOpenSnapshot *shared_snap = nullptr,
+    const std::vector<OvWindowInfo> *known_global_windows = nullptr,
+    const RECT *known_rect_offset = nullptr)
+{
+  if (shared_snap != nullptr && shared_snap->valid) {
+    return build_stamps_from_windows (shared_snap->global_windows);
+  }
+  if (known_global_windows != nullptr) {
+    return build_stamps_from_windows (*known_global_windows, known_rect_offset);
+  }
+  std::vector<OvWindowInfo> windows;
+  EnumContext ctx{
+      nullptr, RECT{0, 0, 0, 0}, &windows,
+      /*vd_filter=*/false,
+      /*include_cloaked=*/true,
+      /*use_blacklist=*/get_config ().overview_window_blacklist,
+      /*filter_monitor=*/false,
+  };
+  EnumWindows (collect_windows, reinterpret_cast<LPARAM> (&ctx));
+  return build_stamps_from_windows (windows);
 }
 
 bool
@@ -164,11 +176,6 @@ reconcile_live_windows_now (void)
     return;
   }
   std::vector<OverviewWindowStamp> current = capture_live_window_stamps ();
-  if (g_live_stamps_deferred) {
-    g_live_window_stamps = std::move (current);
-    g_live_stamps_deferred = false;
-    return;
-  }
   if (!overview_window_stamps_changed (g_live_window_stamps, current))
     return;
   // Explorer flips DWM_CLOAKED_SHELL (0x2) on windows across desktops right
@@ -224,18 +231,6 @@ on_overview_live_window_event (HWINEVENTHOOK hook G_GNUC_UNUSED,
     // do not alter window membership or preview layout.
     if (event == EVENT_OBJECT_NAMECHANGE)
       return;
-    if (event == EVENT_OBJECT_LOCATIONCHANGE) {
-      // Only debounce geometry/style updates for windows on a monitor that is
-      // NOT covered by an open Overview (non-linked multi-monitor editing
-      // while another display is peeking/showing Overview).
-      HMONITOR wmon = MonitorFromWindow (hwnd, MONITOR_DEFAULTTONEAREST);
-      if (wmon != nullptr &&
-          (g_live_host.has_open_view_on_monitor == nullptr ||
-           !g_live_host.has_open_view_on_monitor (wmon))) {
-        schedule_live_window_reconcile (180);
-      }
-      return;
-    }
     if (event == EVENT_SYSTEM_MOVESIZEEND) {
       schedule_live_window_reconcile (120);
       return;
@@ -283,16 +278,18 @@ mark_ws_switch_settled_for_live_watch (void)
 }
 
 void
-populate_deferred_live_stamps_if_needed (void)
+request_live_window_reconcile_soon (unsigned int delay_ms)
 {
-  if (g_live_watch_active && g_live_stamps_deferred && !lw_any_animating ()) {
-    g_live_window_stamps = capture_live_window_stamps ();
-    g_live_stamps_deferred = false;
-  }
+  if (!g_live_watch_active || !lw_any_open ())
+    return;
+  schedule_live_window_reconcile (delay_ms);
 }
 
 void
-sync_live_window_stamps_after_rebuild (void)
+sync_live_window_stamps_after_rebuild (
+    const SharedOpenSnapshot *shared_snap,
+    const std::vector<OvWindowInfo> *known_global_windows,
+    const RECT *known_rect_offset)
 {
   g_live_last_rebuild_us = g_get_monotonic_time ();
   if (!g_live_watch_active)
@@ -301,26 +298,24 @@ sync_live_window_stamps_after_rebuild (void)
     g_source_remove (g_live_reconcile_timer);
     g_live_reconcile_timer = 0;
   }
-  g_live_stamps_deferred = false;
-  g_live_window_stamps = capture_live_window_stamps ();
+  g_live_window_stamps = capture_live_window_stamps (
+      shared_snap, known_global_windows, known_rect_offset);
 }
 
 void
-start_live_window_watch (void)
+start_live_window_watch (
+    const SharedOpenSnapshot *shared_snap,
+    const std::vector<OvWindowInfo> *known_global_windows,
+    const RECT *known_rect_offset)
 {
   if (g_live_watch_active)
     return;
   g_live_watch_active = true;
-  if (lw_any_animating ()) {
-    // Avoid a redundant synchronous EnumWindows + DWM attribute pass right
-    // inside Overview open setup; WinEvent hooks arm immediately and stamps
-    // materialize once the 250ms open animation settles.
-    g_live_window_stamps.clear ();
-    g_live_stamps_deferred = true;
-  } else {
-    g_live_window_stamps = capture_live_window_stamps ();
-    g_live_stamps_deferred = false;
-  }
+  // Always seed the baseline immediately at placement time (reusing
+  // shared_snap->global_windows or single-monitor all_windows when available
+  // to avoid redundant EnumWindows).
+  g_live_window_stamps = capture_live_window_stamps (
+      shared_snap, known_global_windows, known_rect_offset);
 
   const DWORD flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
   g_live_hook_obj = SetWinEventHook (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE,
@@ -342,20 +337,15 @@ start_live_window_watch (void)
                                           EVENT_SYSTEM_MOVESIZEEND, nullptr,
                                           on_overview_live_window_event, 0, 0,
                                           flags);
-  g_live_hook_loc = SetWinEventHook (EVENT_OBJECT_LOCATIONCHANGE,
-                                     EVENT_OBJECT_LOCATIONCHANGE, nullptr,
-                                     on_overview_live_window_event, 0, 0,
-                                     flags);
   if (g_live_poll_timer == 0)
     g_live_poll_timer = g_timeout_add (750, live_window_poll_cb, nullptr);
-  g_print ("[ov-live] watch start windows=%zu hooks=%d%d%d%d%d%d\n",
+  g_print ("[ov-live] watch start windows=%zu hooks=%d%d%d%d%d\n",
            g_live_window_stamps.size (),
            g_live_hook_obj != nullptr ? 1 : 0,
            g_live_hook_name != nullptr ? 1 : 0,
            g_live_hook_cloak != nullptr ? 1 : 0,
            g_live_hook_min != nullptr ? 1 : 0,
-           g_live_hook_movesize != nullptr ? 1 : 0,
-           g_live_hook_loc != nullptr ? 1 : 0);
+           g_live_hook_movesize != nullptr ? 1 : 0);
 }
 
 void
@@ -391,29 +381,27 @@ stop_live_window_watch (void)
     UnhookWinEvent (g_live_hook_movesize);
     g_live_hook_movesize = nullptr;
   }
-  if (g_live_hook_loc != nullptr) {
-    UnhookWinEvent (g_live_hook_loc);
-    g_live_hook_loc = nullptr;
-  }
   g_live_window_stamps.clear ();
-  g_live_stamps_deferred = false;
   if (was_active)
     g_print ("[ov-live] watch stop\n");
 }
 
 void
-sync_live_window_watch (bool refresh_if_already_watching)
+sync_live_window_watch (
+    bool refresh_if_already_watching,
+    const SharedOpenSnapshot *shared_snap,
+    const std::vector<OvWindowInfo> *known_global_windows,
+    const RECT *known_rect_offset)
 {
   if (lw_any_open ()) {
     const bool was_active = g_live_watch_active;
-    start_live_window_watch ();
+    start_live_window_watch (shared_snap, known_global_windows,
+                             known_rect_offset);
     if (was_active && refresh_if_already_watching) {
-      if (lw_any_animating ()) {
-        g_live_stamps_deferred = true;
-      } else {
-        g_live_stamps_deferred = false;
-        g_live_window_stamps = capture_live_window_stamps ();
-      }
+      // Do NOT overwrite g_live_window_stamps while another view is already
+      // open or re-opening — schedule a reconcile instead so newly created
+      // windows are never absorbed without refreshing open views.
+      schedule_live_window_reconcile (60);
     }
   } else if (!lw_any_visible_or_animating ()) {
     stop_live_window_watch ();

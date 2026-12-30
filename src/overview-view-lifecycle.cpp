@@ -1315,6 +1315,10 @@ void OverviewView::show_view (bool shift_to_grid, bool take_focus, bool defer_re
       }
     }
   } else if (m_placed && m_target_state == ControlsState::HIDDEN) {
+    // Re-entering Overview mid-close (e.g. right after launching an app from
+    // Overview): reverse the close animation cleanly and let the live window
+    // watcher reconcile once the animation settles (rebuilding ONLY if windows
+    // actually changed, avoiding spurious rebuilds & drag-flush races).
     const int cur_ws = ws::active_for_monitor (resolve_monitor ());
     m_opening_in_progress = true;
     if (!defer_reveal) {
@@ -1327,6 +1331,7 @@ void OverviewView::show_view (bool shift_to_grid, bool take_focus, bool defer_re
       } else {
         start_state_transition (m_pending_show_state, kOpenMs);
       }
+      sync_live_window_watch (true);
       if (m_cloaked_for_open)
         arm_uncloak_after_paint ();
       if (cur_ws >= 0 && cur_ws != m_desktop_active) {
@@ -1372,10 +1377,13 @@ void OverviewView::hide_view (bool skip_restack)
       !m_ws_peek_out_cur.empty ();
   cancel_active_swipes ();
   cancel_touch_long_press ();
+  cancel_pending_place_idles ();
+  cancel_delayed_rebuild ();
   m_wmptr_lp_menu_opened = false;
   m_last_thumbs_indicator_pos = -1.0;
   m_opening_in_progress = false;
   m_pending_post_anim_rebuild = false;
+  m_pending_post_drag_rebuild = false;
   m_peek_monitor = nullptr;
   m_peek_ws_index = 0;
   m_pending_peek_slide_dir = 0;

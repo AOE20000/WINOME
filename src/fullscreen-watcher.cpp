@@ -37,7 +37,9 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -56,12 +58,21 @@ std::vector<PanelTrackEntry> g_panels;
 bool g_session_locked = false;
 guint g_tick_source = 0;
 HWINEVENTHOOK g_fg_hook = nullptr;
-HWINEVENTHOOK g_loc_hook = nullptr;
 HWINEVENTHOOK g_state_hook = nullptr;
 HWINEVENTHOOK g_movesize_hook = nullptr;
 HWINEVENTHOOK g_hide_hook = nullptr;
 HWINEVENTHOOK g_cloak_hook = nullptr;
 HWINEVENTHOOK g_focus_hook = nullptr;
+
+// Dedicated background thread for EVENT_OBJECT_LOCATIONCHANGE so 500-1000Hz
+// OBJID_CURSOR mouse-move events from Windows never enter or starve the GTK
+// main UI thread's Win32 message queue during hot-corner / Overview animations.
+std::thread g_loc_thread;
+std::atomic<DWORD> g_loc_tid{0};
+std::atomic<bool> g_loc_stopping{false};
+std::atomic<bool> g_loc_idle_queued{false};
+std::atomic<HWND> g_loc_pending_hwnd{nullptr};
+std::atomic<bool> g_loc_has_tracked_fs{false};
 
 struct CachedPidName {
   std::wstring base;
@@ -1553,6 +1564,147 @@ void reassert_primary_workarea_and_styles() {
   }
 }
 
+void sync_bg_loc_tracked_fs_flag() {
+  bool any = false;
+  for (const auto& entry : g_panels) {
+    if (entry.tracked_fs_hwnd != nullptr) {
+      any = true;
+      break;
+    }
+  }
+  g_loc_has_tracked_fs.store(any, std::memory_order_release);
+}
+
+void handle_location_change_on_main(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+  if (hwnd != GetForegroundWindow() && !is_tracked_fullscreen_hwnd(hwnd)) {
+    // Fast-path check for unfocused windows entering fullscreen (e.g. on
+    // another monitor without focus): avoid DWM/evaluation churn for normal
+    // non-fullscreen background moves/resizes.
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+      return;
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r))
+      return;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon == nullptr || !GetMonitorInfoW(mon, &mi))
+      return;
+    if (r.left > mi.rcMonitor.left + 2 || r.top > mi.rcMonitor.top + 2 ||
+        r.right < mi.rcMonitor.right - 2 ||
+        r.bottom < mi.rcMonitor.bottom - 2) {
+      return;
+    }
+    schedule_location_eval();
+    return;
+  }
+  if (is_in_move_size()) {
+    overview_on_external_window_drag_move(hwnd);
+    schedule_drag_trailing_eval();
+    return;
+  }
+  // Coalesce high-frequency non-GUI_INMOVESIZE location storms (e.g.
+  // Chromium/Electron/VS Code custom titlebar drags and window animations).
+  // Also arm a trailing 140ms workarea refit check so Win+Arrow / Snap
+  // Layouts / custom-titlebar drag releases that skip MOVESIZEEND are
+  // immediately kept below the top panel once motion settles.
+  schedule_location_eval();
+  schedule_fg_refit_trailing();
+}
+
+gboolean on_bg_loc_event_idle(gpointer G_GNUC_UNUSED data) {
+  g_loc_idle_queued.store(false, std::memory_order_release);
+  if (g_loc_stopping.load(std::memory_order_acquire))
+    return G_SOURCE_REMOVE;
+  HWND hwnd = g_loc_pending_hwnd.exchange(nullptr, std::memory_order_acq_rel);
+  if (hwnd != nullptr)
+    handle_location_change_on_main(hwnd);
+  return G_SOURCE_REMOVE;
+}
+
+void CALLBACK bg_loc_win_event_proc(HWINEVENTHOOK G_GNUC_UNUSED hook,
+                                    DWORD event,
+                                    HWND hwnd,
+                                    LONG id_object,
+                                    LONG id_child,
+                                    DWORD G_GNUC_UNUSED thread,
+                                    DWORD G_GNUC_UNUSED time) {
+  if (event != EVENT_OBJECT_LOCATIONCHANGE || id_object != OBJID_WINDOW ||
+      id_child != CHILDID_SELF || hwnd == nullptr) {
+    return;
+  }
+  if (g_loc_stopping.load(std::memory_order_acquire))
+    return;
+  const bool is_fg = (hwnd == GetForegroundWindow());
+  if (!is_fg && !g_loc_has_tracked_fs.load(std::memory_order_acquire)) {
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+      return;
+    RECT r{};
+    if (!GetWindowRect(hwnd, &r))
+      return;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (mon == nullptr || !GetMonitorInfoW(mon, &mi))
+      return;
+    if (r.left > mi.rcMonitor.left + 2 || r.top > mi.rcMonitor.top + 2 ||
+        r.right < mi.rcMonitor.right - 2 ||
+        r.bottom < mi.rcMonitor.bottom - 2) {
+      return;
+    }
+  }
+  g_loc_pending_hwnd.store(hwnd, std::memory_order_release);
+  if (!g_loc_idle_queued.exchange(true, std::memory_order_acq_rel)) {
+    g_idle_add(on_bg_loc_event_idle, nullptr);
+  }
+}
+
+void start_bg_loc_hook_thread() {
+  if (g_loc_thread.joinable())
+    return;
+  g_loc_stopping.store(false, std::memory_order_release);
+  g_loc_tid.store(0, std::memory_order_release);
+  g_loc_idle_queued.store(false, std::memory_order_release);
+  g_loc_pending_hwnd.store(nullptr, std::memory_order_release);
+  g_loc_thread = std::thread([]() {
+    MSG dummy{};
+    PeekMessageW(&dummy, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+    g_loc_tid.store(GetCurrentThreadId(), std::memory_order_release);
+    HWINEVENTHOOK hook = SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
+        bg_loc_win_event_proc, 0, 0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    MSG msg{};
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
+    if (hook != nullptr)
+      UnhookWinEvent(hook);
+    g_loc_tid.store(0, std::memory_order_release);
+  });
+}
+
+void stop_bg_loc_hook_thread() {
+  g_loc_stopping.store(true, std::memory_order_release);
+  if (g_loc_thread.joinable()) {
+    for (int i = 0; i < 40; ++i) {
+      DWORD tid = g_loc_tid.load(std::memory_order_acquire);
+      if (tid != 0) {
+        PostThreadMessageW(tid, WM_QUIT, 0, 0);
+        break;
+      }
+      Sleep(5);
+    }
+    g_loc_thread.join();
+  }
+  g_loc_idle_queued.store(false, std::memory_order_release);
+  g_loc_pending_hwnd.store(nullptr, std::memory_order_release);
+  g_loc_has_tracked_fs.store(false, std::memory_order_release);
+}
+
 void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
                                   DWORD event,
                                   HWND hwnd,
@@ -1629,40 +1781,7 @@ void CALLBACK fg_win_event_proc(HWINEVENTHOOK hook G_GNUC_UNUSED,
     return;
   }
   if (event == EVENT_OBJECT_LOCATIONCHANGE) {
-    if (hwnd != GetForegroundWindow() && !is_tracked_fullscreen_hwnd(hwnd)) {
-      // Fast-path check for unfocused windows entering fullscreen (e.g. on
-      // another monitor without focus): avoid DWM/evaluation churn for normal
-      // non-fullscreen background moves/resizes.
-      if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
-        return;
-      RECT r{};
-      if (!GetWindowRect(hwnd, &r))
-        return;
-      HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL);
-      MONITORINFO mi{};
-      mi.cbSize = sizeof(mi);
-      if (mon == nullptr || !GetMonitorInfoW(mon, &mi))
-        return;
-      if (r.left > mi.rcMonitor.left + 2 || r.top > mi.rcMonitor.top + 2 ||
-          r.right < mi.rcMonitor.right - 2 ||
-          r.bottom < mi.rcMonitor.bottom - 2) {
-        return;
-      }
-      schedule_location_eval();
-      return;
-    }
-    if (is_in_move_size()) {
-      overview_on_external_window_drag_move(hwnd);
-      schedule_drag_trailing_eval();
-      return;
-    }
-    // Coalesce high-frequency non-GUI_INMOVESIZE location storms (e.g.
-    // Chromium/Electron/VS Code custom titlebar drags and window animations).
-    // Also arm a trailing 140ms workarea refit check so Win+Arrow / Snap
-    // Layouts / custom-titlebar drag releases that skip MOVESIZEEND are
-    // immediately kept below the top panel once motion settles.
-    schedule_location_eval();
-    schedule_fg_refit_trailing();
+    handle_location_change_on_main(hwnd);
     return;
   }
   // Evaluate fullscreen state FIRST so returning focus from Overview to a
@@ -1863,6 +1982,7 @@ void evaluate_fullscreen_state_impl(bool immediate_hide) {
         entry.hysteresis.pending_hide_deadline_ms < 0) {
       entry.tracked_fs_hwnd = nullptr;
     }
+    sync_bg_loc_tracked_fs_flag();
 
     if (entry.hysteresis.pending_unhide_deadline_ms >= 0) {
       if (earliest_unhide_ms < 0 ||
@@ -2073,6 +2193,7 @@ void prehide_panel_for_fullscreen_target(HWND target_hwnd,
     HMONITOR pmon = MonitorFromWindow(entry.hwnd, MONITOR_DEFAULTTONEAREST);
     if (pmon == fs_mon) {
       entry.tracked_fs_hwnd = target_hwnd;
+      sync_bg_loc_tracked_fs_flag();
       entry.hysteresis.pending_hide_deadline_ms = -1;
       entry.hysteresis.pending_hide_mon = nullptr;
       entry.hysteresis.pending_unhide_deadline_ms = -1;
@@ -2246,11 +2367,7 @@ void start_fullscreen_watcher(HWND primary_panel_hwnd) {
         EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
         fg_win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
   }
-  if (g_loc_hook == nullptr) {
-    g_loc_hook = SetWinEventHook(
-        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, nullptr,
-        fg_win_event_proc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
-  }
+  start_bg_loc_hook_thread();
   if (g_state_hook == nullptr) {
     g_state_hook = SetWinEventHook(
         EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr,
@@ -2328,10 +2445,7 @@ void stop_fullscreen_watcher(void) {
     UnhookWinEvent(g_fg_hook);
     g_fg_hook = nullptr;
   }
-  if (g_loc_hook != nullptr) {
-    UnhookWinEvent(g_loc_hook);
-    g_loc_hook = nullptr;
-  }
+  stop_bg_loc_hook_thread();
   if (g_state_hook != nullptr) {
     UnhookWinEvent(g_state_hook);
     g_state_hook = nullptr;
