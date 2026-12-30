@@ -5,7 +5,6 @@
 
 #include "app-index.h"
 #include "host-utils.h"
-#include "live-wallpaper.h"
 #include "worker-shm.h"
 
 #include <windows.h>
@@ -160,12 +159,6 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
     if (icon_shm_.create(icon_shm_w, 1024u * 1024u))
       icon_shm_name_utf8_ = wide_to_utf8_local(icon_shm_w);
 
-    // Pre-create 1 MB SHM buffer for live wallpaper thumbnails (<=320x180x4).
-    const std::wstring thumb_shm_w =
-        worker_shm_name(parent_pid_, "media", "lw_thumb", generation_);
-    if (lw_thumb_shm_.create(thumb_shm_w, 1024u * 1024u))
-      lw_thumb_shm_name_utf8_ = wide_to_utf8_local(thumb_shm_w);
-
     app_index_set_on_snapshot_changed(on_app_index_changed_cb, this);
     // Push last cached Start Menu / UWP snapshot immediately (< 2ms) so the
     // shell can prewarm Dash favorites and App Grid icons while GTK4 boots,
@@ -191,7 +184,6 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
 
     app_index_set_on_snapshot_changed(nullptr, nullptr);
     app_index_stop_watch();
-    live_wallpaper_stop();
 
     {
       std::lock_guard<std::mutex> plk(push_mu_);
@@ -200,8 +192,6 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
     {
       std::lock_guard<std::mutex> lk(shm_mu_);
       icon_shm_.close();
-      lw_full_shm_.close();
-      lw_thumb_shm_.close();
     }
   }
 
@@ -262,64 +252,6 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
       return pack_raw_icon_response(raw, out_data_json);
     }
 
-    // --- Live Wallpaper (WGC + D3D11) ops ------------------------------------
-    if (op == "media.lw_start") {
-      LiveWallpaperTarget tgt;
-      uint64_t child_h = 0, cap_h = 0;
-      int64_t hl = 0, ht = 0, hr = 0, hb = 0;
-      int64_t cl = 0, ct = 0, cr = 0, cb = 0;
-      int64_t ml = 0, mt = 0, mr = 0, mb = 0;
-      bool live_stream = true;
-      bool prefer_gpu = false;
-      std::string proc_name;
-      (void)worker_json_get_uint64(params_json, "child_hwnd", &child_h);
-      (void)worker_json_get_uint64(params_json, "capture_hwnd", &cap_h);
-      (void)worker_json_get_int64(params_json, "hl", &hl);
-      (void)worker_json_get_int64(params_json, "ht", &ht);
-      (void)worker_json_get_int64(params_json, "hr", &hr);
-      (void)worker_json_get_int64(params_json, "hb", &hb);
-      (void)worker_json_get_int64(params_json, "cl", &cl);
-      (void)worker_json_get_int64(params_json, "ct", &ct);
-      (void)worker_json_get_int64(params_json, "cr", &cr);
-      (void)worker_json_get_int64(params_json, "cb", &cb);
-      (void)worker_json_get_int64(params_json, "ml", &ml);
-      (void)worker_json_get_int64(params_json, "mt", &mt);
-      (void)worker_json_get_int64(params_json, "mr", &mr);
-      (void)worker_json_get_int64(params_json, "mb", &mb);
-      (void)worker_json_get_bool(params_json, "live_stream", &live_stream);
-      (void)worker_json_get_bool(params_json, "prefer_gpu", &prefer_gpu);
-      (void)worker_json_get_string(params_json, "proc", &proc_name);
-
-      tgt.active = (cap_h != 0);
-      tgt.engine_child_hwnd =
-          reinterpret_cast<HWND>(static_cast<uintptr_t>(child_h));
-      tgt.capture_hwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(cap_h));
-      tgt.host_rect = RECT{static_cast<LONG>(hl), static_cast<LONG>(ht),
-                           static_cast<LONG>(hr), static_cast<LONG>(hb)};
-      tgt.child_rect = RECT{static_cast<LONG>(cl), static_cast<LONG>(ct),
-                            static_cast<LONG>(cr), static_cast<LONG>(cb)};
-      tgt.process_name = utf8_to_wide_local(proc_name);
-      const RECT mon_rc{static_cast<LONG>(ml), static_cast<LONG>(mt),
-                        static_cast<LONG>(mr), static_cast<LONG>(mb)};
-
-      const bool ok = live_wallpaper_start_raw(
-          tgt, mon_rc, live_stream, on_live_raw_frame_cb, this, prefer_gpu,
-          prefer_gpu ? on_live_gpu_surface_cb : nullptr);
-      *out_data_json = std::string("{\"ok\":") + (ok ? "true}" : "false}");
-      return true;
-    }
-    if (op == "media.lw_pause") {
-      bool paused = false;
-      (void)worker_json_get_bool(params_json, "paused", &paused);
-      live_wallpaper_set_paused(paused);
-      *out_data_json = "{\"ok\":true}";
-      return true;
-    }
-    if (op == "media.lw_stop") {
-      live_wallpaper_stop();
-      *out_data_json = "{\"ok\":true}";
-      return true;
-    }
     if (op == "fault.crash") {
       TerminateProcess(GetCurrentProcess(), 0xC0000005u);
       return false;
@@ -414,103 +346,6 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
         2500);
   }
 
-  static void on_live_gpu_surface_cb(HANDLE surface_handle,
-                                     int width,
-                                     int height,
-                                     uint64_t seq,
-                                     void* ud) {
-    auto* self = static_cast<MediaDomainHandler*>(ud);
-    if (self == nullptr || surface_handle == nullptr || width <= 0 ||
-        height <= 0 || self->stop_flag_.load(std::memory_order_acquire) ||
-        self->pipe_ == nullptr || !self->pipe_->is_open()) {
-      return;
-    }
-    char buf[256];
-    std::snprintf(
-        buf, sizeof(buf),
-        "{\"type\":\"event\",\"event\":\"media.live_gpu\",\"data\":{"
-        "\"handle\":%llu,\"worker_pid\":%lu,\"w\":%d,\"h\":%d,\"seq\":%llu}}",
-        static_cast<unsigned long long>(
-            reinterpret_cast<uintptr_t>(surface_handle)),
-        static_cast<unsigned long>(GetCurrentProcessId()), width, height,
-        static_cast<unsigned long long>(seq));
-    self->pipe_->write_frame(buf, 500);
-  }
-
-  static void on_live_raw_frame_cb(const uint8_t* full_bgrx,
-                                   size_t full_bytes,
-                                   int full_w,
-                                   int full_h,
-                                   size_t full_stride,
-                                   const uint8_t* thumb_bgrx,
-                                   size_t thumb_bytes,
-                                   int thumb_w,
-                                   int thumb_h,
-                                   size_t thumb_stride,
-                                   void* ud) {
-    auto* self = static_cast<MediaDomainHandler*>(ud);
-    if (self == nullptr || self->stop_flag_.load(std::memory_order_acquire) ||
-        self->pipe_ == nullptr || !self->pipe_->is_open()) {
-      return;
-    }
-    const bool has_full =
-        (full_bgrx != nullptr && full_bytes > 0 && full_w > 0 && full_h > 0);
-    const bool has_thumb =
-        (thumb_bgrx != nullptr && thumb_bytes > 0 && thumb_w > 0 && thumb_h > 0);
-    if (!has_full && !has_thumb)
-      return;
-
-    uint64_t full_seq = 0;
-    uint64_t thumb_seq = 0;
-    std::string full_name;
-    std::string thumb_name;
-    {
-      std::lock_guard<std::mutex> lk(self->shm_mu_);
-      if (has_full) {
-        if (!self->lw_full_shm_.is_open() ||
-            self->lw_full_shm_.slot_capacity() < full_bytes) {
-          const uint32_t cap = std::max<uint32_t>(
-              static_cast<uint32_t>(full_bytes), 4u * 1024u * 1024u);
-          ++self->lw_full_epoch_;
-          const std::wstring name_w = worker_shm_name(
-              self->parent_pid_, "media",
-              "lw_full_" + std::to_string(self->lw_full_epoch_),
-              self->generation_);
-          if (!self->lw_full_shm_.create(name_w, cap))
-            return;
-          self->lw_full_shm_name_utf8_ = wide_to_utf8_local(name_w);
-        }
-        if (!self->lw_full_shm_.write(
-                static_cast<uint32_t>(full_w), static_cast<uint32_t>(full_h),
-                static_cast<uint32_t>(full_stride), WorkerPixelFormat::Bgrx8,
-                full_bgrx, static_cast<uint32_t>(full_bytes), 0, &full_seq)) {
-          return;
-        }
-        full_name = self->lw_full_shm_name_utf8_;
-      }
-      if (has_thumb && self->lw_thumb_shm_.is_open() &&
-          thumb_bytes <= self->lw_thumb_shm_.slot_capacity()) {
-        if (self->lw_thumb_shm_.write(
-                static_cast<uint32_t>(thumb_w), static_cast<uint32_t>(thumb_h),
-                static_cast<uint32_t>(thumb_stride), WorkerPixelFormat::Bgrx8,
-                thumb_bgrx, static_cast<uint32_t>(thumb_bytes), 0,
-                &thumb_seq)) {
-          thumb_name = self->lw_thumb_shm_name_utf8_;
-        }
-      }
-    }
-    if (full_name.empty() && thumb_name.empty())
-      return;
-
-    const std::string frame =
-        "{\"type\":\"event\",\"event\":\"media.live_frame\",\"data\":{"
-        "\"full_shm\":" + worker_json_escape(full_name) +
-        ",\"full_seq\":" + std::to_string(full_seq) +
-        ",\"thumb_shm\":" + worker_json_escape(thumb_name) +
-        ",\"thumb_seq\":" + std::to_string(thumb_seq) + "}}";
-    self->pipe_->write_frame(frame, 500);
-  }
-
   DWORD parent_pid_ = 0;
   uint64_t generation_ = 0;
   std::mutex push_mu_;
@@ -520,11 +355,6 @@ class MediaDomainHandler final : public IWorkerDomainHandler {
   std::mutex shm_mu_;
   WorkerShmDoubleBuffer icon_shm_;
   std::string icon_shm_name_utf8_;
-  WorkerShmDoubleBuffer lw_full_shm_;
-  std::string lw_full_shm_name_utf8_;
-  uint32_t lw_full_epoch_ = 0;
-  WorkerShmDoubleBuffer lw_thumb_shm_;
-  std::string lw_thumb_shm_name_utf8_;
 };
 
 }  // namespace

@@ -13,6 +13,7 @@
 
 #include "overview-thumbs.h"
 #include "overview-layout.h"
+#include "perf-metrics.h"
 #include "shell-theme.h"
 #include "st-engine.h"
 
@@ -517,6 +518,8 @@ static void
 winome_thumbs_motion (GtkEventControllerMotion *motion G_GNUC_UNUSED, double x,
                       double y, gpointer user_data)
 {
+  if (perf_is_shell_animating ())
+    return;
   WinomeThumbs *self = WINOME_THUMBS (user_data);
   int hit = overview_thumbs_drop_target_at (GTK_WIDGET (self), x, y);
   if (hit != self->hover_index || self->hover_close) {
@@ -530,6 +533,8 @@ static void
 winome_thumbs_leave (GtkEventControllerMotion *motion G_GNUC_UNUSED,
                      gpointer user_data)
 {
+  if (perf_is_shell_animating ())
+    return;
   WinomeThumbs *self = WINOME_THUMBS (user_data);
   if (self->hover_index != -1 || self->hover_close) {
     self->hover_index = -1;

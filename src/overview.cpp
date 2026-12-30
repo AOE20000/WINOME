@@ -62,7 +62,6 @@ HWND g_panel_hwnd = nullptr;
 std::vector<std::unique_ptr<OverviewView>> g_views;
 OverviewView *g_focused_view = nullptr;
 OverviewView *g_chrome_owner_view = nullptr;
-OverviewView *g_live_wallpaper_owner = nullptr;
 bool g_global_initialized = false;
 
 std::atomic<HMONITOR> g_requested_monitor{nullptr};
@@ -72,18 +71,6 @@ std::atomic<bool> g_restore_focus_discarded{false};
 std::atomic<bool> g_atomic_can_shift_app_grid{false};
 std::atomic<bool> g_pending_shift_app_grid{false};
 
-GdkTexture *g_live_wallpaper = nullptr;
-GdkTexture *g_live_wallpaper_thumb = nullptr;
-bool g_using_live_wallpaper = false;
-uint64_t g_live_wallpaper_seq = 0;
-std::vector<uint8_t> g_live_wallpaper_bgrx;
-int g_live_wallpaper_bgrx_w = 0;
-int g_live_wallpaper_bgrx_h = 0;
-int g_live_wallpaper_bgrx_stride = 0;
-bool g_live_wallpaper_gpu_active = false;
-int g_live_wallpaper_gpu_w = 0;
-int g_live_wallpaper_gpu_h = 0;
-uint64_t g_live_wallpaper_gpu_seq = 0;
 std::atomic<uint64_t> g_next_gpu_surface_id{1};
 
 bool g_last_overview_linked = false;
@@ -362,96 +349,6 @@ is_external_foreground_target (HWND fg)
     return false;
   return true;
 }
-
-void
-on_live_wallpaper_gpu_handle (HANDLE local_handle, int width, int height,
-                              uint64_t seq, void *user_data G_GNUC_UNUSED)
-{
-  OverviewView *owner = g_live_wallpaper_owner;
-  if (local_handle == nullptr || width <= 0 || height <= 0 ||
-      owner == nullptr || owner->m_window == nullptr ||
-      !gtk_widget_get_visible (owner->m_window) || !g_using_live_wallpaper ||
-      !owner->is_dcomp_wallpaper_active () || !owner->m_dcomp_layer) {
-    if (local_handle != nullptr)
-      CloseHandle (local_handle);
-    g_live_wallpaper_gpu_active = false;
-    g_live_wallpaper_gpu_w = 0;
-    g_live_wallpaper_gpu_h = 0;
-    g_live_wallpaper_gpu_seq = 0;
-    if (owner != nullptr && owner->m_dcomp_layer)
-      owner->m_dcomp_layer->clear_live_gpu_surface ();
-    return;
-  }
-
-  if (owner->m_dcomp_layer->set_live_gpu_surface (local_handle, width, height,
-                                                  seq)) {
-    g_live_wallpaper_gpu_active = true;
-    g_live_wallpaper_gpu_w = width;
-    g_live_wallpaper_gpu_h = height;
-    g_live_wallpaper_gpu_seq = seq;
-    // Stage B zero-copy GPU surface plays directly in DWM without CPU readback
-    // or Cairo redraw: immediately unpause unless hidden in Search Mode.
-    if (!owner->m_search_mode)
-      live_wallpaper_set_paused (false);
-    g_print ("[ov-dcomp] zero-copy GPU live wallpaper bound %dx%d seq=%llu\n",
-             width, height, static_cast<unsigned long long> (seq));
-    if (!owner->m_search_mode)
-      owner->redraw_ws_bg ();
-  } else {
-    g_live_wallpaper_gpu_active = false;
-    g_live_wallpaper_gpu_w = 0;
-    g_live_wallpaper_gpu_h = 0;
-    g_live_wallpaper_gpu_seq = 0;
-  }
-}
-
-void
-on_live_wallpaper_frame (GdkTexture *full_tex, GdkTexture *thumb_tex,
-                         void *user_data G_GNUC_UNUSED)
-{
-  OverviewView *owner = g_live_wallpaper_owner;
-  if ((full_tex == nullptr && thumb_tex == nullptr) || owner == nullptr ||
-      owner->m_window == nullptr ||
-      !gtk_widget_get_visible (owner->m_window) || !g_using_live_wallpaper) {
-    return;
-  }
-  if (thumb_tex != nullptr)
-    g_set_object (&g_live_wallpaper_thumb, thumb_tex);
-  if (full_tex != nullptr) {
-    g_set_object (&g_live_wallpaper, full_tex);
-    if (owner->is_dcomp_wallpaper_active ()) {
-      // Skip CPU pixel download when Stage B zero-copy GPU surface is active.
-      if (!g_live_wallpaper_gpu_active) {
-        const int tw = gdk_texture_get_width (full_tex);
-        const int th = gdk_texture_get_height (full_tex);
-        if (tw > 0 && th > 0) {
-          const int stride = tw * 4;
-          const size_t need =
-              static_cast<size_t> (stride) * static_cast<size_t> (th);
-          if (g_live_wallpaper_bgrx.size () != need)
-            g_live_wallpaper_bgrx.resize (need);
-          gdk_texture_download (full_tex, g_live_wallpaper_bgrx.data (),
-                                static_cast<gsize> (stride));
-          g_live_wallpaper_bgrx_w = tw;
-          g_live_wallpaper_bgrx_h = th;
-          g_live_wallpaper_bgrx_stride = stride;
-          ++g_live_wallpaper_seq;
-        }
-        if (!owner->m_search_mode)
-          owner->redraw_ws_bg ();
-      }
-    } else if (owner->m_ws_bg != nullptr &&
-               gtk_widget_get_visible (owner->m_ws_bg) &&
-               !owner->m_search_mode) {
-      gtk_widget_queue_draw (owner->m_ws_bg);
-    }
-  }
-  if (owner->m_thumbs != nullptr && owner->m_thumbs_has_pills &&
-      thumb_tex != nullptr) {
-    overview_thumbs_set_wallpaper (owner->m_thumbs, thumb_tex);
-  }
-}
-
 
 // --- Cross-view drag helpers & global callbacks ------------------------------
 
@@ -830,7 +727,12 @@ set_anim_high_res_timer (bool active)
   if (active) {
     if (s_begin != nullptr && s_begin (1) == 0)
       g_high_res_timer_active = true;
+    // Elevate the GTK compositor thread above normal app startup bursts (e.g.
+    // launching Chromium/Electron/WinUI apps) strictly during active Overview
+    // transitions so 16.6ms VBlank wakeups are never preempted (#68).
+    SetThreadPriority (GetCurrentThread (), THREAD_PRIORITY_HIGHEST);
   } else {
+    SetThreadPriority (GetCurrentThread (), THREAD_PRIORITY_NORMAL);
     if (s_end != nullptr)
       s_end (1);
     g_high_res_timer_active = false;
@@ -912,73 +814,23 @@ on_overview_config_changed_global (void *user_data G_GNUC_UNUSED)
         up->rebuild_now ();
       }
     }
-    OverviewView *prev_owner = g_live_wallpaper_owner;
-    const bool was_live = g_using_live_wallpaper;
-    g_using_live_wallpaper = false;
-    g_live_wallpaper_owner = nullptr;
-    g_live_wallpaper_gpu_active = false;
-    g_live_wallpaper_gpu_w = 0;
-    g_live_wallpaper_gpu_h = 0;
-    g_live_wallpaper_gpu_seq = 0;
-    live_wallpaper_stop ();
-    g_clear_object (&g_live_wallpaper);
-    g_clear_object (&g_live_wallpaper_thumb);
-    if (was_live && prev_owner != nullptr) {
-      if (prev_owner->m_dcomp_layer)
-        prev_owner->m_dcomp_layer->clear_live_gpu_surface ();
-      g_live_wallpaper_bgrx.clear ();
-      g_live_wallpaper_bgrx_w = 0;
-      g_live_wallpaper_bgrx_h = 0;
-      g_live_wallpaper_bgrx_stride = 0;
-      prev_owner->redraw_ws_bg ();
-      prev_owner->sync_thumbs_wallpapers ();
-    }
   } else {
-    bool any_dwm_bound = false;
-    if (live_mode == "live") {
-      for (auto &up : g_views) {
-        if (!up || !up->is_open () || !up->is_dcomp_wallpaper_active ())
-          continue;
-        HMONITOR mon = up->resolve_monitor ();
-        MONITORINFO mi{};
-        mi.cbSize = sizeof (mi);
-        if (GetMonitorInfoW (mon, &mi)) {
-          LiveWallpaperTarget target = live_wallpaper_detect_target (mi.rcMonitor);
-          if (target.active) {
-            const bool newly_bound =
-                (!up->m_live_dwm_target.active ||
-                 up->m_live_dwm_target.capture_hwnd != target.capture_hwnd);
-            up->m_live_dwm_target = target;
-            any_dwm_bound = true;
-            up->redraw_ws_bg ();
-            if (newly_bound)
-              up->rebuild_now ();
-          }
-        }
-      }
-    }
-    if (!any_dwm_bound) {
-      if (OverviewView *v = active_chrome_or_focused_view ()) {
-        HMONITOR mon = v->resolve_monitor ();
-        MONITORINFO mi{};
-        mi.cbSize = sizeof (mi);
-        if (GetMonitorInfoW (mon, &mi)) {
-          LiveWallpaperTarget target = live_wallpaper_detect_target (mi.rcMonitor);
-          if (target.active) {
-            g_using_live_wallpaper = true;
-            g_live_wallpaper_owner = v;
-            const bool pause_for_anim =
-                (v->m_anim.source != 0 || v->m_switch_source != 0) &&
-                winome::should_pause_live_wallpaper_for_animation (
-                    v->is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active);
-            live_wallpaper_set_paused (pause_for_anim);
-            const bool want_live = (live_mode == "live");
-            const bool prefer_gpu = (want_live && v->is_dcomp_wallpaper_active ());
-            live_wallpaper_start (target, mi.rcMonitor, want_live,
-                                  on_live_wallpaper_frame, nullptr, prefer_gpu,
-                                  prefer_gpu ? on_live_wallpaper_gpu_handle
-                                             : nullptr);
-          }
+    for (auto &up : g_views) {
+      if (!up || !up->is_open () || !up->is_dcomp_wallpaper_active ())
+        continue;
+      HMONITOR mon = up->resolve_monitor ();
+      MONITORINFO mi{};
+      mi.cbSize = sizeof (mi);
+      if (GetMonitorInfoW (mon, &mi)) {
+        LiveWallpaperTarget target = live_wallpaper_detect_target (mi.rcMonitor);
+        if (target.active) {
+          const bool newly_bound =
+              (!up->m_live_dwm_target.active ||
+               up->m_live_dwm_target.capture_hwnd != target.capture_hwnd);
+          up->m_live_dwm_target = target;
+          up->redraw_ws_bg ();
+          if (newly_bound)
+            up->rebuild_now ();
         }
       }
     }
@@ -1409,25 +1261,11 @@ overview_shutdown (void)
   g_views.clear ();
   g_focused_view = nullptr;
   g_chrome_owner_view = nullptr;
-  g_live_wallpaper_owner = nullptr;
   g_last_observed_ws_count = 0;
 
   winome_shell_panel_set_overview_progress (0.0);
   winome_shell_panel_set_workspace_scroll_for_monitor (nullptr, -1, -1.0);
-  live_wallpaper_stop ();
-  g_using_live_wallpaper = false;
-  g_live_wallpaper_gpu_active = false;
-  g_live_wallpaper_gpu_w = 0;
-  g_live_wallpaper_gpu_h = 0;
-  g_live_wallpaper_gpu_seq = 0;
   overview_wallpaper_shutdown ();
-  g_clear_object (&g_live_wallpaper);
-  g_clear_object (&g_live_wallpaper_thumb);
-  g_live_wallpaper_bgrx.clear ();
-  g_live_wallpaper_bgrx.shrink_to_fit ();
-  g_live_wallpaper_bgrx_w = 0;
-  g_live_wallpaper_bgrx_h = 0;
-  g_live_wallpaper_bgrx_stride = 0;
   winome::dcomp_wallpaper_shutdown ();
 
   chrome_shutdown ();
@@ -1696,6 +1534,38 @@ bool
 overview_is_animating (void)
 {
   return any_view_animating ();
+}
+
+bool
+overview_is_busy_for_theme_sync (void)
+{
+  if (any_view_animating () || any_open_view_busy_for_live_refresh ())
+    return true;
+  if (g_last_touch_input_us != 0 &&
+      (g_get_monotonic_time () - g_last_touch_input_us) < 350000) {
+    return true;
+  }
+  for (const auto &up : g_views) {
+    if (!up || !up->is_open ())
+      continue;
+    if (up->m_app_grid != nullptr &&
+        app_grid_is_drag_pressed_or_active (up->m_app_grid)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void
+overview_on_theme_changed (void)
+{
+  for (auto &up : g_views) {
+    if (!up || !up->is_open ())
+      continue;
+    up->invalidate_thumbs_gpu_snapshot ();
+    if (up->m_thumbs != nullptr && gtk_widget_get_visible (up->m_thumbs))
+      gtk_widget_queue_draw (up->m_thumbs);
+  }
 }
 
 bool

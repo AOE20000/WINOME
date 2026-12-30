@@ -57,7 +57,7 @@ struct SettingsUi {
   GtkWidget* win_key_switch = nullptr;
   GtkWidget* start_in_overview_switch = nullptr;
   GtkWidget* overview_blacklist_switch = nullptr;
-  GtkWidget* live_wallpaper_drop = nullptr;
+  GtkWidget* live_wallpaper_switch = nullptr;
   GtkWidget* dash_scope_drop = nullptr;
   GtkWidget* ws_mode_drop = nullptr;
   GtkWidget* overview_linked_drop = nullptr;
@@ -445,13 +445,9 @@ void sync_ui_from_config() {
     gtk_switch_set_active(GTK_SWITCH(g_ui.overview_blacklist_switch),
                           cfg.overview_window_blacklist ? TRUE : FALSE);
   }
-  if (g_ui.live_wallpaper_drop != nullptr) {
-    guint sel = 0;
-    if (cfg.live_wallpaper_mode == "snapshot")
-      sel = 1;
-    else if (cfg.live_wallpaper_mode == "off")
-      sel = 2;
-    gtk_drop_down_set_selected(GTK_DROP_DOWN(g_ui.live_wallpaper_drop), sel);
+  if (g_ui.live_wallpaper_switch != nullptr) {
+    gtk_switch_set_active(GTK_SWITCH(g_ui.live_wallpaper_switch),
+                          cfg.live_wallpaper_mode != "off" ? TRUE : FALSE);
   }
   if (g_ui.dash_scope_drop != nullptr) {
     gtk_drop_down_set_selected(GTK_DROP_DOWN(g_ui.dash_scope_drop),
@@ -644,14 +640,15 @@ gboolean on_overview_blacklist_set(GtkSwitch* sw G_GNUC_UNUSED,
   return FALSE;
 }
 
-void on_live_wallpaper_mode_changed(GObject* obj, GParamSpec* pspec G_GNUC_UNUSED,
-                                    gpointer ud G_GNUC_UNUSED) {
+gboolean on_live_wallpaper_set(GtkSwitch* sw G_GNUC_UNUSED,
+                               gboolean state,
+                               gpointer ud G_GNUC_UNUSED) {
   if (g_ui.syncing)
-    return;
+    return FALSE;
   WinomeConfig cfg = get_config();
-  guint sel = gtk_drop_down_get_selected(GTK_DROP_DOWN(obj));
-  cfg.live_wallpaper_mode = (sel == 1) ? "snapshot" : (sel == 2 ? "off" : "live");
+  cfg.live_wallpaper_mode = (state != FALSE) ? "live" : "off";
   update_config(cfg);
+  return FALSE;
 }
 
 void on_dash_scope_changed(GObject* obj, GParamSpec* pspec G_GNUC_UNUSED,
@@ -1103,7 +1100,7 @@ void on_window_destroy(GtkWidget* widget G_GNUC_UNUSED, gpointer ud G_GNUC_UNUSE
   g_ui.start_in_overview_switch = nullptr;
   g_ui.win_key_switch = nullptr;
   g_ui.overview_blacklist_switch = nullptr;
-  g_ui.live_wallpaper_drop = nullptr;
+  g_ui.live_wallpaper_switch = nullptr;
   g_ui.dash_scope_drop = nullptr;
   g_ui.ws_mode_drop = nullptr;
   g_ui.overview_linked_drop = nullptr;
@@ -1343,20 +1340,15 @@ GtkWidget* build_behavior_page() {
                g_ui.overview_blacklist_switch),
       true);
 
-  const char* const live_wp_modes[] = {
-      tr("Live (30 FPS in Overview)", "实时动态（概览中 30 FPS）"),
-      tr("Snapshot on Open", "打开概览时抓帧"),
-      tr("Off (Static Wallpaper)", "关闭（仅静态壁纸）"),
-      nullptr};
-  g_ui.live_wallpaper_drop = gtk_drop_down_new_from_strings(live_wp_modes);
-  g_signal_connect(g_ui.live_wallpaper_drop, "notify::selected",
-                   G_CALLBACK(on_live_wallpaper_mode_changed), nullptr);
+  g_ui.live_wallpaper_switch = gtk_switch_new();
+  g_signal_connect(g_ui.live_wallpaper_switch, "state-set",
+                   G_CALLBACK(on_live_wallpaper_set), nullptr);
   append_row_to_card(
       trig_card,
-      make_row(tr("Live Wallpaper Engine Support", "第三方动态壁纸兼容"),
-               tr("Automatically mirror Wallpaper Engine / Lively / Sucrose inside Overview via borderless Windows.Graphics.Capture (zero overhead when inactive)",
-                  "自动检测 Wallpaper Engine / Lively / Sucrose 等壁纸引擎并通过无边框 WGC 在概览内实时同步（未运行时零开销）"),
-               g_ui.live_wallpaper_drop),
+      make_row(tr("Live Wallpaper (DWM Thumbnail)", "动态壁纸（DWM 缩略图）"),
+               tr("Mirror Wallpaper Engine / Lively / Sucrose inside Overview via zero-CPU DWM thumbnails (turn off to fall back to static wallpaper)",
+                  "通过零 CPU 占用的原生 DWM 缩略图在概览中实时同步 Wallpaper Engine / Lively / Sucrose 等动态壁纸（关闭后回退静态壁纸）"),
+               g_ui.live_wallpaper_switch),
       true);
 
   const char* const dash_scopes[] = {

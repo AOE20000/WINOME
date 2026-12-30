@@ -558,7 +558,6 @@ extern HWND g_panel_hwnd;
 extern std::vector<std::unique_ptr<OverviewView>> g_views;
 extern OverviewView *g_focused_view;
 extern OverviewView *g_chrome_owner_view;
-extern OverviewView *g_live_wallpaper_owner;
 extern bool g_global_initialized;
 
 extern std::atomic<HMONITOR> g_requested_monitor;
@@ -568,18 +567,6 @@ extern std::atomic<bool> g_restore_focus_discarded;
 extern std::atomic<bool> g_atomic_can_shift_app_grid;
 extern std::atomic<bool> g_pending_shift_app_grid;
 
-extern GdkTexture *g_live_wallpaper;
-extern GdkTexture *g_live_wallpaper_thumb;
-extern bool g_using_live_wallpaper;
-extern uint64_t g_live_wallpaper_seq;
-extern std::vector<uint8_t> g_live_wallpaper_bgrx;
-extern int g_live_wallpaper_bgrx_w;
-extern int g_live_wallpaper_bgrx_h;
-extern int g_live_wallpaper_bgrx_stride;
-extern bool g_live_wallpaper_gpu_active;
-extern int g_live_wallpaper_gpu_w;
-extern int g_live_wallpaper_gpu_h;
-extern uint64_t g_live_wallpaper_gpu_seq;
 extern std::atomic<uint64_t> g_next_gpu_surface_id;
 
 extern bool g_last_overview_linked;
@@ -660,10 +647,6 @@ gboolean overview_idle_trim_cb (gpointer user_data);
 void schedule_dash_resync (guint delay_ms = 120);
 void schedule_dynamic_workspaces_check (guint delay_ms = 250);
 void schedule_overview_prewarm_if_needed (guint delay_ms);
-void on_live_wallpaper_gpu_handle (HANDLE local_handle, int width, int height,
-                                   uint64_t seq, void *user_data);
-void on_live_wallpaper_frame (GdkTexture *full_tex, GdkTexture *thumb_tex,
-                              void *user_data);
 void on_overview_desktop_changed_global (HMONITOR monitor, int count,
                                          int active_index, void *user_data);
 void on_overview_config_changed_global (void *user_data);
@@ -987,6 +970,7 @@ struct OverviewView {
   guint m_settle_hover_timer = 0;
   guint m_focus_verify_timer = 0;
   GdkFrameClock *m_overview_clock = nullptr;
+  gulong m_overview_before_paint_id = 0;
   gulong m_overview_paint_id = 0;
   gulong m_overview_after_paint_id = 0;
   bool m_dwm_frame_pending = false;
@@ -994,11 +978,17 @@ struct OverviewView {
   BYTE m_dwm_pending_mini_opacity = 0;
   gint64 m_anim_tick_cpu_max_us = 0;
   gint64 m_anim_dwm_flush_max_us = 0;
-  gint64 m_anim_paint_start_us = 0;
+  gint64 m_anim_before_paint_us = 0;
+  bool m_anim_painted_this_frame = false;
   gint64 m_anim_paint_max_us = 0;
+  gint64 m_anim_last_paint_us = 0;
   int m_anim_gtk_paint_count = 0;
   gint64 m_anim_last_cairo_us = 0;
   gint64 m_anim_last_step_us = 0;
+  gint64 m_anim_last_wall_us = 0;
+  gint64 m_anim_last_tick_cpu_us = 0;
+  int m_anim_frame_idx = 0;
+  int m_anim_drop_logs = 0;
   bool m_defer_dcomp_commit = false;
   bool m_dcomp_app_grid_active = false;
   bool m_clear_dcomp_app_grid_on_after_paint = false;
@@ -1014,6 +1004,8 @@ struct OverviewView {
   int m_anim_panel_dirty_frames = 0;
   FrameTimeTracker m_anim_tracker;
   bool m_gl_backing_sanitized = false;
+  bool m_deferred_wm_activate = false;
+  bool m_reconciling_wm_activate = false;
   bool m_open_perf_pending = false;
   bool m_anim_includes_ws_switch = false;
   bool m_in_place_overview = false;
@@ -1262,6 +1254,7 @@ struct OverviewView {
   static gboolean post_switch_prune_static_cb (gpointer ud);
   static gboolean hover_anim_tick_cb (GtkWidget *w, GdkFrameClock *c, gpointer ud);
   static gboolean hover_idle_hide_static_cb (gpointer ud);
+  static void on_overview_before_paint_cb (GdkFrameClock *c, gpointer ud);
   static void on_overview_paint_cb (GdkFrameClock *c, gpointer ud);
   static void on_overview_after_paint_cb (GdkFrameClock *c, gpointer ud);
   static gboolean settle_hover_static_cb (gpointer ud);
@@ -1430,7 +1423,7 @@ struct OverviewView {
   bool step_remote_monitor_peek (int step);
 
 
-  bool compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height, PlacedGeometry *out, const std::unordered_map<HWND, int> *pre_window_desktops = nullptr);
+  bool compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height, PlacedGeometry *out, const std::unordered_map<HWND, int> *pre_window_desktops = nullptr, bool allow_dash_animate = true);
 
   bool apply_ws_boxes (const std::vector<RECT> &boxes, bool sync_mini = true);
 
@@ -1617,6 +1610,7 @@ struct OverviewView {
   bool can_auto_focus_overview_search (void);
 
   void ensure_gtk_window_active_if_foreground (void);
+  void reconcile_deferred_wm_activate (void);
 
   void focus_overview_window (bool focus_search);
 

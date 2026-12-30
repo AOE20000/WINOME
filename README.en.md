@@ -35,6 +35,8 @@
 | <kbd>Win</kbd> + <kbd>X</kbd> | Passes through to the native Windows menu by default (enable GNOME-style menu in Settings) |
 | <kbd>Shift</kbd> + Scroll / Two-finger swipe (in Overview) | Preview multi-monitor workspaces; click a window to move it to the current monitor |
 
+> All WINOME global shortcuts can be viewed, rebound, disabled, or reset in **Settings → Keyboard → View and Customize Shortcuts** (<kbd>Ctrl</kbd>+<kbd>Win</kbd>+<kbd>Alt</kbd>+<kbd>K</kbd> Emergency Panic Exit remains built-in and protected).
+
 ---
 
 ## Building from Source

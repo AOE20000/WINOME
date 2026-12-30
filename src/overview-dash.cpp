@@ -1726,7 +1726,7 @@ on_dash_motion_enter (GtkEventControllerMotion *motion, double x, double y,
                       gpointer user_data)
 {
   WinomeDash *self = WINOME_DASH (user_data);
-  if (self->drag_active || self->ext_drag_active)
+  if (self->drag_active || self->ext_drag_active || overview_is_animating ())
     return;
   if (is_dash_motion_touch_input (motion))
     return;
@@ -1772,7 +1772,7 @@ on_dash_motion_leave (GtkEventControllerMotion *motion, gpointer user_data)
 {
   (void)motion;
   WinomeDash *self = WINOME_DASH (user_data);
-  if (self->drag_active || self->ext_drag_active)
+  if (self->drag_active || self->ext_drag_active || overview_is_animating ())
     return;
   if (self->hover_index != -1) {
     self->hover_index = -1;
@@ -2903,13 +2903,12 @@ overview_dash_set_apps_active (GtkWidget *dash, bool active)
   WinomeDash *self = WINOME_DASH (dash);
   if (self->show_apps_active != active) {
     self->show_apps_active = active;
-    const WinomeConfig &cfg = get_config ();
-    if (gtk_widget_get_mapped (dash) && cfg.animations_enabled) {
-      ensure_dash_drag_anim_running (self);
-    } else {
-      self->show_apps_active_alpha = active ? 1.0 : 0.0;
-      gtk_widget_queue_draw (dash);
-    }
+    // Snap directly rather than running a 9-frame full-window Cairo fade
+    // concurrently with Overview's WINDOW_PICKER <-> APP_GRID / HIDDEN
+    // transition (under GSK_DEBUG=full-redraw each Dash redraw rasterizes
+    // the entire 1920x1080 Overview window on CPU, ~7ms/frame, #68).
+    self->show_apps_active_alpha = active ? 1.0 : 0.0;
+    gtk_widget_queue_draw (dash);
   }
 }
 
@@ -3292,13 +3291,58 @@ overview_dash_clear_transient_states (GtkWidget *dash)
   }
   self->label_showing = false;
   hide_label (self);
-  if (self->hover_index != -1 || self->pressed_index != -1) {
+  bool had_hover_fade = false;
+  for (double a : self->tile_hover_alpha) {
+    if (a > 0.005) {
+      had_hover_fade = true;
+      break;
+    }
+  }
+  if (self->hover_index != -1 || self->pressed_index != -1 || had_hover_fade) {
     self->hover_index = -1;
     self->pressed_index = -1;
     std::fill (self->tile_hover_alpha.begin (), self->tile_hover_alpha.end (),
                0.0);
     gtk_widget_queue_draw (dash);
   }
+}
+
+void
+overview_dash_snap_animations (GtkWidget *dash)
+{
+  if (dash == nullptr || !GTK_IS_WIDGET (dash))
+    return;
+  WinomeDash *self = WINOME_DASH (dash);
+  const bool had_tick = (self->drag_anim_tick_id != 0);
+  if (self->drag_anim_tick_id != 0) {
+    gtk_widget_remove_tick_callback (dash, self->drag_anim_tick_id);
+    self->drag_anim_tick_id = 0;
+  }
+  self->drag_anim_last_us = 0;
+  self->pill_w_cur = static_cast<double> (self->pill_w);
+  self->pill_h_cur = static_cast<double> (self->pill_h);
+  self->icon_size_cur = static_cast<double> (self->icon_size);
+  self->sep_anim_dx = 0.0;
+  self->ext_gap_cur = 0.0;
+  self->ext_gap_target = 0.0;
+  self->drag_src_scale_cur = 1.0;
+  self->drag_src_scale_target = 1.0;
+  self->show_apps_active_alpha = self->show_apps_active ? 1.0 : 0.0;
+  std::fill (self->tile_anim_dx.begin (), self->tile_anim_dx.end (), 0.0);
+  std::fill (self->tile_appear_progress.begin (),
+             self->tile_appear_progress.end (), 1.0);
+  std::fill (self->tile_hover_alpha.begin (), self->tile_hover_alpha.end (),
+             0.0);
+  for (size_t i = 0; i < self->apps.size (); ++i) {
+    if (i < self->tile_dot_alpha.size ())
+      self->tile_dot_alpha[i] = !self->apps[i].windows.empty () ? 1.0 : 0.0;
+    if (i < self->tile_badge_alpha.size ())
+      self->tile_badge_alpha[i] = (self->apps[i].unread_count > 0) ? 1.0 : 0.0;
+  }
+  const bool had_leaving = !self->leaving_icons.empty ();
+  clear_leaving_icons (self);
+  if (had_tick || had_leaving)
+    gtk_widget_queue_draw (dash);
 }
 
 struct DashAsyncIconJob {
@@ -3377,7 +3421,8 @@ apply_async_dash_icons_idle (gpointer user_data)
 void
 overview_dash_repopulate (
     GtkWidget *dash, HMONITOR monitor, int max_height, int active_desktop,
-    const std::unordered_map<HWND, int> *pre_window_desktops)
+    const std::unordered_map<HWND, int> *pre_window_desktops,
+    bool allow_animate)
 {
   if (dash == nullptr)
     return;
@@ -3398,10 +3443,14 @@ overview_dash_repopulate (
   // Snapshot previous Dash geometry & icons BEFORE clearing so live
   // repopulates (pin/unpin, app launch/close, icon-size tier shift) animate
   // smoothly (200ms GNOME dash.js transitions) instead of hard-cutting (#69).
+  // Never run Dash transitions during Overview open-from-hidden or active
+  // shell animations so GSK_DEBUG=full-redraw never rasterizes 1920x1080 on
+  // the CPU every frame alongside GPU Overview transitions.
   const WinomeConfig &anim_cfg = get_config ();
   const bool can_animate =
-      self->has_initial_layout && gtk_widget_get_mapped (dash) &&
-      self->last_monitor == monitor && anim_cfg.animations_enabled;
+      allow_animate && self->has_initial_layout && gtk_widget_get_mapped (dash) &&
+      self->last_monitor == monitor && anim_cfg.animations_enabled &&
+      !overview_is_animating ();
   struct OldDashItem {
     std::string id;
     double cx_rel = 0.0;
@@ -3727,6 +3776,36 @@ overview_dash_repopulate (
     cand.app.pinned = false;
     cand.from_running = true;
     running_cands.push_back (std::move (cand));
+  }
+
+  // Stabilize unpinned running app order (launch / first-seen order) so
+  // switching window focus (which permutes Win32 EnumWindows Z-order) never
+  // reorders icons in the right-side dynamic Dash section (GNOME dash.js).
+  // Each app's internal windows list stays in Z-order so clicking its icon
+  // still raises its most recently focused window.
+  {
+    static std::vector<std::string> g_dash_running_order;
+    std::unordered_set<std::string> pinned_id_set;
+    pinned_id_set.reserve (pinned_cands.size ());
+    for (const DashCandidate &pc : pinned_cands) {
+      if (!pc.app.id.empty ())
+        pinned_id_set.insert (pc.app.id);
+    }
+    std::vector<std::string> current_running_ids;
+    current_running_ids.reserve (running_cands.size ());
+    for (const DashCandidate &rc : running_cands)
+      current_running_ids.push_back (rc.app.id);
+
+    const std::vector<size_t> ordered_idx = stabilize_dash_running_order (
+        &g_dash_running_order, current_running_ids, pinned_id_set,
+        !cfg.dash_isolate_workspaces);
+    if (ordered_idx.size () == running_cands.size ()) {
+      std::vector<DashCandidate> stabilized;
+      stabilized.reserve (running_cands.size ());
+      for (size_t idx : ordered_idx)
+        stabilized.push_back (std::move (running_cands[idx]));
+      running_cands = std::move (stabilized);
+    }
   }
 
   // Fit dash horizontally to the target monitor width so dash_x never goes

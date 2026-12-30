@@ -23,6 +23,8 @@
 #include <vector>
 
 #include "config.h"
+#include "clock-format.h"
+#include "hotkeys.h"
 #include "appbar-worker.h"
 #include "tray-host.h"
 #include "app-index.h"
@@ -746,25 +748,24 @@ static GtkApplication *g_gtk_app = nullptr;
 static guint g_theme_wallpaper_check_timer = 0;
 static guint g_theme_wallpaper_late_check_timer = 0;
 static guint g_theme_sync_defer_timer = 0;
-static int g_theme_sync_defer_retries = 0;
 
 static gboolean
 apply_deferred_theme_sync_cb (gpointer G_GNUC_UNUSED data)
 {
   g_theme_sync_defer_timer = 0;
-  // Never run display-wide GTK CSS reload or DWM window theming mid-animation;
-  // also wait briefly while Overview is open during rapid open/close tests
-  // (capped at ~2s so an overview left open still picks up theme changes).
-  if (winome::overview_is_animating () ||
-      (winome::overview_any_open () && g_theme_sync_defer_retries < 25)) {
-    ++g_theme_sync_defer_retries;
+  // Defer display-wide GTK CSS reload only while Overview is actively
+  // animating, swiping, dragging, or receiving touch input so transitions
+  // never drop frames. Once Overview settles idle (even when kept open as the
+  // GNOME home screen), apply the accent/theme update immediately.
+  if (winome::overview_is_busy_for_theme_sync ()) {
     g_theme_sync_defer_timer = g_timeout_add_full (
-        G_PRIORITY_LOW, 80, apply_deferred_theme_sync_cb, nullptr, nullptr);
+        G_PRIORITY_LOW, 120, apply_deferred_theme_sync_cb, nullptr, nullptr);
     return G_SOURCE_REMOVE;
   }
-  g_theme_sync_defer_retries = 0;
-  if (winome_shell_sync_dynamic_theme ())
+  if (winome_shell_sync_dynamic_theme ()) {
     winome_quick_settings_refresh_all ();
+    winome::overview_on_theme_changed ();
+  }
   winome::window_theming_sync_all (false);
   return G_SOURCE_REMOVE;
 }
@@ -775,13 +776,12 @@ schedule_theme_sync_when_idle (void)
   // Always coalesce theme/accent sync onto a low-priority debounce timer so
   // wallpaper switches (which emit multiple ImmersiveColorSet + DWM registry
   // events in rapid succession) never run redundant synchronous GTK CSS reloads
-  // and cross-process DwmSetWindowAttribute scans on the main UI thread.
-  g_theme_sync_defer_retries = 0;
+  // on the main UI thread.
   if (g_theme_sync_defer_timer != 0)
     g_source_remove (g_theme_sync_defer_timer);
-  const guint delay_ms =
-      (winome::overview_is_animating () || winome::overview_any_open ()) ? 80u
-                                                                         : 180u;
+  const guint delay_ms = winome::overview_is_busy_for_theme_sync ()
+                             ? 120u
+                             : (winome::overview_any_open () ? 350u : 180u);
   g_theme_sync_defer_timer = g_timeout_add_full (
       G_PRIORITY_LOW, delay_ms, apply_deferred_theme_sync_cb, nullptr, nullptr);
 }
@@ -901,47 +901,52 @@ position_panel (GtkWidget *panel)
   mm_cbs.workarea_coalesce_delay_ms = winome::workarea_coalesce_delay_ms;
   mm_cbs.on_wallpaper_changed = [] () {
     winome::overview_validate_wallpaper_async ();
-    winome::ws::on_wallpaper_mode_changed ();
-    winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
+    if (!winome::overview_is_animating ()) {
+      winome::ws::on_wallpaper_mode_changed ();
+      winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
+    }
     // Trailing low-cost cache validations (1200ms + 6000ms) catch asynchronous
     // Explorer PaintDesktop / CachedImage settle (slideshows can take ~2-5.5s)
     // with zero extra decoding once the live desktop hash matches.
     if (g_theme_wallpaper_check_timer != 0)
       g_source_remove (g_theme_wallpaper_check_timer);
-    g_theme_wallpaper_check_timer = g_timeout_add (
-        1200,
+    g_theme_wallpaper_check_timer = g_timeout_add_full (
+        G_PRIORITY_LOW, 1200,
         [] (gpointer G_GNUC_UNUSED) -> gboolean {
           g_theme_wallpaper_check_timer = 0;
-          winome::NativeTaskbar::request_rehide_async (nullptr, false, false);
+          if (!winome::overview_is_animating ())
+            winome::NativeTaskbar::request_rehide_async (nullptr, false, false);
           winome::overview_validate_wallpaper_async ();
           return G_SOURCE_REMOVE;
         },
-        nullptr);
+        nullptr, nullptr);
     if (g_theme_wallpaper_late_check_timer != 0)
       g_source_remove (g_theme_wallpaper_late_check_timer);
-    g_theme_wallpaper_late_check_timer = g_timeout_add (
-        6000,
+    g_theme_wallpaper_late_check_timer = g_timeout_add_full (
+        G_PRIORITY_LOW, 6000,
         [] (gpointer G_GNUC_UNUSED) -> gboolean {
           g_theme_wallpaper_late_check_timer = 0;
-          winome::NativeTaskbar::request_rehide_async (nullptr, false, false);
+          if (!winome::overview_is_animating ())
+            winome::NativeTaskbar::request_rehide_async (nullptr, false, false);
           winome::overview_validate_wallpaper_async ();
           return G_SOURCE_REMOVE;
         },
-        nullptr);
+        nullptr, nullptr);
   };
   mm_cbs.on_theme_changed = [] () {
-    winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
+    if (!winome::overview_is_animating ())
+      winome::NativeTaskbar::request_rehide_async (nullptr, true, true);
     schedule_theme_sync_when_idle ();
     if (g_theme_wallpaper_check_timer != 0)
       g_source_remove (g_theme_wallpaper_check_timer);
-    g_theme_wallpaper_check_timer = g_timeout_add (
-        450,
+    g_theme_wallpaper_check_timer = g_timeout_add_full (
+        G_PRIORITY_LOW, 450,
         [] (gpointer G_GNUC_UNUSED) -> gboolean {
           g_theme_wallpaper_check_timer = 0;
           winome::overview_validate_wallpaper_async ();
           return G_SOURCE_REMOVE;
         },
-        nullptr);
+        nullptr, nullptr);
   };
   mm_cbs.on_shell_primary_changed = [] (HMONITOR G_GNUC_UNUSED new_primary) {
     winome::ws::on_monitors_changed ();
@@ -1526,6 +1531,12 @@ apply_config_set_kv (const std::string &key, const std::string &val)
   } else if (key == "clock_format") {
     cfg.clock_format = val;
     ok = true;
+  } else if (key == "clock_date_format") {
+    cfg.clock_date_format = winome::sanitize_clock_date_format (val);
+    ok = true;
+  } else if (key == "custom_shortcuts") {
+    cfg.custom_shortcuts = winome::decode_custom_shortcuts_kv (val);
+    ok = true;
   } else if (key == "live_wallpaper_mode") {
     cfg.live_wallpaper_mode = val;
     ok = true;
@@ -1687,6 +1698,7 @@ on_activate (GtkApplication      *app,
         "parse_title_unread_badges", "show_ime_indicator",
         "touch_gestures_enabled", "allow_windows_snap_bar", "game_quiet_mode",
         "hot_corner_cooldown_ms", "language", "clock_format",
+        "clock_date_format", "custom_shortcuts",
         "live_wallpaper_mode", "multi_monitor_workspace_mode",
         "font_profile"};
     bool known = false;

@@ -390,12 +390,17 @@ if (!m_gl_backing_sanitized) {
   winome::sanitize_gdk_gl_backing_windows ();
 }
 const gint64 ap_now_us = g_get_monotonic_time ();
-if (m_anim.started && m_anim.source != 0 && m_anim_paint_start_us > 0) {
-  const gint64 paint_dt = ap_now_us - m_anim_paint_start_us;
-  if (paint_dt >= 0 && paint_dt < 250000 && paint_dt > m_anim_paint_max_us)
-    m_anim_paint_max_us = paint_dt;
-  m_anim_paint_start_us = 0;
+if (m_anim.started && m_anim.source != 0 && m_anim_painted_this_frame &&
+    m_anim_before_paint_us > 0) {
+  const gint64 paint_dt = ap_now_us - m_anim_before_paint_us;
+  if (paint_dt >= 0 && paint_dt < 250000) {
+    m_anim_last_paint_us = paint_dt;
+    if (paint_dt > m_anim_paint_max_us)
+      m_anim_paint_max_us = paint_dt;
+  }
 }
+m_anim_painted_this_frame = false;
+m_anim_before_paint_us = 0;
 if (m_open_perf_pending && m_open_perf_tick0_exit_us != 0 &&
     m_open_perf_paint0_us == 0) {
   m_open_perf_paint0_us = ap_now_us;
@@ -430,12 +435,15 @@ if (m_uncloak_on_after_paint && m_window != nullptr &&
 void OverviewView::disconnect_after_paint_hook (void)
 {
 if (m_overview_clock != nullptr) {
+  if (m_overview_before_paint_id != 0)
+    g_signal_handler_disconnect (m_overview_clock, m_overview_before_paint_id);
   if (m_overview_paint_id != 0)
     g_signal_handler_disconnect (m_overview_clock, m_overview_paint_id);
   if (m_overview_after_paint_id != 0)
     g_signal_handler_disconnect (m_overview_clock, m_overview_after_paint_id);
 }
 m_overview_clock = nullptr;
+m_overview_before_paint_id = 0;
 m_overview_paint_id = 0;
 m_overview_after_paint_id = 0;
 }
@@ -448,6 +456,8 @@ if (m_overview_clock == clock && m_overview_after_paint_id != 0)
   return;
 disconnect_after_paint_hook ();
 m_overview_clock = clock;
+m_overview_before_paint_id = g_signal_connect (
+    clock, "before-paint", G_CALLBACK (on_overview_before_paint_cb), this);
 m_overview_paint_id = g_signal_connect (
     clock, "paint", G_CALLBACK (on_overview_paint_cb), this);
 m_overview_after_paint_id = g_signal_connect (
@@ -920,7 +930,7 @@ rebuild_now ();
 return true;
 }
 
-bool OverviewView::compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height, PlacedGeometry *out, const std::unordered_map<HWND, int> *pre_window_desktops)
+bool OverviewView::compute_geometry (HMONITOR monitor, const RECT &monitor_rect, int panel_height, PlacedGeometry *out, const std::unordered_map<HWND, int> *pre_window_desktops, bool allow_dash_animate)
 {
 int scale = gtk_widget_get_scale_factor (m_window);
 int mw = monitor_rect.right - monitor_rect.left;
@@ -1073,7 +1083,8 @@ if (m_show_dash && m_dash != nullptr) {
   const int dash_max_css = std::max (
       1, static_cast<int> (std::lround (dash_max / (scale * dash_resid))));
   overview_dash_repopulate (m_dash, monitor, dash_max_css,
-                            m_desktop_active, pre_window_desktops);
+                            m_desktop_active, pre_window_desktops,
+                            allow_dash_animate);
   dash_w = static_cast<int> (
                std::lround (overview_dash_get_width (m_dash) * dash_resid)) *
            scale;
@@ -1496,11 +1507,6 @@ if (m_switch_source != 0)
 set_hover (-1, true, false);
 reset_drag_state (false);
 close_window_slot_context_menu ();
-if (g_live_wallpaper_owner == this &&
-    winome::should_pause_live_wallpaper_for_animation (
-        is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
-  live_wallpaper_set_paused (true);
-}
 
 HMONITOR monitor = resolve_monitor ();
 m_monitor = monitor;
@@ -1581,17 +1587,16 @@ m_monitor_w = w;
 m_monitor_h = h;
 m_mon_rect = mi.rcMonitor;
 
-// Hybrid third-party live wallpaper engine support.
-// Primary path (per-monitor, multi-monitor simultaneous, zero-CPU, 60/120Hz):
-// when DCompWallpaperLayer is active and live_mode == "live", composite the
-// engine's WorkerW/Progman directly via DwmRegisterThumbnail on live_wp_hwnd
-// underneath dcomp_hwnd (bypassing Win11 WGC E_ACCESSDENIED & PrintWindow
-// GPU stalls). Falls back to winome-worker WGC only when DComp is inactive.
+// Native DWM thumbnail live wallpaper support (per-monitor, multi-monitor
+// simultaneous, zero-CPU, native refresh rate): composite third-party live
+// wallpaper engine WorkerW/Progman windows directly on live_wp_hwnd underneath
+// dcomp_hwnd. When disabled ("off") or inactive, falls back seamlessly to
+// static GPU wallpaper textures.
 const std::string live_mode =
     sanitize_live_wallpaper_mode (winome::get_config ().live_wallpaper_mode);
-if (live_mode != "off") {
+if (live_mode == "live" && is_dcomp_wallpaper_active ()) {
   LiveWallpaperTarget target = live_wallpaper_detect_target (mi.rcMonitor);
-  if (target.active && is_dcomp_wallpaper_active () && live_mode == "live") {
+  if (target.active) {
     const bool changed =
         (!m_live_dwm_target.active ||
          m_live_dwm_target.capture_hwnd != target.capture_hwnd);
@@ -1603,74 +1608,21 @@ if (live_mode != "off") {
                static_cast<void *> (target.capture_hwnd),
                target.process_name.c_str ());
     }
-    if (g_live_wallpaper_owner == this) {
-      g_using_live_wallpaper = false;
-      g_live_wallpaper_owner = nullptr;
-      g_live_wallpaper_gpu_active = false;
-      g_live_wallpaper_gpu_w = 0;
-      g_live_wallpaper_gpu_h = 0;
-      g_live_wallpaper_gpu_seq = 0;
-      if (m_dcomp_layer)
-        m_dcomp_layer->clear_live_gpu_surface ();
-      live_wallpaper_stop ();
-      g_clear_object (&g_live_wallpaper);
-      g_clear_object (&g_live_wallpaper_thumb);
-    }
   } else {
     if (m_thumbs != nullptr)
-  overview_thumbs_set_live_dwm_active (m_thumbs, false);
-m_live_dwm_target = {};
+      overview_thumbs_set_live_dwm_active (m_thumbs, false);
+    m_live_dwm_target = {};
     m_live_dwm_logged = false;
     if (m_dcomp_layer)
       m_dcomp_layer->clear_live_dwm_wallpaper ();
-    if (target.active &&
-        (g_live_wallpaper_owner == nullptr || g_live_wallpaper_owner == this)) {
-      g_using_live_wallpaper = true;
-      g_live_wallpaper_owner = this;
-      const bool pause_for_anim =
-          (opening || m_anim.source != 0 || m_switch_source != 0) &&
-          winome::should_pause_live_wallpaper_for_animation (
-              is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active);
-      live_wallpaper_set_paused (pause_for_anim);
-      const bool want_live = (live_mode == "live");
-      const bool prefer_gpu = (want_live && is_dcomp_wallpaper_active ());
-      live_wallpaper_start (target, mi.rcMonitor, want_live,
-                            on_live_wallpaper_frame, nullptr, prefer_gpu,
-                            prefer_gpu ? on_live_wallpaper_gpu_handle : nullptr);
-    } else if (g_live_wallpaper_owner == this) {
-      g_using_live_wallpaper = false;
-      g_live_wallpaper_owner = nullptr;
-      g_live_wallpaper_gpu_active = false;
-      g_live_wallpaper_gpu_w = 0;
-      g_live_wallpaper_gpu_h = 0;
-      g_live_wallpaper_gpu_seq = 0;
-      if (m_dcomp_layer)
-        m_dcomp_layer->clear_live_gpu_surface ();
-      live_wallpaper_stop ();
-      g_clear_object (&g_live_wallpaper);
-      g_clear_object (&g_live_wallpaper_thumb);
-    }
   }
 } else {
   if (m_thumbs != nullptr)
-  overview_thumbs_set_live_dwm_active (m_thumbs, false);
-m_live_dwm_target = {};
+    overview_thumbs_set_live_dwm_active (m_thumbs, false);
+  m_live_dwm_target = {};
   m_live_dwm_logged = false;
   if (m_dcomp_layer)
     m_dcomp_layer->clear_live_dwm_wallpaper ();
-  if (g_live_wallpaper_owner == this) {
-    g_using_live_wallpaper = false;
-    g_live_wallpaper_owner = nullptr;
-    g_live_wallpaper_gpu_active = false;
-    g_live_wallpaper_gpu_w = 0;
-    g_live_wallpaper_gpu_h = 0;
-    g_live_wallpaper_gpu_seq = 0;
-    if (m_dcomp_layer)
-      m_dcomp_layer->clear_live_gpu_surface ();
-    live_wallpaper_stop ();
-    g_clear_object (&g_live_wallpaper);
-    g_clear_object (&g_live_wallpaper_thumb);
-  }
 }
 
 // Synchronize dynamic workspaces (GNOME WorkspaceTracker._checkWorkspaces)
@@ -1790,7 +1742,8 @@ const std::vector<RECT> prev_ws_cur_boxes = m_ws_cur_boxes;
 PlacedGeometry geo;
 const std::unordered_map<HWND, int> *dash_map =
     !local_hwnd_map.empty () ? &local_hwnd_map : nullptr;
-if (!compute_geometry (monitor, mi.rcMonitor, panel_height, &geo, dash_map))
+if (!compute_geometry (monitor, mi.rcMonitor, panel_height, &geo, dash_map,
+                       !opening && !m_cloaked_for_open))
   return;
 if (opening) {
   m_target_state = ControlsState::HIDDEN;
@@ -2258,6 +2211,17 @@ if (opening) {
         if (!m_cloaked_for_open && m_root != nullptr)
           gtk_widget_queue_draw (m_root);
       }
+    } else if (m_cloaked_for_open && desired != ControlsState::HIDDEN) {
+      // Paint Frame 0 offscreen while DWM-cloaked and start the 250ms open
+      // animation inside complete_open_uncloak() AFTER paint0 + uncloak finish,
+      // so cold-boot or app-launch paint0 latency never eats Frames 1..N.
+      m_opening_in_progress = false;
+      m_target_state = desired;
+      m_app_grid_mode = (desired == ControlsState::APP_GRID);
+      m_pending_open_state = desired;
+      m_start_anim_on_uncloak = true;
+      apply_ws_boxes (m_ws_full_boxes, true);
+      restack_locked ();
     } else {
       start_state_transition (desired, kOpenMs);
     }

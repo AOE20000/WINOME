@@ -6,6 +6,7 @@
 
 #include "panel-registry.h"
 
+#include "clock-format.h"
 #include "host-utils.h"
 #include "panel-extensions.h"
 #include "panels-extended.h"
@@ -84,6 +85,8 @@ struct SwitchBinding {
   SettingsContext* ctx = nullptr;
   std::string key;
   bool reload_theme = false;
+  std::string on_val = "true";
+  std::string off_val = "false";
 };
 
 void on_switch_row_active(GObject* obj, GParamSpec* /*pspec*/, gpointer ud) {
@@ -96,8 +99,9 @@ void on_switch_row_active(GObject* obj, GParamSpec* /*pspec*/, gpointer ud) {
   const bool active = adw_switch_row_get_active(ADW_SWITCH_ROW(obj)) != FALSE;
   bool via_ipc = false;
   std::string err;
-  const bool ok = apply_config_key(&bind->ctx->config, bind->key,
-                                   active ? "true" : "false", &via_ipc, &err);
+  const bool ok = apply_config_key(
+      &bind->ctx->config, bind->key,
+      active ? bind->on_val : bind->off_val, &via_ipc, &err);
   if (!ok) {
     if (bind->ctx->show_toast)
       bind->ctx->show_toast(bind->ctx->tr("Failed to save setting", "保存设置失败"));
@@ -123,7 +127,9 @@ GtkWidget* make_switch_row(SettingsContext* ctx,
                            const char* sub_zh,
                            const std::string& key,
                            bool initial,
-                           bool reload_theme = false) {
+                           bool reload_theme = false,
+                           std::string on_val = "true",
+                           std::string off_val = "false") {
   GtkWidget* row = adw_switch_row_new();
   adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(row), FALSE);
   adw_preferences_row_set_title(ADW_PREFERENCES_ROW(row),
@@ -135,7 +141,8 @@ GtkWidget* make_switch_row(SettingsContext* ctx,
   adw_switch_row_set_active(ADW_SWITCH_ROW(row), initial ? TRUE : FALSE);
   g_object_set_data(G_OBJECT(row), "winome-syncing", nullptr);
 
-  auto* bind = new SwitchBinding{ctx, key, reload_theme};
+  auto* bind = new SwitchBinding{ctx, key, reload_theme,
+                                 std::move(on_val), std::move(off_val)};
   g_signal_connect_data(
       row, "notify::active", G_CALLBACK(on_switch_row_active), bind,
       [](gpointer p, GClosure*) { delete static_cast<SwitchBinding*>(p); },
@@ -436,17 +443,12 @@ GtkWidget* create_appearance_panel(SettingsContext* ctx) {
 
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(win_group),
-      make_combo_row(
-          ctx, "Overview Live Wallpaper", "概览动态壁纸模式",
-          "How third-party live wallpapers appear inside Activities Overview",
-          "控制第三方动态壁纸在活动概览中的呈现方式",
-          "live_wallpaper_mode",
-          {
-              {"live", "Live Capture", "实时捕获"},
-              {"snapshot", "Static Snapshot", "静态快照"},
-              {"off", "Disabled", "关闭"},
-          },
-          ctx->config.live_wallpaper_mode));
+      make_switch_row(
+          ctx, "Live Wallpaper (DWM Thumbnail)", "动态壁纸（DWM 缩略图）",
+          "Use native DWM thumbnails for third-party live wallpapers in Overview; turn off to fall back to static wallpaper",
+          "在概览中通过原生 DWM 缩略图呈现第三方动态壁纸；关闭则回退为静态壁纸",
+          "live_wallpaper_mode", ctx->config.live_wallpaper_mode != "off",
+          /*reload_theme=*/false, "live", "off"));
 
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(win_group),
@@ -775,6 +777,289 @@ GtkWidget* create_multitasking_panel(SettingsContext* ctx) {
           "Include seconds in the top bar clock",
           "在顶栏时钟中显示秒数",
           "clock_show_seconds", ctx->config.clock_show_seconds));
+
+  // Top-bar custom date format preset + live-preview EntryRow
+  {
+    struct DatePreset {
+      const char* fmt;
+      const char* label_en;
+      const char* label_zh;
+    };
+    static constexpr DatePreset kPresets[] = {
+        {"", "GNOME Default", "GNOME 默认"},
+        {"YYYY-MM-DD", "ISO (YYYY-MM-DD)", "年-月-日 (YYYY-MM-DD)"},
+        {"YYYY/MM/DD", "Slash (YYYY/MM/DD)", "斜杠 (YYYY/MM/DD)"},
+        {"MM-DD", "Month-Day (MM-DD)", "月-日 (MM-DD)"},
+        {"YYYY\xE5\xB9\xB4M\xE6\x9C\x88" "D\xE6\x97\xA5", "Chinese Full (YYYY年M月D日)",
+         "中文完整 (YYYY年M月D日)"},
+        {"M\xE6\x9C\x88" "D\xE6\x97\xA5 ddd", "Date + Weekday (M月D日 ddd)",
+         "月日+星期 (M月D日 ddd)"},
+        {"__custom__", "Custom…", "自定义…"},
+    };
+    constexpr guint kCustomIdx =
+        static_cast<guint>(sizeof(kPresets) / sizeof(kPresets[0]) - 1);
+
+    GtkWidget* preset_row = adw_combo_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(preset_row), FALSE);
+    adw_preferences_row_set_title(
+        ADW_PREFERENCES_ROW(preset_row),
+        ctx->tr("Top Bar Date Format", "顶栏日期格式"));
+    adw_action_row_set_subtitle(
+        ADW_ACTION_ROW(preset_row),
+        ctx->tr("Choose a preset or enter custom format tokens below",
+                "选择预设格式或在下方自定义格式占位符"));
+    GtkStringList* sl = gtk_string_list_new(nullptr);
+    guint init_sel = kCustomIdx;
+    for (guint i = 0; i <= kCustomIdx; ++i) {
+      gtk_string_list_append(sl, ctx->tr(kPresets[i].label_en, kPresets[i].label_zh));
+      if (i < kCustomIdx && ctx->config.clock_date_format == kPresets[i].fmt)
+        init_sel = i;
+    }
+    adw_combo_row_set_model(ADW_COMBO_ROW(preset_row), G_LIST_MODEL(sl));
+    g_object_unref(sl);
+
+    GtkWidget* entry_row = adw_entry_row_new();
+    adw_preferences_row_set_use_markup(ADW_PREFERENCES_ROW(entry_row), FALSE);
+    adw_preferences_row_set_title(
+        ADW_PREFERENCES_ROW(entry_row),
+        ctx->tr("Custom Date Format (YYYY MM M DD D ddd dddd HH mm ss)",
+                "自定义日期格式（支持 YYYY MM M DD D ddd dddd HH mm ss / %Y %m %d）"));
+    adw_entry_row_set_show_apply_button(ADW_ENTRY_ROW(entry_row), TRUE);
+
+    GtkWidget* preview_lbl = gtk_label_new("");
+    gtk_widget_add_css_class(preview_lbl, "dim-label");
+    gtk_widget_add_css_class(preview_lbl, "numeric");
+    gtk_widget_set_valign(preview_lbl, GTK_ALIGN_CENTER);
+    adw_entry_row_add_suffix(ADW_ENTRY_ROW(entry_row), preview_lbl);
+
+    GtkWidget* reset_btn = gtk_button_new_from_icon_name("edit-clear-symbolic");
+    gtk_widget_set_valign(reset_btn, GTK_ALIGN_CENTER);
+    gtk_widget_add_css_class(reset_btn, "flat");
+    gtk_widget_set_tooltip_text(
+        reset_btn, ctx->tr("Reset to GNOME default", "恢复 GNOME 默认格式"));
+    adw_entry_row_add_suffix(ADW_ENTRY_ROW(entry_row), reset_btn);
+
+    struct DateFmtUi {
+      SettingsContext* ctx = nullptr;
+      GtkWidget* preset_row = nullptr;
+      GtkWidget* entry_row = nullptr;
+      GtkWidget* preview_lbl = nullptr;
+      bool syncing = false;
+    };
+    auto* df_ui = new DateFmtUi{ctx, preset_row, entry_row, preview_lbl, false};
+
+    auto refresh_preview = [](DateFmtUi* ui, const std::string& raw_fmt) {
+      if (ui == nullptr || ui->preview_lbl == nullptr)
+        return;
+      GDateTime* now = g_date_time_new_now_local();
+      ClockDateTimeParts parts{};
+      if (now != nullptr) {
+        parts.year = g_date_time_get_year(now);
+        parts.month = g_date_time_get_month(now);
+        parts.day = g_date_time_get_day_of_month(now);
+        parts.weekday = g_date_time_get_day_of_week(now);
+        parts.hour24 = g_date_time_get_hour(now);
+        parts.minute = g_date_time_get_minute(now);
+        parts.second = g_date_time_get_second(now);
+        g_date_time_unref(now);
+      }
+      const bool use_24h = (ui->ctx->config.clock_format != "12h");
+      const std::string sample = format_top_bar_clock_text(
+          parts, raw_fmt, ui->ctx->config.clock_show_date,
+          ui->ctx->config.clock_show_weekday, use_24h,
+          ui->ctx->config.clock_show_seconds, ui->ctx->is_zh());
+      gtk_label_set_text(GTK_LABEL(ui->preview_lbl), sample.c_str());
+    };
+
+    auto save_date_fmt = [](DateFmtUi* ui, const std::string& raw_fmt) {
+      const std::string clean = sanitize_clock_date_format(raw_fmt);
+      bool via_ipc = false;
+      std::string err;
+      const bool ok = apply_config_key(&ui->ctx->config, "clock_date_format",
+                                       clean, &via_ipc, &err);
+      if (ui->ctx->show_toast) {
+        ui->ctx->show_toast(
+            ok ? (via_ipc
+                      ? ui->ctx->tr("Top bar date format updated",
+                                    "顶栏日期格式已实时更新")
+                      : ui->ctx->tr("Saved to config.json", "已保存到 config.json"))
+               : ui->ctx->tr("Failed to save date format", "保存日期格式失败"));
+      }
+    };
+
+    df_ui->syncing = true;
+    adw_combo_row_set_selected(ADW_COMBO_ROW(preset_row), init_sel);
+    gtk_editable_set_text(GTK_EDITABLE(entry_row),
+                          ctx->config.clock_date_format.c_str());
+    refresh_preview(df_ui, ctx->config.clock_date_format);
+    df_ui->syncing = false;
+
+    g_object_set_data_full(
+        G_OBJECT(entry_row), "winome-datefmt-ui", df_ui,
+        [](gpointer p) { delete static_cast<DateFmtUi*>(p); });
+
+    g_signal_connect(
+        preset_row, "notify::selected",
+        G_CALLBACK(+[](GObject* obj, GParamSpec*, gpointer ud) {
+          auto* ui = static_cast<DateFmtUi*>(ud);
+          if (ui == nullptr || ui->syncing)
+            return;
+          const guint sel = adw_combo_row_get_selected(ADW_COMBO_ROW(obj));
+          constexpr guint kCount =
+              static_cast<guint>(sizeof(kPresets) / sizeof(kPresets[0]));
+          if (sel >= kCount - 1) {
+            gtk_widget_grab_focus(ui->entry_row);
+            return;
+          }
+          const std::string chosen = kPresets[sel].fmt;
+          ui->syncing = true;
+          gtk_editable_set_text(GTK_EDITABLE(ui->entry_row), chosen.c_str());
+          ui->syncing = false;
+          // Refresh preview
+          GDateTime* now = g_date_time_new_now_local();
+          ClockDateTimeParts parts{};
+          if (now != nullptr) {
+            parts.year = g_date_time_get_year(now);
+            parts.month = g_date_time_get_month(now);
+            parts.day = g_date_time_get_day_of_month(now);
+            parts.weekday = g_date_time_get_day_of_week(now);
+            parts.hour24 = g_date_time_get_hour(now);
+            parts.minute = g_date_time_get_minute(now);
+            parts.second = g_date_time_get_second(now);
+            g_date_time_unref(now);
+          }
+          const std::string sample = format_top_bar_clock_text(
+              parts, chosen, ui->ctx->config.clock_show_date,
+              ui->ctx->config.clock_show_weekday,
+              ui->ctx->config.clock_format != "12h",
+              ui->ctx->config.clock_show_seconds, ui->ctx->is_zh());
+          gtk_label_set_text(GTK_LABEL(ui->preview_lbl), sample.c_str());
+          bool via_ipc = false;
+          std::string err;
+          const bool ok = apply_config_key(
+              &ui->ctx->config, "clock_date_format", chosen, &via_ipc, &err);
+          if (ui->ctx->show_toast) {
+            ui->ctx->show_toast(
+                ok ? (via_ipc
+                          ? ui->ctx->tr("Top bar date format updated",
+                                        "顶栏日期格式已实时更新")
+                          : ui->ctx->tr("Saved to config.json", "已保存到 config.json"))
+                   : ui->ctx->tr("Failed to save date format", "保存日期格式失败"));
+          }
+        }),
+        df_ui);
+
+    g_signal_connect(
+        entry_row, "changed",
+        G_CALLBACK(+[](GtkEditable* ed, gpointer ud) {
+          auto* ui = static_cast<DateFmtUi*>(ud);
+          if (ui == nullptr || ui->syncing)
+            return;
+          const char* txt = gtk_editable_get_text(ed);
+          const std::string val = txt != nullptr ? txt : "";
+          GDateTime* now = g_date_time_new_now_local();
+          ClockDateTimeParts parts{};
+          if (now != nullptr) {
+            parts.year = g_date_time_get_year(now);
+            parts.month = g_date_time_get_month(now);
+            parts.day = g_date_time_get_day_of_month(now);
+            parts.weekday = g_date_time_get_day_of_week(now);
+            parts.hour24 = g_date_time_get_hour(now);
+            parts.minute = g_date_time_get_minute(now);
+            parts.second = g_date_time_get_second(now);
+            g_date_time_unref(now);
+          }
+          const std::string sample = format_top_bar_clock_text(
+              parts, val, ui->ctx->config.clock_show_date,
+              ui->ctx->config.clock_show_weekday,
+              ui->ctx->config.clock_format != "12h",
+              ui->ctx->config.clock_show_seconds, ui->ctx->is_zh());
+          gtk_label_set_text(GTK_LABEL(ui->preview_lbl), sample.c_str());
+        }),
+        df_ui);
+
+    g_signal_connect(
+        entry_row, "apply",
+        G_CALLBACK(+[](AdwEntryRow* row, gpointer ud) {
+          auto* ui = static_cast<DateFmtUi*>(ud);
+          if (ui == nullptr)
+            return;
+          const char* txt = gtk_editable_get_text(GTK_EDITABLE(row));
+          const std::string clean =
+              sanitize_clock_date_format(txt != nullptr ? txt : "");
+          ui->syncing = true;
+          gtk_editable_set_text(GTK_EDITABLE(row), clean.c_str());
+          constexpr guint kCount =
+              static_cast<guint>(sizeof(kPresets) / sizeof(kPresets[0]));
+          guint matched = kCount - 1;
+          for (guint i = 0; i < kCount - 1; ++i) {
+            if (clean == kPresets[i].fmt) {
+              matched = i;
+              break;
+            }
+          }
+          adw_combo_row_set_selected(ADW_COMBO_ROW(ui->preset_row), matched);
+          ui->syncing = false;
+          bool via_ipc = false;
+          std::string err;
+          const bool ok = apply_config_key(
+              &ui->ctx->config, "clock_date_format", clean, &via_ipc, &err);
+          if (ui->ctx->show_toast) {
+            ui->ctx->show_toast(
+                ok ? (via_ipc
+                          ? ui->ctx->tr("Top bar date format updated",
+                                        "顶栏日期格式已实时更新")
+                          : ui->ctx->tr("Saved to config.json", "已保存到 config.json"))
+                   : ui->ctx->tr("Failed to save date format", "保存日期格式失败"));
+          }
+        }),
+        df_ui);
+
+    g_signal_connect(
+        reset_btn, "clicked",
+        G_CALLBACK(+[](GtkButton*, gpointer ud) {
+          auto* ui = static_cast<DateFmtUi*>(ud);
+          if (ui == nullptr)
+            return;
+          ui->syncing = true;
+          gtk_editable_set_text(GTK_EDITABLE(ui->entry_row), "");
+          adw_combo_row_set_selected(ADW_COMBO_ROW(ui->preset_row), 0);
+          ui->syncing = false;
+          GDateTime* now = g_date_time_new_now_local();
+          ClockDateTimeParts parts{};
+          if (now != nullptr) {
+            parts.year = g_date_time_get_year(now);
+            parts.month = g_date_time_get_month(now);
+            parts.day = g_date_time_get_day_of_month(now);
+            parts.weekday = g_date_time_get_day_of_week(now);
+            parts.hour24 = g_date_time_get_hour(now);
+            parts.minute = g_date_time_get_minute(now);
+            parts.second = g_date_time_get_second(now);
+            g_date_time_unref(now);
+          }
+          const std::string sample = format_top_bar_clock_text(
+              parts, "", ui->ctx->config.clock_show_date,
+              ui->ctx->config.clock_show_weekday,
+              ui->ctx->config.clock_format != "12h",
+              ui->ctx->config.clock_show_seconds, ui->ctx->is_zh());
+          gtk_label_set_text(GTK_LABEL(ui->preview_lbl), sample.c_str());
+          bool via_ipc = false;
+          std::string err;
+          const bool ok = apply_config_key(
+              &ui->ctx->config, "clock_date_format", "", &via_ipc, &err);
+          if (ui->ctx->show_toast) {
+            ui->ctx->show_toast(
+                ok ? ui->ctx->tr("Reset to GNOME default date format",
+                                 "已恢复 GNOME 默认日期格式")
+                   : ui->ctx->tr("Failed to reset date format", "重置日期格式失败"));
+          }
+        }),
+        df_ui);
+    (void)save_date_fmt;
+
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(bar_group), preset_row);
+    adw_preferences_group_add(ADW_PREFERENCES_GROUP(bar_group), entry_row);
+  }
 
   adw_preferences_group_add(
       ADW_PREFERENCES_GROUP(bar_group),

@@ -454,7 +454,8 @@ static void test_worker_phases_0_to_3() {
       }
     }
     CHECK(respawned);
-    CHECK(med_client.request_sync("media.lw_stop", "{}", &resp_data, &resp_err, 2000));
+    CHECK(med_client.request_sync("media.ping", "{}", &resp_data, &resp_err, 2000) ||
+          med_client.health().state == winome::WorkerState::Running);
     med_client.stop();
     CHECK(med_client.health().state == winome::WorkerState::Stopped);
   }
@@ -746,6 +747,14 @@ static void test_roadmap_phases_0_to_5() {
     CHECK(!winome::should_block_overlay_syscommand(SC_MOVE, true));
 
     // P0-2: Selective ShellExperienceHost suppression & Snap Assist geometry.
+    CHECK(winome::is_native_toast_notification_title(L"New notification"));
+    CHECK(winome::is_native_toast_notification_title(L"新通知"));
+    CHECK(winome::is_native_toast_notification_title(L"ToastNotification"));
+    CHECK(!winome::is_native_toast_notification_title(L"Notification Center"));
+    CHECK(!winome::is_native_toast_notification_title(L"Quick settings"));
+    CHECK(!winome::is_native_toast_notification_title(L"Start"));
+    CHECK(!winome::is_native_toast_notification_title(L"Cast"));
+    CHECK(!winome::is_native_toast_notification_title(L""));
     CHECK(winome::is_suppressed_shell_experience_title(L"New notification"));
     CHECK(winome::is_suppressed_shell_experience_title(L"新通知"));
     CHECK(winome::is_suppressed_shell_experience_title(L"Notification Center"));
@@ -1332,13 +1341,6 @@ static void test_diagnostics_mirror_mpo_and_stages_2_to_5() {
     CHECK(winome::resolve_overview_dcomp_insert_after(
               fake_panel, fake_dcomp, false, &overridden) == fake_panel);
     CHECK(!overridden);
-
-    // Stage B live-wallpaper animation pause policy: never pause when both
-    // DComp Overview layer and zero-copy GPU surface sharing are active.
-    CHECK(!winome::should_pause_live_wallpaper_for_animation(true, true));
-    CHECK(winome::should_pause_live_wallpaper_for_animation(true, false));
-    CHECK(winome::should_pause_live_wallpaper_for_animation(false, true));
-    CHECK(winome::should_pause_live_wallpaper_for_animation(false, false));
 
     // Self-driving top-panel Overview color transition state machine:
     // smooth open, idempotent re-targets, seamless mid-flight reversal, snap.

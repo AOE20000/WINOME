@@ -24,6 +24,7 @@
 #include <algorithm>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace winome {
@@ -54,6 +55,87 @@ build_dash_item_order (const std::vector<std::string> &pinned_ids,
   if (out_pinned_count != nullptr)
     *out_pinned_count = pinned_cnt;
   return ordered;
+}
+
+// Pure helper (unit-tested): preserves a stable first-seen/launch order for
+// unpinned running apps in the Dash so switching window focus (which permutes
+// Win32 EnumWindows Z-order) never shuffles icons in the dynamic section,
+// matching upstream GNOME Shell's Shell.AppSystem.get_running() / dash.js.
+// - Removes any IDs now present in @pinned_ids from @stable_order.
+// - When @prune_absent is true (all-workspaces mode), removes IDs no longer in
+//   @current_ids (closed apps). When @prune_absent is false (workspace-isolated
+//   mode), retains IDs across workspace/monitor switches (pruning only if the
+//   history exceeds 128 entries) so switching back preserves exact order.
+// - Appends newly discovered IDs from @current_ids to the right end of
+//   @stable_order.
+// - Returns ordered indices into @current_ids matching @stable_order.
+inline std::vector<size_t>
+stabilize_dash_running_order (std::vector<std::string> *stable_order,
+                              const std::vector<std::string> &current_ids,
+                              const std::unordered_set<std::string> &pinned_ids,
+                              bool prune_absent)
+{
+  std::vector<size_t> indices;
+  if (current_ids.empty ()) {
+    if (stable_order != nullptr) {
+      if (prune_absent) {
+        stable_order->clear ();
+      } else {
+        stable_order->erase (
+            std::remove_if (stable_order->begin (), stable_order->end (),
+                            [&] (const std::string &id) {
+                              return pinned_ids.count (id) > 0;
+                            }),
+            stable_order->end ());
+      }
+    }
+    return indices;
+  }
+
+  std::unordered_map<std::string, size_t> id_to_idx;
+  id_to_idx.reserve (current_ids.size ());
+  for (size_t i = 0; i < current_ids.size (); ++i) {
+    if (!current_ids[i].empty ())
+      id_to_idx.emplace (current_ids[i], i);
+  }
+
+  if (stable_order == nullptr) {
+    indices.reserve (current_ids.size ());
+    for (size_t i = 0; i < current_ids.size (); ++i)
+      indices.push_back (i);
+    return indices;
+  }
+
+  const bool should_prune = prune_absent || stable_order->size () > 128;
+  stable_order->erase (
+      std::remove_if (stable_order->begin (), stable_order->end (),
+                      [&] (const std::string &id) {
+                        if (id.empty () || pinned_ids.count (id) > 0)
+                          return true;
+                        if (should_prune &&
+                            id_to_idx.find (id) == id_to_idx.end ()) {
+                          return true;
+                        }
+                        return false;
+                      }),
+      stable_order->end ());
+
+  std::unordered_set<std::string> seen (stable_order->begin (),
+                                        stable_order->end ());
+  for (const std::string &id : current_ids) {
+    if (id.empty () || pinned_ids.count (id) > 0)
+      continue;
+    if (seen.insert (id).second)
+      stable_order->push_back (id);
+  }
+
+  indices.reserve (current_ids.size ());
+  for (const std::string &id : *stable_order) {
+    auto it = id_to_idx.find (id);
+    if (it != id_to_idx.end ())
+      indices.push_back (it->second);
+  }
+  return indices;
 }
 
 // Pure helper (unit-tested): determines whether a candidate window belongs in
@@ -234,7 +316,8 @@ GtkWidget *overview_dash_new (GtkWidget *root_fixed);
 // index map from the Overview snapshot to avoid redundant COM roundtrips.
 void overview_dash_repopulate (
     GtkWidget *dash, HMONITOR monitor, int max_height, int active_desktop = -1,
-    const std::unordered_map<HWND, int> *pre_window_desktops = nullptr);
+    const std::unordered_map<HWND, int> *pre_window_desktops = nullptr,
+    bool allow_animate = true);
 
 void overview_dash_set_show_apps_cb (GtkWidget *dash, void (*cb) (void *),
                                      void *user_data);
@@ -249,6 +332,9 @@ bool overview_dash_has_open_menu (GtkWidget *dash);
 // Clear transient hover/pressed highlights and floating hover label (e.g. on
 // Overview state transitions, hide, display rotation, or touch taps).
 void overview_dash_clear_transient_states (GtkWidget *dash);
+// Immediately snap and stop any in-flight Dash transition animations so
+// Overview open/close GPU transitions never compete with per-frame Cairo paints.
+void overview_dash_snap_animations (GtkWidget *dash);
 
 // Trigger long-press context menu at (@coord_x, @coord_y) in @coord_widget's
 // coordinate space when a stationary Win32 WM_POINTERDOWN hold fires before

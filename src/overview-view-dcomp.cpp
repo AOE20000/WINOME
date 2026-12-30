@@ -322,24 +322,11 @@ bool OverviewView::sync_dcomp_wallpaper_cards ()
       }
     }
 
-    const bool use_live_gpu =
-        !is_outgoing && !peeking_remote && !card_live_dwm &&
-        g_using_live_wallpaper && g_live_wallpaper_owner == this &&
-        g_live_wallpaper_gpu_active && g_live_wallpaper_gpu_w > 0 &&
-        g_live_wallpaper_gpu_h > 0 && m_dcomp_layer &&
-        m_dcomp_layer->has_live_gpu_surface ();
-    const bool use_live_shm =
-        !is_outgoing && !peeking_remote && !card_live_dwm && !use_live_gpu &&
-        g_using_live_wallpaper && g_live_wallpaper_owner == this &&
-        !g_live_wallpaper_bgrx.empty () && g_live_wallpaper_bgrx_w > 0 &&
-        g_live_wallpaper_bgrx_h > 0;
-    const bool use_live = (use_live_gpu || use_live_shm);
     const WorkspaceWallpaperSlot *ws_slot =
         is_outgoing
             ? override_slot
-            : (override_slot != nullptr
-                   ? override_slot
-                   : (!use_live ? slot_for_desktop_index (d) : nullptr));
+            : (override_slot != nullptr ? override_slot
+                                        : slot_for_desktop_index (d));
     const RECT &wp_mon_rect =
         is_outgoing
             ? m_peek_out_mon_rect
@@ -366,43 +353,9 @@ bool OverviewView::sync_dcomp_wallpaper_cards ()
     const auto &fb_resolved = overview_fallback_wallpaper_resolved ();
     const auto &fb_asset = overview_fallback_wallpaper_asset ();
     const WallpaperFit wp_fit =
-        use_live
-            ? WallpaperFit::Fill
-            : (ws_slot != nullptr ? ws_slot->resolved.fit
-                                  : fb_resolved.fit);
+        (ws_slot != nullptr) ? ws_slot->resolved.fit : fb_resolved.fit;
 
-    if (use_live_gpu) {
-      WallpaperDrawRect wr = compute_workarea_wallpaper_draw_rect_for_fit (
-          rx, ry, rw, rh, static_cast<double> (g_live_wallpaper_gpu_w),
-          static_cast<double> (g_live_wallpaper_gpu_h), panel_ratio, wp_fit,
-          wp_mon_w, wp_mon_h, &wp_mon_rect, &virtual_rc);
-      card.is_live = true;
-      card.use_live_gpu_surface = true;
-      card.live_seq = g_live_wallpaper_gpu_seq;
-      card.draw_x = static_cast<float> (wr.x);
-      card.draw_y = static_cast<float> (wr.y);
-      card.draw_w = static_cast<float> (wr.w);
-      card.draw_h = static_cast<float> (wr.h);
-      card.needs_bg_fill = wr.needs_bg_fill;
-      card.repeat_tile = wr.repeat_tile;
-    } else if (use_live_shm) {
-      WallpaperDrawRect wr = compute_workarea_wallpaper_draw_rect_for_fit (
-          rx, ry, rw, rh, static_cast<double> (g_live_wallpaper_bgrx_w),
-          static_cast<double> (g_live_wallpaper_bgrx_h), panel_ratio, wp_fit,
-          wp_mon_w, wp_mon_h, &wp_mon_rect, &virtual_rc);
-      card.is_live = true;
-      card.live_seq = g_live_wallpaper_seq;
-      card.live_bgrx = g_live_wallpaper_bgrx.data ();
-      card.live_w = g_live_wallpaper_bgrx_w;
-      card.live_h = g_live_wallpaper_bgrx_h;
-      card.live_stride = g_live_wallpaper_bgrx_stride;
-      card.draw_x = static_cast<float> (wr.x);
-      card.draw_y = static_cast<float> (wr.y);
-      card.draw_w = static_cast<float> (wr.w);
-      card.draw_h = static_cast<float> (wr.h);
-      card.needs_bg_fill = wr.needs_bg_fill;
-      card.repeat_tile = wr.repeat_tile;
-    } else {
+    {
       const std::shared_ptr<WallpaperAsset> *asset_ptr = nullptr;
       if (ws_slot != nullptr &&
           ws_slot->resolved.kind == winome::WallpaperKind::Image &&
@@ -911,6 +864,17 @@ void OverviewView::complete_open_uncloak (bool skip_restack, bool skip_fs_eval)
     apply_vertical_overview_progress (m_swipe_v_uncloak_start_p);
   }
 
+  // Reclaim foreground BEFORE uncloaking and starting Frame 0 if a newly
+  // launched app stole focus during offscreen paint0, so SetForegroundWindow
+  // + restack never land between Frame 0 and Frame 1.
+  if (m_want_focus_on_open &&
+      winome_shell_panel_top_popover_hwnd_for_monitor (mon) == nullptr &&
+      GetForegroundWindow () != m_hwnd) {
+    focus_overview_window (false);
+    if (!skip_restack)
+      restack_locked ();
+  }
+
   uncloak_if_needed ();
   schedule_vd_cloak_guard (100);
   if (m_start_anim_on_uncloak) {
@@ -943,16 +907,6 @@ void OverviewView::complete_open_uncloak (bool skip_restack, bool skip_fs_eval)
       }
     }
     apply_pending_open_ws_delta_if_any ();
-  }
-  // Focus was already acquired before Frame 0 in start_deferred_open_animation();
-  // only re-acquire + restack here as a fallback if Windows refused foreground
-  // while cloaked, keeping Frame 0 after-paint strictly <1ms.
-  if (m_want_focus_on_open &&
-      winome_shell_panel_top_popover_hwnd_for_monitor (mon) == nullptr &&
-      GetForegroundWindow () != m_hwnd) {
-    focus_overview_window (false);
-    if (!skip_restack)
-      restack_locked ();
   }
   if (m_want_focus_on_open && can_auto_focus_overview_search ()) {
     if (GetForegroundWindow () == m_hwnd)
@@ -1035,13 +989,6 @@ const WorkspaceWallpaperSlot *OverviewView::slot_for_desktop_index (int d) const
 
 GdkTexture *OverviewView::own_wallpaper_thumb_texture (int workspace_index) const
 {
-  if (g_using_live_wallpaper && g_live_wallpaper_owner == this &&
-      !is_remote_peek_active ()) {
-    if (g_live_wallpaper_thumb != nullptr)
-      return g_live_wallpaper_thumb;
-    if (g_live_wallpaper != nullptr)
-      return g_live_wallpaper;
-  }
   const HMONITOR mon = resolve_monitor ();
   const RECT rc = resolve_monitor_rect ();
   GUID own_guid{};
@@ -1070,12 +1017,6 @@ GdkTexture *OverviewView::own_wallpaper_thumb_texture (int workspace_index) cons
 
 GdkTexture *OverviewView::active_wallpaper_thumb_texture () const
 {
-  if (g_using_live_wallpaper && g_live_wallpaper_owner == this) {
-    if (g_live_wallpaper_thumb != nullptr)
-      return g_live_wallpaper_thumb;
-    if (g_live_wallpaper != nullptr)
-      return g_live_wallpaper;
-  }
   if (const auto *slot = slot_for_desktop_index (m_desktop_active)) {
     if (slot->resolved.kind == winome::WallpaperKind::SolidColor)
       return nullptr;
@@ -1098,10 +1039,6 @@ void OverviewView::sync_thumbs_wallpapers ()
   invalidate_thumbs_gpu_snapshot ();
   if (m_thumbs == nullptr)
     return;
-  if (g_using_live_wallpaper && g_live_wallpaper_owner == this) {
-    overview_thumbs_set_wallpaper (m_thumbs, active_wallpaper_thumb_texture ());
-    return;
-  }
   if (m_desktops.empty ()) {
     overview_thumbs_set_wallpaper (m_thumbs, active_wallpaper_thumb_texture ());
     return;
@@ -1224,6 +1161,14 @@ gboolean OverviewView::finish_hide_backstop_static_cb (gpointer ud)
 gboolean OverviewView::vd_cloak_guard_static_cb (gpointer ud)
 {
   auto *self = static_cast<OverviewView *> (ud);
+  if (self->m_anim.source != 0 || self->m_switch_source != 0) {
+    // Defer desktop-cloak rescue check until the active animation settles so
+    // it never steals a VBlank mid-transition (#68).
+    self->m_vd_cloak_guard_timer =
+        g_timeout_add_full (G_PRIORITY_LOW, 120, vd_cloak_guard_static_cb, self,
+                            nullptr);
+    return G_SOURCE_REMOVE;
+  }
   self->m_vd_cloak_guard_timer = 0;
   self->ensure_overview_visible_on_active_desktop (-1);
   return G_SOURCE_REMOVE;
@@ -1255,11 +1200,20 @@ gboolean OverviewView::hover_idle_hide_static_cb (gpointer ud)
   return static_cast<OverviewView *> (ud)->hover_idle_hide_cb (nullptr);
 }
 
+void OverviewView::on_overview_before_paint_cb (GdkFrameClock *c G_GNUC_UNUSED, gpointer ud)
+{
+  auto *v = static_cast<OverviewView *> (ud);
+  if (v != nullptr && v->m_anim.started && v->m_anim.source != 0) {
+    v->m_anim_before_paint_us = g_get_monotonic_time ();
+    v->m_anim_painted_this_frame = false;
+  }
+}
+
 void OverviewView::on_overview_paint_cb (GdkFrameClock *c G_GNUC_UNUSED, gpointer ud)
 {
   auto *v = static_cast<OverviewView *> (ud);
   if (v != nullptr && v->m_anim.started && v->m_anim.source != 0) {
-    v->m_anim_paint_start_us = g_get_monotonic_time ();
+    v->m_anim_painted_this_frame = true;
     ++v->m_anim_gtk_paint_count;
   }
 }
@@ -2255,14 +2209,10 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
     }
 
     bool painted_tex = false;
-    const bool use_live =
-        g_using_live_wallpaper && g_live_wallpaper_owner == v &&
-        g_live_wallpaper != nullptr;
-    const WorkspaceWallpaperSlot *ws_slot =
-        !use_live ? v->slot_for_desktop_index (d) : nullptr;
+    const WorkspaceWallpaperSlot *ws_slot = v->slot_for_desktop_index (d);
     const std::shared_ptr<WallpaperAsset> *ws_asset_ptr = nullptr;
     cairo_surface_t *ws_cairo = nullptr;
-    if (!use_live && ws_slot != nullptr &&
+    if (ws_slot != nullptr &&
         ws_slot->resolved.kind == winome::WallpaperKind::Image &&
         ws_slot->asset) {
       ws_asset_ptr = &ws_slot->asset;
@@ -2271,9 +2221,7 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
     GdkTexture *wp_tex = nullptr;
     const auto &fb_resolved = overview_fallback_wallpaper_resolved ();
     const auto &fb_asset = overview_fallback_wallpaper_asset ();
-    if (use_live) {
-      wp_tex = g_live_wallpaper;
-    } else if (ws_slot != nullptr) {
+    if (ws_slot != nullptr) {
       if (ws_slot->resolved.kind == winome::WallpaperKind::Image &&
           ws_slot->asset) {
         wp_tex = ws_slot->asset->full_tex;
@@ -2294,10 +2242,7 @@ winome_workspace_bg_snapshot_impl (WinomeWorkspaceBg *self,
             : 0.0;
 
     const WallpaperFit wp_fit =
-        use_live
-            ? WallpaperFit::Fill
-            : (ws_slot != nullptr ? ws_slot->resolved.fit
-                                  : fb_resolved.fit);
+        (ws_slot != nullptr ? ws_slot->resolved.fit : fb_resolved.fit);
     auto resolve_desktop_rgba = [&] () -> GdkRGBA {
       uint32_t rgb = 0;
       if (ws_slot != nullptr) {

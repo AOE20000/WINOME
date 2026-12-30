@@ -51,6 +51,14 @@ int overview_is_open();
 bool overview_is_open_for_monitor(HMONITOR monitor);
 bool overview_any_open();
 bool overview_is_animating();
+// True while any overview view is actively animating, swiping, dragging, or
+// handling active touch input (deferring heavy theme CSS reloads until idle,
+// while still allowing live theme/accent updates when Overview stays open as
+// the GNOME home screen).
+bool overview_is_busy_for_theme_sync();
+// Refresh accent-colored Overview widgets/snapshots (e.g. workspace thumbnail
+// active rings) after a live dynamic theme or Windows accent change.
+void overview_on_theme_changed();
 // True while any overview window is mapped, opening, or animating (including
 // the entire close animation until finish_hide() unmaps the window).
 bool overview_is_visible();

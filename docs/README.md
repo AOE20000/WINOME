@@ -22,7 +22,7 @@
 2. **注释与文档语言**：源码注释使用英文；技术散文与开发文档使用中文。
 3. **模块职责边界**：
    - 概览（含统一多屏同时概览、GPU 壁纸/装饰合成）、壁纸解析与动态壁纸同步、应用索引与分页网格 → `src/overview*.cpp`（共享 `src/overview-internal.h`）、`dcomp-wallpaper-layer.{h,cpp}`、`wallpaper-resolver.cpp`、`live-wallpaper.cpp`、`app-index.cpp`、`app-grid-layout.{h,cpp}`、`app-grid.cpp`
-   - 顶栏、输入法切换器、主题化 `Win+X` 菜单、工作区保留与弹出窗窗口壳 → `src/shell-panel.cpp`；全局主题/浅色覆写与动态系统强调色 → `src/shell-theme.{h,cpp}`
+   - 顶栏（含自定义日期格式 `clock-format.h`）、输入法切换器、主题化 `Win+X` 菜单、工作区保留与弹出窗窗口壳 → `src/shell-panel.cpp`；全局自定义快捷键注册表与钩子 → `src/hotkeys.h`、`src/overview-trigger.cpp`；全局主题/浅色覆写与动态系统强调色 → `src/shell-theme.{h,cpp}`
    - 跨模块壳层共用基座（窗口层级仲裁、多屏模态遮罩、右键菜单、长按→拖拽状态机、全壳触摸兼容与分数缩放） → `src/shell-layer-manager.{h,cpp}`、`shell-modal-lightbox.{h,cpp}`、`shell-context-menu.h`、`shell-long-press-drag.h`、`shell-touch-compat.{h,cpp}`、`ui-scale.{h,cpp}` 及基础工具头 `win32-string.h` / `json-lite.h` / `cairo-utils.h` / `gtk-win32-utils.h`
    - 统一置顶 OSD（工作区切换 + 纯状态驱动媒体/音量/亮度 OSD） → `src/osd-window.cpp`
    - 多显示器拓扑、全屏、游戏静默模式、锁屏与壁纸/主题注册表监测 → `src/monitor-manager.cpp`、`fullscreen-watcher.cpp`

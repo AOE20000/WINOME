@@ -6,9 +6,11 @@
 #include "shell-ipc.h"
 
 #include "app-index.h"
+#include "clock-format.h"
 #include "config.h"
 #include "debug-runtime.h"
 #include "dev-modules.h"
+#include "hotkeys.h"
 #include "json-lite.h"
 #include "perf-metrics.h"
 #include "plugin-host.h"
@@ -1107,6 +1109,12 @@ bool apply_config_kv_default(const std::string& key, const std::string& val) {
     ok = true;
   } else if (key == "clock_format") {
     cfg.clock_format = val;
+    ok = true;
+  } else if (key == "clock_date_format") {
+    cfg.clock_date_format = sanitize_clock_date_format(val);
+    ok = true;
+  } else if (key == "custom_shortcuts") {
+    cfg.custom_shortcuts = decode_custom_shortcuts_kv(val);
     ok = true;
   } else if (key == "live_wallpaper_mode") {
     cfg.live_wallpaper_mode = val;

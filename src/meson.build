@@ -15,6 +15,7 @@ winome_sources = files(
   'win-event-hook.cpp',
   'overview-trigger.cpp',
   'media-worker-proxy.cpp',
+  'live-wallpaper.cpp',
   'wallpaper-resolver.cpp',
   'dcomp-wallpaper-layer.cpp',
   'overview-app-grid-clip.cpp',

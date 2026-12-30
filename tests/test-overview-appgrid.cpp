@@ -840,6 +840,59 @@ void test_dash_favorites_and_thumbs_summary() {
     CHECK(winome::dash_drop_slot_for_x(100.0, 0, {}) == 0);
   }
 
+  // Dynamic running-app order stability (must NOT reshuffle on Z-order focus switch).
+  {
+    std::vector<std::string> stable;
+    const std::unordered_set<std::string> no_pins;
+
+    // Initial discovery: [A, B, C]
+    auto idx0 = winome::stabilize_dash_running_order(
+        &stable, {"app-a", "app-b", "app-c"}, no_pins, true);
+    CHECK((idx0 == std::vector<size_t>{0, 1, 2}));
+    CHECK((stable == std::vector<std::string>{"app-a", "app-b", "app-c"}));
+
+    // Focus switches from A -> C -> B (EnumWindows Z-order becomes [B, C, A]):
+    // Dash order MUST stay [A, B, C] (indices 2, 0, 1 into [B, C, A]).
+    auto idx1 = winome::stabilize_dash_running_order(
+        &stable, {"app-b", "app-c", "app-a"}, no_pins, true);
+    CHECK((idx1 == std::vector<size_t>{2, 0, 1}));
+    CHECK((stable == std::vector<std::string>{"app-a", "app-b", "app-c"}));
+
+    // Launch new app D (becomes topmost in Z-order: [D, B, C, A]):
+    // D appends at the right end -> [A, B, C, D] (indices 3, 1, 2, 0).
+    auto idx2 = winome::stabilize_dash_running_order(
+        &stable, {"app-d", "app-b", "app-c", "app-a"}, no_pins, true);
+    CHECK((idx2 == std::vector<size_t>{3, 1, 2, 0}));
+    CHECK((stable == std::vector<std::string>{"app-a", "app-b", "app-c", "app-d"}));
+
+    // Close app B (Z-order: [C, D, A]): removes B in place -> [A, C, D].
+    auto idx3 = winome::stabilize_dash_running_order(
+        &stable, {"app-c", "app-d", "app-a"}, no_pins, true);
+    CHECK((idx3 == std::vector<size_t>{2, 0, 1}));
+    CHECK((stable == std::vector<std::string>{"app-a", "app-c", "app-d"}));
+
+    // Pin app A: removes A from stable_order; later unpinning A appends A to right end.
+    const std::unordered_set<std::string> pin_a = {"app-a"};
+    auto idx4 = winome::stabilize_dash_running_order(
+        &stable, {"app-d", "app-c"}, pin_a, true);
+    CHECK((idx4 == std::vector<size_t>{1, 0}));
+    CHECK((stable == std::vector<std::string>{"app-c", "app-d"}));
+
+    auto idx5 = winome::stabilize_dash_running_order(
+        &stable, {"app-a", "app-d", "app-c"}, no_pins, true);
+    CHECK((idx5 == std::vector<size_t>{2, 1, 0}));
+    CHECK((stable == std::vector<std::string>{"app-c", "app-d", "app-a"}));
+
+    // Workspace-isolated mode (prune_absent == false): switching to WS 2 ([E])
+    // and back to WS 1 ([A, C, D]) preserves WS 1's exact relative order [C, D, A].
+    auto idx_ws2 = winome::stabilize_dash_running_order(
+        &stable, {"app-e"}, no_pins, false);
+    CHECK((idx_ws2 == std::vector<size_t>{0}));
+    auto idx_ws1_back = winome::stabilize_dash_running_order(
+        &stable, {"app-a", "app-d", "app-c"}, no_pins, false);
+    CHECK((idx_ws1_back == std::vector<size_t>{2, 1, 0}));
+  }
+
   auto t_idle = winome::compute_thumbs_summary(1, true, false);
   CHECK(!t_idle.visible);
 
@@ -1289,9 +1342,10 @@ void test_overview_search_helpers() {
 }
 
 void test_live_wallpaper_helpers() {
-  // 1. Mode sanitization.
+  // 1. Mode sanitization ("off" disables DWM live wallpaper; everything else,
+  //    including legacy "snapshot", maps to "live").
   CHECK(winome::sanitize_live_wallpaper_mode("live") == "live");
-  CHECK(winome::sanitize_live_wallpaper_mode("snapshot") == "snapshot");
+  CHECK(winome::sanitize_live_wallpaper_mode("snapshot") == "live");
   CHECK(winome::sanitize_live_wallpaper_mode("off") == "off");
   CHECK(winome::sanitize_live_wallpaper_mode("") == "live");
   CHECK(winome::sanitize_live_wallpaper_mode("auto") == "live");
@@ -1316,28 +1370,6 @@ void test_live_wallpaper_helpers() {
   CHECK(!winome::is_live_wallpaper_candidate(L"WPWindow", L"wallpaper64.exe", full, mon, false));
   CHECK(!winome::is_live_wallpaper_candidate(L"WPWindow", L"wallpaper64.exe", small, mon, true));
   CHECK(!winome::is_live_wallpaper_candidate(L"WPWindow", L"wallpaper64.exe", off_mon, mon, true));
-
-  // 3. Multi-monitor WGC crop rect computation.
-  // Single monitor: full texture.
-  {
-    RECT c = winome::compute_wgc_crop_rect(RECT{0, 0, 1920, 1080},
-                                           RECT{0, 0, 1920, 1080}, 1920, 1080);
-    CHECK(c.left == 0 && c.top == 0 && c.right == 1920 && c.bottom == 1080);
-  }
-  // Dual monitor with left secondary at [-1920, 0] and primary at [0, 0].
-  {
-    RECT host{-1920, 0, 1920, 1080};
-    RECT c_prim = winome::compute_wgc_crop_rect(host, RECT{0, 0, 1920, 1080}, 3840, 1080);
-    CHECK(c_prim.left == 1920 && c_prim.top == 0 && c_prim.right == 3840 && c_prim.bottom == 1080);
-    RECT c_left = winome::compute_wgc_crop_rect(host, RECT{-1920, 0, 0, 1080}, 3840, 1080);
-    CHECK(c_left.left == 0 && c_left.top == 0 && c_left.right == 1920 && c_left.bottom == 1080);
-  }
-  // Scaled texture (e.g. 2x backing texture vs logical host rect).
-  {
-    RECT c = winome::compute_wgc_crop_rect(RECT{0, 0, 1920, 1080},
-                                           RECT{960, 0, 1920, 1080}, 3840, 2160);
-    CHECK(c.left == 1920 && c.top == 0 && c.right == 3840 && c.bottom == 2160);
-  }
 }
 
 

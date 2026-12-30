@@ -827,11 +827,6 @@ const bool preserve_wmptr_menu =
 // synthetic drag, and lifting without dragging ALWAYS suppresses trailing tap.
 if (!preserve_wmptr_menu)
   close_window_slot_context_menu ();
-if (g_live_wallpaper_owner == this &&
-    winome::should_pause_live_wallpaper_for_animation (
-        is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
-  live_wallpaper_set_paused (true);
-}
 
 int scale = std::max (gtk_widget_get_scale_factor (m_window), 1);
 int px = (int)(x * scale);
@@ -2816,11 +2811,6 @@ bool OverviewView::begin_direct_slot_touch_drag (double start_lx, double start_l
       continue;
     const RECT r = slot_display_rect (i);
     if (px >= r.left && px < r.right && py >= r.top && py < r.bottom) {
-      if (g_live_wallpaper_owner == this &&
-          winome::should_pause_live_wallpaper_for_animation (
-              is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
-        live_wallpaper_set_paused (true);
-      }
       m_drag_slot = i;
       m_drag_hwnd = m_slots[i].target;
       m_drag_is_mouse = false;

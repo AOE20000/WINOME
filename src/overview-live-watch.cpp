@@ -206,6 +206,20 @@ reconcile_live_windows_now (void)
     g_live_host.refresh_all_open ();
 }
 
+bool
+is_hwnd_above_own_visible_window (HWND hwnd)
+{
+  if (hwnd == nullptr || !IsWindow (hwnd))
+    return false;
+  HWND cur = GetWindow (hwnd, GW_HWNDNEXT);
+  for (int steps = 0; cur != nullptr && steps < 32;
+       ++steps, cur = GetWindow (cur, GW_HWNDNEXT)) {
+    if (is_our_process (cur) && IsWindowVisible (cur))
+      return true;
+  }
+  return false;
+}
+
 void CALLBACK
 on_overview_live_window_event (HWINEVENTHOOK hook G_GNUC_UNUSED,
                                DWORD event,
@@ -241,8 +255,14 @@ on_overview_live_window_event (HWINEVENTHOOK hook G_GNUC_UNUSED,
       return;
     }
     if ((event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED) &&
-        g_live_host.restack != nullptr) {
+        g_live_host.restack != nullptr &&
+        (!perf_is_shell_animating () ||
+         is_hwnd_above_own_visible_window (hwnd))) {
+      const gint64 rt0 = g_get_monotonic_time ();
       g_live_host.restack ();
+      perf_note_main_thread_stall (
+          "ov-live-restack",
+          static_cast<double> (g_get_monotonic_time () - rt0) / 1000.0);
     }
     schedule_live_window_reconcile (120);
     return;
@@ -253,8 +273,14 @@ on_overview_live_window_event (HWINEVENTHOOK hook G_GNUC_UNUSED,
     if (IsWindowVisible (hwnd) &&
         (GetWindowLongPtrW (hwnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) == 0) {
       if ((event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_UNCLOAKED) &&
-          g_live_host.restack != nullptr) {
+          g_live_host.restack != nullptr &&
+          (!perf_is_shell_animating () ||
+           is_hwnd_above_own_visible_window (hwnd))) {
+        const gint64 rt0 = g_get_monotonic_time ();
         g_live_host.restack ();
+        perf_note_main_thread_stall (
+            "ov-live-restack",
+            static_cast<double> (g_get_monotonic_time () - rt0) / 1000.0);
       }
       schedule_live_window_reconcile (120);
     }

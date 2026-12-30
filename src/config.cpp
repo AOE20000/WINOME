@@ -3,7 +3,9 @@
 // Lightweight JSON config serializer/parser and atomic file persistence.
 
 #include "config.h"
+#include "clock-format.h"
 #include "host-utils.h"
+#include "hotkeys.h"
 #include "winome-i18n.h"
 
 #include <windows.h>
@@ -263,10 +265,10 @@ void sanitize_config(WinomeConfig* cfg) {
   if (cfg->clock_format != "auto" && cfg->clock_format != "24h" &&
       cfg->clock_format != "12h")
     cfg->clock_format = "auto";
+  cfg->clock_date_format = sanitize_clock_date_format(cfg->clock_date_format);
   if (cfg->tray_location != "panel" && cfg->tray_location != "quick_settings")
     cfg->tray_location = "panel";
   if (cfg->live_wallpaper_mode != "live" &&
-      cfg->live_wallpaper_mode != "snapshot" &&
       cfg->live_wallpaper_mode != "off")
     cfg->live_wallpaper_mode = "live";
   if (cfg->multi_monitor_workspace_mode != "independent" &&
@@ -277,6 +279,7 @@ void sanitize_config(WinomeConfig* cfg) {
     cfg->font_profile = "system";
   cfg->hot_corner_cooldown_ms = std::clamp(cfg->hot_corner_cooldown_ms, 100, 5000);
   cfg->animation_speed_percent = std::clamp(cfg->animation_speed_percent, 25, 400);
+  cfg->custom_shortcuts = sanitize_custom_shortcuts(cfg->custom_shortcuts);
 }
 
 bool read_file_utf8(const std::wstring& path, std::string* out) {
@@ -372,6 +375,12 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
   out += "\"clock_format\":";
   out += sp;
   append_escaped_json_string(cfg.clock_format, &out);
+  out += ",";
+  out += nl;
+  out += ind;
+  out += "\"clock_date_format\":";
+  out += sp;
+  append_escaped_json_string(cfg.clock_date_format, &out);
   out += ",";
   out += nl;
   out += ind;
@@ -653,6 +662,19 @@ std::string serialize_config(const WinomeConfig& cfg, bool pretty) {
     }
     append_escaped_json_string(cfg.dev_allowed_plugins[i], &out);
   }
+  out += "],";
+  out += nl;
+  out += ind;
+  out += "\"custom_shortcuts\":";
+  out += sp;
+  out += "[";
+  for (size_t i = 0; i < cfg.custom_shortcuts.size(); ++i) {
+    if (i > 0) {
+      out += ",";
+      out += sp;
+    }
+    append_escaped_json_string(cfg.custom_shortcuts[i], &out);
+  }
   out += "]";
   out += nl;
   out += "}";
@@ -691,6 +713,8 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_string(json, &pos, &cfg.language);
     else if (key == "clock_format")
       ok = parse_json_string(json, &pos, &cfg.clock_format);
+    else if (key == "clock_date_format")
+      ok = parse_json_string(json, &pos, &cfg.clock_date_format);
     else if (key == "clock_show_date")
       ok = parse_json_bool(json, &pos, &cfg.clock_show_date);
     else if (key == "clock_show_weekday")
@@ -773,6 +797,8 @@ bool parse_config(const std::string& json, WinomeConfig* out) {
       ok = parse_json_string_array(json, &pos, &cfg.disabled_plugins);
     else if (key == "dev_allowed_plugins")
       ok = parse_json_string_array(json, &pos, &cfg.dev_allowed_plugins);
+    else if (key == "custom_shortcuts")
+      ok = parse_json_string_array(json, &pos, &cfg.custom_shortcuts);
     else
       ok = skip_json_value(json, &pos);
 

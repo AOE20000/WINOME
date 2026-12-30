@@ -2,6 +2,8 @@
 // Copyright (C) 2026 WINOME contributors
 
 #include "test-harness.h"
+#include "clock-format.h"
+#include "hotkeys.h"
 
 namespace winome_test {
 
@@ -27,6 +29,7 @@ void test_config_roundtrip() {
   winome::WinomeConfig src;
   src.language = "zh";
   src.clock_format = "24h";
+  src.clock_date_format = "YYYY-MM-DD ddd";
   src.clock_show_date = false;
   src.clock_show_weekday = true;
   src.clock_show_seconds = true;
@@ -38,7 +41,7 @@ void test_config_roundtrip() {
   src.start_in_overview = false;
   src.auto_elevate = false;
   src.overview_window_blacklist = false;
-  src.live_wallpaper_mode = "snapshot";
+  src.live_wallpaper_mode = "off";
   src.dash_isolate_workspaces = true;
   src.multi_monitor_panels = false;
   src.sync_windows_primary_display = true;
@@ -53,12 +56,17 @@ void test_config_roundtrip() {
     "notepad.exe",
     "\xE8\x85\xBE\xE8\xAE\xAF\xE4\xBC\x9A\xE8\xAE\xAE",  // UTF-8 Chinese
   };
+  src.custom_shortcuts = {
+    "run_dialog=<Super>space",
+    "start_menu=disabled",
+  };
 
   std::string json = winome::serialize_config(src);
   winome::WinomeConfig dst;
   CHECK(winome::parse_config(json, &dst));
   CHECK(dst.language == src.language);
   CHECK(dst.clock_format == src.clock_format);
+  CHECK(dst.clock_date_format == src.clock_date_format);
   CHECK(dst.clock_show_date == src.clock_show_date);
   CHECK(dst.clock_show_weekday == src.clock_show_weekday);
   CHECK(dst.clock_show_seconds == src.clock_show_seconds);
@@ -81,6 +89,77 @@ void test_config_roundtrip() {
   CHECK(dst.shell_theme_mode == src.shell_theme_mode);
   CHECK(dst.font_profile == src.font_profile);
   CHECK(dst.pinned_apps == src.pinned_apps);
+  CHECK(dst.custom_shortcuts == src.custom_shortcuts);
+
+  // Custom top-bar date format & GNOME shortcut binding helpers.
+  {
+    winome::ClockDateTimeParts dt{};
+    dt.year = 2026;
+    dt.month = 12;
+    dt.day = 31;
+    dt.weekday = 4;  // Thu
+    dt.hour24 = 13;
+    dt.minute = 5;
+    dt.second = 9;
+    CHECK(winome::format_top_bar_clock_text(dt, "", true, false, true, false, false) ==
+          "Dec 31  13:05");
+    CHECK(winome::format_top_bar_clock_text(dt, "YYYY-MM-DD", true, false, true, false, false) ==
+          "2026-12-31 13:05");
+    CHECK(winome::format_top_bar_clock_text(dt, "YYYY/MM/DD ddd", true, true, true, false, false) ==
+          "2026/12/31 Thu 13:05");
+    CHECK(winome::format_top_bar_clock_text(dt, "%Y-%m-%d %H:%M:%S", true, false, true, false, false) ==
+          "2026-12-31 13:05:09");
+    CHECK(winome::clock_date_format_has_seconds("%Y-%m-%d %H:%M:%S"));
+    CHECK(winome::clock_date_format_has_seconds("YYYY-MM-DD HH:mm:ss"));
+    CHECK(!winome::clock_date_format_has_seconds("YYYY-MM-DD"));
+    CHECK(winome::sanitize_clock_date_format("  YYYY-MM-DD\r\n ") == "YYYY-MM-DD");
+  }
+  {
+    winome::ShortcutBinding b{};
+    CHECK(winome::parse_shortcut_accel("<Control><Alt>F2", &b));
+    CHECK(b.mods == (winome::kShortcutModCtrl | winome::kShortcutModAlt));
+    CHECK(b.vk == 0x71 /* VK_F2 */);
+    CHECK(winome::format_shortcut_accel(b) == "<Control><Alt>F2");
+    CHECK(winome::unpack_shortcut_binding(winome::pack_shortcut_binding(b)) == b);
+
+    winome::ShortcutBinding sup{};
+    CHECK(winome::parse_shortcut_accel("Super", &sup));
+    CHECK(sup.is_bare_super());
+    CHECK(winome::format_shortcut_accel(sup) == "Super");
+
+    winome::ShortcutBinding dis{};
+    CHECK(winome::parse_shortcut_accel("disabled", &dis));
+    CHECK(dis.disabled && !dis.is_active());
+
+    // Single bare letters without modifiers are rejected.
+    winome::ShortcutBinding bad{};
+    CHECK(!winome::parse_shortcut_accel("a", &bad));
+
+    std::vector<std::string> overrides;
+    winome::ShortcutBinding run_new{};
+    CHECK(winome::parse_shortcut_accel("<Super>space", &run_new));
+    winome::set_custom_shortcut_override(&overrides, winome::ShortcutAction::RunDialog, run_new);
+    CHECK(winome::is_shortcut_modified(winome::ShortcutAction::RunDialog, overrides));
+    CHECK(winome::resolve_effective_shortcut(winome::ShortcutAction::RunDialog, overrides) == run_new);
+    const auto* conflict = winome::find_shortcut_conflict(
+        overrides, run_new, winome::ShortcutAction::StartMenu);
+    CHECK(conflict != nullptr && conflict->action == winome::ShortcutAction::RunDialog);
+
+    // KV encode/decode roundtrip for IPC config.set.
+    const std::string kv = winome::encode_custom_shortcuts_kv(overrides);
+    CHECK(winome::decode_custom_shortcuts_kv(kv) == overrides);
+
+    // Built-in PanicExit cannot be overridden or disabled.
+    winome::set_custom_shortcut_override(&overrides, winome::ShortcutAction::PanicExit, dis);
+    CHECK(winome::resolve_effective_shortcut(winome::ShortcutAction::PanicExit, overrides).is_active());
+  }
+
+  // Legacy removed "snapshot" mode auto-migrates to native DWM "live".
+  {
+    winome::WinomeConfig legacy;
+    CHECK(winome::parse_config("{\"live_wallpaper_mode\":\"snapshot\"}", &legacy));
+    CHECK(legacy.live_wallpaper_mode == "live");
+  }
 
   // Legacy configs without new keys preserve safe defaults.
   winome::WinomeConfig legacy;

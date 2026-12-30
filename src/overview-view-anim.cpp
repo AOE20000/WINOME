@@ -40,6 +40,8 @@ return res;
 gboolean OverviewView::step_anim_frame (gint64 now, GdkFrameClock *clock, bool defer_dcomp_commit)
 {
 Animation &anim = m_anim;
+const gint64 prev_step_us = m_anim_last_step_us;
+const gint64 prev_wall_us = m_anim_last_wall_us;
 m_anim_last_step_us = now;
 struct DeferGuard {
   bool &flag;
@@ -81,12 +83,45 @@ if (first_frame) {
   anim.start_us = now - half_frame_us;
   m_anim_tick_cpu_max_us = 0;
   m_anim_dwm_flush_max_us = 0;
-  m_anim_paint_start_us = 0;
+  m_anim_before_paint_us = 0;
+  m_anim_painted_this_frame = false;
   m_anim_paint_max_us = 0;
+  m_anim_last_paint_us = 0;
   m_anim_gtk_paint_count = 0;
   m_anim_last_cairo_us = 0;
   m_anim_cairo_skip_ticks = 0;
   m_anim_panel_dirty_frames = 0;
+  m_anim_last_wall_us = tick_t0;
+  m_anim_last_tick_cpu_us = 0;
+  m_anim_frame_idx = 0;
+  m_anim_drop_logs = 0;
+} else {
+  ++m_anim_frame_idx;
+  const double clk_dt_ms =
+      (prev_step_us > 0 && now > prev_step_us)
+          ? static_cast<double> (now - prev_step_us) / 1000.0
+          : 0.0;
+  const double wall_dt_ms =
+      (prev_wall_us > 0 && tick_t0 > prev_wall_us)
+          ? static_cast<double> (tick_t0 - prev_wall_us) / 1000.0
+          : 0.0;
+  const double drop_log_thresh = std::max (
+      static_cast<double> (m_anim_tracker.drop_threshold_us ()) / 1000.0 * 1.5,
+      35.0);
+  if ((clk_dt_ms > drop_log_thresh || wall_dt_ms > drop_log_thresh) &&
+      m_anim_drop_logs < 2) {
+    ++m_anim_drop_logs;
+    g_print ("[ov-drop] frame=%d to=%d clk_dt=%.1fms wall_dt=%.1fms "
+             "prev_tick=%.2fms prev_paint=%.2fms paints=%d active=%d cloaked=%d\n",
+             m_anim_frame_idx, static_cast<int> (anim.to_state), clk_dt_ms,
+             wall_dt_ms, m_anim_last_tick_cpu_us / 1000.0,
+             m_anim_last_paint_us / 1000.0, m_anim_gtk_paint_count,
+             (m_window != nullptr && gtk_window_is_active (GTK_WINDOW (m_window)))
+                 ? 1
+                 : 0,
+             m_cloaked_for_open ? 1 : 0);
+  }
+  m_anim_last_wall_us = tick_t0;
 }
 m_anim_tracker.record_frame_time_us (now);
 double t = 0.0;
@@ -369,6 +404,7 @@ if (defer_to_after_paint) {
 }
 
 const gint64 tick_dt = g_get_monotonic_time () - tick_t0;
+m_anim_last_tick_cpu_us = tick_dt;
 if (tick_dt > m_anim_tick_cpu_max_us)
   m_anim_tick_cpu_max_us = tick_dt;
 
@@ -503,8 +539,6 @@ if (t >= 1.0) {
     }
     m_grid_cur_opacity = 1.0;
     m_grid_cur_slide_y = 0.0;
-    if (g_live_wallpaper_owner == this && !m_search_mode)
-      live_wallpaper_set_paused (false);
     if (m_thumbs_zorder_dirty) {
       reorder_active_workspace_thumbs ();
       m_thumbs_zorder_dirty = false;
@@ -597,9 +631,9 @@ if (t >= 1.0) {
   } else if (m_anim.source == 0 && m_switch_source == 0) {
     request_live_window_reconcile_soon (40);
   }
-  if (m_anim.source == 0 && m_switch_source == 0 && !m_search_mode)
-    if (g_live_wallpaper_owner == this) live_wallpaper_set_paused (false);
   schedule_thumbs_gpu_prewarm ();
+  reconcile_deferred_wm_activate ();
+  restack_locked ();
   recheck_overview_search_focus_on_settle ("picker");
   return G_SOURCE_REMOVE;
 }
@@ -667,8 +701,6 @@ if (ws::is_defer_dynamic_prune ())
   ws::set_defer_dynamic_prune (false);
 if (!is_remote_peek_active ())
   schedule_post_switch_dynamic_prune (120);
-if (m_anim.source == 0)
-  if (g_live_wallpaper_owner == this) live_wallpaper_set_paused (false);
 // Synchronize live window stamps after the workspace switch completes so
 // Explorer's DWM_CLOAKED_SHELL flips on the previous/new workspace never
 // trigger a spurious `[ov-live] refresh windows N -> N` full rebuild right
@@ -1198,11 +1230,6 @@ if (std::fabs (initial_delta) > 1e-6)
 
 if (already_open) {
   m_swipe_v_opening_scrub = false;
-  if (g_live_wallpaper_owner == this &&
-      winome::should_pause_live_wallpaper_for_animation (
-          is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
-    live_wallpaper_set_paused (true);
-  }
   if (m_app_grid_mode)
     prepare_vertical_swipe_grid_layers ();
   m_swipe_v_smoother.snap (m_swipe_v_engine.progress ());
@@ -1362,11 +1389,6 @@ if (m_anim.source != 0) {
 }
 set_hover (-1, true, false);
 reset_drag_state (false);
-if (g_live_wallpaper_owner == this &&
-    winome::should_pause_live_wallpaper_for_animation (
-        is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
-  live_wallpaper_set_paused (true);
-}
 
 std::vector<double> snaps;
 snaps.reserve (static_cast<size_t> (ws_count));
@@ -1643,11 +1665,6 @@ if (m_anim.source != 0 && m_target_state != ControlsState::HIDDEN) {
 set_hover (-1, true, false);
 reset_drag_state (false);
 close_window_slot_context_menu ();
-if (g_live_wallpaper_owner == this &&
-    winome::should_pause_live_wallpaper_for_animation (
-        is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
-  live_wallpaper_set_paused (true);
-}
 
 const auto monitors = enumerate_monitors ();
 if (monitors.size () <= 1)
@@ -2261,11 +2278,6 @@ if (!policy.enabled) {
   return;
 }
 
-if (g_live_wallpaper_owner == this &&
-    winome::should_pause_live_wallpaper_for_animation (
-        is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
-  live_wallpaper_set_paused (true);
-}
 m_switch_from = from_pos;
 m_switch_to = static_cast<double> (to);
 m_switch_cur_pos = from_pos;
@@ -2297,11 +2309,6 @@ void OverviewView::start_state_transition (ControlsState to_state, guint duratio
 {
 if (m_window == nullptr)
   return;
-if (g_live_wallpaper_owner == this &&
-    winome::should_pause_live_wallpaper_for_animation (
-        is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
-  live_wallpaper_set_paused (true);
-}
 flush_pending_dwm_frame ();
 if (m_switch_source != 0)
   switch_finish (false);
@@ -2672,6 +2679,7 @@ const bool was_cloaked_before_hide = m_cloaked_for_open;
 m_pending_reveal = false;
 m_opening_in_progress = false;
 m_start_anim_on_uncloak = false;
+m_deferred_wm_activate = false;
 m_pending_finish_hide = false;
 cancel_finish_hide_backstop ();
 m_pending_post_anim_rebuild = false;
@@ -2692,19 +2700,6 @@ if (ws::is_defer_dynamic_prune ()) {
   schedule_dynamic_workspaces_check (160);
 }
 winome_shell_panel_set_workspace_scroll_for_monitor (resolve_monitor (), -1, -1.0);
-if (g_live_wallpaper_owner == this) {
-  live_wallpaper_stop ();
-  g_using_live_wallpaper = false;
-  g_live_wallpaper_owner = nullptr;
-  g_live_wallpaper_gpu_active = false;
-  g_live_wallpaper_gpu_w = 0;
-  g_live_wallpaper_gpu_h = 0;
-  g_live_wallpaper_gpu_seq = 0;
-  if (m_dcomp_layer)
-    m_dcomp_layer->clear_live_gpu_surface ();
-  g_clear_object (&g_live_wallpaper);
-  g_clear_object (&g_live_wallpaper_thumb);
-}
 clear_pending_dwm_frame ();
 cancel_focus_verify ();
 cancel_settle_hover ();

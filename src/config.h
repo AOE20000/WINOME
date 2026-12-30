@@ -13,6 +13,7 @@ namespace winome {
 struct WinomeConfig {
   std::string language = "auto";      // "auto", "zh", "en"
   std::string clock_format = "auto";  // "auto", "24h", "12h"
+  std::string clock_date_format;      // empty = GNOME default; custom tokens (e.g. "YYYY-MM-DD", "M月D日 ddd", "%Y/%m/%d")
   bool clock_show_date = true;        // #44 GNOME default: show date alongside time in top bar
   bool clock_show_weekday = false;    // #44 optional weekday alongside date in top bar
   bool clock_show_seconds = false;
@@ -25,7 +26,7 @@ struct WinomeConfig {
   bool auto_elevate = true;
   bool deelevate_launched_apps = true;    // #8 launch child apps at Medium IL via Explorer IShellDispatch2
   bool overview_window_blacklist = true;
-  std::string live_wallpaper_mode = "live";  // "live", "snapshot", "off"
+  std::string live_wallpaper_mode = "live";  // "live" (DWM thumbnail) or "off" (static fallback)
   bool dash_isolate_workspaces = false;  // false = all workspaces, true = active workspace only
   bool multi_monitor_panels = true;
   std::string multi_monitor_workspace_mode = "independent";  // "independent", "primary_only", "span"
@@ -54,6 +55,7 @@ struct WinomeConfig {
   std::vector<std::string> enabled_plugins;    // opt-in whitelist: newly detected plugins stay disabled until enabled
   std::vector<std::string> disabled_plugins;   // legacy field kept for backward-compatible parsing
   std::vector<std::string> dev_allowed_plugins;
+  std::vector<std::string> custom_shortcuts;   // "action_id=<Accel>" overrides (empty = all defaults)
 };
 
 // Runtime-only Safe Mode flag (enabled via --safe-mode; disables third-party

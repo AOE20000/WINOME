@@ -822,6 +822,14 @@ winome_shell_load_theme_css (void)
           "#panel .panel-button.ime-panel-button {"
           "  padding: 0 9px;"
           "}\n"
+          // Prevent mouse sweep from Hot Corner across Overview search entry
+          // from triggering a 200ms (12-15 frame) GTK CSS hover transition
+          // that forces 1920x1080 full-redraw CPU Cairo rasterization (#68).
+          "window.winome-overview entry.search-entry,"
+          "window.winome-overview entry.search-entry:hover,"
+          "window.winome-overview entry.search-entry:focus {"
+          "  transition: none;"
+          "}\n"
           ".winome-ime-label {"
           "  font-size: 0.92em;"
           "  font-weight: 700;"

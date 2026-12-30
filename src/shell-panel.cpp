@@ -21,6 +21,7 @@
 #include "shell-layer-manager.h"
 #include "ui-scale.h"
 #include "config.h"
+#include "clock-format.h"
 #include "dcomp-wallpaper-layer.h"
 #include "easing.h"
 #include "anim-driver.h"
@@ -1334,94 +1335,28 @@ update_clock (gpointer data)
   if (data == nullptr || !GTK_IS_LABEL (data))
     return G_SOURCE_REMOVE;
   GtkLabel *clock = GTK_LABEL (data);
-  GDateTime *now;
-  gchar *text;
+  GDateTime *now = g_date_time_new_now_local ();
+  if (now == nullptr)
+    return G_SOURCE_CONTINUE;
 
-  now = g_date_time_new_now_local ();
-
-  // Matches gnome-shell DateMenu clock formatting: date + time (e.g.
-  // "12月26日 13:15" / "Dec 26  1:15 PM"), with optional weekday & seconds (#44).
-  // GDateTime.format() emits UTF-8 directly (avoiding Windows GBK strftime issues).
   const auto &cfg = winome::get_config ();
-  const bool use_24h = is_24h_clock ();
-  const bool zh = winome::is_zh ();
+  winome::ClockDateTimeParts parts{};
+  parts.year = g_date_time_get_year (now);
+  parts.month = g_date_time_get_month (now);
+  parts.day = g_date_time_get_day_of_month (now);
+  parts.weekday = g_date_time_get_day_of_week (now);
+  parts.hour24 = g_date_time_get_hour (now);
+  parts.minute = g_date_time_get_minute (now);
+  parts.second = g_date_time_get_second (now);
+  g_date_time_unref (now);
 
-  std::string out_text;
-  if (cfg.clock_show_date) {
-    const int mon = g_date_time_get_month (now);
-    const int day = g_date_time_get_day_of_month (now);
-    if (zh) {
-      char dbuf[48];
-      std::snprintf (dbuf, sizeof (dbuf), "%d\xE6\x9C\x88%d\xE6\x97\xA5", mon, day);
-      out_text += dbuf;
-      if (cfg.clock_show_weekday) {
-        static const char *const kZhWd[7] = {
-            "\xE5\x91\xA8\xE4\xB8\x80", "\xE5\x91\xA8\xE4\xBA\x8C",
-            "\xE5\x91\xA8\xE4\xB8\x89", "\xE5\x91\xA8\xE5\x9B\x9B",
-            "\xE5\x91\xA8\xE4\xBA\x94", "\xE5\x91\xA8\xE5\x85\xAD",
-            "\xE5\x91\xA8\xE6\x97\xA5"};
-        const int dow = g_date_time_get_day_of_week (now);  // 1=Mon..7=Sun
-        if (dow >= 1 && dow <= 7) {
-          out_text += " ";
-          out_text += kZhWd[dow - 1];
-        }
-      }
-      out_text += " ";
-    } else {
-      static const char *const kEnMon[12] = {
-          "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
-      static const char *const kEnWd[7] = {
-          "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-      if (cfg.clock_show_weekday) {
-        const int dow = g_date_time_get_day_of_week (now);
-        if (dow >= 1 && dow <= 7) {
-          out_text += kEnWd[dow - 1];
-          out_text += " ";
-        }
-      }
-      if (mon >= 1 && mon <= 12) {
-        char dbuf[32];
-        std::snprintf (dbuf, sizeof (dbuf), "%s %d  ", kEnMon[mon - 1], day);
-        out_text += dbuf;
-      }
-    }
-  } else if (cfg.clock_show_weekday) {
-    const int dow = g_date_time_get_day_of_week (now);
-    if (dow >= 1 && dow <= 7) {
-      if (zh) {
-        static const char *const kZhWd[7] = {
-            "\xE5\x91\xA8\xE4\xB8\x80", "\xE5\x91\xA8\xE4\xBA\x8C",
-            "\xE5\x91\xA8\xE4\xB8\x89", "\xE5\x91\xA8\xE5\x9B\x9B",
-            "\xE5\x91\xA8\xE4\xBA\x94", "\xE5\x91\xA8\xE5\x85\xAD",
-            "\xE5\x91\xA8\xE6\x97\xA5"};
-        out_text += kZhWd[dow - 1];
-        out_text += " ";
-      } else {
-        static const char *const kEnWd[7] = {
-            "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-        out_text += kEnWd[dow - 1];
-        out_text += " ";
-      }
-    }
-  }
-
-  const char *fmt_24 = cfg.clock_show_seconds ? "%H:%M:%S" : "%H:%M";
-  const char *fmt_12 = cfg.clock_show_seconds ? "%l:%M:%S %p" : "%l:%M %p";
-  text = g_date_time_format (now, use_24h ? fmt_24 : fmt_12);
-  if (text != nullptr) {
-    const char *trimmed = text;
-    while (*trimmed == ' ')
-      ++trimmed;
-    out_text += trimmed;
-  }
+  const std::string out_text = winome::format_top_bar_clock_text (
+      parts, cfg.clock_date_format, cfg.clock_show_date, cfg.clock_show_weekday,
+      is_24h_clock () != FALSE, cfg.clock_show_seconds, winome::is_zh ());
 
   const char *cur = gtk_label_get_text (clock);
   if (!out_text.empty () && g_strcmp0 (cur, out_text.c_str ()) != 0)
     gtk_label_set_text (clock, out_text.c_str ());
-
-  g_free (text);
-  g_date_time_unref (now);
 
   return G_SOURCE_CONTINUE;
 }
@@ -4084,7 +4019,9 @@ on_clock_second_tick (gpointer data)
     return G_SOURCE_CONTINUE;
   }
   update_clock (st->clock_label);
-  if (!winome::get_config ().clock_show_seconds) {
+  const auto &cfg = winome::get_config ();
+  if (!cfg.clock_show_seconds &&
+      !winome::clock_date_format_has_seconds (cfg.clock_date_format)) {
     st->clock_timer_id = 0;
     reschedule_clock_timer (st);
     return G_SOURCE_REMOVE;
@@ -4122,7 +4059,9 @@ reschedule_clock_timer (PanelStatus *st)
     return;
   }
   update_clock (st->clock_label);
-  if (winome::get_config ().clock_show_seconds) {
+  const auto &cfg = winome::get_config ();
+  if (cfg.clock_show_seconds ||
+      winome::clock_date_format_has_seconds (cfg.clock_date_format)) {
     st->clock_timer_id = g_timeout_add_seconds (1, on_clock_second_tick, st);
   } else {
     GDateTime *now = g_date_time_new_now_local ();

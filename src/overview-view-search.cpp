@@ -109,11 +109,6 @@ if (m_switch_source != 0)
 set_hover (-1, true, false);
 reset_drag_state (false);
 close_window_slot_context_menu ();
-if (g_live_wallpaper_owner == this &&
-    winome::should_pause_live_wallpaper_for_animation (
-        is_dcomp_wallpaper_active (), g_live_wallpaper_gpu_active)) {
-  live_wallpaper_set_paused (true);
-}
 if (m_anim.source != 0 && m_target_state != ControlsState::HIDDEN) {
   gtk_widget_remove_tick_callback (m_window, m_anim.source);
   m_anim.source = 0;
@@ -191,18 +186,12 @@ if (m_window == nullptr || !gtk_widget_get_visible (m_window) || !m_placed ||
 
 if (want_search) {
   set_hover (-1, true);
-  if (g_live_wallpaper_owner == this)
-    live_wallpaper_set_paused (true);
   if (!prev_mode && m_app_grid != nullptr)
     app_grid_close_open_folder (m_app_grid);
   if (m_search_view != nullptr)
     overview_search_view_set_query (m_search_view, m_search_raw_text);
   start_search_fade (true);
 } else {
-  if (g_live_wallpaper_owner == this && m_anim.source == 0 &&
-      m_switch_source == 0) {
-    live_wallpaper_set_paused (false);
-  }
   start_search_fade (false);
 }
 }

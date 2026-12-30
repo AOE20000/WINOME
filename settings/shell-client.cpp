@@ -4,7 +4,9 @@
 #include "shell-client.h"
 
 #include "diagnostics-export.h"
+#include "clock-format.h"
 #include "host-utils.h"
+#include "hotkeys.h"
 
 #include <objbase.h>
 #include <windows.h>
@@ -148,6 +150,14 @@ bool apply_local_kv(WinomeConfig* cfg,
     }
     return false;
   }
+  if (key == "clock_date_format") {
+    cfg->clock_date_format = sanitize_clock_date_format(val);
+    return true;
+  }
+  if (key == "custom_shortcuts") {
+    cfg->custom_shortcuts = decode_custom_shortcuts_kv(val);
+    return true;
+  }
   if (key == "tray_location") {
     if (val == "panel" || val == "quick_settings") {
       cfg->tray_location = val;
@@ -156,8 +166,12 @@ bool apply_local_kv(WinomeConfig* cfg,
     return false;
   }
   if (key == "live_wallpaper_mode") {
-    if (val == "live" || val == "snapshot" || val == "off") {
-      cfg->live_wallpaper_mode = val;
+    if (val == "off" || val == "false" || val == "0") {
+      cfg->live_wallpaper_mode = "off";
+      return true;
+    }
+    if (val == "live" || val == "snapshot" || val == "true" || val == "1") {
+      cfg->live_wallpaper_mode = "live";
       return true;
     }
     return false;

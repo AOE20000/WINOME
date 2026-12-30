@@ -6,14 +6,19 @@
 #include "window-theming.h"
 
 #include "config.h"
+#include "perf-metrics.h"
 
 #include <dwmapi.h>
 #include <glib.h>
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cwchar>
 #include <mutex>
+#include <thread>
 #include <unordered_map>
+#include <vector>
 
 namespace winome {
 namespace {
@@ -38,10 +43,13 @@ struct EnumApplyParams {
   bool border = false;
   bool reset_border = false;
   COLORREF border_color = kDwmColorDefault;
+  uint64_t sync_gen = 0;
 };
 
 struct ThemingState {
   std::mutex mu;
+  std::atomic<uint64_t> sync_gen{0};
+  std::atomic<bool> shutting_down{false};
   HWINEVENTHOOK show_hook = nullptr;
   HWINEVENTHOOK fg_hook = nullptr;
   bool dark_enabled = false;
@@ -53,6 +61,8 @@ struct ThemingState {
   bool prev_border_enabled = false;
   COLORREF prev_border_color = kDwmColorDefault;
   std::unordered_map<HWND, uint8_t> applied_flags;
+  std::vector<HWND> deferred_hwnds;
+  guint deferred_timer_id = 0;
 };
 
 ThemingState g_theming;
@@ -231,9 +241,39 @@ BOOL CALLBACK enum_apply_proc(HWND hwnd, LPARAM lparam) {
        !p->border && !p->reset_border)) {
     return TRUE;
   }
+  if (g_theming.shutting_down.load(std::memory_order_acquire) ||
+      (p->sync_gen != 0 &&
+       g_theming.sync_gen.load(std::memory_order_acquire) != p->sync_gen)) {
+    return FALSE;
+  }
   apply_dwm_to_hwnd(hwnd, p->dark, p->reset_dark, p->corners, p->reset_corners,
                     p->border, p->reset_border, p->border_color);
   return TRUE;
+}
+
+gboolean flush_deferred_theming_cb(gpointer G_GNUC_UNUSED data) {
+  if (perf_is_shell_animating())
+    return G_SOURCE_CONTINUE;
+  std::vector<HWND> batch;
+  bool dark = false;
+  bool corners = false;
+  bool border = false;
+  COLORREF border_color = kDwmColorDefault;
+  {
+    std::lock_guard<std::mutex> lock(g_theming.mu);
+    g_theming.deferred_timer_id = 0;
+    batch.swap(g_theming.deferred_hwnds);
+    dark = g_theming.dark_enabled;
+    corners = g_theming.corners_enabled;
+    border = g_theming.border_enabled;
+    border_color = g_theming.border_color;
+  }
+  if (dark || corners || border) {
+    for (HWND h : batch)
+      apply_dwm_to_hwnd(h, dark, false, corners, false, border, false,
+                        border_color);
+  }
+  return G_SOURCE_REMOVE;
 }
 
 void CALLBACK on_theming_win_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
@@ -249,6 +289,24 @@ void CALLBACK on_theming_win_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
   bool corners = false;
   bool border = false;
   COLORREF border_color = kDwmColorDefault;
+  if (perf_is_shell_animating()) {
+    std::lock_guard<std::mutex> lock(g_theming.mu);
+    if (!g_theming.dark_enabled && !g_theming.corners_enabled &&
+        !g_theming.border_enabled) {
+      return;
+    }
+    if (std::find(g_theming.deferred_hwnds.begin(),
+                  g_theming.deferred_hwnds.end(),
+                  hwnd) == g_theming.deferred_hwnds.end() &&
+        g_theming.deferred_hwnds.size() < 32) {
+      g_theming.deferred_hwnds.push_back(hwnd);
+    }
+    if (g_theming.deferred_timer_id == 0) {
+      g_theming.deferred_timer_id =
+          g_timeout_add(60, flush_deferred_theming_cb, nullptr);
+    }
+    return;
+  }
   {
     std::lock_guard<std::mutex> lock(g_theming.mu);
     dark = g_theming.dark_enabled;
@@ -258,8 +316,12 @@ void CALLBACK on_theming_win_event(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
   }
   if (!dark && !corners && !border)
     return;
+  const gint64 t0 = g_get_monotonic_time();
   apply_dwm_to_hwnd(hwnd, dark, false, corners, false, border, false,
                     border_color);
+  perf_note_main_thread_stall(
+      "win-theming",
+      static_cast<double>(g_get_monotonic_time() - t0) / 1000.0);
 }
 
 void ensure_hooks_for_state() {
@@ -407,35 +469,61 @@ void window_theming_sync_all(bool force_reapply) {
     return;
   }
 
+  const uint64_t gen =
+      g_theming.sync_gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+
   if (want_dark || want_corners || want_border) {
     EnumApplyParams params{want_dark, reset_dark, want_corners, reset_corners,
-                           want_border, reset_border, accent_border};
-    EnumWindows(enum_apply_proc, reinterpret_cast<LPARAM>(&params));
+                           want_border, reset_border, accent_border, gen};
+    // Run cross-process EnumWindows + DwmSetWindowAttribute off the GTK main
+    // thread so slideshow accent-color updates never stutter Overview or panel UI.
+    std::thread([params]() mutable {
+      SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+      if (g_theming.shutting_down.load(std::memory_order_acquire) ||
+          g_theming.sync_gen.load(std::memory_order_acquire) != params.sync_gen) {
+        return;
+      }
+      EnumWindows(enum_apply_proc, reinterpret_cast<LPARAM>(&params));
+    }).detach();
   } else if (reset_dark || reset_corners || reset_border) {
     std::unordered_map<HWND, uint8_t> snapshot;
     {
       std::lock_guard<std::mutex> lock(g_theming.mu);
       snapshot.swap(g_theming.applied_flags);
     }
-    for (const auto& kv : snapshot) {
-      apply_dwm_to_hwnd(kv.first, false, reset_dark, false, reset_corners,
-                        false, reset_border, kDwmColorDefault);
+    if (!snapshot.empty()) {
+      std::thread([snapshot = std::move(snapshot), reset_dark, reset_corners,
+                   reset_border, gen]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        for (const auto& kv : snapshot) {
+          if (g_theming.shutting_down.load(std::memory_order_acquire) ||
+              g_theming.sync_gen.load(std::memory_order_acquire) != gen) {
+            break;
+          }
+          apply_dwm_to_hwnd(kv.first, false, reset_dark, false, reset_corners,
+                            false, reset_border, kDwmColorDefault);
+        }
+      }).detach();
     }
   }
 }
 
 void window_theming_init() {
+  g_theming.shutting_down.store(false, std::memory_order_release);
   add_config_listener(on_theming_config_changed, nullptr);
   window_theming_sync_all();
 }
 
 void window_theming_shutdown() {
+  g_theming.shutting_down.store(true, std::memory_order_release);
+  g_theming.sync_gen.fetch_add(1, std::memory_order_acq_rel);
   remove_config_listener(on_theming_config_changed, nullptr);
   HWINEVENTHOOK to_unhook_show = nullptr;
   HWINEVENTHOOK to_unhook_fg = nullptr;
   bool reset_dark = false;
   bool reset_corners = false;
   bool reset_border = false;
+  guint cancel_timer = 0;
   std::unordered_map<HWND, uint8_t> snapshot;
   {
     std::lock_guard<std::mutex> lock(g_theming.mu);
@@ -443,6 +531,9 @@ void window_theming_shutdown() {
     to_unhook_fg = g_theming.fg_hook;
     g_theming.show_hook = nullptr;
     g_theming.fg_hook = nullptr;
+    cancel_timer = g_theming.deferred_timer_id;
+    g_theming.deferred_timer_id = 0;
+    g_theming.deferred_hwnds.clear();
     reset_dark = g_theming.dark_enabled;
     reset_corners = g_theming.corners_enabled;
     reset_border = g_theming.border_enabled;
@@ -452,6 +543,8 @@ void window_theming_shutdown() {
     g_theming.border_color = kDwmColorDefault;
     snapshot.swap(g_theming.applied_flags);
   }
+  if (cancel_timer != 0)
+    g_source_remove(cancel_timer);
   if (to_unhook_show != nullptr)
     UnhookWinEvent(to_unhook_show);
   if (to_unhook_fg != nullptr)

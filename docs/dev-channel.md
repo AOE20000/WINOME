@@ -7,7 +7,7 @@ WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、
 ## 1. 前置条件与接入入口
 
 <!-- excerpt:start -->
-在设置（`多任务与桌面`）开启 **Developer Mode** 后，即可通过 `winome-ctl.exe`、Looking Glass 控制台（`Alt+F2` 输入 `lg`）或独立/插件绑定的磁盘 DEV 模块，调用全通道界面与系统调试原语（`dev.help` 清单 37 项 + `shell.osd`）、命名样式层（`gtk.css layer=...`）、自动化测试（`test.*`）以及后台服务直连命令（`service`）。
+在设置（`系统`）开启 **Developer Mode** 后，即可通过 `winome-ctl.exe`、Looking Glass 控制台（`Alt+F2` 输入 `lg`）或独立/插件绑定的磁盘 DEV 模块，调用全通道界面与系统调试原语（`dev.help` 清单 37 项 + `shell.osd`）、命名样式层（`gtk.css layer=...`）、自动化测试（`test.*`）以及后台服务直连命令（`service`）。
 <!-- excerpt:end -->
 
 ### 1.1 启用开发者模式与安全门控
@@ -15,7 +15,7 @@ WINOME 内置面向自动化调试与排障的通用调试通道（`dev.*`）、
 - `dev.*`、`dev.module.run` 与 `test.*` 均受配置项 `developer_mode` 门控：当 `developer_mode` 为 `false` 时，`dev.*` 返回 `{"ok":false,"error":"developer_mode is disabled"}`，`test.*` 返回 `{"ok":false,"error":"developer_mode_required"}`，`dev.module.run` 返回 `{"ok":false,"error":"dev modules require developer_mode=true"}`（`dev.module.list` 只读查询不受该开关门控）。
 - **IPC 跨 IL 权限与插件 Job 围栏**：所有管理与写操作指令（`run.exec`、`config.set` 中的特权键 `developer_mode`/`deelevate_launched_apps`/`auto_elevate`、`config.reload`、`dev.*`、`dev.module.*` 写操作、`plugin.*`、`logs.clear`、`subsystem.trip`、`quit`）均强制校验调用方完整性级别或可信 `winome-settings.exe` 身份（普通配置键允许同会话非插件客户端修改）；同时通过内核 `IsProcessInJob` 拒绝任何插件沙盒内子进程绕过 stdio 宿主机直连 Named Pipe（返回 `plugin_ipc_bypass_denied`），且 `reload_config()` 在运行期锁存特权字段，防止磁盘篡改 `config.json` 自行开启 `developer_mode` 或授权 `dev_allowed_plugins`。
 - 开启方式：
-  - UI：在独立设置应用 **多任务与桌面（Multitasking）** 中开启 **开发者模式（Developer Mode）**；
+  - UI：在独立设置应用 **系统（System）** 中开启 **开发者模式（Developer Mode）**；
   - CLI（提权终端）：`winome-ctl.exe config set developer_mode true`。
 
 ### 1.2 四种接入方式

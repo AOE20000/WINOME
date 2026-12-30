@@ -424,35 +424,118 @@ bool is_hardware_osd_window_rect(HWND hwnd, RECT* out_rect = nullptr) {
 
 void remember_cloaked_edge_popup(HWND hwnd);
 
+// Dedicated tracker for suppressed passive Windows toast notification
+// CoreWindows (ShellExperienceHost.exe "New notification" / "新通知"). Kept
+// strictly separate from edge-gesture cloaks so edge-gesture timeouts never
+// un-suppress toasts, and cleanly restored (region + cloak + WS_VISIBLE) when
+// WINOME exits.
+constexpr size_t kMaxSuppressedToasts = 8;
+std::atomic<HWND> g_suppressed_toasts[kMaxSuppressedToasts]{};
+
+void remember_suppressed_toast_hwnd(HWND hwnd) {
+  if (hwnd == nullptr)
+    return;
+  for (size_t i = 0; i < kMaxSuppressedToasts; ++i) {
+    if (g_suppressed_toasts[i].load(std::memory_order_acquire) == hwnd)
+      return;
+  }
+  for (size_t i = 0; i < kMaxSuppressedToasts; ++i) {
+    HWND cur = g_suppressed_toasts[i].load(std::memory_order_acquire);
+    if (cur == nullptr || !IsWindow(cur)) {
+      if (g_suppressed_toasts[i].compare_exchange_strong(
+              cur, hwnd, std::memory_order_acq_rel)) {
+        return;
+      }
+    }
+  }
+}
+
+bool is_tracked_toast_hwnd(HWND hwnd) {
+  if (hwnd == nullptr)
+    return false;
+  for (size_t i = 0; i < kMaxSuppressedToasts; ++i) {
+    if (g_suppressed_toasts[i].load(std::memory_order_acquire) == hwnd)
+      return true;
+  }
+  return false;
+}
+
+void suppress_native_toast_window(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+  remember_suppressed_toast_hwnd(hwnd);
+  BOOL cloak = TRUE;
+  DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+  // Cross-process DWMWA_CLOAK alone is ignored or overwritten by
+  // ShellExperienceHost on AppContainer toast CoreWindows. Clip to a 0x0
+  // region and hide the passive toast banner; restore_suppressed_toast_windows
+  // (plus restore_immersive_shell_windows crash recovery) restores both on exit.
+  RECT rgn_box{};
+  if (GetWindowRgnBox(hwnd, &rgn_box) != NULLREGION) {
+    if (HRGN empty_rgn = CreateRectRgn(0, 0, 0, 0)) {
+      if (SetWindowRgn(hwnd, empty_rgn, FALSE) == 0)
+        DeleteObject(empty_rgn);
+    }
+  }
+  if (IsWindowVisible(hwnd))
+    ShowWindowAsync(hwnd, SW_HIDE);
+}
+
+void seed_and_suppress_native_toasts() {
+  HWND cur = nullptr;
+  int guard = 0;
+  while ((cur = FindWindowExW(nullptr, cur, kNotificationCenterClass, nullptr)) !=
+             nullptr &&
+         guard++ < 1024) {
+    if (!IsWindow(cur))
+      continue;
+    if (!belongs_to_process(cur, kShellExperienceHost))
+      continue;
+    const std::wstring title = window_title(cur);
+    if (is_native_toast_notification_title(title.c_str()))
+      suppress_native_toast_window(cur);
+  }
+}
+
+void restore_suppressed_toast_windows() {
+  for (size_t i = 0; i < kMaxSuppressedToasts; ++i) {
+    HWND h = g_suppressed_toasts[i].exchange(nullptr, std::memory_order_acq_rel);
+    if (h == nullptr || !IsWindow(h))
+      continue;
+    SetWindowRgn(h, nullptr, FALSE);
+    BOOL uncloak = FALSE;
+    DwmSetWindowAttribute(h, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
+    if (!IsWindowVisible(h))
+      ShowWindowAsync(h, SW_SHOWNOACTIVATE);
+  }
+}
+
 // Synchronously cloak via DWM (instant, does not wait for Explorer's message
 // queue) and hide top-level shell flyout @hwnd WITHOUT hiding its child XAML
 // Islands hosts (DesktopWindowContentBridge / InputSite) and WITHOUT ever
-// calling SW_HIDE on an AppContainer Windows.UI.Core.CoreWindow (stripping
-// WS_VISIBLE from StartMenuExperienceHost / SearchHost / ShellExperienceHost
-// CoreWindows prevents Windows from showing them again when it uncloaks
-// DWM_CLOAKED_SHELL).
+// calling SW_HIDE on interactive AppContainer Windows.UI.Core.CoreWindows
+// (StartMenuExperienceHost / SearchHost / Quick Settings).
 void suppress_window(HWND hwnd) {
   if (hwnd == nullptr || !IsWindow(hwnd))
     return;
-  BOOL cloak = TRUE;
-  DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
   wchar_t cls[kClassBuffer] = {0};
   const bool is_core = (GetClassNameW(hwnd, cls, kClassBuffer) > 0 &&
                         wcscmp(cls, kNotificationCenterClass) == 0);
   if (is_core) {
-    remember_cloaked_edge_popup(hwnd);
     const std::wstring title = window_title(hwnd);
-    // Dismiss interactive Action Center / Quick Settings flyouts cleanly via
-    // ESC while leaving passive toast banners cloaked without stripping
-    // WS_VISIBLE.
-    if (title.find(L"New notification") == std::wstring::npos &&
-        title.find(L"新通知") == std::wstring::npos &&
-        title.find(L"ToastNotification") == std::wstring::npos) {
-      PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
-      PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
+    if (is_native_toast_notification_title(title.c_str())) {
+      suppress_native_toast_window(hwnd);
+      return;
     }
+    BOOL cloak = TRUE;
+    DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+    remember_cloaked_edge_popup(hwnd);
+    PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
     return;
   }
+  BOOL cloak = TRUE;
+  DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
   ShowWindowAsync(hwnd, SW_HIDE);
 }
 
@@ -995,10 +1078,12 @@ void on_window_event(DWORD event, HWND hwnd) {
       // user-invoked native flyouts.
       if (wcscmp(cls, kNotificationCenterClass) == 0 &&
           belongs_to_process(hwnd, kShellExperienceHost)) {
-        if (!allow_flyout) {
-          const std::wstring title = window_title(hwnd);
-          if (is_suppressed_shell_experience_title(title.c_str()))
-            suppress_window(hwnd);
+        const std::wstring title = window_title(hwnd);
+        if (is_native_toast_notification_title(title.c_str())) {
+          suppress_native_toast_window(hwnd);
+        } else if (!allow_flyout &&
+                   is_suppressed_shell_experience_title(title.c_str())) {
+          suppress_window(hwnd);
         }
         break;
       }
@@ -1054,6 +1139,18 @@ void on_window_event(DWORD event, HWND hwnd) {
       if (maybe_suppress_native_edge_popup(hwnd, cls))
         break;
 
+      if (wcscmp(cls, kNotificationCenterClass) == 0 &&
+          belongs_to_process(hwnd, kShellExperienceHost)) {
+        const std::wstring title = window_title(hwnd);
+        if (is_native_toast_notification_title(title.c_str())) {
+          suppress_native_toast_window(hwnd);
+        } else if (!allow_flyout &&
+                   is_suppressed_shell_experience_title(title.c_str())) {
+          suppress_window(hwnd);
+        }
+        break;
+      }
+
       if (is_taskview_suppression_active() &&
           (wcscmp(cls, L"MultitaskingViewFrame") == 0 ||
            (wcscmp(cls, kXamlIslandClass) == 0 &&
@@ -1102,6 +1199,12 @@ void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
         NativeTaskbar::rehide_now(hwnd);
       return;
     }
+    if (is_tracked_toast_hwnd(hwnd)) {
+      RECT rgn_box{};
+      if (IsWindowVisible(hwnd) || GetWindowRgnBox(hwnd, &rgn_box) != NULLREGION)
+        suppress_native_toast_window(hwnd);
+      return;
+    }
     if (!is_watched_xaml_hwnd(hwnd))
       return;
   }
@@ -1142,9 +1245,11 @@ void hook_thread_main() {
   UINT_PTR burst_timer = 0;
   uint64_t burst_until_tick = 0;
 
-  // Pre-seed tracked Explorer taskbar HWNDs for O(1) LOCATIONCHANGE catching
-  // and pre-suppress any pre-existing Explorer hardware OSD singleton window.
+  // Pre-seed tracked Explorer taskbar HWNDs for O(1) LOCATIONCHANGE catching,
+  // pre-suppress native ShellExperienceHost toast banners, and pre-suppress
+  // any pre-existing Explorer hardware OSD singleton window.
   seed_tracked_explorer_taskbars();
+  seed_and_suppress_native_toasts();
   sweep_hardware_osd_now(/*full_enum=*/true);
 
   MSG msg;
@@ -1297,6 +1402,7 @@ void start_win_event_hook() {
 void restore_suppressed_shell_windows() {
   win_event_hook_uncloak_suppressed_taskview();
   win_event_hook_uncloak_suppressed_edge_popups();
+  restore_suppressed_toast_windows();
   restore_suppressed_snap_bar_windows();
   EnumWindows(restore_xaml_top_proc, 0);
   restore_immersive_shell_windows();

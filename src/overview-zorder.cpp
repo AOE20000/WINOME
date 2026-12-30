@@ -297,6 +297,19 @@ overview_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     return DefWindowProcW (hwnd, msg, wParam, lParam);
   }
 
+  // While Overview's GPU transition animation is actively running, defer
+  // non-click WM_ACTIVATE / WM_KILLFOCUS / WM_SETFOCUS (e.g. from a freshly
+  // launched app claiming focus mid-open) so GDK4 does not toggle :backdrop /
+  // GtkText focus and trigger a 20-30ms full-screen GSK_DEBUG=full-redraw CPU
+  // Cairo repaint mid-animation. State is reconciled atomically on settle.
+  if (v != nullptr && v->m_anim.source != 0 && !v->m_reconciling_wm_activate &&
+      v->is_dcomp_wallpaper_active () &&
+      ((msg == WM_ACTIVATE && LOWORD (wParam) != WA_CLICKACTIVE) ||
+       msg == WM_KILLFOCUS || msg == WM_SETFOCUS)) {
+    v->m_deferred_wm_activate = true;
+    return 0;
+  }
+
   LRESULT res = orig != nullptr
                     ? CallWindowProcW (orig, hwnd, msg, wParam, lParam)
                     : DefWindowProcW (hwnd, msg, wParam, lParam);
@@ -347,7 +360,8 @@ overview_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
       g_atomic_can_shift_app_grid.store (
           v->m_target_state == ControlsState::WINDOW_PICKER,
           std::memory_order_release);
-      restack_locked ();
+      if (!perf_is_shell_animating ())
+        restack_locked ();
       // On WA_CLICKACTIVE (user clicking an unfocused OverviewView, e.g. the
       // secondary monitor), do NOT synchronously hijack GTK focus back to
       // m_search mid-click so the clicked Dash/AppGrid/Slot button receives
@@ -359,6 +373,32 @@ overview_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
     }
   }
   return res;
+}
+
+void
+OverviewView::reconcile_deferred_wm_activate (void)
+{
+  if (!m_deferred_wm_activate)
+    return;
+  m_deferred_wm_activate = false;
+  if (m_window == nullptr || m_hwnd == nullptr || !IsWindow (m_hwnd) ||
+      m_orig_overview_wndproc == nullptr) {
+    return;
+  }
+  const bool fg_is_us = (GetForegroundWindow () == m_hwnd);
+  const bool gtk_active =
+      (gtk_window_is_active (GTK_WINDOW (m_window)) != FALSE);
+  m_reconciling_wm_activate = true;
+  if (fg_is_us != gtk_active) {
+    CallWindowProcW (m_orig_overview_wndproc, m_hwnd, WM_ACTIVATE,
+                     MAKEWPARAM (fg_is_us ? WA_ACTIVE : WA_INACTIVE, 0), 0);
+  }
+  if (GetFocus () == m_hwnd) {
+    CallWindowProcW (m_orig_overview_wndproc, m_hwnd, WM_SETFOCUS, 0, 0);
+  } else if (!fg_is_us) {
+    CallWindowProcW (m_orig_overview_wndproc, m_hwnd, WM_KILLFOCUS, 0, 0);
+  }
+  m_reconciling_wm_activate = false;
 }
 
 void
@@ -406,7 +446,7 @@ unsubclass_overview_hwnd (OverviewView *view)
 // --- Unified Z-order across all panels, popovers, chrome & OverviewViews -----
 
 static bool
-is_popup_menu_window (HWND h)
+is_popup_menu_window (HWND h, bool allow_third_party_menus = true)
 {
   if (h == nullptr || !IsWindow (h) || !IsWindowVisible (h) || is_cloaked (h))
     return false;
@@ -422,17 +462,20 @@ is_popup_menu_window (HWND h)
 
   wchar_t cls[128] = L"";
   GetClassNameW (h, cls, 128);
-  // Only exempt authentic system/context menus, IME candidate windows, and
-  // our own owned popups — never arbitrary third-party topmost floating
-  // widgets/PiP windows that would otherwise sit above Overview (#57).
-  if (wcscmp (cls, L"#32768") == 0 ||
-      wcscmp (cls, L"SysShadow") == 0 ||
-      wcscmp (cls, L"IME") == 0 ||
+  // Always exempt IME candidate windows; only exempt third-party popup menus
+  // and XAML popup hosts when Overview is CLOSED so newly launched WinUI3 apps
+  // (Notepad/Settings/Terminal) can never pull Overview underneath them.
+  if (wcscmp (cls, L"IME") == 0 ||
       wcscmp (cls, L"MSCTFIME UI") == 0 ||
-      wcscmp (cls, L"CiceroUIWndFrame") == 0 ||
-      wcsstr (cls, L"Xaml_WindowedPopupClass") != nullptr ||
-      wcsstr (cls, L"PopupHost") != nullptr ||
-      wcsstr (cls, L"DropDown") != nullptr) {
+      wcscmp (cls, L"CiceroUIWndFrame") == 0) {
+    return true;
+  }
+  if (allow_third_party_menus &&
+      (wcscmp (cls, L"#32768") == 0 ||
+       wcscmp (cls, L"SysShadow") == 0 ||
+       wcsstr (cls, L"Xaml_WindowedPopupClass") != nullptr ||
+       wcsstr (cls, L"PopupHost") != nullptr ||
+       wcsstr (cls, L"DropDown") != nullptr)) {
     return true;
   }
 
@@ -631,9 +674,11 @@ zorder_drifted (const std::vector<HWND> &panels,
   // Always audit unauthorized windows sitting above chain[0] — even when top
   // panels are hidden or an OSD/popover sits at the top of the chain (#57).
   if (!chain.empty ()) {
+    const bool allow_third_party_menus = overviews.empty ();
     for (HWND prev = GetWindow (chain[0], GW_HWNDPREV); prev != nullptr;
          prev = GetWindow (prev, GW_HWNDPREV)) {
-      if (is_popup_menu_window (prev) || is_any_panel_hwnd (prev) ||
+      if (is_popup_menu_window (prev, allow_third_party_menus) ||
+          is_any_panel_hwnd (prev) ||
           is_any_overview_view_hwnd (prev) ||
           ShellLayerManager::instance ().is_registered (prev) ||
           (osd_h != nullptr && prev == osd_h) ||
@@ -794,7 +839,9 @@ restack_locked (void)
     register_view_layers (g_focused_view, true);
 
   ShellLayerCommitOptions opts{};
-  if (!has_popover && !has_osd && !panels.empty ()) {
+  // Never yield Overview to third-party app popups/XAML popup hosts while
+  // Overview is open; only allow foreign menus above the top panel on desktop.
+  if (overviews.empty () && !has_popover && !has_osd && !panels.empty ()) {
     opts.foreign_popup_above_panel =
         find_lowest_popup_menu_above_panel (panels[0]);
   }

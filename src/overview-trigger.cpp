@@ -26,6 +26,7 @@
 #include "config.h"
 #include "debug-runtime.h"
 #include "fullscreen-watcher.h"
+#include "hotkeys.h"
 #include "overview-dash.h"
 #include "overview-secondary.h"
 #include "overview.h"
@@ -98,6 +99,11 @@ DWORD g_swap_last_flags = 0;
 DWORD g_swap_last_time = 0;
 std::atomic<gint64> g_last_win_press_us{0};
 std::atomic<bool> g_win_key_overview_enabled{true};
+std::atomic<bool> g_custom_win_x_enabled{false};
+std::atomic<bool> g_bare_super_overview_active{true};
+std::atomic<bool> g_any_super_shortcut_active{true};
+std::array<std::atomic<uint64_t>, static_cast<size_t>(ShortcutAction::Count)>
+    g_shortcut_bindings{};
 std::atomic<bool> g_native_vd_can_manage{false};
 
 constexpr UINT kMsgRefreshKeyboardHook = WM_APP + 42;
@@ -452,9 +458,180 @@ bool is_current_process_elevated() {
   return ok != FALSE && elev.TokenIsElevated != 0;
 }
 
-void on_trigger_config_changed(void* data G_GNUC_UNUSED) {
-  g_win_key_overview_enabled.store(get_config().win_key_overview,
+void sync_shortcut_bindings_from_config() {
+  const auto& cfg = get_config();
+  g_win_key_overview_enabled.store(cfg.win_key_overview,
                                    std::memory_order_release);
+  g_custom_win_x_enabled.store(cfg.custom_win_x_menu,
+                               std::memory_order_release);
+  bool any_super = false;
+  bool bare_super_ov = false;
+  for (size_t i = 0; i < static_cast<size_t>(ShortcutAction::Count); ++i) {
+    const auto action = static_cast<ShortcutAction>(i);
+    const ShortcutBinding b =
+        resolve_effective_shortcut(action, cfg.custom_shortcuts);
+    g_shortcut_bindings[i].store(pack_shortcut_binding(b),
+                                 std::memory_order_release);
+    if (action == ShortcutAction::PanicExit)
+      continue;
+    if (action == ShortcutAction::WinXMenu && !cfg.custom_win_x_menu)
+      continue;
+    if ((action == ShortcutAction::OverviewToggle ||
+         action == ShortcutAction::OverviewAlt) &&
+        !cfg.win_key_overview) {
+      continue;
+    }
+    if (b.is_bare_super() && action == ShortcutAction::OverviewToggle) {
+      bare_super_ov = true;
+      any_super = true;
+    } else if (b.is_valid_combo() && (b.mods & kShortcutModSuper) != 0) {
+      any_super = true;
+    }
+  }
+  g_bare_super_overview_active.store(bare_super_ov, std::memory_order_release);
+  g_any_super_shortcut_active.store(any_super, std::memory_order_release);
+}
+
+bool match_configured_shortcut(uint8_t mods, uint16_t vk,
+                               ShortcutAction* out_action) {
+  if (vk == 0 || mods == 0 || out_action == nullptr)
+    return false;
+  const bool ov_enabled =
+      g_win_key_overview_enabled.load(std::memory_order_acquire);
+  const bool win_x_enabled =
+      g_custom_win_x_enabled.load(std::memory_order_acquire);
+  for (size_t i = 0; i < static_cast<size_t>(ShortcutAction::Count); ++i) {
+    const auto action = static_cast<ShortcutAction>(i);
+    if (action == ShortcutAction::PanicExit)
+      continue;
+    if (action == ShortcutAction::WinXMenu && !win_x_enabled)
+      continue;
+    if ((action == ShortcutAction::OverviewToggle ||
+         action == ShortcutAction::OverviewAlt) &&
+        !ov_enabled) {
+      continue;
+    }
+    const ShortcutBinding b = unpack_shortcut_binding(
+        g_shortcut_bindings[i].load(std::memory_order_acquire));
+    if (b.is_valid_combo() && b.mods == mods && b.vk == vk) {
+      *out_action = action;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool dispatch_matched_shortcut_action(ShortcutAction action,
+                                      uint32_t vk,
+                                      bool win_down) {
+  const bool is_repeat = (g_swallowed_combo_vk == vk);
+  switch (action) {
+    case ShortcutAction::OverviewToggle:
+    case ShortcutAction::OverviewAlt:
+      if (fullscreen_watcher_is_game_quiet_active())
+        return false;
+      if (!is_repeat) {
+        TriggerAction act{};
+        act.kind = TriggerActionKind::BareWinUp;
+        act.timestamp_us = g_get_monotonic_time();
+        enqueue_trigger_action(act);
+      }
+      break;
+    case ShortcutAction::RunDialog:
+      if (!is_repeat) {
+        TriggerAction act{};
+        act.kind = TriggerActionKind::ToggleRunDialog;
+        enqueue_trigger_action(act);
+      }
+      break;
+    case ShortcutAction::StartMenu:
+      if (!is_repeat) {
+        TriggerAction act{};
+        act.kind = TriggerActionKind::OpenStartMenu;
+        enqueue_trigger_action(act);
+      }
+      break;
+    case ShortcutAction::WinXMenu:
+      if (!is_repeat) {
+        TriggerAction act{};
+        act.kind = TriggerActionKind::ToggleWinXMenu;
+        enqueue_trigger_action(act);
+      }
+      break;
+    case ShortcutAction::WorkspacePrev:
+    case ShortcutAction::WorkspacePrevAlt: {
+      TriggerAction act{};
+      act.kind = TriggerActionKind::WorkspaceMove;
+      act.delta = -1;
+      act.move_fg = false;
+      enqueue_trigger_action(act);
+      break;
+    }
+    case ShortcutAction::WorkspaceNext:
+    case ShortcutAction::WorkspaceNextAlt: {
+      TriggerAction act{};
+      act.kind = TriggerActionKind::WorkspaceMove;
+      act.delta = 1;
+      act.move_fg = false;
+      enqueue_trigger_action(act);
+      break;
+    }
+    case ShortcutAction::MoveWindowWsPrev: {
+      TriggerAction act{};
+      act.kind = TriggerActionKind::WorkspaceMove;
+      act.delta = -1;
+      act.move_fg = true;
+      enqueue_trigger_action(act);
+      break;
+    }
+    case ShortcutAction::MoveWindowWsNext: {
+      TriggerAction act{};
+      act.kind = TriggerActionKind::WorkspaceMove;
+      act.delta = 1;
+      act.move_fg = true;
+      enqueue_trigger_action(act);
+      break;
+    }
+    case ShortcutAction::WorkspaceNew: {
+      const bool indep = ws::is_independent_active();
+      const bool native_ready = vd::cached_snapshot().valid;
+      const bool can_manage =
+          g_native_vd_can_manage.load(std::memory_order_acquire);
+      if (!indep && !(native_ready && can_manage))
+        return false;
+      if (!is_repeat) {
+        TriggerAction act{};
+        act.kind = TriggerActionKind::WorkspaceCreate;
+        enqueue_trigger_action(act);
+      }
+      break;
+    }
+    case ShortcutAction::WorkspaceClose: {
+      const bool indep = ws::is_independent_active();
+      const bool native_ready = vd::cached_snapshot().valid;
+      const bool can_manage =
+          g_native_vd_can_manage.load(std::memory_order_acquire);
+      if (!indep && !(native_ready && can_manage))
+        return false;
+      if (!is_repeat) {
+        TriggerAction act{};
+        act.kind = TriggerActionKind::WorkspaceRemoveCurrent;
+        enqueue_trigger_action(act);
+      }
+      break;
+    }
+    default:
+      return false;
+  }
+  if (win_down)
+    g_win_needs_mask = TRUE;
+  g_swallowed_combo_vk = vk;
+  g_combo_swallow_tick = GetTickCount64();
+  return true;
+}
+
+void on_trigger_config_changed(void* data G_GNUC_UNUSED) {
+  sync_shortcut_bindings_from_config();
 }
 
 void CALLBACK on_desktop_switch_event(HWINEVENTHOOK hook G_GNUC_UNUSED,
@@ -1034,6 +1211,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (state->vkCode == VK_LWIN || state->vkCode == VK_RWIN) {
       if (down) {
         if (!g_win_down &&
+            !g_any_super_shortcut_active.load(std::memory_order_acquire) &&
             !g_win_key_overview_enabled.load(std::memory_order_acquire))
           return CallNextHookEx(nullptr, nCode, wParam, lParam);
         const ULONGLONG now_tick = GetTickCount64();
@@ -1072,15 +1250,18 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
           return CallNextHookEx(nullptr, nCode, wParam, lParam);
         g_win_down = FALSE;
         const bool bare = g_win_alone != FALSE;
+        const bool bare_ov_active =
+            g_bare_super_overview_active.load(std::memory_order_acquire);
         const bool need_mask =
-            should_mask_win_key_release(bare, g_win_needs_mask != FALSE);
+            should_mask_win_key_release(bare && bare_ov_active,
+                                        g_win_needs_mask != FALSE);
         const WORD released_vk = g_win_vk;
         g_win_alone = FALSE;
         g_win_native_combo_used = FALSE;
         g_win_needs_mask = FALSE;
         g_win_down_tick = 0;
         g_win_last_keydown_tick = 0;
-        if (bare) {
+        if (bare && bare_ov_active) {
           TriggerAction act{};
           act.kind = TriggerActionKind::BareWinUp;
           act.timestamp_us = g_get_monotonic_time();
@@ -1106,163 +1287,82 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (down && g_win_down) {
       // A key pressed while Win is held: this is a combo, not a bare Win.
       g_win_alone = FALSE;
+      if (is_win_combo_modifier_vk(state->vkCode)) {
+        if (!g_win_native_combo_used)
+          g_win_needs_mask = TRUE;
+        return CallNextHookEx(nullptr, nCode, wParam, lParam);
+      }
+
       const bool ctrl_held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
       const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
       const bool alt_held =
           (wParam == WM_SYSKEYDOWN) ||
           ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
 
-      const WinKeyComboAction action = classify_win_key_combo(
-          state->vkCode, wParam == WM_SYSKEYDOWN,
-          ctrl_held, shift_held, alt_held, g_win_native_combo_used != FALSE);
+      const uint8_t mods =
+          kShortcutModSuper |
+          (ctrl_held ? kShortcutModCtrl : 0) |
+          (alt_held ? kShortcutModAlt : 0) |
+          (shift_held ? kShortcutModShift : 0);
 
-      switch (action) {
-        case WinKeyComboAction::ModifierPassthrough:
-          // Let Ctrl/Shift/Alt pass through untouched. Mark needs_mask until a
-          // real native non-modifier key passes through so Win+Shift+PageUp
-          // never pops the Start menu on Win release.
-          if (!g_win_native_combo_used)
-            g_win_needs_mask = TRUE;
-          return CallNextHookEx(nullptr, nCode, wParam, lParam);
-
-        case WinKeyComboAction::StartMenu:
-          // Win+Tab opens the Start menu instead of Task View (ignore auto-repeat).
-          g_win_needs_mask = TRUE;
-          if (g_swallowed_combo_vk != VK_TAB) {
-            g_swallowed_combo_vk = VK_TAB;
-            g_combo_swallow_tick = GetTickCount64();
-            TriggerAction act{};
-            act.kind = TriggerActionKind::OpenStartMenu;
-            enqueue_trigger_action(act);
-          }
+      ShortcutAction matched_action = ShortcutAction::Count;
+      if (!g_win_native_combo_used &&
+          match_configured_shortcut(mods, static_cast<uint16_t>(state->vkCode),
+                                    &matched_action)) {
+        if (dispatch_matched_shortcut_action(matched_action, state->vkCode,
+                                             /*win_down=*/true)) {
           return 1;
+        }
+      }
 
-        case WinKeyComboAction::WorkspacePrev:
-        case WinKeyComboAction::WorkspaceNext: {
-          // GNOME-style workspace switching & active window move via worker.
+      // Built-in Windows Win+Ctrl+Left/Right virtual desktop passthrough/in-process
+      // acceleration (when not overridden by a custom binding above).
+      if (ctrl_held && !alt_held && !shift_held &&
+          (state->vkCode == VK_LEFT || state->vkCode == VK_RIGHT ||
+           state->vkCode == 'D' || state->vkCode == VK_F4)) {
+        const bool indep = ws::is_independent_active();
+        const bool native_ready = vd::cached_snapshot().valid;
+        const bool can_manage =
+            g_native_vd_can_manage.load(std::memory_order_acquire);
+        const VdComboInProcessAction vd_act =
+            resolve_vd_combo_in_process_action(
+                state->vkCode, shift_held, alt_held,
+                g_win_native_combo_used != FALSE,
+                indep, native_ready, can_manage);
+        if (vd_act == VdComboInProcessAction::SwitchPrev ||
+            vd_act == VdComboInProcessAction::SwitchNext) {
           g_win_needs_mask = TRUE;
           g_swallowed_combo_vk = state->vkCode;
           g_combo_swallow_tick = GetTickCount64();
           TriggerAction act{};
           act.kind = TriggerActionKind::WorkspaceMove;
-          act.delta = (action == WinKeyComboAction::WorkspacePrev) ? -1 : 1;
-          act.move_fg = shift_held;
+          act.delta = (vd_act == VdComboInProcessAction::SwitchPrev) ? -1 : 1;
           enqueue_trigger_action(act);
           return 1;
         }
+        TriggerAction act{};
+        act.kind = TriggerActionKind::NotifyVdHint;
+        enqueue_trigger_action(act);
+      }
 
-        case WinKeyComboAction::PassthroughWithVdHint: {
-          // Handle Win+Ctrl+Left/Right/D/F4 in-process via WINOME's workspace /
-          // VD COM worker whenever available so rapid combos never get dropped
-          // by Explorer's native hotkey state machine.
-          const bool indep = ws::is_independent_active();
-          const bool native_ready = vd::cached_snapshot().valid;
-          const bool can_manage =
-              g_native_vd_can_manage.load(std::memory_order_acquire);
-          const VdComboInProcessAction vd_act =
-              resolve_vd_combo_in_process_action(
-                  state->vkCode, shift_held, alt_held,
-                  g_win_native_combo_used != FALSE,
-                  indep, native_ready, can_manage);
-          if (vd_act != VdComboInProcessAction::Passthrough) {
-            g_win_needs_mask = TRUE;
-            g_swallowed_combo_vk = state->vkCode;
-            g_combo_swallow_tick = GetTickCount64();
-            TriggerAction act{};
-            if (vd_act == VdComboInProcessAction::SwitchPrev) {
-              act.kind = TriggerActionKind::WorkspaceMove;
-              act.delta = -1;
-            } else if (vd_act == VdComboInProcessAction::SwitchNext) {
-              act.kind = TriggerActionKind::WorkspaceMove;
-              act.delta = 1;
-            } else if (vd_act == VdComboInProcessAction::CreateAndSwitch) {
-              act.kind = TriggerActionKind::WorkspaceCreate;
-            } else {
-              act.kind = TriggerActionKind::WorkspaceRemoveCurrent;
-            }
-            enqueue_trigger_action(act);
-            return 1;
-          }
-          TriggerAction act{};
-          act.kind = TriggerActionKind::NotifyVdHint;
-          enqueue_trigger_action(act);
-          [[fallthrough]];
-        }
-
-        case WinKeyComboAction::PassthroughCombo:
-          if (!ctrl_held && !alt_held && !shift_held &&
-              (state->vkCode == 'D' || state->vkCode == 'M')) {
-            TriggerAction act{};
-            act.kind = TriggerActionKind::ShowDesktopHint;
-            enqueue_trigger_action(act);
-          } else if (!ctrl_held && !alt_held && !shift_held &&
-                     state->vkCode == 'X' &&
-                     get_config().custom_win_x_menu) {
-            // Opt-in GNOME-styled Win+X menu (default OFF -> passes through).
-            g_win_needs_mask = TRUE;
-            g_swallowed_combo_vk = state->vkCode;
-            g_combo_swallow_tick = GetTickCount64();
-            TriggerAction act{};
-            act.kind = TriggerActionKind::ToggleWinXMenu;
-            enqueue_trigger_action(act);
-            return 1;
-          } else if (!ctrl_held && !alt_held && !shift_held &&
-                     (state->vkCode == 'K' || state->vkCode == 'P' ||
-                      state->vkCode == 'A')) {
-            // Allow native Cast (Win+K), Project (Win+P), and Quick Settings
-            // fallback (Win+A) flyouts to open without WinEvent suppression.
-            win_event_hook_allow_native_flyout(10000);
-            NativeTaskbar::suspend_keeper_ms(3000);
-          }
-          // Native passthrough: Windows already received physical Win keydown,
-          // so simply let this key pass through untouched with zero SendInput
-          // and clear needs_mask because Windows now sees a real Win+<key>.
-          g_win_native_combo_used = TRUE;
-          g_win_needs_mask = FALSE;
-          break;
+      if (!ctrl_held && !alt_held && !shift_held &&
+          (state->vkCode == 'D' || state->vkCode == 'M')) {
+        TriggerAction act{};
+        act.kind = TriggerActionKind::ShowDesktopHint;
+        enqueue_trigger_action(act);
+      } else if (!ctrl_held && !alt_held && !shift_held &&
+                 (state->vkCode == 'K' || state->vkCode == 'P' ||
+                  state->vkCode == 'A')) {
+        // Allow native Cast (Win+K), Project (Win+P), and Quick Settings
+        // fallback (Win+A) flyouts to open without WinEvent suppression.
+        win_event_hook_allow_native_flyout(10000);
+        NativeTaskbar::suspend_keeper_ms(3000);
       }
-    } else if (state->vkCode == VK_F1) {
-      if (down && !g_win_down &&
-          g_win_key_overview_enabled.load(std::memory_order_acquire) &&
-          !fullscreen_watcher_is_game_quiet_active()) {
-        const bool alt_held =
-            (wParam == WM_SYSKEYDOWN) ||
-            ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
-        const bool ctrl_held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (alt_held && !ctrl_held && !shift_held) {
-          if (g_swallowed_combo_vk != VK_F1) {
-            g_swallowed_combo_vk = VK_F1;
-            g_combo_swallow_tick = GetTickCount64();
-            TriggerAction act{};
-            act.kind = TriggerActionKind::BareWinUp;
-            act.timestamp_us = g_get_monotonic_time();
-            enqueue_trigger_action(act);
-          }
-          return 1;
-        }
-      }
-    } else if (state->vkCode == VK_F2) {
-      if (up) {
-        g_alt_f2_down = FALSE;
-        g_alt_f2_tick = 0;
-      } else if (down && !g_win_down) {
-        const bool alt_held =
-            (wParam == WM_SYSKEYDOWN) ||
-            ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
-        const bool ctrl_held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-        if (alt_held && !ctrl_held && !shift_held) {
-          if (!g_alt_f2_down) {
-            g_alt_f2_down = TRUE;
-            g_alt_f2_tick = GetTickCount64();
-            TriggerAction act{};
-            act.kind = TriggerActionKind::ToggleRunDialog;
-            enqueue_trigger_action(act);
-          }
-          return 1;
-        }
-      }
+      // Native passthrough: Windows already received physical Win keydown,
+      // so simply let this key pass through untouched with zero SendInput
+      // and clear needs_mask because Windows now sees a real Win+<key>.
+      g_win_native_combo_used = TRUE;
+      g_win_needs_mask = FALSE;
     } else if (state->vkCode == VK_ESCAPE) {
       if (up) {
         if (g_esc_swallowed) {
@@ -1288,19 +1388,35 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
           return 1;
         }
       }
-    } else if (down && !g_win_down &&
-               (state->vkCode == 'D' || state->vkCode == 'M')) {
-      const bool win_held =
-          ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
-      const bool ctrl_held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-      const bool alt_held =
-          (wParam == WM_SYSKEYDOWN) ||
-          ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
-      const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-      if (win_held && !ctrl_held && !alt_held && !shift_held) {
-        TriggerAction act{};
-        act.kind = TriggerActionKind::ShowDesktopHint;
-        enqueue_trigger_action(act);
+    } else if (down && !g_win_down) {
+      if (!is_win_combo_modifier_vk(state->vkCode)) {
+        const bool ctrl_held = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool shift_held = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+        const bool alt_held =
+            (wParam == WM_SYSKEYDOWN) ||
+            ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+        const bool win_held =
+            ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
+        const uint8_t mods =
+            (ctrl_held ? kShortcutModCtrl : 0) |
+            (alt_held ? kShortcutModAlt : 0) |
+            (shift_held ? kShortcutModShift : 0) |
+            (win_held ? kShortcutModSuper : 0);
+        ShortcutAction matched_action = ShortcutAction::Count;
+        if (mods != 0 &&
+            match_configured_shortcut(mods, static_cast<uint16_t>(state->vkCode),
+                                      &matched_action)) {
+          if (dispatch_matched_shortcut_action(matched_action, state->vkCode,
+                                               /*win_down=*/false)) {
+            return 1;
+          }
+        }
+        if ((state->vkCode == 'D' || state->vkCode == 'M') &&
+            win_held && !ctrl_held && !alt_held && !shift_held) {
+          TriggerAction act{};
+          act.kind = TriggerActionKind::ShowDesktopHint;
+          enqueue_trigger_action(act);
+        }
       }
     }
   }
@@ -1311,8 +1427,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 }
 
 void start_overview_trigger() {
-  g_win_key_overview_enabled.store(get_config().win_key_overview,
-                                   std::memory_order_release);
+  sync_shortcut_bindings_from_config();
   g_native_vd_can_manage.store(
       vd::vtable_slots_for_build(vd::windows_build_number())
           .can_manage_desktops,

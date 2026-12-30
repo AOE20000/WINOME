@@ -8,6 +8,7 @@
 #include "fullscreen-watcher.h"
 #include "host-utils.h"
 #include "native-taskbar.h"
+#include "perf-metrics.h"
 #include "shell-layer-manager.h"
 #include "ui-scale.h"
 
@@ -422,7 +423,14 @@ void on_secondary_realize(GtkWidget* widget, gpointer user_data) {
 
 gboolean idle_handle_wallpaper_change(gpointer G_GNUC_UNUSED data) {
   g_mm.wallpaper_debounce_id = 0;
-  if (g_mm.initialized && g_mm.cbs.on_wallpaper_changed != nullptr)
+  if (!g_mm.initialized)
+    return G_SOURCE_REMOVE;
+  if (perf_is_shell_animating()) {
+    g_mm.wallpaper_debounce_id =
+        g_timeout_add(120, idle_handle_wallpaper_change, nullptr);
+    return G_SOURCE_REMOVE;
+  }
+  if (g_mm.cbs.on_wallpaper_changed != nullptr)
     g_mm.cbs.on_wallpaper_changed();
   return G_SOURCE_REMOVE;
 }
@@ -576,7 +584,13 @@ void wallpaper_registry_watcher_main() {
 
 gboolean idle_handle_theme_change(gpointer G_GNUC_UNUSED data) {
   g_mm.theme_idle_id = 0;
-  if (g_mm.initialized && g_mm.cbs.on_theme_changed != nullptr)
+  if (!g_mm.initialized)
+    return G_SOURCE_REMOVE;
+  if (perf_is_shell_animating()) {
+    g_mm.theme_idle_id = g_timeout_add(120, idle_handle_theme_change, nullptr);
+    return G_SOURCE_REMOVE;
+  }
+  if (g_mm.cbs.on_theme_changed != nullptr)
     g_mm.cbs.on_theme_changed();
   return G_SOURCE_REMOVE;
 }
@@ -1441,11 +1455,19 @@ gboolean launch_monitor_watch_tick(gpointer G_GNUC_UNUSED data) {
     cancel_launch_watch();
     return G_SOURCE_REMOVE;
   }
+  // Never run synchronous EnumWindows / DwmGetWindowAttribute / SetWindowPos
+  // scans on the GTK main thread while Overview is mid-animation (#68).
+  if (perf_is_shell_animating())
+    return G_SOURCE_CONTINUE;
 
+  const gint64 tick_t0 = g_get_monotonic_time();
   HWND fg = GetForegroundWindow();
   std::vector<LaunchWatchCandidate> current;
   CollectLaunchCtx ctx{&current, &g_mm.launch_baseline, fg};
   EnumWindows(collect_launch_windows_proc, reinterpret_cast<LPARAM>(&ctx));
+  perf_note_main_thread_stall(
+      "launch-mon-watch",
+      static_cast<double>(g_get_monotonic_time() - tick_t0) / 1000.0);
 
   bool allow_unknown_pid_existing = false;
   if (g_mm.launch_allow_existing_fg && g_mm.launch_preferred_pid == 0 &&
@@ -1490,8 +1512,15 @@ gboolean launch_monitor_watch_tick(gpointer G_GNUC_UNUSED data) {
                SWP_NOZORDER | SWP_NOACTIVATE);
   if (was_max)
     ShowWindow(cand, SW_MAXIMIZE);
-  AllowSetForegroundWindow(ASFW_ANY);
-  SetForegroundWindow(cand);
+  // Never steal Win32 foreground if our own shell UI (Overview / popover /
+  // run dialog) currently holds focus.
+  DWORD fg_pid = 0;
+  if (fg != nullptr)
+    GetWindowThreadProcessId(fg, &fg_pid);
+  if (fg_pid != GetCurrentProcessId()) {
+    AllowSetForegroundWindow(ASFW_ANY);
+    SetForegroundWindow(cand);
+  }
   g_print("[mon] relocated window %p (pid=%lu) -> mon=%p (%ld,%ld %dx%d)\n",
           static_cast<void*>(cand),
           static_cast<unsigned long>(g_mm.launch_preferred_pid),

@@ -976,7 +976,8 @@ void OverviewView::init_input_controllers (void)
               self->m_target_state == ControlsState::WINDOW_PICKER,
               std::memory_order_release);
         }
-        restack_locked ();
+        if (!perf_is_shell_animating ())
+          restack_locked ();
         if (gtk_window_is_active (win) && self->can_auto_focus_overview_search ())
           self->ensure_search_entry_focus ();
       }),
@@ -1139,9 +1140,15 @@ bool OverviewView::start_deferred_open_animation (bool skip_restack)
       winome_shell_panel_top_popover_hwnd_for_monitor (monitor) == nullptr) {
     focus_overview_window (false);
   }
-  start_state_transition (m_pending_show_state, kOpenMs, skip_restack);
-  apply_pending_open_ws_delta_if_any ();
-  if (m_cloaked_for_open) {
+  if (m_cloaked_for_open && m_pending_show_state != ControlsState::HIDDEN) {
+    m_opening_in_progress = false;
+    m_target_state = m_pending_show_state;
+    m_app_grid_mode = (m_pending_show_state == ControlsState::APP_GRID);
+    m_pending_open_state = m_pending_show_state;
+    m_start_anim_on_uncloak = true;
+    apply_ws_boxes (m_ws_full_boxes, true);
+    if (!skip_restack)
+      restack_locked ();
     if (m_want_focus_on_open && can_auto_focus_overview_search () &&
         GetForegroundWindow () == m_hwnd) {
       ensure_search_entry_focus ();
@@ -1149,6 +1156,8 @@ bool OverviewView::start_deferred_open_animation (bool skip_restack)
     arm_uncloak_after_paint ();
     return false;
   }
+  start_state_transition (m_pending_show_state, kOpenMs, skip_restack);
+  apply_pending_open_ws_delta_if_any ();
   ensure_overview_visible_on_active_desktop (m_desktop_active);
   if (m_want_focus_on_open && can_auto_focus_overview_search ()) {
     if (GetForegroundWindow () == m_hwnd)
@@ -1227,6 +1236,8 @@ void OverviewView::show_view (bool shift_to_grid, bool take_focus, bool defer_re
   }
   close_window_slot_context_menu ();
   if (m_dash != nullptr) {
+    if (opening_from_hidden)
+      overview_dash_snap_animations (m_dash);
     cancel_tween (m_dash, TweenTarget::Kind::opacity);
     gtk_widget_set_opacity (m_dash, 1.0);
     gtk_widget_set_can_target (m_dash, TRUE);
@@ -1299,13 +1310,24 @@ void OverviewView::show_view (bool shift_to_grid, bool take_focus, bool defer_re
     m_app_grid_mode = false;
     g_print ("[ov] show mon=%p focus=%d\n", static_cast<void *> (m_monitor),
              take_focus ? 1 : 0);
+    const gint64 sh_t0 = g_get_monotonic_time ();
     gtk_widget_set_visible (m_window, TRUE);
     winome::sanitize_gdk_gl_backing_windows ();
+    const gint64 sh_t1 = g_get_monotonic_time ();
     m_opening_in_progress = true;
-    if (!defer_reveal)
+    // Skip redundant synchronous EnumWindows + OpenProcess fullscreen scan on
+    // normal desktop opens when the panel is already visible (#68).
+    if (!defer_reveal && winome::panel_hidden_for_monitor (m_monitor))
       winome::evaluate_fullscreen_state ();
+    const gint64 sh_t2 = g_get_monotonic_time ();
     if (!m_placed)
       place_overview_locked (true, 0, shared_snap, defer_reveal);
+    const gint64 sh_t3 = g_get_monotonic_time ();
+    if ((sh_t3 - sh_t0) >= 35000) {
+      g_print ("[ov-open-prof] total=%.1fms vis=%.1fms fs=%.1fms place=%.1fms\n",
+               (sh_t3 - sh_t0) / 1000.0, (sh_t1 - sh_t0) / 1000.0,
+               (sh_t2 - sh_t1) / 1000.0, (sh_t3 - sh_t2) / 1000.0);
+    }
     if (m_placed) {
       cancel_pending_place_idles ();
     } else {
@@ -1325,7 +1347,8 @@ void OverviewView::show_view (bool shift_to_grid, bool take_focus, bool defer_re
     const int cur_ws = ws::active_for_monitor (resolve_monitor ());
     m_opening_in_progress = true;
     if (!defer_reveal) {
-      winome::evaluate_fullscreen_state ();
+      if (winome::panel_hidden_for_monitor (m_monitor))
+        winome::evaluate_fullscreen_state ();
       if (m_swipe_v_opening_scrub) {
         m_opening_in_progress = false;
         m_target_state = ControlsState::WINDOW_PICKER;
@@ -1400,6 +1423,8 @@ void OverviewView::hide_view (bool skip_restack)
     g_pending_shift_app_grid.store (false, std::memory_order_release);
   }
   set_hover (-1, true, false);
+  if (m_dash != nullptr)
+    overview_dash_snap_animations (m_dash);
   if (m_app_grid != nullptr)
     app_grid_close_open_folder (m_app_grid, true);
   if (m_search_mode || m_search_fade_source != 0) {
@@ -1746,15 +1771,6 @@ void OverviewView::cleanup_on_destroy (GtkWidget *w)
   if (g_chrome_owner_view == this) {
     overlay_hide_all ();
     g_chrome_owner_view = nullptr;
-  }
-  if (g_live_wallpaper_owner == this) {
-    live_wallpaper_stop ();
-    g_using_live_wallpaper = false;
-    g_live_wallpaper_owner = nullptr;
-    g_live_wallpaper_gpu_active = false;
-    g_live_wallpaper_gpu_w = 0;
-    g_live_wallpaper_gpu_h = 0;
-    g_live_wallpaper_gpu_seq = 0;
   }
   if (g_focused_view == this)
     g_focused_view = find_any_open_view (this);

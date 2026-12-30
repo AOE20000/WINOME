@@ -44,7 +44,6 @@ winome_worker_sources = files(
   '../src/power-modes.cpp',
   '../src/virtual-desktop.cpp',
   '../src/systray.cpp',
-  '../src/live-wallpaper.cpp',
   '../src/app-index.cpp',
 )
 winome_worker_src_inc = include_directories('../src')

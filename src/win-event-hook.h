@@ -203,6 +203,28 @@ bool win_event_hook_get_allow_snap_layouts_bar();
 // singleton Win11 XamlExplorerHostIslandWindow pill.
 void win_event_hook_suppress_hardware_osd_burst();
 
+// Pure helper: identifies ShellExperienceHost CoreWindow titles belonging
+// specifically to passive native toast notification banners (which never take
+// focus and require empty region + SW_HIDE suppression while WINOME runs,
+// cleanly restored on WINOME exit).
+inline bool is_native_toast_notification_title(const wchar_t* title) {
+  if (title == nullptr || title[0] == L'\0')
+    return false;
+  auto contains_ci = [](const wchar_t* hay, const wchar_t* needle) {
+    const size_t nlen = wcslen(needle);
+    if (nlen == 0)
+      return true;
+    for (const wchar_t* p = hay; *p != L'\0'; ++p) {
+      if (_wcsnicmp(p, needle, nlen) == 0)
+        return true;
+    }
+    return false;
+  };
+  return contains_ci(title, L"New notification") ||
+         contains_ci(title, L"新通知") ||
+         contains_ci(title, L"ToastNotification");
+}
+
 // Pure helper: identifies ShellExperienceHost CoreWindow titles that belong
 // specifically to native notifications / Action Center (which WINOME replaces),
 // while returning false for Cast / Connect / Project / Wireless Display so
@@ -210,6 +232,8 @@ void win_event_hook_suppress_hardware_osd_burst();
 inline bool is_suppressed_shell_experience_title(const wchar_t* title) {
   if (title == nullptr || title[0] == L'\0')
     return false;
+  if (is_native_toast_notification_title(title))
+    return true;
   auto contains_ci = [](const wchar_t* hay, const wchar_t* needle) {
     const size_t nlen = wcslen(needle);
     if (nlen == 0)
@@ -227,17 +251,14 @@ inline bool is_suppressed_shell_experience_title(const wchar_t* title) {
       contains_ci(title, L"无线显示器")) {
     return false;
   }
-  return contains_ci(title, L"New notification") ||
-         contains_ci(title, L"新通知") ||
-         contains_ci(title, L"Notification Center") ||
+  return contains_ci(title, L"Notification Center") ||
          contains_ci(title, L"通知中心") ||
          contains_ci(title, L"Action Center") ||
          contains_ci(title, L"操作中心") ||
          contains_ci(title, L"Quick settings") ||
          contains_ci(title, L"快速设置") ||
          contains_ci(title, L"Control Center") ||
-         contains_ci(title, L"控制中心") ||
-         contains_ci(title, L"ToastNotification");
+         contains_ci(title, L"控制中心");
 }
 
 // Restore native Windows 11 shell flyout windows (uncloak top-level XAML

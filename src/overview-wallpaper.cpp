@@ -1185,7 +1185,12 @@ deferred_open_wallpaper_validate_cb (gpointer user_data G_GNUC_UNUSED)
         nullptr);
     return G_SOURCE_REMOVE;
   }
-  start_workspace_wallpapers_refresh_async (false, true);
+  const bool p_force =
+      g_wallpaper_refresh_pending_force.exchange (false, std::memory_order_acq_rel);
+  const bool p_only_changed = g_wallpaper_refresh_pending_only_changed.exchange (
+      true, std::memory_order_acq_rel);
+  g_wallpaper_refresh_pending.store (false, std::memory_order_release);
+  start_workspace_wallpapers_refresh_async (p_force, p_only_changed);
   return G_SOURCE_REMOVE;
 }
 
@@ -1223,19 +1228,11 @@ on_async_wallpaper_batch_ready (gpointer user_data)
   std::unique_ptr<AsyncWallpaperBatchResult> res (
       static_cast<AsyncWallpaperBatchResult *> (user_data));
   const bool alive = res->alive && res->alive->load (std::memory_order_acquire);
-  bool has_gfile_fallback = false;
-  for (const auto &item : res->decoded) {
-    if (item && item->fallback_from_gfile) {
-      has_gfile_fallback = true;
-      break;
-    }
-  }
-  if (alive && wp_is_initialized () && has_gfile_fallback &&
-      wp_any_view_animating ()) {
-    // Only defer materialization itself when a synchronous GFile decode
-    // fallback is required; normal pre-decoded batches wrap GBytes + steal
-    // full_cairo in <0.05ms and commit immediately so the next overview_show()
-    // never paints a stale wallpaper while only deferring redraws mid-anim.
+  if (alive && wp_is_initialized () && wp_any_view_animating ()) {
+    // Never materialize textures, run plugin wallpaper callbacks, or trigger
+    // DComp GPU uploads mid-animation (e.g. during a Windows slideshow tick).
+    // Re-queue at low priority so the new wallpaper commits cleanly right after
+    // the animation settles.
     g_timeout_add_full (G_PRIORITY_LOW, 60, on_async_wallpaper_batch_ready,
                         res.release (), nullptr);
     return G_SOURCE_REMOVE;
@@ -1393,6 +1390,15 @@ start_workspace_wallpapers_refresh_async (bool force_decode,
   auto alive = wp_alive_token ();
   if (!alive)
     return;
+  if (wp_any_view_animating ()) {
+    if (force_decode)
+      g_wallpaper_refresh_pending_force.store (true, std::memory_order_release);
+    if (!only_if_changed)
+      g_wallpaper_refresh_pending_only_changed.store (false, std::memory_order_release);
+    g_wallpaper_refresh_pending.store (true, std::memory_order_release);
+    schedule_open_wallpaper_validate_async (120);
+    return;
+  }
   if (g_wallpaper_refresh_in_flight.exchange (true, std::memory_order_acq_rel)) {
     if (force_decode)
       g_wallpaper_refresh_pending_force.store (true, std::memory_order_release);
@@ -1591,7 +1597,7 @@ overview_fallback_wallpaper_resolved (void)
 void
 overview_wallpaper_check_files_stat_changed (void)
 {
-  if (!wp_alive_token () || !wp_is_initialized () ||
+  if (!wp_alive_token () || !wp_is_initialized () || wp_any_view_animating () ||
       g_wallpaper_refresh_in_flight.load (std::memory_order_acquire)) {
     return;
   }
