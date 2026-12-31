@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 WINOME contributors
 // WinEventHook that keeps the native Windows UI hidden when Explorer
 // recreates it.
@@ -40,6 +40,7 @@ void win_event_hook_uncloak_suppressed_taskview();
 void win_event_hook_suppress_edge_shell_popups(DWORD duration_ms = 1600);
 bool win_event_hook_is_edge_shell_suppressed();
 void win_event_hook_remember_cloaked_edge_popup(HWND hwnd);
+bool win_event_hook_has_uncloaked_edge_popup();
 void win_event_hook_uncloak_suppressed_edge_popups();
 
 // Pure helper: returns true for Windows 10/11 AppContainer / UWP shell flyout

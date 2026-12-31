@@ -452,5 +452,8 @@ void simulate_os_key_tap(unsigned vk, int hold_ms = 20);
 // WH_KEYBOARD_LL passes it straight to the foreground OS surface (e.g. Win11
 // native XamlExplorerHostIslandWindow Task View) without closing Overview (#60).
 void send_synthetic_escape_bypassing_hook();
+// Sends a single bypassed Win key tap (with kSyntheticWinExtra) so Windows
+// closes a verified-open StartMenuExperienceHost flyout that ignored Escape.
+void send_synthetic_win_tap_bypassing_hook();
 
 }  // namespace winome

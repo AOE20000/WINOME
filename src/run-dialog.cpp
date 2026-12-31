@@ -68,6 +68,7 @@ struct RunDialogState {
   bool parent_safe_mode = false;
   void (*emergency_restore_cb)() = nullptr;
   std::atomic<bool> standalone_terminating{false};
+  std::atomic<bool> standalone_rescue_active{false};
   std::atomic<int64_t> last_helper_spawn_us{0};
   GtkWidget* window = nullptr;
   GtkWidget* entry = nullptr;
@@ -2084,11 +2085,18 @@ window#winomeRunDialogWindow {
   }
 }
 
-void standalone_spawn_fresh_shell(DWORD wait_pid, bool safe_mode) {
+bool standalone_spawn_fresh_shell(DWORD wait_pid, bool safe_mode) {
   wchar_t exe_buf[MAX_PATH * 2] = {};
   const DWORD n = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH * 2);
   if (n == 0 || n >= MAX_PATH * 2)
-    return;
+    return false;
+  std::wstring exe_dir(exe_buf, n);
+  const size_t sep = exe_dir.find_last_of(L"\\/");
+  if (sep != std::wstring::npos)
+    exe_dir.resize(sep);
+  else
+    exe_dir.clear();
+
   std::wstring cmd = L"\"";
   cmd.append(exe_buf, n);
   cmd += L"\"";
@@ -2104,24 +2112,39 @@ void standalone_spawn_fresh_shell(DWORD wait_pid, bool safe_mode) {
   STARTUPINFOW si{};
   si.cb = sizeof(si);
   PROCESS_INFORMATION pi{};
-  const DWORD base_flags = CREATE_NEW_PROCESS_GROUP;
+  const DWORD base_flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+  const wchar_t* cwd = exe_dir.empty() ? nullptr : exe_dir.c_str();
   BOOL ok = CreateProcessW(exe_buf, cmd_mut.data(), nullptr, nullptr, FALSE,
                            base_flags | CREATE_BREAKAWAY_FROM_JOB, nullptr,
-                           nullptr, &si, &pi);
+                           cwd, &si, &pi);
   if (!ok) {
     ok = CreateProcessW(exe_buf, cmd_mut.data(), nullptr, nullptr, FALSE,
-                        base_flags, nullptr, nullptr, &si, &pi);
+                        base_flags, nullptr, cwd, &si, &pi);
   }
   if (ok) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
+    return true;
   }
+  return false;
 }
 
 void standalone_stop_shell_with_rescue(DWORD shell_pid, bool relaunch_after) {
   g_run.standalone_terminating.store(true, std::memory_order_release);
+  g_run.standalone_rescue_active.store(true, std::memory_order_release);
   const bool safe_mode = g_run.parent_safe_mode;
   auto restore_cb = g_run.emergency_restore_cb;
+
+  // Hide the Run Dialog window immediately; keep the standalone helper process
+  // alive until the rescue thread finishes stopping the old shell AND spawning
+  // the replacement winome.exe (parent on_shutdown() posts kMsgRunHelperExit,
+  // which must NOT terminate this helper mid-restart).
+  g_idle_add(
+      +[](gpointer) -> gboolean {
+        run_dialog_close_local();
+        return G_SOURCE_REMOVE;
+      },
+      nullptr);
 
   std::thread([shell_pid, relaunch_after, safe_mode, restore_cb] {
     // 1. Try graceful quit via control HWND and Named Pipe IPC (short timeout
@@ -2131,32 +2154,41 @@ void standalone_stop_shell_with_rescue(DWORD shell_pid, bool relaunch_after) {
     std::string resp;
     ipc_query_running_shell("{\"cmd\":\"quit\"}", &resp, 600);
 
-    // 2. Wait up to 2.0s for clean shutdown; if still alive, the main shell is
-    //    frozen — force-restore taskbar/workarea and terminate cleanly.
+    // 2. Wait up to 6.0s for clean shutdown (multi-monitor TrayHost + AppBar +
+    //    taskbar restore can take ~2-4s); if still alive, the main shell is
+    //    frozen — force-restore taskbar/workarea (clearing recovery.dat) and
+    //    terminate cleanly.
+    bool still_alive = false;
     if (shell_pid != 0 && shell_pid != GetCurrentProcessId()) {
       HANDLE hp = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, shell_pid);
       if (hp != nullptr) {
-        const DWORD wrc = WaitForSingleObject(hp, 2000);
+        DWORD wrc = WaitForSingleObject(hp, 6000);
         if (wrc != WAIT_OBJECT_0) {
           if (restore_cb != nullptr)
             restore_cb();
           else
             NativeTaskbar::restore_emergency_no_join();
           TerminateProcess(hp, 0);
-          WaitForSingleObject(hp, 600);
+          wrc = WaitForSingleObject(hp, 1000);
+          still_alive = (wrc != WAIT_OBJECT_0);
         }
         CloseHandle(hp);
       }
     }
 
     if (relaunch_after) {
-      standalone_spawn_fresh_shell(shell_pid, safe_mode);
+      // Brief settle so the old shell's --watchdog observes the clean exit
+      // before the replacement winome.exe creates a fresh recovery.dat.
+      if (!still_alive)
+        Sleep(150);
+      standalone_spawn_fresh_shell(still_alive ? shell_pid : 0, safe_mode);
     } else if (restore_cb != nullptr) {
       // Ensure desktop workarea & taskbar are restored even if shell was gone.
       if (FindWindowW(kMainControlWindowClass, nullptr) == nullptr)
         restore_cb();
     }
 
+    g_run.standalone_rescue_active.store(false, std::memory_order_release);
     g_idle_add(
         +[](gpointer) -> gboolean {
           if (g_run.standalone_loop != nullptr &&
@@ -2230,6 +2262,19 @@ LRESULT CALLBACK standalone_host_wndproc(HWND hwnd, UINT msg,
           nullptr);
       return 0;
     case kMsgRunHelperExit:
+      // If this helper is currently executing an Alt+F2 `r`/`restart` or
+      // `debugexit` rescue sequence, do NOT terminate early when parent
+      // winome.exe runs on_shutdown()->run_dialog_shutdown_helper() or the
+      // detached rescue thread will be killed before spawning the new shell.
+      if (g_run.standalone_rescue_active.load(std::memory_order_acquire)) {
+        g_idle_add(
+            +[](gpointer) -> gboolean {
+              run_dialog_close_local();
+              return G_SOURCE_REMOVE;
+            },
+            nullptr);
+        return 0;
+      }
       g_run.standalone_terminating.store(true, std::memory_order_release);
       g_idle_add(
           +[](gpointer) -> gboolean {
@@ -2297,6 +2342,7 @@ int run_standalone_run_dialog_main(DWORD shell_pid,
   g_run.parent_safe_mode = safe_mode;
   g_run.emergency_restore_cb = emergency_restore_cb;
   g_run.standalone_terminating.store(false, std::memory_order_release);
+  g_run.standalone_rescue_active.store(false, std::memory_order_release);
 
   RunDialogCallbacks cbs{};
   cbs.open_looking_glass = +[]() -> bool {

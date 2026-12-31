@@ -1613,4 +1613,20 @@ void send_synthetic_escape_bypassing_hook() {
   SendInput(2, in, sizeof(INPUT));
 }
 
+void send_synthetic_win_tap_bypassing_hook() {
+  INPUT in[2] = {};
+  const WORD scan = static_cast<WORD>(MapVirtualKeyW(VK_LWIN, MAPVK_VK_TO_VSC));
+  in[0].type = INPUT_KEYBOARD;
+  in[0].ki.wVk = VK_LWIN;
+  in[0].ki.wScan = scan;
+  in[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+  in[0].ki.dwExtraInfo = kSyntheticWinExtra;
+  in[1].type = INPUT_KEYBOARD;
+  in[1].ki.wVk = VK_LWIN;
+  in[1].ki.wScan = scan;
+  in[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+  in[1].ki.dwExtraInfo = kSyntheticWinExtra;
+  SendInput(2, in, sizeof(INPUT));
+}
+
 }  // namespace winome

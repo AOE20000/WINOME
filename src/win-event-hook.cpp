@@ -1,4 +1,4 @@
-﻿// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only
 // Copyright (C) 2026 WINOME contributors
 // WinEventHook that keeps the native Windows UI hidden when Explorer
 // recreates it.
@@ -17,6 +17,7 @@
 
 #include "config.h"
 #include "native-taskbar.h"
+#include "overview-trigger.h"
 #include "system-worker-proxy.h"
 #include "win32-string.h"
 
@@ -35,6 +36,7 @@ constexpr int kClassBuffer = 256;
 constexpr int kPathBuffer = MAX_PATH;
 
 constexpr UINT kMsgSuppressHwOsdBurst = WM_APP + 1;
+constexpr UINT kMsgRefreshEdgeCoreCache = WM_APP + 2;
 constexpr DWORD kHwOsdBurstDurationMs = 600;
 constexpr UINT kHwOsdBurstPollMs = 8;
 constexpr int kOffscreenParkX = -32000;
@@ -822,8 +824,21 @@ std::atomic<uint64_t> g_allow_native_flyout_until_tick{0};
 std::atomic<uint64_t> g_suppress_taskview_until_tick{0};
 std::atomic<HWND> g_cloaked_taskview_hwnd{nullptr};
 std::atomic<uint64_t> g_suppress_edge_popups_until_tick{0};
-constexpr size_t kMaxCloakedEdgePopups = 8;
+constexpr size_t kMaxCloakedEdgePopups = 16;
 std::atomic<HWND> g_cloaked_edge_popups[kMaxCloakedEdgePopups]{};
+constexpr size_t kMaxCachedEdgeCoreWindows = 12;
+std::atomic<HWND> g_cached_edge_core_windows[kMaxCachedEdgeCoreWindows]{};
+// Pre-hidden UWP edge popup CoreWindows whose WS_VISIBLE was temporarily
+// cleared via ShowWindowAsync(SW_HIDE) while DWM_CLOAKED_SHELL=0x2 on
+// screen-edge touchdown (because DWM DirectComposition ignores SetWindowRgn
+// and cross-process DWMWA_CLOAK on AppContainer CoreWindows). Each entry is
+// silently restored via SW_SHOWNOACTIVATE as soon as DWM_CLOAKED_SHELL=0x2 is
+// confirmed after the gesture ends (or on EVENT_OBJECT_CLOAKED / allow_flyout
+// / WINOME exit), so Start Menu / Search / Quick Settings never flash 1 frame
+// AND always work normally afterward and after exit.
+std::atomic<HWND> g_hidden_edge_core_windows[kMaxCachedEdgeCoreWindows]{};
+
+std::atomic<DWORD> g_hook_tid{0};
 
 bool is_native_flyout_window_active() {
   return GetTickCount64() <
@@ -840,8 +855,123 @@ bool is_edge_shell_suppression_active() {
          g_suppress_edge_popups_until_tick.load(std::memory_order_acquire);
 }
 
-void remember_cloaked_edge_popup(HWND hwnd) {
+void remember_hidden_edge_core_window(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd) || is_tracked_toast_hwnd(hwnd))
+    return;
+  for (size_t i = 0; i < kMaxCachedEdgeCoreWindows; ++i) {
+    if (g_hidden_edge_core_windows[i].load(std::memory_order_acquire) == hwnd)
+      return;
+  }
+  for (size_t i = 0; i < kMaxCachedEdgeCoreWindows; ++i) {
+    HWND cur = g_hidden_edge_core_windows[i].load(std::memory_order_acquire);
+    if (cur == nullptr || !IsWindow(cur)) {
+      if (g_hidden_edge_core_windows[i].compare_exchange_strong(
+              cur, hwnd, std::memory_order_acq_rel)) {
+        return;
+      }
+    }
+  }
+}
+
+bool is_hidden_edge_core_window(HWND hwnd) {
   if (hwnd == nullptr)
+    return false;
+  for (size_t i = 0; i < kMaxCachedEdgeCoreWindows; ++i) {
+    if (g_hidden_edge_core_windows[i].load(std::memory_order_acquire) == hwnd)
+      return true;
+  }
+  return false;
+}
+
+void try_restore_hidden_edge_core_window(HWND hwnd, bool force_uncloaked) {
+  if (hwnd == nullptr || is_tracked_toast_hwnd(hwnd))
+    return;
+  if (!IsWindow(hwnd)) {
+    for (size_t i = 0; i < kMaxCachedEdgeCoreWindows; ++i) {
+      HWND expected = hwnd;
+      g_hidden_edge_core_windows[i].compare_exchange_strong(
+          expected, nullptr, std::memory_order_acq_rel);
+    }
+    return;
+  }
+  DWORD cloaked = 0;
+  const bool got_cloak = SUCCEEDED(DwmGetWindowAttribute(
+      hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked)));
+  const bool shell_cloaked = got_cloak && ((cloaked & 0x2u /* DWM_CLOAKED_SHELL */) != 0);
+  if (!shell_cloaked && !force_uncloaked)
+    return;
+  for (size_t i = 0; i < kMaxCachedEdgeCoreWindows; ++i) {
+    HWND expected = hwnd;
+    g_hidden_edge_core_windows[i].compare_exchange_strong(
+        expected, nullptr, std::memory_order_acq_rel);
+  }
+  if (!shell_cloaked && force_uncloaked) {
+    PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
+    if (HWND shell_win = GetShellWindow()) {
+      if (shell_win != hwnd && IsWindow(shell_win))
+        SetForegroundWindow(shell_win);
+    }
+  }
+  if (!IsWindowVisible(hwnd))
+    ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+}
+
+void restore_hidden_edge_core_windows(bool force_uncloaked) {
+  for (size_t i = 0; i < kMaxCachedEdgeCoreWindows; ++i) {
+    HWND h = g_hidden_edge_core_windows[i].load(std::memory_order_acquire);
+    if (h != nullptr)
+      try_restore_hidden_edge_core_window(h, force_uncloaked);
+  }
+}
+
+void remember_cached_edge_core_window(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd) || is_tracked_toast_hwnd(hwnd))
+    return;
+  for (size_t i = 0; i < kMaxCachedEdgeCoreWindows; ++i) {
+    if (g_cached_edge_core_windows[i].load(std::memory_order_acquire) == hwnd)
+      return;
+  }
+  for (size_t i = 0; i < kMaxCachedEdgeCoreWindows; ++i) {
+    HWND cur = g_cached_edge_core_windows[i].load(std::memory_order_acquire);
+    if (cur == nullptr || !IsWindow(cur)) {
+      if (g_cached_edge_core_windows[i].compare_exchange_strong(
+              cur, hwnd, std::memory_order_acq_rel)) {
+        return;
+      }
+    }
+  }
+}
+
+void seed_cached_edge_core_windows() {
+  HWND cur = nullptr;
+  int guard = 0;
+  while ((cur = FindWindowExW(nullptr, cur, kNotificationCenterClass, nullptr)) !=
+             nullptr &&
+         guard++ < 1024) {
+    if (!IsWindow(cur) || is_tracked_toast_hwnd(cur))
+      continue;
+    const std::wstring exe = process_basename_for_hwnd(cur);
+    if (!is_uwp_shell_flyout_process(exe.c_str()))
+      continue;
+    const std::wstring title = window_title(cur);
+    if (is_native_toast_notification_title(title.c_str()))
+      continue;
+    if (!is_native_edge_popup_process_or_class(
+            exe.c_str(), kNotificationCenterClass, title.c_str())) {
+      continue;
+    }
+    RECT rc{};
+    if (GetWindowRect(cur, &rc) &&
+        (rc.right - rc.left) <= 1 && (rc.bottom - rc.top) <= 1) {
+      continue;
+    }
+    remember_cached_edge_core_window(cur);
+  }
+}
+
+void remember_cloaked_edge_popup(HWND hwnd) {
+  if (hwnd == nullptr || is_tracked_toast_hwnd(hwnd))
     return;
   for (size_t i = 0; i < kMaxCloakedEdgePopups; ++i) {
     if (g_cloaked_edge_popups[i].load(std::memory_order_acquire) == hwnd)
@@ -858,31 +988,107 @@ void remember_cloaked_edge_popup(HWND hwnd) {
   }
   HWND displaced =
       g_cloaked_edge_popups[0].exchange(hwnd, std::memory_order_acq_rel);
-  if (displaced != nullptr && displaced != hwnd && IsWindow(displaced)) {
+  if (displaced != nullptr && displaced != hwnd && IsWindow(displaced) &&
+      !is_tracked_toast_hwnd(displaced)) {
+    SetWindowRgn(displaced, nullptr, FALSE);
     BOOL uncloak = FALSE;
     DwmSetWindowAttribute(displaced, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
   }
 }
 
+// Synchronously pre-hide currently-closed (DWM_CLOAKED_SHELL) UWP edge popup
+// CoreWindows (Start Menu, Search, Quick Settings, Widgets) via SW_HIDE on
+// the very first touch-down in an active gesture zone. DirectComposition
+// ignores SetWindowRgn and cross-process DWMWA_CLOAK on AppContainer
+// CoreWindows, so clearing WS_VISIBLE BEFORE Windows 11 EdgeUI uncloaks them
+// 150-250ms later is the only way to guarantee 0 frames flash on screen.
+// Every pre-hidden window is tracked in g_hidden_edge_core_windows[] and
+// silently restored via SW_SHOWNOACTIVATE once DWM_CLOAKED_SHELL=0x2 returns
+// (at gesture cleanup, on EVENT_OBJECT_CLOAKED, on allow_native_flyout, or on
+// WINOME exit). Never touches already-open popups or tracked toast banners.
+void preclip_cached_edge_core_windows_now() {
+  if (g_session_locked.load(std::memory_order_acquire) ||
+      is_native_flyout_window_active()) {
+    return;
+  }
+  int valid_count = 0;
+  for (size_t i = 0; i < kMaxCachedEdgeCoreWindows; ++i) {
+    HWND h = g_cached_edge_core_windows[i].load(std::memory_order_acquire);
+    if (h == nullptr)
+      continue;
+    if (!IsWindow(h)) {
+      g_cached_edge_core_windows[i].compare_exchange_strong(
+          h, nullptr, std::memory_order_acq_rel);
+      continue;
+    }
+    if (is_tracked_toast_hwnd(h))
+      continue;
+    ++valid_count;
+    DWORD cloaked = 0;
+    if (FAILED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked,
+                                     sizeof(cloaked)))) {
+      continue;
+    }
+    if ((cloaked & 0x2u /* DWM_CLOAKED_SHELL */) == 0)
+      continue;
+    if (IsWindowVisible(h)) {
+      remember_hidden_edge_core_window(h);
+      ShowWindowAsync(h, SW_HIDE);
+    }
+  }
+  if (valid_count == 0) {
+    const DWORD tid = g_hook_tid.load(std::memory_order_acquire);
+    if (tid != 0)
+      PostThreadMessageW(tid, kMsgRefreshEdgeCoreCache, 0, 0);
+  }
+}
+
+std::atomic<uint64_t> g_last_edge_esc_tick{0};
+
 void suppress_native_edge_popup_hwnd(HWND hwnd,
                                      bool avoid_sw_hide = false) {
-  if (hwnd == nullptr || !IsWindow(hwnd))
+  if (hwnd == nullptr || !IsWindow(hwnd) || is_tracked_toast_hwnd(hwnd))
     return;
+  remember_cloaked_edge_popup(hwnd);
+  // Dismiss foreground UWP CoreWindows (Start Menu / Search / Quick Settings)
+  // immediately via bypassed SendInput(VK_ESCAPE) + Progman desktop
+  // light-dismiss so Windows re-applies DWM_CLOAKED_SHELL cleanly.
+  if (GetForegroundWindow() == hwnd) {
+    const uint64_t now = GetTickCount64();
+    uint64_t prev = g_last_edge_esc_tick.load(std::memory_order_relaxed);
+    if (now >= prev + 100 &&
+        g_last_edge_esc_tick.compare_exchange_strong(
+            prev, now, std::memory_order_acq_rel)) {
+      send_synthetic_escape_bypassing_hook();
+      if (HWND shell_win = GetShellWindow()) {
+        if (shell_win != hwnd && IsWindow(shell_win)) {
+          AllowSetForegroundWindow(ASFW_ANY);
+          SetForegroundWindow(shell_win);
+        }
+      }
+    }
+  } else {
+    PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
+  }
   BOOL cloak = TRUE;
   DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
-  remember_cloaked_edge_popup(hwnd);
-  PostMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
-  PostMessageW(hwnd, WM_KEYUP, VK_ESCAPE, 0);
-  // Never call ShowWindowAsync(SW_HIDE) on an AppContainer
-  // Windows.UI.Core.CoreWindow or UWP shell flyout host (Start Menu / Search /
-  // Quick Settings / Widgets): stripping WS_VISIBLE prevents Windows from
-  // showing the Start Menu again when it uncloaks DWM_CLOAKED_SHELL.
-  if (!avoid_sw_hide)
+  // If an uncached UWP edge popup opened despite pre-hiding, hide it cleanly
+  // and record it in g_hidden_edge_core_windows[] so it is restored as soon as
+  // DWM_CLOAKED_SHELL returns (and on exit). Non-UWP popups use SW_HIDE too.
+  if (avoid_sw_hide) {
+    remember_hidden_edge_core_window(hwnd);
+    if (IsWindowVisible(hwnd))
+      ShowWindowAsync(hwnd, SW_HIDE);
+  } else {
     ShowWindowAsync(hwnd, SW_HIDE);
+  }
 }
 
 bool maybe_suppress_native_edge_popup(HWND hwnd, const wchar_t* cls) {
   if (!is_edge_shell_suppression_active() || is_native_flyout_window_active())
+    return false;
+  if (is_tracked_toast_hwnd(hwnd))
     return false;
   if (wcscmp(cls, kTaskbarClass) == 0 ||
       wcscmp(cls, kSecondaryTaskbarClass) == 0) {
@@ -899,12 +1105,15 @@ bool maybe_suppress_native_edge_popup(HWND hwnd, const wchar_t* cls) {
     return false;
   }
   const std::wstring title = window_title(hwnd);
+  if (is_native_toast_notification_title(title.c_str()))
+    return false;
   const std::wstring exe = process_basename_for_hwnd(hwnd);
   if (is_native_edge_popup_process_or_class(exe.c_str(), cls, title.c_str())) {
-    const bool avoid_hide =
-        (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0) ||
-        is_uwp_shell_flyout_process(exe.c_str());
-    suppress_native_edge_popup_hwnd(hwnd, avoid_hide);
+    const bool is_core = (wcscmp(cls, L"Windows.UI.Core.CoreWindow") == 0);
+    const bool is_uwp_flyout = is_uwp_shell_flyout_process(exe.c_str());
+    if (is_core && is_uwp_flyout)
+      remember_cached_edge_core_window(hwnd);
+    suppress_native_edge_popup_hwnd(hwnd, is_core || is_uwp_flyout);
     return true;
   }
   if (wcscmp(cls, kXamlIslandClass) == 0 && belongs_to_explorer_fast(hwnd)) {
@@ -1184,6 +1393,14 @@ void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
   if (id_object != OBJID_WINDOW || id_child != CHILDID_SELF || hwnd == nullptr)
     return;
 
+  if (event == EVENT_OBJECT_CLOAKED) {
+    if (!is_edge_shell_suppression_active() &&
+        is_hidden_edge_core_window(hwnd)) {
+      try_restore_hidden_edge_core_window(hwnd, /*force_uncloaked=*/false);
+    }
+    return;
+  }
+
   if (event == EVENT_SYSTEM_FOREGROUND) {
     if (!is_edge_shell_suppression_active() && !is_taskview_suppression_active())
       return;
@@ -1205,6 +1422,13 @@ void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
         suppress_native_toast_window(hwnd);
       return;
     }
+    if (is_edge_shell_suppression_active() &&
+        !is_native_flyout_window_active() &&
+        is_hidden_edge_core_window(hwnd)) {
+      if (IsWindowVisible(hwnd))
+        ShowWindowAsync(hwnd, SW_HIDE);
+      return;
+    }
     if (!is_watched_xaml_hwnd(hwnd))
       return;
   }
@@ -1213,7 +1437,6 @@ void CALLBACK win_event_proc(HWINEVENTHOOK hook, DWORD event, HWND hwnd,
 }
 
 std::thread g_hook_thread;
-std::atomic<DWORD> g_hook_tid{0};
 
 void hook_thread_main() {
   MSG dummy;
@@ -1234,6 +1457,9 @@ void hook_thread_main() {
       SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED, nullptr,
                       win_event_proc, 0, 0,
                       WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+      SetWinEventHook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CLOAKED, nullptr,
+                      win_event_proc, 0, 0,
+                      WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
       SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE,
                       nullptr, win_event_proc, 0, 0,
                       WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
@@ -1246,14 +1472,21 @@ void hook_thread_main() {
   uint64_t burst_until_tick = 0;
 
   // Pre-seed tracked Explorer taskbar HWNDs for O(1) LOCATIONCHANGE catching,
-  // pre-suppress native ShellExperienceHost toast banners, and pre-suppress
-  // any pre-existing Explorer hardware OSD singleton window.
+  // pre-suppress native ShellExperienceHost toast banners, cache persistent
+  // UWP edge popup CoreWindows for Frame-0 pre-clipping, and pre-suppress any
+  // pre-existing Explorer hardware OSD singleton window.
   seed_tracked_explorer_taskbars();
   seed_and_suppress_native_toasts();
+  seed_cached_edge_core_windows();
   sweep_hardware_osd_now(/*full_enum=*/true);
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+    if (msg.hwnd == nullptr && msg.message == kMsgRefreshEdgeCoreCache) {
+      if (!g_session_locked.load(std::memory_order_acquire))
+        seed_cached_edge_core_windows();
+      continue;
+    }
     if (msg.hwnd == nullptr && msg.message == kMsgSuppressHwOsdBurst) {
       if (!g_session_locked.load(std::memory_order_acquire)) {
         sweep_hardware_osd_now(/*full_enum=*/true);
@@ -1318,6 +1551,7 @@ void win_event_hook_allow_native_flyout(DWORD duration_ms) {
          !g_allow_native_flyout_until_tick.compare_exchange_weak(
              prev, until, std::memory_order_release, std::memory_order_relaxed)) {
   }
+  win_event_hook_uncloak_suppressed_edge_popups();
 }
 
 bool win_event_hook_is_native_flyout_allowed() {
@@ -1355,6 +1589,7 @@ void win_event_hook_suppress_edge_shell_popups(DWORD duration_ms) {
              prev, until, std::memory_order_release,
              std::memory_order_relaxed)) {
   }
+  preclip_cached_edge_core_windows_now();
 }
 
 bool win_event_hook_is_edge_shell_suppressed() {
@@ -1365,11 +1600,49 @@ void win_event_hook_remember_cloaked_edge_popup(HWND hwnd) {
   remember_cloaked_edge_popup(hwnd);
 }
 
+bool win_event_hook_has_uncloaked_edge_popup() {
+  for (size_t i = 0; i < kMaxCachedEdgeCoreWindows; ++i) {
+    HWND h = g_hidden_edge_core_windows[i].load(std::memory_order_acquire);
+    if (h == nullptr || !IsWindow(h) || is_tracked_toast_hwnd(h))
+      continue;
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked,
+                                        sizeof(cloaked))) &&
+        (cloaked & 0x2u /* DWM_CLOAKED_SHELL */) == 0) {
+      return true;
+    }
+  }
+  for (size_t i = 0; i < kMaxCloakedEdgePopups; ++i) {
+    HWND h = g_cloaked_edge_popups[i].load(std::memory_order_acquire);
+    if (h == nullptr || !IsWindow(h) || is_tracked_toast_hwnd(h))
+      continue;
+    if (!IsWindowVisible(h))
+      continue;
+    wchar_t cls[64] = {};
+    if (GetClassNameW(h, cls, 64) <= 0 ||
+        wcscmp(cls, kNotificationCenterClass) != 0) {
+      continue;
+    }
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked,
+                                        sizeof(cloaked))) &&
+        (cloaked & 0x2u /* DWM_CLOAKED_SHELL */) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void win_event_hook_uncloak_suppressed_edge_popups() {
+  // Only restore WS_VISIBLE on pre-hidden UWP CoreWindows that are back to
+  // DWM_CLOAKED_SHELL=0x2; any still-uncloaked entry remains silently hidden
+  // until EVENT_OBJECT_CLOAKED fires or WINOME exits.
+  restore_hidden_edge_core_windows(/*force_uncloaked=*/false);
   for (size_t i = 0; i < kMaxCloakedEdgePopups; ++i) {
     HWND h =
         g_cloaked_edge_popups[i].exchange(nullptr, std::memory_order_acq_rel);
-    if (h != nullptr && IsWindow(h)) {
+    if (h != nullptr && IsWindow(h) && !is_tracked_toast_hwnd(h)) {
+      SetWindowRgn(h, nullptr, FALSE);
       BOOL uncloak = FALSE;
       DwmSetWindowAttribute(h, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
     }
@@ -1401,6 +1674,7 @@ void start_win_event_hook() {
 
 void restore_suppressed_shell_windows() {
   win_event_hook_uncloak_suppressed_taskview();
+  restore_hidden_edge_core_windows(/*force_uncloaked=*/true);
   win_event_hook_uncloak_suppressed_edge_popups();
   restore_suppressed_toast_windows();
   restore_suppressed_snap_bar_windows();

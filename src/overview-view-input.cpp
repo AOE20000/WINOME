@@ -1647,7 +1647,7 @@ if (GetForegroundWindow () != hwnd && !SetForegroundWindow (hwnd)) {
 }
 if (GetForegroundWindow () != hwnd &&
     is_uwp_or_shell_focus_window (GetForegroundWindow ()))
-  force_foreground_last_resort (hwnd);
+  force_foreground_last_resort (hwnd, /*allow_topmost_flip=*/false);
 if (GetForegroundWindow () == hwnd && GetFocus () != hwnd)
   SetFocus (hwnd);
 if (GetForegroundWindow () != hwnd) {

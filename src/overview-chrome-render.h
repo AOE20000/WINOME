@@ -23,9 +23,6 @@ struct RemoteBadgeOverlayItem {
 
 cairo_surface_t *render_icon_chrome_surface (GdkTexture *texture, int icon_px,
                                              int pad_px, int scale);
-cairo_surface_t *render_window_border_surface (int inner_w_px, int inner_h_px,
-                                               int pad_px, int scale,
-                                               bool focused);
 cairo_surface_t *render_pill_chrome_surface (const char *css_class,
                                              const std::string &text,
                                              int max_w_log, int scale,

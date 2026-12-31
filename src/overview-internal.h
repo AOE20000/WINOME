@@ -668,9 +668,6 @@ void chrome_shutdown (void);
 void chrome_apply_want (void);
 void chrome_hide (void);
 void chrome_show_at (OverviewView *v, const RECT &preview_rect);
-void window_border_hide (void);
-void window_border_show_at (OverviewView *v, const RECT &preview_rect,
-                            bool focused);
 void icon_hide (void);
 void icon_show_at (OverviewView *v, const RECT &preview_rect, HWND target);
 void caption_hide (void);

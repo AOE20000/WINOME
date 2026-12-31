@@ -619,8 +619,11 @@ dump_zorder (OverviewView *v, const char *tag)
 
 static bool
 zorder_drifted (const std::vector<HWND> &panels,
-                const std::vector<HWND> &overviews)
+                const std::vector<HWND> &overviews,
+                bool *out_foreign_above)
 {
+  if (out_foreign_above != nullptr)
+    *out_foreign_above = false;
   if (panels.empty () && overviews.empty ())
     return false;
 
@@ -663,13 +666,20 @@ zorder_drifted (const std::vector<HWND> &panels,
   for (HWND ov : overviews)
     chain.push_back (ov);
 
+  bool drifted = false;
   for (HWND h : chain) {
-    if ((GetWindowLongPtrW (h, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0)
-      return true;
+    if ((GetWindowLongPtrW (h, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+      drifted = true;
+      break;
+    }
   }
-  for (size_t i = 1; i < chain.size (); ++i) {
-    if (GetWindow (chain[i], GW_HWNDPREV) != chain[i - 1])
-      return true;
+  if (!drifted) {
+    for (size_t i = 1; i < chain.size (); ++i) {
+      if (GetWindow (chain[i], GW_HWNDPREV) != chain[i - 1]) {
+        drifted = true;
+        break;
+      }
+    }
   }
   // Always audit unauthorized windows sitting above chain[0] — even when top
   // panels are hidden or an OSD/popover sits at the top of the chain (#57).
@@ -710,12 +720,14 @@ zorder_drifted (const std::vector<HWND> &panels,
             if (!touches_panel)
               continue;
           }
+          if (out_foreign_above != nullptr)
+            *out_foreign_above = true;
           return true;
         }
       }
     }
   }
-  return false;
+  return drifted;
 }
 
 void
@@ -725,7 +737,8 @@ restack_locked (void)
   std::vector<HWND> overviews = collect_visible_overviews ();
   if (panels.empty () && overviews.empty ())
     return;
-  if (!zorder_drifted (panels, overviews))
+  bool foreign_above = false;
+  if (!zorder_drifted (panels, overviews, &foreign_above))
     return;
   winome::sanitize_gdk_gl_backing_windows ();
 
@@ -845,7 +858,7 @@ restack_locked (void)
     opts.foreign_popup_above_panel =
         find_lowest_popup_menu_above_panel (panels[0]);
   }
-  opts.force_reassert_top = true;
+  opts.force_reassert_top = foreign_above;
   layers.commit_band_order (opts);
 
   // Keep currently hidden chrome windows tucked behind the lowest visible

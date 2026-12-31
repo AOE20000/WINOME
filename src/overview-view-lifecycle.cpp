@@ -6,11 +6,60 @@
 // reposition, and teardown) extracted from overview.cpp (Item #65 Stage 7).
 
 #include "overview-internal.h"
+#include <propidl.h>
+#include <propsys.h>
 
 namespace winome {
 namespace ov_detail {
 
 namespace {
+
+// Opt Overview's fullscreen HWND out of Windows 10/11 bezel edge swipe
+// gestures (PKEY_EdgeGesture_DisableTouchWhenFullscreen = TRUE) using bare
+// IPropertyStore vtable calls (immune to GCC -O2 / LTO devirtualization).
+void
+disable_win_edge_gestures_for_hwnd (HWND hwnd)
+{
+  if (hwnd == nullptr || !IsWindow (hwnd))
+    return;
+  using GetPropStoreFn = HRESULT (WINAPI *) (HWND, REFIID, void **);
+  static GetPropStoreFn fn_get_store = nullptr;
+  static bool looked_up = false;
+  if (!looked_up) {
+    looked_up = true;
+    if (HMODULE h_shell = GetModuleHandleW (L"shell32.dll")) {
+      void *sym = reinterpret_cast<void *> (
+          GetProcAddress (h_shell, "SHGetPropertyStoreForWindow"));
+      fn_get_store = reinterpret_cast<GetPropStoreFn> (sym);
+    }
+  }
+  if (fn_get_store == nullptr)
+    return;
+  static constexpr IID kIidIPropertyStore = {
+      0x886d8eebu, 0x8cf2u, 0x4446u,
+      {0x8du, 0x02u, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99}};
+  static constexpr PROPERTYKEY kPkeyDisableTouchEdge = {
+      {0x32ce38b2u, 0x2c9au, 0x41b1u,
+       {0x9bu, 0xc5u, 0xb3u, 0x78u, 0x43u, 0x94u, 0xaau, 0x44u}},
+      2u};
+  void *store = nullptr;
+  if (FAILED (fn_get_store (hwnd, kIidIPropertyStore, &store)) ||
+      store == nullptr) {
+    return;
+  }
+  auto **vtbl = *reinterpret_cast<void ***> (store);
+  if (vtbl != nullptr && vtbl[6] != nullptr && vtbl[2] != nullptr) {
+    using SetValueFn =
+        HRESULT (STDMETHODCALLTYPE *) (void *, REFPROPERTYKEY, REFPROPVARIANT);
+    using ReleaseFn = ULONG (STDMETHODCALLTYPE *) (void *);
+    PROPVARIANT pv{};
+    PropVariantInit (&pv);
+    pv.vt = VT_BOOL;
+    pv.boolVal = VARIANT_TRUE;
+    reinterpret_cast<SetValueFn> (vtbl[6]) (store, kPkeyDisableTouchEdge, pv);
+    reinterpret_cast<ReleaseFn> (vtbl[2]) (store);
+  }
+}
 
 gboolean
 on_overview_touch_capture_event (GtkEventControllerLegacy *, GdkEvent *ev,
@@ -1284,6 +1333,8 @@ void OverviewView::show_view (bool shift_to_grid, bool take_focus, bool defer_re
                    ? static_cast<HWND> (gdk_win32_surface_get_handle (surf))
                    : nullptr;
       if (h != nullptr) {
+        if (m_hwnd != h)
+          disable_win_edge_gestures_for_hwnd (h);
         m_hwnd = h;
         if (HWND dh = dcomp_hwnd ())
           set_hwnd_cloaked (dh, true);

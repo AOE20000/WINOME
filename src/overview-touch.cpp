@@ -1149,20 +1149,21 @@ process_raw_hid_complete_frame (RawHidTouchDevice &dev,
   }
 
   // When all fingers lift after a 3+ finger gesture or an active edge-popup
-  // gesture, coalesce a single idle cleanup so Win11 cannot commit Start,
-  // Widgets, Action Center, or Task View right on lift (#60). Critically,
-  // NEVER arm/extend Task View suppression or run synchronous EnumWindows() on
-  // 1-finger or 2-finger workspace/peek swipes — doing so previously caused a
-  // self-extending EnumWindows() storm that progressively added latency during
-  // rapid touchscreen switching.
-  if (act == 0 && !dev.swipe_active &&
-      ((prev_max >= 3 && is_native_taskview_suppression_active (now_us)) ||
-       (prev_dispatched && is_native_edge_suppression_active (now_us)))) {
-    const bool need_tv =
-        (prev_max >= 3 && is_native_taskview_suppression_active (now_us));
-    if (need_tv)
+  // gesture (including 1:1 bottom-edge swipes where dev.swipe_active is still
+  // true until Branch A below finalizes the swipe!), coalesce a single idle
+  // cleanup plus a 120ms follow-up so Win11 cannot commit Start, Widgets,
+  // Action Center, or Task View right on lift (#60). Critically, NEVER
+  // arm/extend Task View suppression or run synchronous EnumWindows() on
+  // 1-finger or 2-finger non-edge workspace/peek swipes.
+  const bool lift_needs_taskview =
+      (prev_max >= 3 && is_native_taskview_suppression_active (now_us));
+  const bool lift_needs_edge =
+      (is_native_edge_suppression_active (now_us) &&
+       (prev_dispatched || dev.swipe_active));
+  if (act == 0 && (lift_needs_taskview || lift_needs_edge)) {
+    if (lift_needs_taskview)
       g_touch_lift_need_taskview_dismiss = true;
-    win_event_hook_suppress_edge_shell_popups (900);
+    win_event_hook_suppress_edge_shell_popups (1100);
     if (g_touch_lift_suppress_idle == 0) {
       g_touch_lift_suppress_idle = g_idle_add (
           +[] (gpointer) -> gboolean {
@@ -1174,8 +1175,22 @@ process_raw_hid_complete_frame (RawHidTouchDevice &dev,
               arm_native_taskview_suppression (900);
               dismiss_native_task_view_if_visible ();
             }
-            arm_native_edge_popup_suppression (900);
+            arm_native_edge_popup_suppression (1100);
             dismiss_native_edge_popups_if_visible ();
+            // Win11 bottom-edge touch gestures can transition SearchHost ->
+            // StartMenuExperienceHost up to 250-400ms after finger lift; run
+            // O(1) foreground checks at 100/240/420ms (zero EnumWindows) so
+            // late-arriving Start Menu popups are dismissed immediately.
+            for (guint delay_ms : {100u, 240u, 420u}) {
+              g_timeout_add (
+                  delay_ms,
+                  +[] (gpointer) -> gboolean {
+                    if (is_native_edge_suppression_active (g_get_monotonic_time ()))
+                      dismiss_native_edge_popups_if_visible ();
+                    return G_SOURCE_REMOVE;
+                  },
+                  nullptr);
+            }
             return G_SOURCE_REMOVE;
           },
           nullptr);

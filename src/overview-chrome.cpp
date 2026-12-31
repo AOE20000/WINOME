@@ -20,11 +20,6 @@ DCompOverviewChromeHost g_l5_chrome;
 static HWND g_icon_target = nullptr;
 static int g_icon_cached_size = 0;
 
-static int g_border_cached_w = 0;
-static int g_border_cached_h = 0;
-static int g_border_cached_scale = 0;
-static bool g_border_cached_focused = false;
-
 std::string g_caption_text;
 static std::string g_caption_cached_text;
 static int g_caption_cached_scale = 0;
@@ -716,69 +711,6 @@ chrome_show_at (OverviewView *v, const RECT &preview_rect)
   chrome_present_window (&g_chrome_hooks);
 }
 
-
-void
-window_border_hide (void)
-{
-  g_l5_chrome.hide_slot (DCompOverviewChromeHost::Slot::WindowBorder);
-}
-
-void
-window_border_show_at (OverviewView *v, const RECT &preview_rect, bool focused)
-{
-  if (v == nullptr || v->m_window == nullptr) {
-    window_border_hide ();
-    return;
-  }
-  const int inner_w = static_cast<int> (preview_rect.right - preview_rect.left);
-  const int inner_h = static_cast<int> (preview_rect.bottom - preview_rect.top);
-  if (inner_w <= 8 || inner_h <= 8) {
-    window_border_hide ();
-    return;
-  }
-
-  const int scale = std::max (gtk_widget_get_scale_factor (v->m_window), 1);
-  const int pad = 6 * scale;
-  HMONITOR monitor = v->resolve_monitor ();
-  MONITORINFO mi{};
-  mi.cbSize = sizeof (mi);
-  if (!GetMonitorInfoW (monitor, &mi))
-    return;
-
-  // Reuse the GPU border surface across the small ~2% hover-zoom transition
-  // (hardware-scaled by DirectComposition) and regenerate only when switching
-  // slots, focus state, or DPI scale.
-  const bool need_render =
-      g_border_cached_scale != scale ||
-      g_border_cached_focused != focused ||
-      std::abs (g_border_cached_w - inner_w) > 24 ||
-      std::abs (g_border_cached_h - inner_h) > 24;
-  if (need_render) {
-    cairo_surface_t *surf =
-        render_window_border_surface (inner_w, inner_h, pad, scale, focused);
-    if (surf == nullptr) {
-      window_border_hide ();
-      return;
-    }
-    g_l5_chrome.set_slot_surface (DCompOverviewChromeHost::Slot::WindowBorder,
-                                  surf);
-    cairo_surface_destroy (surf);
-    g_border_cached_w = inner_w;
-    g_border_cached_h = inner_h;
-    g_border_cached_scale = scale;
-    g_border_cached_focused = focused;
-  }
-
-  const int left = mi.rcMonitor.left + preview_rect.left - pad;
-  const int top_px =
-      mi.rcMonitor.top + v->m_panel_height + preview_rect.top - pad;
-  const int total_w = inner_w + 2 * pad;
-  const int total_h = inner_h + 2 * pad;
-  g_l5_chrome.show_slot (DCompOverviewChromeHost::Slot::WindowBorder, left,
-                         top_px, total_w, total_h,
-                         static_cast<float> (v->m_overlay_opacity));
-}
-
 void
 icon_hide (void)
 {
@@ -1090,7 +1022,6 @@ void
 overlay_hide_all (void)
 {
   chrome_hide ();
-  window_border_hide ();
   icon_hide ();
   caption_hide ();
   dash_label_hide ();
@@ -1136,10 +1067,6 @@ chrome_shutdown (void)
   g_chrome_target = nullptr;
   g_icon_target = nullptr;
   g_icon_cached_size = 0;
-  g_border_cached_w = 0;
-  g_border_cached_h = 0;
-  g_border_cached_scale = 0;
-  g_border_cached_focused = false;
   g_chrome_button = nullptr;
   g_caption_text.clear ();
   g_caption_cached_text.clear ();

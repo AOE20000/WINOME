@@ -2486,6 +2486,22 @@ run_watchdog_mode (DWORD pid, bool show_ui)
     }
   }
 
+  auto is_replacement_shell_running = [] () -> bool {
+    if (HANDLE m = OpenMutexW (SYNCHRONIZE, FALSE,
+                               L"Local\\WINOME_Shell_SingleInstance")) {
+      CloseHandle (m);
+      return true;
+    }
+    return FindWindowW (L"WINOME_ControlWindow", nullptr) != nullptr;
+  };
+
+  // If a replacement winome.exe instance is already running (e.g. Alt+F2 `r`
+  // restart or hot-swap rebuild), do NOT mistake the new shell's recovery.dat
+  // for a crash of @pid, do NOT wipe the new shell's workarea/taskbar, and do
+  // NOT show a false crash recovery dialog.
+  if (pid != 0 && is_replacement_shell_running ())
+    return 0;
+
   const bool had_recovery = has_recovery_file ();
   const bool had_crash_file =
       !crash_state_file_path ().empty () &&
@@ -2499,6 +2515,8 @@ run_watchdog_mode (DWORD pid, bool show_ui)
   // Brief settle wait so the OS finishes destroying the crashed process's
   // self-hosted Shell_TrayWnd before --watchdog sends ABM_SETSTATE to Explorer.
   Sleep (80);
+  if (pid != 0 && is_replacement_shell_running ())
+    return 0;
   bool had_parked_ws = false;
   const bool restored =
       apply_recovery_keep_or_clear (true, true, &had_parked_ws, true);

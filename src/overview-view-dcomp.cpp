@@ -679,8 +679,9 @@ void OverviewView::uncloak_if_needed ()
     HWND low = lowest_dcomp_overlay_hwnd ();
     // Ensure dcomp_hwnd -> live_wp_hwnd -> m_hwnd Z-order BEFORE uncloaking
     // and uncloak overlay layers FIRST so m_hwnd's dark backdrop never flashes.
-    if (low != nullptr && is_visible_hwnd (m_hwnd) &&
-        (GetWindow (m_hwnd, GW_HWNDPREV) != low ||
+    const bool has_overlay = is_visible_hwnd (dh) || is_visible_hwnd (lh);
+    if (has_overlay && is_visible_hwnd (m_hwnd) &&
+        (low == nullptr || GetWindow (m_hwnd, GW_HWNDPREV) != low ||
          (is_visible_hwnd (lh) && is_visible_hwnd (dh) &&
           GetWindow (lh, GW_HWNDPREV) != dh))) {
       restack_locked ();
@@ -1566,7 +1567,6 @@ const bool chrome_changed =
      !is_visible_hwnd (g_chrome_hwnd));
 g_chrome_target = slot.target;
 chrome_show_at (this, disp);
-window_border_show_at (this, disp, m_kb_focus_slot == index);
 icon_show_at (this, disp, slot.target);
 caption_show_at (this, disp);
 // Skip expensive EnumDisplayMonitors + 48-HWND Z-order scans on pure

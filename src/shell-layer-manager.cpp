@@ -408,12 +408,31 @@ bool ShellLayerManager::commit_band_order(const ShellLayerCommitOptions& opts) {
   // Win32 DeferWindowPos does not reliably promote a non-TOPMOST window when
   // insert_after is another TOPMOST HWND rather than HWND_TOPMOST itself;
   // pre-promote any non-topmost entry first so the atomic batch succeeds.
+  // Critically, temporarily DWM-cloak any uncloaked lower-band window (such as
+  // L6c_OverviewMain's dark fullscreen backdrop) before promoting it to
+  // HWND_TOPMOST and promote in bottom-to-top order so it can NEVER flash
+  // above L6a_OverviewDComp / L6b_OverviewLiveWallpaper / L4_Panel if a DWM
+  // VBlank lands between prepromote and EndDeferWindowPos.
   constexpr UINT kSwpZFlags =
       SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-  for (const auto& op : ops) {
-    if (op.needs_topmost_prepromote && IsWindow(op.hwnd)) {
-      SetWindowPos(op.hwnd, HWND_TOPMOST, 0, 0, 0, 0, kSwpZFlags);
+  std::vector<HWND> temp_cloaked;
+  for (auto it = ops.rbegin(); it != ops.rend(); ++it) {
+    const auto& op = *it;
+    if (!op.needs_topmost_prepromote || !IsWindow(op.hwnd))
+      continue;
+    DWORD cloaked_flags = 0;
+    const bool already_app_cloaked =
+        SUCCEEDED(DwmGetWindowAttribute(op.hwnd, DWMWA_CLOAKED, &cloaked_flags,
+                                        sizeof(cloaked_flags))) &&
+        ((cloaked_flags & 0x1u /* DWM_CLOAKED_APP */) != 0);
+    if (!already_app_cloaked) {
+      BOOL cloak = TRUE;
+      if (SUCCEEDED(DwmSetWindowAttribute(op.hwnd, DWMWA_CLOAK, &cloak,
+                                          sizeof(cloak)))) {
+        temp_cloaked.push_back(op.hwnd);
+      }
     }
+    SetWindowPos(op.hwnd, HWND_TOPMOST, 0, 0, 0, 0, kSwpZFlags);
   }
 
   bool batched_ok = false;
@@ -438,6 +457,13 @@ bool ShellLayerManager::commit_band_order(const ShellLayerCommitOptions& opts) {
       if (IsWindow(op.hwnd)) {
         SetWindowPos(op.hwnd, op.insert_after, 0, 0, 0, 0, kSwpZFlags);
       }
+    }
+  }
+
+  for (HWND h : temp_cloaked) {
+    if (IsWindow(h)) {
+      BOOL uncloak = FALSE;
+      DwmSetWindowAttribute(h, DWMWA_CLOAK, &uncloak, sizeof(uncloak));
     }
   }
 

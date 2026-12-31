@@ -88,6 +88,65 @@ GtkWidget* g_banner_logo_pic = nullptr;
 GtkWidget* g_banner_hero_pic = nullptr;
 GtkWidget* g_banner_actions_box = nullptr;
 ShellOverlayShowPipeline g_banner_show_pipeline;
+constexpr const wchar_t* kBannerOrigProcProp = L"WINOME_BannerOrigProc";
+RECT g_banner_mon_rect{};
+RECT g_banner_want_rect{};
+int g_banner_top_y = 0;
+
+LRESULT CALLBACK banner_subclass_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
+                                         LPARAM lParam) {
+  auto orig = reinterpret_cast<WNDPROC>(GetPropW(hwnd, kBannerOrigProcProp));
+  if (msg == WM_MOUSEACTIVATE)
+    return MA_NOACTIVATE;
+  if (msg == WM_WINDOWPOSCHANGING && lParam != 0) {
+    auto* wp = reinterpret_cast<WINDOWPOS*>(lParam);
+    wp->flags |= SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+    if ((wp->flags & SWP_HIDEWINDOW) == 0 &&
+        g_banner_mon_rect.right > g_banner_mon_rect.left) {
+      int cur_w = 0;
+      if ((wp->flags & SWP_NOSIZE) == 0 && wp->cx > 0) {
+        cur_w = wp->cx;
+      } else {
+        RECT r{};
+        if (GetWindowRect(hwnd, &r) && r.right > r.left)
+          cur_w = r.right - r.left;
+        else
+          cur_w = g_banner_want_rect.right - g_banner_want_rect.left;
+      }
+      if (cur_w > 0) {
+        const int mon_w = g_banner_mon_rect.right - g_banner_mon_rect.left;
+        wp->x = g_banner_mon_rect.left + (mon_w - cur_w) / 2;
+        wp->y = g_banner_top_y;
+        wp->flags &= ~SWP_NOMOVE;
+      }
+    }
+  } else if (msg == WM_NCDESTROY) {
+    RemovePropW(hwnd, kBannerOrigProcProp);
+    if (orig != nullptr) {
+      if (GetWindowLongPtrW(hwnd, GWLP_WNDPROC) ==
+          reinterpret_cast<LONG_PTR>(banner_subclass_wndproc)) {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(orig));
+      }
+      return CallWindowProcW(orig, hwnd, msg, wParam, lParam);
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+  }
+  return orig != nullptr ? CallWindowProcW(orig, hwnd, msg, wParam, lParam)
+                         : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void ensure_banner_subclass(HWND hwnd) {
+  if (hwnd == nullptr || !IsWindow(hwnd))
+    return;
+  if (GetPropW(hwnd, kBannerOrigProcProp) != nullptr)
+    return;
+  LONG_PTR prev = SetWindowLongPtrW(
+      hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(banner_subclass_wndproc));
+  if (prev != 0 &&
+      prev != reinterpret_cast<LONG_PTR>(banner_subclass_wndproc)) {
+    SetPropW(hwnd, kBannerOrigProcProp, reinterpret_cast<HANDLE>(prev));
+  }
+}
 
 GdkTexture* load_safe_local_notif_texture(const std::string& path_utf8) {
   if (path_utf8.empty())
@@ -287,29 +346,7 @@ bool compute_banner_rect(GtkWidget* window,
                     (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE) &
                         ~WS_EX_APPWINDOW);
   harden_shell_overlay_hwnd(hwnd);
-
-  const double resid =
-      (g_banner_scale_bin != nullptr)
-          ? winome_ui_scale_bin_sync_for_monitor(g_banner_scale_bin, mon)
-          : 1.0;
-  GtkWidget* measure_root =
-      g_banner_scale_bin != nullptr ? g_banner_scale_bin : window;
-
-  int min_w = 0, nat_w = 420;
-  int min_h = 0, nat_h = 72;
-  gtk_widget_measure(measure_root, GTK_ORIENTATION_HORIZONTAL, -1,
-                     &min_w, &nat_w, nullptr, nullptr);
-  const int scaled_min_w =
-      static_cast<int>(std::ceil(banner_min_width() * resid));
-  const int w = std::max(min_w, scaled_min_w);
-  gtk_widget_measure(measure_root, GTK_ORIENTATION_VERTICAL, w,
-                     &min_h, &nat_h, nullptr, nullptr);
-  const int h = std::max(nat_h, static_cast<int>(std::ceil(64.0 * resid)));
-  gtk_window_set_default_size(GTK_WINDOW(window), w, h);
-
-  const int scale = std::max(gtk_widget_get_scale_factor(window), 1);
-  const int phys_w = w * scale;
-  const int phys_h = h * scale;
+  ensure_banner_subclass(hwnd);
 
   MONITORINFO mi{};
   mi.cbSize = sizeof(mi);
@@ -317,6 +354,40 @@ bool compute_banner_rect(GtkWidget* window,
     mon = MonitorFromPoint(POINT{0, 0}, MONITOR_DEFAULTTOPRIMARY);
     GetMonitorInfoW(mon, &mi);
   }
+
+  const int scale = std::max(gtk_widget_get_scale_factor(window), 1);
+  const double resid =
+      (g_banner_scale_bin != nullptr)
+          ? winome_ui_scale_bin_sync_for_monitor(g_banner_scale_bin, mon)
+          : 1.0;
+  GtkWidget* measure_root =
+      g_banner_scale_bin != nullptr ? g_banner_scale_bin : window;
+
+  const int mon_logical_w =
+      std::max(320, static_cast<int>((mi.rcMonitor.right - mi.rcMonitor.left) / scale));
+  const int max_logical_w = std::max(320, mon_logical_w - 32);
+  const int base_w = std::min(banner_min_width(),
+                              std::max(280, static_cast<int>(max_logical_w / std::max(resid, 0.5))));
+  if (g_banner_wrap != nullptr)
+    gtk_widget_set_size_request(g_banner_wrap, base_w, -1);
+
+  int min_w = 0, nat_w = base_w;
+  int min_h = 0, nat_h = 72;
+  gtk_widget_measure(measure_root, GTK_ORIENTATION_HORIZONTAL, -1,
+                     &min_w, &nat_w, nullptr, nullptr);
+  const int scaled_min_w =
+      static_cast<int>(std::ceil(base_w * resid));
+  // Use GTK's natural width (clamped to monitor bounds) so Win32 HWND sizing
+  // matches our centered x calculation instead of growing rightward off-center.
+  const int w = std::clamp(std::max(min_w, std::max(nat_w, scaled_min_w)),
+                           scaled_min_w, max_logical_w);
+  gtk_widget_measure(measure_root, GTK_ORIENTATION_VERTICAL, w,
+                     &min_h, &nat_h, nullptr, nullptr);
+  const int h = std::max(nat_h, static_cast<int>(std::ceil(64.0 * resid)));
+  gtk_window_set_default_size(GTK_WINDOW(window), w, h);
+
+  const int phys_w = w * scale;
+  const int phys_h = h * scale;
 
   // Sit cleanly below this monitor's panel if one is visible; otherwise anchor
   // directly beneath the top edge of the active monitor.
@@ -335,8 +406,11 @@ bool compute_banner_rect(GtkWidget* window,
 
   const int x =
       mi.rcMonitor.left + (mi.rcMonitor.right - mi.rcMonitor.left - phys_w) / 2;
+  g_banner_mon_rect = mi.rcMonitor;
+  g_banner_top_y = top_y;
+  g_banner_want_rect = RECT{x, top_y, x + phys_w, top_y + phys_h};
   if (out_rect != nullptr)
-    *out_rect = RECT{x, top_y, x + phys_w, top_y + phys_h};
+    *out_rect = g_banner_want_rect;
   return true;
 }
 
@@ -437,6 +511,7 @@ void ensure_banner_window() {
   gtk_widget_add_css_class(g_banner_title_label, "message-title");
   gtk_label_set_xalign(GTK_LABEL(g_banner_title_label), 0.0f);
   gtk_label_set_ellipsize(GTK_LABEL(g_banner_title_label), PANGO_ELLIPSIZE_END);
+  gtk_label_set_max_width_chars(GTK_LABEL(g_banner_title_label), 38);
   gtk_box_append(GTK_BOX(content), g_banner_title_label);
 
   g_banner_body_label = gtk_label_new("");
@@ -446,6 +521,7 @@ void ensure_banner_window() {
   gtk_label_set_wrap_mode(GTK_LABEL(g_banner_body_label), PANGO_WRAP_WORD_CHAR);
   gtk_label_set_lines(GTK_LABEL(g_banner_body_label), 3);
   gtk_label_set_ellipsize(GTK_LABEL(g_banner_body_label), PANGO_ELLIPSIZE_END);
+  gtk_label_set_max_width_chars(GTK_LABEL(g_banner_body_label), 42);
   gtk_box_append(GTK_BOX(content), g_banner_body_label);
 
   g_banner_hero_pic = gtk_picture_new();

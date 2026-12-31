@@ -23,7 +23,9 @@ void (*g_reclaim_focus_cb) (void) = nullptr;
 gint64 g_suppress_native_taskview_until_us = 0;
 gint64 g_suppress_native_edge_until_us = 0;
 gint64 g_last_taskview_esc_us = 0;
+gint64 g_last_start_win_toggle_us = 0;
 guint g_taskview_suppress_timer = 0;
+int g_edge_cleanup_retries = 0;
 HWND g_overview_cloaked_taskview_hwnd = nullptr;
 HWND g_overview_cloaked_edge_hwnd = nullptr;
 
@@ -92,6 +94,27 @@ taskview_suppress_cleanup_cb (gpointer)
     return G_SOURCE_REMOVE;
   }
   g_taskview_suppress_timer = 0;
+  // Never uncover a suppressed Start Menu / Search / ShellExperienceHost popup
+  // while it STILL holds foreground focus OR while any pre-clipped UWP
+  // CoreWindow is still uncloaked (open or mid-close animation). Dismiss if
+  // foreground and defer unclipping by 180ms (bounded to 8 retries) until
+  // Windows restores DWM_CLOAKED_SHELL=0x2.
+  HWND cur_fg = GetForegroundWindow ();
+  const bool fg_is_popup = is_native_edge_popup_hwnd (cur_fg);
+  const bool any_uncloaked = win_event_hook_has_uncloaked_edge_popup ();
+  if (!win_event_hook_is_native_flyout_allowed () &&
+      (fg_is_popup || any_uncloaked) &&
+      g_edge_cleanup_retries < 8) {
+    ++g_edge_cleanup_retries;
+    if (fg_is_popup) {
+      dismiss_native_edge_popups_if_visible ();
+      reclaim_overview_focus_after_dismiss ();
+    }
+    g_taskview_suppress_timer =
+        g_timeout_add (180, taskview_suppress_cleanup_cb, nullptr);
+    return G_SOURCE_REMOVE;
+  }
+  g_edge_cleanup_retries = 0;
   win_event_hook_uncloak_suppressed_taskview ();
   win_event_hook_uncloak_suppressed_edge_popups ();
   if (g_overview_cloaked_taskview_hwnd != nullptr &&
@@ -103,6 +126,7 @@ taskview_suppress_cleanup_cb (gpointer)
   g_overview_cloaked_taskview_hwnd = nullptr;
   if (g_overview_cloaked_edge_hwnd != nullptr &&
       IsWindow (g_overview_cloaked_edge_hwnd)) {
+    SetWindowRgn (g_overview_cloaked_edge_hwnd, nullptr, FALSE);
     BOOL uncloak = FALSE;
     DwmSetWindowAttribute (g_overview_cloaked_edge_hwnd, DWMWA_CLOAK,
                            &uncloak, sizeof (uncloak));
@@ -135,6 +159,7 @@ overview_native_popups_shutdown (void)
   g_overview_cloaked_taskview_hwnd = nullptr;
   if (g_overview_cloaked_edge_hwnd != nullptr &&
       IsWindow (g_overview_cloaked_edge_hwnd)) {
+    SetWindowRgn (g_overview_cloaked_edge_hwnd, nullptr, FALSE);
     BOOL uncloak = FALSE;
     DwmSetWindowAttribute (g_overview_cloaked_edge_hwnd, DWMWA_CLOAK,
                            &uncloak, sizeof (uncloak));
@@ -416,20 +441,55 @@ dismiss_native_edge_popups_if_visible (void)
   const gint64 now_us = g_get_monotonic_time ();
   HWND fg = GetForegroundWindow ();
   if (is_native_edge_popup_hwnd (fg)) {
-    // Send bypassed VK_ESCAPE BEFORE cloaking and NEVER call ShowWindowAsync
-    // (fg, SW_HIDE) on a Windows.UI.Core.CoreWindow: hiding an AppContainer
-    // CoreWindow causes it to ignore VK_ESCAPE while permanently holding the
-    // Win32 foreground lock (which previously broke every subsequent Overview
-    // window switch).
     const bool is_core = is_uwp_or_shell_focus_window (fg);
+    const std::string fg_exe = hwnd_process_basename_diag (fg);
+    const bool is_start_host =
+        (_stricmp (fg_exe.c_str (), "StartMenuExperienceHost.exe") == 0);
+    DWORD cloaked_flags = 0;
+    (void) DwmGetWindowAttribute (fg, DWMWA_CLOAKED, &cloaked_flags,
+                                  sizeof (cloaked_flags));
+    const bool shell_open = ((cloaked_flags & 0x2u /* DWM_CLOAKED_SHELL */) == 0);
+
     if (g_last_taskview_esc_us == 0 ||
         (now_us - g_last_taskview_esc_us) >= 140LL * 1000) {
+      const bool had_recent_esc =
+          (g_last_taskview_esc_us != 0 &&
+           (now_us - g_last_taskview_esc_us) < 900LL * 1000);
       g_last_taskview_esc_us = now_us;
+
+      // 1) Bypassed VK_ESCAPE (closes SearchHost / ShellExperienceHost / keyboard Start).
       send_synthetic_escape_bypassing_hook ();
-      g_print ("[touch-edge] dismissed native edge popup via synthetic ESC "
-               "(fg=%p cls=%s exe=%s)\n",
-               static_cast<void *> (fg), hwnd_class_utf8_diag (fg).c_str (),
-               hwnd_process_basename_diag (fg).c_str ());
+
+      // 2) Light-dismiss via Windows Desktop (Progman) focus transfer: Explorer's
+      //    own desktop window can pull foreground from touch-opened Start Menu
+      //    even when WS_EX_TOOLWINDOW Overview cannot, immediately setting
+      //    DWM_CLOAKED_SHELL=0x2.
+      if (HWND shell_win = GetShellWindow ()) {
+        if (shell_win != fg && IsWindow (shell_win)) {
+          AllowSetForegroundWindow (ASFW_ANY);
+          SetForegroundWindow (shell_win);
+        }
+      }
+
+      // 3) If StartMenuExperienceHost.exe STILL holds foreground AND is verified
+      //    shell-open ((cloaked & 0x2) == 0) after an earlier ESC failed, send
+      //    at most ONE bypassed VK_LWIN toggle tap per gesture to close it cleanly.
+      if (is_start_host && shell_open && had_recent_esc &&
+          GetForegroundWindow () == fg &&
+          (g_last_start_win_toggle_us == 0 ||
+           (now_us - g_last_start_win_toggle_us) >= 1400LL * 1000)) {
+        g_last_start_win_toggle_us = now_us;
+        send_synthetic_win_tap_bypassing_hook ();
+        g_print ("[touch-edge] closed sticky Start Menu via verified Win toggle "
+                 "(fg=%p)\n",
+                 static_cast<void *> (fg));
+      } else {
+        g_print ("[touch-edge] dismissed native edge popup via ESC+desktop "
+                 "(fg=%p cls=%s exe=%s)\n",
+                 static_cast<void *> (fg), hwnd_class_utf8_diag (fg).c_str (),
+                 fg_exe.c_str ());
+      }
+
       for (guint delay_ms : {55u, 150u}) {
         g_timeout_add (
             delay_ms,
@@ -443,9 +503,16 @@ dismiss_native_edge_popups_if_visible (void)
     if (g_overview_cloaked_edge_hwnd != nullptr &&
         g_overview_cloaked_edge_hwnd != fg &&
         IsWindow (g_overview_cloaked_edge_hwnd)) {
-      BOOL uncloak = FALSE;
-      DwmSetWindowAttribute (g_overview_cloaked_edge_hwnd, DWMWA_CLOAK,
-                             &uncloak, sizeof (uncloak));
+      DWORD prev_cl = 0;
+      if (SUCCEEDED (DwmGetWindowAttribute (g_overview_cloaked_edge_hwnd,
+                                            DWMWA_CLOAKED, &prev_cl,
+                                            sizeof (prev_cl))) &&
+          (prev_cl & 0x2u /* DWM_CLOAKED_SHELL */) != 0) {
+        SetWindowRgn (g_overview_cloaked_edge_hwnd, nullptr, FALSE);
+        BOOL uncloak = FALSE;
+        DwmSetWindowAttribute (g_overview_cloaked_edge_hwnd, DWMWA_CLOAK,
+                               &uncloak, sizeof (uncloak));
+      }
     }
     BOOL cloak = TRUE;
     DwmSetWindowAttribute (fg, DWMWA_CLOAK, &cloak, sizeof (cloak));
@@ -495,6 +562,7 @@ arm_native_taskview_suppression (gint64 duration_ms)
 void
 arm_native_edge_popup_suppression (gint64 duration_ms)
 {
+  g_edge_cleanup_retries = 0;
   const gint64 target_us = g_get_monotonic_time () + duration_ms * 1000LL;
   if (target_us > g_suppress_native_edge_until_us)
     g_suppress_native_edge_until_us = target_us;
