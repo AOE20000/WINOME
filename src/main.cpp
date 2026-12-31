@@ -138,6 +138,69 @@ crash_state_file_path (void)
   return dir + L"\\crash-state.json";
 }
 
+static std::wstring
+exit_verify_file_path (void)
+{
+  std::wstring dir = winome::app_data_dir ();
+  if (dir.empty ())
+    return {};
+  return dir + L"\\exit-verify.json";
+}
+
+static void
+save_exit_verify_snapshot (const winome::ExitVerifySnapshot &snap)
+{
+  std::wstring path = exit_verify_file_path ();
+  if (path.empty ())
+    return;
+  const std::string payload = winome::serialize_exit_verify_snapshot (snap);
+  HANDLE file = CreateFileW (path.c_str (), GENERIC_WRITE, 0, nullptr,
+                             CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file == INVALID_HANDLE_VALUE)
+    return;
+  DWORD written = 0;
+  WriteFile (file, payload.data (), static_cast<DWORD> (payload.size ()),
+             &written, nullptr);
+  CloseHandle (file);
+}
+
+static void
+clear_exit_verify_file (void)
+{
+  std::wstring path = exit_verify_file_path ();
+  if (!path.empty ())
+    DeleteFileW (path.c_str ());
+}
+
+static bool
+load_and_clear_exit_verify_snapshot (winome::ExitVerifySnapshot *out)
+{
+  if (out == nullptr)
+    return false;
+  std::wstring path = exit_verify_file_path ();
+  if (path.empty ())
+    return false;
+  bool ok = false;
+  HANDLE file = CreateFileW (path.c_str (), GENERIC_READ, FILE_SHARE_READ,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                             nullptr);
+  if (file != INVALID_HANDLE_VALUE) {
+    LARGE_INTEGER sz{};
+    if (GetFileSizeEx (file, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 65536) {
+      std::string raw (static_cast<size_t> (sz.QuadPart), '\0');
+      DWORD rbytes = 0;
+      if (ReadFile (file, raw.data (), static_cast<DWORD> (sz.QuadPart),
+                    &rbytes, nullptr)) {
+        raw.resize (rbytes);
+        ok = winome::parse_exit_verify_snapshot (raw, out) && out->valid;
+      }
+    }
+    CloseHandle (file);
+  }
+  DeleteFileW (path.c_str ());
+  return ok;
+}
+
 static bool g_pending_parked_ws_rescue = false;
 
 static void
@@ -2454,11 +2517,26 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
       SystemParametersInfoW (SPI_SETWORKAREA, 0, &extra, SPIF_SENDCHANGE);
   }
 
+  // Persist the expected native Windows UI state BEFORE restoring so the
+  // detached --watchdog can verify all native UI states a few seconds after
+  // exit (even on clean exit) and offer one-click recovery if anything drifted.
+  const bool tb_was_managed = winome::NativeTaskbar::is_managed ();
+  const int restore_tb_state = winome::NativeTaskbar::original_state ();
+  {
+    winome::ExitVerifySnapshot vsnap;
+    vsnap.valid = true;
+    vsnap.taskbar_managed = tb_was_managed;
+    vsnap.expected_taskbar_state = restore_tb_state;
+    vsnap.primary_monitor = g_primary_monitor;
+    vsnap.extra_monitors = winome::monitor_manager_secondary_workarea_rects ();
+    vsnap.parked_workspaces = false;
+    save_exit_verify_snapshot (vsnap);
+  }
+
   // Restore the native taskbar on exit (only if we hid it), broadcast
   // TaskbarCreated so all tray apps migrate seamlessly back to Explorer,
   // restore any suppressed XAML shell flyouts, and verify Explorer did not
   // preserve a stale top panel-strip reservation.
-  const int restore_tb_state = winome::NativeTaskbar::original_state ();
   winome::NativeTaskbar::restore ();
   winome::tray_host_broadcast_taskbar_created ();
   winome::restore_suppressed_shell_windows ();
@@ -2471,11 +2549,65 @@ on_shutdown (GtkApplication      *app G_GNUC_UNUSED,
   winome::debug_flush_log_repeats ();
 }
 
+struct WatchdogUiContext {
+  winome::ExitVerifySnapshot expected;
+  bool zh = true;
+};
+
+static bool
+restore_for_expected_native_ui (const winome::ExitVerifySnapshot &expected)
+{
+  bool restored = true;
+  if (expected.valid && !expected.taskbar_managed) {
+    // Only reset workareas & shell flyouts when taskbar was never managed.
+    verify_and_clear_lingering_top_workarea (expected.primary_monitor);
+    winome::restore_suppressed_shell_windows ();
+  } else {
+    const int target_tb_state =
+        expected.valid ? expected.expected_taskbar_state : ABS_ALWAYSONTOP;
+    // Reset workarea bounds across all connected monitors first.
+    EnumDisplayMonitors (
+        nullptr, nullptr,
+        +[] (HMONITOR hmon, HDC, LPRECT, LPARAM) -> BOOL {
+          MONITORINFO mi{};
+          mi.cbSize = sizeof (mi);
+          if (GetMonitorInfoW (hmon, &mi) != FALSE) {
+            RECT rc = mi.rcMonitor;
+            SystemParametersInfoW (SPI_SETWORKAREA, 0, &rc, SPIF_SENDCHANGE);
+          }
+          return TRUE;
+        },
+        0);
+    restored = winome::NativeTaskbar::force_restore_all (target_tb_state);
+    winome::tray_host_broadcast_taskbar_created ();
+    verify_and_clear_lingering_top_workarea (expected.primary_monitor);
+    winome::restore_suppressed_shell_windows ();
+  }
+  clear_recovery_file ();
+  Sleep (220);
+  return restored;
+}
+
 static bool
 watchdog_restore_callback (void *user_data)
 {
-  (void)user_data;
+  auto *ctx = static_cast<WatchdogUiContext *> (user_data);
+  if (ctx != nullptr)
+    return restore_for_expected_native_ui (ctx->expected);
   return apply_recovery_keep_or_clear (true, true, nullptr, true);
+}
+
+static winome::NativeUiAuditReport
+watchdog_audit_callback (void *user_data)
+{
+  auto *ctx = static_cast<WatchdogUiContext *> (user_data);
+  winome::ExitVerifySnapshot snap;
+  bool zh = true;
+  if (ctx != nullptr) {
+    snap = ctx->expected;
+    zh = ctx->zh;
+  }
+  return winome::probe_windows_native_ui_audit (snap, zh);
 }
 
 static int
@@ -2504,10 +2636,13 @@ run_watchdog_mode (DWORD pid, bool show_ui)
     return FindWindowW (L"WINOME_ControlWindow", nullptr) != nullptr;
   };
 
+  if (GetSystemMetrics (SM_SHUTTINGDOWN) != 0)
+    return 0;
+
   // If a replacement winome.exe instance is already running (e.g. Alt+F2 `r`
   // restart or hot-swap rebuild), do NOT mistake the new shell's recovery.dat
   // for a crash of @pid, do NOT wipe the new shell's workarea/taskbar, and do
-  // NOT show a false crash recovery dialog.
+  // NOT show a false crash recovery / post-exit verify dialog.
   if (pid != 0 && is_replacement_shell_running ())
     return 0;
 
@@ -2517,8 +2652,98 @@ run_watchdog_mode (DWORD pid, bool show_ui)
       GetFileAttributesW (crash_state_file_path ().c_str ()) != INVALID_FILE_ATTRIBUTES;
   const bool abnormal = had_recovery || had_crash_file ||
                         (pid != 0 && exit_code != 0 && exit_code != STILL_ACTIVE);
-  if (!abnormal)
+
+  (void)winome::get_config ();
+  const bool zh = winome::is_zh ();
+
+  if (!abnormal) {
+    // Clean exit path: load expected native UI snapshot, wait ~2.5s in short
+    // interruptible slices so Explorer settles (and immediate restarts abort
+    // silently), then audit Windows native UI states. Show the GTK4 recovery
+    // dialog ONLY if any state drifted from expected settings.
+    winome::ExitVerifySnapshot expected;
+    if (!load_and_clear_exit_verify_snapshot (&expected)) {
+      expected.valid = true;
+      expected.taskbar_managed = true;
+      expected.expected_taskbar_state = ABS_ALWAYSONTOP;
+    }
+    for (int step = 0; step < 5; ++step) {
+      Sleep (500);
+      if (GetSystemMetrics (SM_SHUTTINGDOWN) != 0)
+        return 0;
+      if (pid != 0 && is_replacement_shell_running ())
+        return 0;
+    }
+    const winome::NativeUiAuditReport audit =
+        winome::probe_windows_native_ui_audit (expected, zh);
+    if (audit.all_ok ())
+      return 0;
+
+    if (!show_ui) {
+      (void)restore_for_expected_native_ui (expected);
+      return 0;
+    }
+
+    WatchdogUiContext ui_ctx{expected, zh};
+    winome::CrashState st;
+    st.reason = zh ? "正常退出后核验发现 Windows 原生界面状态未完全还原"
+                   : "Post-exit verification detected Windows native UI state mismatch";
+    st.exit_code = exit_code;
+    st.pid = pid;
+    st.taskbar_restored = false;
+    st.log_tail = winome::read_log_tail_utf8 (g_log_file_path, 3000);
+
+    winome::CrashRecoveryDialogInput input;
+    input.mode = winome::RecoveryDialogMode::PostExitVerify;
+    input.state = std::move (st);
+    input.initial_audit = audit;
+    input.data_dir = winome::app_data_dir ();
+    input.zh = zh;
+    input.on_restore_now = watchdog_restore_callback;
+    input.on_recheck_audit = watchdog_audit_callback;
+    input.user_data = &ui_ctx;
+
+    const auto action = winome::show_crash_recovery_dialog (input);
+    if (action == winome::CrashDialogAction::RestartSafeMode)
+      spawn_self_with_args (L"--safe-mode");
+    else if (action == winome::CrashDialogAction::RestartNormal)
+      spawn_self_with_args (nullptr);
     return 0;
+  }
+
+  // Abnormal exit / crash path: capture expected taskbar state from
+  // recovery.dat (if readable) before consuming it, then restore immediately.
+  clear_exit_verify_file ();
+  winome::ExitVerifySnapshot expected;
+  expected.valid = true;
+  expected.taskbar_managed = true;
+  expected.expected_taskbar_state = ABS_ALWAYSONTOP;
+  {
+    std::wstring rpath = recovery_file_path ();
+    HANDLE rf = !rpath.empty ()
+                    ? CreateFileW (rpath.c_str (), GENERIC_READ, FILE_SHARE_READ,
+                                   nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL,
+                                   nullptr)
+                    : INVALID_HANDLE_VALUE;
+    if (rf != INVALID_HANDLE_VALUE) {
+      LARGE_INTEGER sz{};
+      if (GetFileSizeEx (rf, &sz) && sz.QuadPart > 0 && sz.QuadPart <= 65536) {
+        std::string raw (static_cast<size_t> (sz.QuadPart), '\0');
+        DWORD rbytes = 0;
+        if (ReadFile (rf, raw.data (), static_cast<DWORD> (sz.QuadPart),
+                      &rbytes, nullptr)) {
+          raw.resize (rbytes);
+          winome::RecoverySnapshot rsnap;
+          if (winome::parse_recovery_snapshot (raw, &rsnap) && rsnap.valid) {
+            expected.expected_taskbar_state = rsnap.taskbar_state;
+            expected.primary_monitor = rsnap.primary_work;
+            expected.extra_monitors = rsnap.extra_works;
+          }
+        }
+      }
+      CloseHandle (rf);
+    }
+  }
 
   // Always restore workarea & native taskbar FIRST before showing any UI.
   // Brief settle wait so the OS finishes destroying the crashed process's
@@ -2528,7 +2753,7 @@ run_watchdog_mode (DWORD pid, bool show_ui)
     return 0;
   bool had_parked_ws = false;
   const bool restored =
-      apply_recovery_keep_or_clear (true, true, &had_parked_ws, true);
+      apply_recovery_keep_or_clear (true, true, &had_parked_ws, false);
   if (had_parked_ws) {
     winome::explorer_worker_init ();
     winome::ws::rescue_parked_windows_on_recovery ();
@@ -2540,8 +2765,11 @@ run_watchdog_mode (DWORD pid, bool show_ui)
     return 0;
   }
 
-  (void)winome::get_config ();
-  const bool zh = winome::is_zh ();
+  // Brief settle after restoration so the post-crash native UI audit reflects
+  // Explorer's updated taskbar/workarea state accurately.
+  Sleep (250);
+  const winome::NativeUiAuditReport audit =
+      winome::probe_windows_native_ui_audit (expected, zh);
 
   winome::CrashState st;
   {
@@ -2575,15 +2803,19 @@ run_watchdog_mode (DWORD pid, bool show_ui)
     st.exit_code = exit_code;
   if (st.pid == 0)
     st.pid = pid;
-  st.taskbar_restored = restored;
+  st.taskbar_restored = restored && audit.all_ok ();
   st.log_tail = winome::read_log_tail_utf8 (g_log_file_path, 3500);
 
+  WatchdogUiContext ui_ctx{expected, zh};
   winome::CrashRecoveryDialogInput input;
+  input.mode = winome::RecoveryDialogMode::CrashRecovery;
   input.state = std::move (st);
+  input.initial_audit = audit;
   input.data_dir = winome::app_data_dir ();
   input.zh = zh;
   input.on_restore_now = watchdog_restore_callback;
-  input.user_data = nullptr;
+  input.on_recheck_audit = watchdog_audit_callback;
+  input.user_data = &ui_ctx;
 
   const auto action = winome::show_crash_recovery_dialog (input);
   if (action == winome::CrashDialogAction::RestartSafeMode)
@@ -2653,6 +2885,37 @@ main (int argc, char **argv)
         winome::explorer_worker_shutdown ();
       }
       clear_crash_state_file ();
+      return 0;
+    }
+    if (std::string (argv[i]) == "--verify-ui") {
+      winome::set_process_dpi_aware ();
+      init_crash_paths ();
+      (void)winome::get_config ();
+      const bool zh = winome::is_zh ();
+      winome::ExitVerifySnapshot expected;
+      expected.valid = true;
+      expected.taskbar_managed = true;
+      expected.expected_taskbar_state = ABS_ALWAYSONTOP;
+      WatchdogUiContext ui_ctx{expected, zh};
+      winome::CrashState st;
+      st.reason = zh ? "手动触发 Windows 原生界面核验"
+                     : "Manual Windows Native UI verification";
+      st.pid = GetCurrentProcessId ();
+      st.log_tail = winome::read_log_tail_utf8 (g_log_file_path, 2500);
+      winome::CrashRecoveryDialogInput input;
+      input.mode = winome::RecoveryDialogMode::PostExitVerify;
+      input.state = std::move (st);
+      input.initial_audit = winome::probe_windows_native_ui_audit (expected, zh);
+      input.data_dir = winome::app_data_dir ();
+      input.zh = zh;
+      input.on_restore_now = watchdog_restore_callback;
+      input.on_recheck_audit = watchdog_audit_callback;
+      input.user_data = &ui_ctx;
+      const auto action = winome::show_crash_recovery_dialog (input);
+      if (action == winome::CrashDialogAction::RestartSafeMode)
+        spawn_self_with_args (L"--safe-mode");
+      else if (action == winome::CrashDialogAction::RestartNormal)
+        spawn_self_with_args (nullptr);
       return 0;
     }
     if (std::string (argv[i]) == "--watchdog" && i + 1 < argc) {
@@ -2850,6 +3113,7 @@ main (int argc, char **argv)
   if (have_initial_work)
     save_recovery_workarea (initial_work);
 
+  clear_exit_verify_file ();
   spawn_watchdog ();
 
   // Initialize Windows integration before creating the GTK app.

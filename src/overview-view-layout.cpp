@@ -1775,15 +1775,13 @@ const double ag_resid =
     ui_scale_for_monitor (monitor, scale).residual_scale;
 if (m_app_grid_clip != nullptr)
   app_grid_clip_set_ui_scale (m_app_grid_clip, ag_resid);
-const int grid_side_pad = static_cast<int> (std::lround (32.0 * ag_resid));
-const int grid_max_w = static_cast<int> (std::lround (1820.0 * ag_resid));
-const int grid_min_w = std::min (
-    w / scale, static_cast<int> (std::lround (320.0 * ag_resid)));
-m_grid_w = std::max (std::min (w / scale - grid_side_pad, grid_max_w),
-                     grid_min_w);
+// Match upstream GNOME AppDisplay: AppGrid owns the full monitor width and
+// reserves PAGE_PREVIEW_RATIO/2 (10%) side indicator bands internally so the
+// nav arrows and 8x3 / 6x4 / 4x6 grid align identically across all resolutions.
+m_grid_w = std::max (w / scale, 320);
 m_grid_h = std::max (
     (int)(geo.app_grid_box.bottom - geo.app_grid_box.top) / scale, 180);
-m_grid_x = (w / scale - m_grid_w) / 2;
+m_grid_x = 0;
 m_grid_y = (int)geo.app_grid_box.top / scale;
 if (m_app_grid != nullptr) {
   app_grid_set_host_bounds (m_app_grid, mi.rcMonitor.left, mi.rcMonitor.top,

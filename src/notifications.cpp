@@ -92,6 +92,44 @@ constexpr const wchar_t* kBannerOrigProcProp = L"WINOME_BannerOrigProc";
 RECT g_banner_mon_rect{};
 RECT g_banner_want_rect{};
 int g_banner_top_y = 0;
+int g_banner_slide_dx_px = 0;
+
+void apply_banner_slide_offset_local(double dx_local) {
+  if (g_banner_window == nullptr)
+    return;
+  GdkSurface* surf = gtk_native_get_surface(GTK_NATIVE(g_banner_window));
+  HWND hwnd = surf != nullptr
+                  ? static_cast<HWND>(gdk_win32_surface_get_handle(surf))
+                  : nullptr;
+  const int gdk_scale =
+      std::max(1, gtk_widget_get_scale_factor(g_banner_window));
+  const double resid =
+      g_banner_scale_bin != nullptr
+          ? std::max(0.5, winome_ui_scale_bin_get_scale(g_banner_scale_bin))
+          : 1.0;
+  const int dx_px = static_cast<int>(std::lround(dx_local * resid * gdk_scale));
+  if (dx_px == g_banner_slide_dx_px)
+    return;
+  g_banner_slide_dx_px = dx_px;
+  if (hwnd == nullptr || !IsWindow(hwnd) ||
+      g_banner_mon_rect.right <= g_banner_mon_rect.left) {
+    return;
+  }
+  RECT r{};
+  int cur_w = g_banner_want_rect.right - g_banner_want_rect.left;
+  int cur_h = g_banner_want_rect.bottom - g_banner_want_rect.top;
+  if (GetWindowRect(hwnd, &r) && r.right > r.left && r.bottom > r.top) {
+    cur_w = r.right - r.left;
+    cur_h = r.bottom - r.top;
+  }
+  if (cur_w <= 0)
+    return;
+  const int mon_w = g_banner_mon_rect.right - g_banner_mon_rect.left;
+  const int x = g_banner_mon_rect.left + (mon_w - cur_w) / 2 + dx_px;
+  g_banner_want_rect = RECT{x, g_banner_top_y, x + cur_w, g_banner_top_y + cur_h};
+  SetWindowPos(hwnd, nullptr, x, g_banner_top_y, 0, 0,
+               SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
 
 LRESULT CALLBACK banner_subclass_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
                                          LPARAM lParam) {
@@ -115,7 +153,8 @@ LRESULT CALLBACK banner_subclass_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
       }
       if (cur_w > 0) {
         const int mon_w = g_banner_mon_rect.right - g_banner_mon_rect.left;
-        wp->x = g_banner_mon_rect.left + (mon_w - cur_w) / 2;
+        wp->x = g_banner_mon_rect.left + (mon_w - cur_w) / 2 +
+                g_banner_slide_dx_px;
         wp->y = g_banner_top_y;
         wp->flags &= ~SWP_NOMOVE;
       }
@@ -203,6 +242,7 @@ void dismiss_banner_immediately() {
   ++g_banner_anim_gen;
   cancel_banner_hide_timer();
   g_banner_hovered = false;
+  g_banner_slide_dx_px = 0;
   g_banner_show_pipeline.cancel(true);
   if (g_banner_slide_bin != nullptr) {
     winome_touch_slide_bin_set_offset(g_banner_slide_bin, 0.0, 0.0);
@@ -555,7 +595,8 @@ void ensure_banner_window() {
                  gtk_widget_get_visible(g_banner_window) &&
                  g_banner_current_key != 0)
           schedule_banner_hide();
-      });
+      },
+      [](double dx_local) { apply_banner_slide_offset_local(dx_local); });
 
   g_banner_scale_bin = winome_ui_scale_bin_new(g_banner_slide_bin);
   gtk_window_set_child(GTK_WINDOW(g_banner_window), g_banner_scale_bin);
@@ -570,6 +611,7 @@ void show_banner_main(const ShellNotification& notif) {
     return;
 
   ensure_banner_window();
+  g_banner_slide_dx_px = 0;
   if (g_banner_slide_bin != nullptr) {
     winome_touch_slide_bin_set_offset(g_banner_slide_bin, 0.0, 0.0);
     gtk_widget_set_opacity(g_banner_slide_bin, 1.0);

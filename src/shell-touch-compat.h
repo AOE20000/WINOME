@@ -348,10 +348,15 @@ double     winome_touch_slide_bin_get_offset_x (GtkWidget *bin);
 // live translation animates when @widget is a WinomeTouchSlideBin).
 // Optional @on_drag_state_changed(bool active) lets toast banners pause their
 // auto-hide timer while the user holds/swipes the banner.
+// Optional @on_slide_offset(double dx) delegates horizontal movement to an
+// external floating window (e.g. Win32 SetWindowPos on a notification toast)
+// instead of translating inside the tight widget/HWND bounds, so the card
+// glides and fades smoothly without clipping against its own window edge.
 GtkGesture *attach_touch_swipe_dismiss (
     GtkWidget *widget,
     std::function<void ()> on_dismiss,
-    std::function<void (bool active)> on_drag_state_changed = nullptr);
+    std::function<void (bool active)> on_drag_state_changed = nullptr,
+    std::function<void (double dx)> on_slide_offset = nullptr);
 
 // --- 3d. Scroll-safe tap controller ------------------------------------------
 // Fires @on_tap(x, y) on primary release ONLY when the finger/pointer stays

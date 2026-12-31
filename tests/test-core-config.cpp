@@ -783,6 +783,62 @@ void test_crash_recovery_snapshot_and_state() {
       DeleteFileW(log_file.c_str());
     }
   }
+
+  // Post-exit native UI verification snapshot serialization & audit evaluator.
+  {
+    winome::ExitVerifySnapshot vsnap;
+    vsnap.valid = true;
+    vsnap.taskbar_managed = true;
+    vsnap.expected_taskbar_state = 2;  // ABS_ALWAYSONTOP
+    vsnap.primary_monitor = RECT{0, 0, 1920, 1080};
+    vsnap.extra_monitors = {RECT{-9, 1080, 1527, 3128}};
+    vsnap.parked_workspaces = false;
+    const std::string vjson = winome::serialize_exit_verify_snapshot(vsnap);
+    winome::ExitVerifySnapshot vout;
+    CHECK(winome::parse_exit_verify_snapshot(vjson, &vout));
+    CHECK(vout.valid && vout.taskbar_managed && vout.expected_taskbar_state == 2);
+    CHECK(vout.primary_monitor.right == 1920 && vout.primary_monitor.bottom == 1080);
+    CHECK(vout.extra_monitors.size() == 1 && vout.extra_monitors[0].top == 1080);
+
+    // 1. All native UI states match expected settings (non-autohide).
+    winome::NativeUiAuditFacts ok_facts{};
+    ok_facts.taskbar_managed = true;
+    ok_facts.expected_taskbar_autohide = false;
+    ok_facts.taskbar_found = true;
+    ok_facts.actual_taskbar_autohide = false;
+    const auto r_ok = winome::evaluate_native_ui_audit(ok_facts, true);
+    CHECK(r_ok.all_ok() && r_ok.mismatch_count() == 0 && r_ok.items.size() == 5);
+
+    // 2. Taskbar auto-hide drifted ON when user expected non-autohide.
+    winome::NativeUiAuditFacts ah_drift = ok_facts;
+    ah_drift.actual_taskbar_autohide = true;
+    const auto r_ah = winome::evaluate_native_ui_audit(ah_drift, true);
+    CHECK(!r_ah.all_ok() && r_ah.mismatch_count() == 1);
+    CHECK(r_ah.items[0].id == "taskbar_autohide" && !r_ah.items[0].ok);
+    CHECK(r_ah.items[1].ok);
+
+    // 3. Original user setting WAS auto-hide: actual auto-hide ON matches cleanly.
+    winome::NativeUiAuditFacts ah_wanted = ok_facts;
+    ah_wanted.expected_taskbar_autohide = true;
+    ah_wanted.actual_taskbar_autohide = true;
+    ah_wanted.primary_taskbar_offscreen = true;  // expected when autohide is on
+    const auto r_ah_ok = winome::evaluate_native_ui_audit(ah_wanted, false);
+    CHECK(r_ah_ok.all_ok() && r_ah_ok.mismatch_count() == 0);
+
+    // 4. Unmanaged taskbar ignores taskbar autohide/visibility but still audits
+    //    workarea strips, shell flyouts, and native notification interception.
+    winome::NativeUiAuditFacts unm{};
+    unm.taskbar_managed = false;
+    unm.taskbar_found = false;
+    unm.lingering_workarea_monitors = 1;
+    unm.lingering_top_strip_px = 32;
+    unm.suppressed_flyout_windows = 1;
+    unm.suppressed_notification_windows = 2;
+    const auto r_unm = winome::evaluate_native_ui_audit(unm, true);
+    CHECK(!r_unm.all_ok() && r_unm.mismatch_count() == 3);
+    CHECK(r_unm.items[0].ok && r_unm.items[1].ok);
+    CHECK(!r_unm.items[2].ok && !r_unm.items[3].ok && !r_unm.items[4].ok);
+  }
 }
 
 void test_diagnostics_zip_export() {

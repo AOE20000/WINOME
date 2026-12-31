@@ -249,6 +249,7 @@ class NativeTaskbar {
   // retries; returns true when at least one taskbar confirms visible.
   static bool force_restore_all(int desired_state = -1);
   static bool is_any_taskbar_visible();
+  static bool is_managed() { return hidden_.load(std::memory_order_acquire); }
   static int original_state();
   // Temporarily allow Shell_TrayWnd to stay active/accessible while native
   // system tray overflow or Win11 UIA tray inspection/activation runs.

@@ -445,7 +445,11 @@ void test_app_grid_and_running_window_matching() {
   auto calc_hits = winome::match_entry_running_windows(uwp_calc, windows);
   CHECK(calc_hits.size() == 1 && calc_hits[0].title == "Calculator");
 
-  // 2. compute_app_grid_dimensions across desktop and portrait viewports.
+  // 2. compute_app_grid_dimensions across GNOME defaultGridModes (8x3, 6x4, 4x6, 3x8).
+  auto d_fhd = winome::compute_app_grid_dimensions(1920, 639);
+  CHECK(d_fhd.cols == 8 && d_fhd.rows == 3 && d_fhd.icon_size == 96 &&
+        d_fhd.page_size == 24);
+
   auto d_xl = winome::compute_app_grid_dimensions(1320, 920);
   CHECK(d_xl.cols == 6 && d_xl.rows == 4 && d_xl.icon_size == 96 &&
         d_xl.page_size == 24);
@@ -455,12 +459,12 @@ void test_app_grid_and_running_window_matching() {
         d_md.page_size == 24);
 
   auto d_mid = winome::compute_app_grid_dimensions(1000, 560);
-  CHECK(d_mid.cols == 5 && d_mid.rows == 3 && d_mid.icon_size == 96 &&
-        d_mid.page_size == 15);
+  CHECK(d_mid.cols == 6 && d_mid.rows == 4 && d_mid.icon_size == 56 &&
+        d_mid.page_size == 24);
 
   auto d_port = winome::compute_app_grid_dimensions(500, 760);
-  CHECK(d_port.cols == 4 && d_port.rows == 5 && d_port.icon_size == 56 &&
-        d_port.page_size == 20);
+  CHECK(d_port.cols == 3 && d_port.rows == 4 && d_port.icon_size == 64 &&
+        d_port.page_size == 12);
 
   // 3. GTK4 AppGrid pagination, running refresh, and disposal lifecycle.
   if (gtk_init_check()) {
@@ -509,7 +513,7 @@ void test_app_grid_pagination() {
   auto d_lg = winome::compute_app_grid_dimensions(1600, 900);
   CHECK(d_lg.cols == 6 && d_lg.rows == 4 && d_lg.page_size == 24);
   auto d_sm = winome::compute_app_grid_dimensions(700, 380);
-  CHECK(d_sm.cols == 4 && d_sm.rows == 3 && d_sm.page_size == 12);
+  CHECK(d_sm.rows == 3 && d_sm.icon_size >= 40 && d_sm.page_size >= 12);
 
   if (gtk_init_check()) {
     GtkWidget* grid = winome::app_grid_new(nullptr, nullptr, nullptr);

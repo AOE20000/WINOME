@@ -1382,6 +1382,8 @@ struct WinomeAppGrid {
   GtkWidget *root_overlay = nullptr;
   GtkWidget *content_box = nullptr;
   GtkWidget *body_row = nullptr;
+  GtkWidget *prev_slot = nullptr;
+  GtkWidget *next_slot = nullptr;
   GtkWidget *prev_btn = nullptr;
   GtkWidget *next_btn = nullptr;
   GtkWidget *prev_hint = nullptr;
@@ -5775,8 +5777,9 @@ build_folder_tile (WinomeAppGrid *self, const AppGridItem &folder,
   gtk_widget_set_margin_bottom (content, 0);
 
   GtkWidget *preview_frame = gtk_grid_new ();
-  gtk_grid_set_column_spacing (GTK_GRID (preview_frame), 6);
-  gtk_grid_set_row_spacing (GTK_GRID (preview_frame), 6);
+  const int mini_gap = std::max (4, icon_size / 12);
+  gtk_grid_set_column_spacing (GTK_GRID (preview_frame), mini_gap);
+  gtk_grid_set_row_spacing (GTK_GRID (preview_frame), mini_gap);
   gtk_grid_set_column_homogeneous (GTK_GRID (preview_frame), TRUE);
   gtk_grid_set_row_homogeneous (GTK_GRID (preview_frame), TRUE);
   gtk_widget_set_size_request (preview_frame, icon_size, icon_size);
@@ -7126,21 +7129,37 @@ rebuild_all_pages (WinomeAppGrid *self, bool preserve_drag)
         tile_pad_v = (int)(pt * 2.0 + 0.5);
     }
 
-    int nav_w = 0;
-    if (self->total_pages > 1) {
-      int prev_min = 0, prev_nat = 0, next_min = 0, next_nat = 0;
-      if (self->prev_btn != nullptr) {
-        gtk_widget_set_visible (self->prev_btn, TRUE);
-        gtk_widget_measure (self->prev_btn, GTK_ORIENTATION_HORIZONTAL, -1,
-                            &prev_min, &prev_nat, nullptr, nullptr);
-      }
-      if (self->next_btn != nullptr) {
-        gtk_widget_set_visible (self->next_btn, TRUE);
-        gtk_widget_measure (self->next_btn, GTK_ORIENTATION_HORIZONTAL, -1,
-                            &next_min, &next_nat, nullptr, nullptr);
-      }
-      nav_w = std::max (prev_min, prev_nat) + std::max (next_min, next_nat);
+    int prev_w = 0;
+    int next_w = 0;
+    if (self->prev_btn != nullptr) {
+      int prev_min = 0, prev_nat = 0;
+      gtk_widget_set_visible (self->prev_btn, TRUE);
+      gtk_widget_measure (self->prev_btn, GTK_ORIENTATION_HORIZONTAL, -1,
+                          &prev_min, &prev_nat, nullptr, nullptr);
+      prev_w = std::max (prev_min, prev_nat);
     }
+    if (self->next_btn != nullptr) {
+      int next_min = 0, next_nat = 0;
+      gtk_widget_set_visible (self->next_btn, TRUE);
+      gtk_widget_measure (self->next_btn, GTK_ORIENTATION_HORIZONTAL, -1,
+                          &next_min, &next_nat, nullptr, nullptr);
+      next_w = std::max (next_min, next_nat);
+    }
+    // Match upstream BaseAppViewGridLayout._getIndicatorsWidth() on wide
+    // desktop viewports (PAGE_PREVIEW_RATIO = 0.20 -> 10% per side), while
+    // keeping compact side bands on portrait / narrow viewports so tiles and
+    // icons use the horizontal space instead of wasting wide empty borders.
+    const bool wide_landscape =
+        (self->avail_w >= 1360 && self->avail_w * 5 >= self->avail_h * 8);
+    const int ideal_ind_w =
+        wide_landscape ? (self->avail_w / 10)
+                       : std::clamp (self->avail_w / 16, 44, 72);
+    const int indicators_w =
+        std::max ({ideal_ind_w, prev_w, next_w, 44});
+    if (self->prev_slot != nullptr)
+      gtk_widget_set_size_request (self->prev_slot, indicators_w, -1);
+    if (self->next_slot != nullptr)
+      gtk_widget_set_size_request (self->next_slot, indicators_w, -1);
 
     // Match upstream BaseAppView + IconGridLayout._findBestIconSize()
     // (appDisplay.js:587-613, iconGrid.js:360-400, 572-647):
@@ -7175,8 +7194,7 @@ rebuild_all_pages (WinomeAppGrid *self, bool preserve_drag)
       page_pad_bottom = std::min (page_pad_bottom, max_pad);
     }
 
-    const int body_spacing = (self->total_pages > 1) ? 32 : 0;
-    const int reserve_w = nav_w + body_spacing + page_pad_left + page_pad_right;
+    const int reserve_w = 2 * indicators_w + page_pad_left + page_pad_right;
     const int inner_w = std::max (self->avail_w - reserve_w, 240);
     const int inner_h =
         std::max (scroll_h - page_pad_top - page_pad_bottom, 120);
@@ -7214,7 +7232,7 @@ rebuild_all_pages (WinomeAppGrid *self, bool preserve_drag)
     }
 
     int icon_size = chosen_icon;
-    int tile_size = std::clamp (chosen_tile, 56, 156);
+    int tile_size = std::clamp (chosen_tile, 56, 168);
     int tile_w = tile_size;
     int tile_h = tile_size;
     if (icon_size != dim.icon_size) {
@@ -7228,13 +7246,12 @@ rebuild_all_pages (WinomeAppGrid *self, bool preserve_drag)
     }
 
     // Match IconGridLayout._calculateSpacing (iconGrid.js:572-647):
-    // expand spacing up to max-column-spacing / max-row-spacing, and center any
-    // remaining vertical slack evenly above & below the page frame.
+    // expand spacing up to max-column-spacing (36px) / max-row-spacing (36px),
+    // and center any remaining slack evenly around the page frame.
     int col_spacing =
         dim.cols > 1
             ? std::clamp ((inner_w - dim.cols * tile_w) / (dim.cols - 1),
-                          eff_col_gap,
-                          std::max ({eff_col_gap, max_col_gap, 68}))
+                          eff_col_gap, std::max (eff_col_gap, max_col_gap))
             : eff_col_gap;
     int row_spacing =
         dim.rows > 1
@@ -7474,16 +7491,22 @@ winome_app_grid_init (WinomeAppGrid *self)
       arrow_size = (int)(v + 0.5);
   }
 
-  self->body_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 16);
+  self->body_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
   gtk_widget_set_hexpand (self->body_row, TRUE);
   gtk_widget_set_vexpand (self->body_row, TRUE);
   gtk_widget_set_halign (self->body_row, GTK_ALIGN_FILL);
   gtk_widget_set_valign (self->body_row, GTK_ALIGN_FILL);
 
+  self->prev_slot = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_halign (self->prev_slot, GTK_ALIGN_START);
+  gtk_widget_set_valign (self->prev_slot, GTK_ALIGN_FILL);
+
   self->prev_btn = gtk_button_new ();
   gtk_widget_set_name (self->prev_btn, "winome-app-nav-arrow");
   gtk_widget_add_css_class (self->prev_btn, "page-navigation-arrow");
   gtk_widget_set_focus_on_click (self->prev_btn, FALSE);
+  gtk_widget_set_hexpand (self->prev_btn, TRUE);
+  gtk_widget_set_halign (self->prev_btn, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (self->prev_btn, GTK_ALIGN_CENTER);
   GtkWidget *prev_img =
       gtk_image_new_from_icon_name ("carousel-arrow-previous-symbolic");
@@ -7510,7 +7533,8 @@ winome_app_grid_init (WinomeAppGrid *self)
         self);
     gtk_widget_add_controller (self->prev_btn, pm);
   }
-  gtk_box_append (GTK_BOX (self->body_row), self->prev_btn);
+  gtk_box_append (GTK_BOX (self->prev_slot), self->prev_btn);
+  gtk_box_append (GTK_BOX (self->body_row), self->prev_slot);
 
   self->center_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_set_halign (self->center_box, GTK_ALIGN_CENTER);
@@ -7519,7 +7543,10 @@ winome_app_grid_init (WinomeAppGrid *self)
   gtk_widget_set_vexpand (self->center_box, TRUE);
 
   self->pages_stack = winome_app_grid_pager_new ();
-  pager_set_edge_peek_enabled (self->pages_stack, true);
+  // Match upstream GNOME Shell (clipToView = true at rest): do not leave
+  // half-clipped adjacent page tiles peeking out of the right/left viewport
+  // edge when settled; adjacent pages still appear smoothly during swipes.
+  pager_set_edge_peek_enabled (self->pages_stack, false);
   gtk_widget_set_halign (self->pages_stack, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (self->pages_stack, GTK_ALIGN_CENTER);
   gtk_box_append (GTK_BOX (self->center_box), self->pages_stack);
@@ -7533,10 +7560,16 @@ winome_app_grid_init (WinomeAppGrid *self)
 
   gtk_box_append (GTK_BOX (self->body_row), self->center_box);
 
+  self->next_slot = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_widget_set_halign (self->next_slot, GTK_ALIGN_END);
+  gtk_widget_set_valign (self->next_slot, GTK_ALIGN_FILL);
+
   self->next_btn = gtk_button_new ();
   gtk_widget_set_name (self->next_btn, "winome-app-nav-arrow");
   gtk_widget_add_css_class (self->next_btn, "page-navigation-arrow");
   gtk_widget_set_focus_on_click (self->next_btn, FALSE);
+  gtk_widget_set_hexpand (self->next_btn, TRUE);
+  gtk_widget_set_halign (self->next_btn, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (self->next_btn, GTK_ALIGN_CENTER);
   GtkWidget *next_img =
       gtk_image_new_from_icon_name ("carousel-arrow-next-symbolic");
@@ -7563,7 +7596,8 @@ winome_app_grid_init (WinomeAppGrid *self)
         self);
     gtk_widget_add_controller (self->next_btn, nm);
   }
-  gtk_box_append (GTK_BOX (self->body_row), self->next_btn);
+  gtk_box_append (GTK_BOX (self->next_slot), self->next_btn);
+  gtk_box_append (GTK_BOX (self->body_row), self->next_slot);
 
   gtk_box_append (GTK_BOX (self->content_box), self->body_row);
 
@@ -7687,54 +7721,109 @@ AppGridDimensions
 compute_app_grid_dimensions (int avail_w, int avail_h)
 {
   AppGridDimensions d;
-  // Reserve upstream .icon-grid page-padding-top/bottom (24+24=48px) plus
-  // PageIndicators height (~20px) so icon_size selection stays aligned with
-  // rebuild_all_pages() and IconGridLayout._findBestIconSize().
-  int inner_w = std::max (avail_w - 144, 240);
-  int inner_h = std::max (avail_h - 68, 160);
+  // Match upstream GNOME Shell AppDisplay (PAGE_PREVIEW_RATIO = 0.20 -> 10%
+  // per side) on wide desktop viewports, and tighten side indicator bands on
+  // portrait / narrow viewports so icons can scale up to full 96px instead of
+  // leaving oversized empty left/right borders.
+  const bool wide_landscape =
+      (avail_w >= 1360 && avail_w * 5 >= avail_h * 8);
+  const int ind_w =
+      wide_landscape ? std::max (avail_w / 10, 56)
+                     : std::clamp (avail_w / 16, 44, 72);
+  const int side_reserve = 2 * ind_w + 36;
+  const int inner_w = std::max (avail_w - side_reserve, 240);
+  const int inner_h = std::max (avail_h - 68, 160);
 
-  if (avail_w < avail_h) {
-    // Portrait orientation (e.g. rotated 90°/270° monitor or tablet): use
-    // vertical 4x6 (24/page matching landscape 6x4) / 4x5 / 4x4 grid (#26).
-    d.cols = 4;
-    if (inner_h >= 720)
-      d.rows = 6;
-    else if (inner_h >= 540)
-      d.rows = 5;
-    else
-      d.rows = 4;
-  } else if (inner_w >= 900 && inner_h >= 560) {
-    d.cols = 6;
-    d.rows = 4;
-  } else if (inner_w >= 720 && inner_h >= 560) {
-    // Tall square-ish App Grid band (e.g. high-DPI portrait display after
-    // subtracting search, workspace preview, and dash): fill vertically with 5x4.
-    d.cols = 5;
-    d.rows = 4;
-  } else if (inner_w >= 900 && inner_h >= 260) {
-    // Wide high-DPI landscape viewport (e.g. 1920x1080 @ 150%/175%): keep 6 cols.
-    d.cols = 6;
-    d.rows = 3;
-  } else if (inner_w >= 680 && inner_h >= 260) {
-    d.cols = 5;
-    d.rows = 3;
-  } else {
-    d.cols = 4;
-    d.rows = 3;
-  }
+  struct GridMode {
+    int cols;
+    int rows;
+  };
+  constexpr GridMode kDefaultModes[] = {
+      {8, 3},
+      {6, 4},
+      {4, 6},
+      {3, 8},
+  };
 
   constexpr int kMinGap = 12;
-  int max_cell_w = (inner_w - (d.cols - 1) * kMinGap) / d.cols;
-  int max_cell_h = (inner_h - (d.rows - 1) * kMinGap) / d.rows;
+  constexpr int kTileChromeH = 52;
+  constexpr int kCandidates[] = {96, 80, 72, 64, 56, 48, 40, 32, 24, 16};
+  auto best_icon_for = [&] (int cols, int rows) -> int {
+    const int max_cell_w = (inner_w - (cols - 1) * kMinGap) / cols;
+    const int max_cell_h = (inner_h - (rows - 1) * kMinGap) / rows;
+    const int max_tile = std::min (max_cell_w, max_cell_h);
+    for (int sz : kCandidates) {
+      if (sz + kTileChromeH <= max_tile)
+        return sz;
+    }
+    return 16;
+  };
 
-  constexpr int kCandidates[] = {96, 80, 72, 64, 56, 48, 32};
-  d.icon_size = 32;
-  for (int sz : kCandidates) {
-    if (sz + 24 <= max_cell_w && sz + 52 <= max_cell_h) {
-      d.icon_size = sz;
-      break;
+  const double size_ratio =
+      static_cast<double> (inner_w) / static_cast<double> (inner_h);
+  double closest_diff = 1e9;
+  GridMode best = {8, 3};
+  for (const auto &m : kDefaultModes) {
+    const double mode_ratio =
+        static_cast<double> (m.cols) / static_cast<double> (m.rows);
+    const double diff = std::fabs (size_ratio - mode_ratio);
+    if (diff < closest_diff) {
+      closest_diff = diff;
+      best = m;
     }
   }
+
+  d.cols = best.cols;
+  d.rows = best.rows;
+  d.icon_size = best_icon_for (d.cols, d.rows);
+
+  // If another 24-item GNOME mode yields strictly larger icons on this aspect
+  // (e.g. 6x4 over 4x6 on a square-ish band), prefer the larger icons.
+  if (d.icon_size < 96) {
+    for (const auto &m : kDefaultModes) {
+      const int sz = best_icon_for (m.cols, m.rows);
+      if (sz > d.icon_size) {
+        d.cols = m.cols;
+        d.rows = m.rows;
+        d.icon_size = sz;
+      }
+    }
+  }
+
+  // On narrow / portrait viewports where 24/page still forces icons below 96px
+  // (e.g. 3:4 high-DPI portrait after subtracting workspace thumbnails & dash),
+  // step to 20/page (5x4 or 4x5) when it unlocks a larger icon tier so icons
+  // fill the width cleanly at full GNOME size instead of leaving wide borders.
+  if (!wide_landscape && d.icon_size < 96) {
+    const GridMode mid_mode = (inner_w >= inner_h) ? GridMode{5, 4}
+                                                   : GridMode{4, 5};
+    const int sz = best_icon_for (mid_mode.cols, mid_mode.rows);
+    if (sz > d.icon_size) {
+      d.cols = mid_mode.cols;
+      d.rows = mid_mode.rows;
+      d.icon_size = sz;
+    }
+  }
+
+  // On ultra-compact viewports where icons would still drop below 48px,
+  // gracefully step down further so icons remain legible and tappable.
+  if (d.icon_size < 48) {
+    constexpr GridMode kLandFallbacks[] = {{6, 3}, {5, 3}, {4, 3}};
+    constexpr GridMode kPortFallbacks[] = {{4, 5}, {4, 4}, {3, 4}};
+    const GridMode *fbs =
+        (avail_w < avail_h) ? kPortFallbacks : kLandFallbacks;
+    for (int i = 0; i < 3; ++i) {
+      const int sz = best_icon_for (fbs[i].cols, fbs[i].rows);
+      if (sz > d.icon_size) {
+        d.cols = fbs[i].cols;
+        d.rows = fbs[i].rows;
+        d.icon_size = sz;
+        if (sz >= 48)
+          break;
+      }
+    }
+  }
+
   d.page_size = d.cols * d.rows;
   return d;
 }

@@ -1374,21 +1374,27 @@ static void test_regressions_23_to_26() {
       winome::clamp_popover_size_to_monitor(900, 1400, portrait_mon, 48, 8, &cw, &ch);
       CHECK(cw == 752 && ch == 1302);
 
-      // Portrait & high-DPI scaled App Grid dimensions:
-      // - Portrait 1080x1400 => vertical 4x6 (24/page)
-      // - Tall square-ish high-DPI portrait band (1536x2048 @ 150% => ~992x827) => 5x4
-      // - Wide short high-DPI landscape band (1920x1080 @ 150% => ~1248x370) => 6x3
-      // - Standard desktop 1600x900 => 6x4 (24/page)
+      // Portrait & high-DPI scaled App Grid dimensions (GNOME defaultGridModes):
+      // - 1920x1080 App Grid band (1920x639) => 8x3 (24/page, 96px icons)
+      // - Portrait 1080x1400 => vertical 4x6 (24/page, 96px icons)
+      // - Tall square-ish high-DPI portrait band (1536x2048 @ 150% => ~992x827) => 5x4 (20/page, full 96px icons!)
+      // - Wide high-DPI landscape band (1920x1080 @ 150% => ~1280x426) => 8x3 (24/page, 56px -> 84px phys)
+      // - Standard 4:3/tall desktop 1600x900 => 6x4 (24/page, 96px icons)
+      const auto fhd_dim = winome::compute_app_grid_dimensions(1920, 639);
+      CHECK(fhd_dim.cols == 8 && fhd_dim.rows == 3 && fhd_dim.icon_size == 96 &&
+            fhd_dim.page_size == 24);
       const auto pdim = winome::compute_app_grid_dimensions(1080, 1400);
-      CHECK(pdim.cols == 4 && pdim.rows == 6 && pdim.page_size == 24);
+      CHECK(pdim.cols == 4 && pdim.rows == 6 && pdim.icon_size == 96 &&
+            pdim.page_size == 24);
       const auto hidpi_port = winome::compute_app_grid_dimensions(992, 827);
       CHECK(hidpi_port.cols == 5 && hidpi_port.rows == 4 &&
-            hidpi_port.page_size == 20);
-      const auto hidpi_land = winome::compute_app_grid_dimensions(1248, 370);
-      CHECK(hidpi_land.cols == 6 && hidpi_land.rows == 3 &&
-            hidpi_land.page_size == 18);
+            hidpi_port.icon_size == 96 && hidpi_port.page_size == 20);
+      const auto hidpi_land = winome::compute_app_grid_dimensions(1280, 426);
+      CHECK(hidpi_land.cols == 8 && hidpi_land.rows == 3 &&
+            hidpi_land.icon_size == 56 && hidpi_land.page_size == 24);
       const auto ldim = winome::compute_app_grid_dimensions(1600, 900);
-      CHECK(ldim.cols == 6 && ldim.rows == 4 && ldim.page_size == 24);
+      CHECK(ldim.cols == 6 && ldim.rows == 4 && ldim.icon_size == 96 &&
+            ldim.page_size == 24);
 
       // One-click per-monitor Windows display rotation math (ChangeDisplaySettingsExW).
       using winome::DisplayRotation;

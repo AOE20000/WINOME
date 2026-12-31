@@ -683,11 +683,13 @@ struct TouchSwipeDismissState {
   GtkWidget *widget = nullptr;
   std::function<void ()> on_dismiss;
   std::function<void (bool)> on_drag_state_changed;
+  std::function<void (double)> on_slide_offset;
 
   bool pressed = false;
   bool locked_h = false;
   bool dismissing = false;
   double cur_dx = 0.0;
+  double applied_dx = 0.0;
   double last_dx = 0.0;
   gint64 last_us = 0;
   double vel_px_s = 0.0;
@@ -737,10 +739,15 @@ on_swipe_dismiss_anim_tick (GtkWidget *widget,
                  : 1.0;
   if (t >= 1.0)
     t = 1.0;
-  const double e = ease_sample (Ease::ease_out_quad, t);
+  const double e = ease_sample (Ease::ease_out_cubic, t);
   const double x = st->anim_from_x + (st->anim_to_x - st->anim_from_x) * e;
   const double op = st->anim_from_op + (st->anim_to_op - st->anim_from_op) * e;
-  winome_touch_slide_bin_set_offset (widget, x, 0.0);
+  if (st->on_slide_offset) {
+    st->applied_dx = x;
+    st->on_slide_offset (x);
+  } else {
+    winome_touch_slide_bin_set_offset (widget, x, 0.0);
+  }
   gtk_widget_set_opacity (widget, std::clamp (op, 0.0, 1.0));
 
   if (t < 1.0)
@@ -751,12 +758,21 @@ on_swipe_dismiss_anim_tick (GtkWidget *widget,
   const bool should_dismiss = st->anim_commit_dismiss;
   st->anim_commit_dismiss = false;
   if (should_dismiss) {
-    // Copy callback before invoking since dismiss may destroy @widget and @st.
+    // Reset state before callback so reusable widgets (e.g. toast banner)
+    // accept subsequent swipes, and copy callback in case dismiss destroys @st.
+    st->dismissing = false;
+    st->cur_dx = 0.0;
+    st->applied_dx = 0.0;
     auto cb = st->on_dismiss;
     if (cb)
       cb ();
   } else {
-    winome_touch_slide_bin_set_offset (widget, 0.0, 0.0);
+    st->cur_dx = 0.0;
+    st->applied_dx = 0.0;
+    if (st->on_slide_offset)
+      st->on_slide_offset (0.0);
+    else
+      winome_touch_slide_bin_set_offset (widget, 0.0, 0.0);
     gtk_widget_set_opacity (widget, 1.0);
     st->dismissing = false;
   }
@@ -814,6 +830,7 @@ on_swipe_dismiss_begin (GtkGestureDrag *gesture,
   st->pressed = true;
   st->locked_h = false;
   st->cur_dx = 0.0;
+  st->applied_dx = 0.0;
   st->last_dx = 0.0;
   st->vel_px_s = 0.0;
   st->last_us = g_get_monotonic_time ();
@@ -828,8 +845,13 @@ on_swipe_dismiss_update (GtkGestureDrag *gesture,
   auto *st = static_cast<TouchSwipeDismissState *> (ud);
   if (st == nullptr || !st->pressed || st->widget == nullptr)
     return;
+  // When an external floating HWND moves horizontally via @on_slide_offset,
+  // GTK's client-relative offset_x shifts inversely with the window origin.
+  // Adding back @applied_dx recovers exact screen-space travel with zero feedback.
+  const double eff_dx = st->on_slide_offset ? (offset_x + st->applied_dx)
+                                            : offset_x;
   if (!st->locked_h) {
-    const auto d = classify_touch_swipe_dismiss (offset_x, offset_y);
+    const auto d = classify_touch_swipe_dismiss (eff_dx, offset_y);
     if (d == TouchSwipeDismissDecision::Pending)
       return;
     if (d == TouchSwipeDismissDecision::YieldVertical) {
@@ -846,17 +868,22 @@ on_swipe_dismiss_update (GtkGestureDrag *gesture,
   const gint64 now = g_get_monotonic_time ();
   const double dt_s = static_cast<double> (now - st->last_us) / 1000000.0;
   if (dt_s > 0.002) {
-    const double inst_v = (offset_x - st->last_dx) / dt_s;
+    const double inst_v = (eff_dx - st->last_dx) / dt_s;
     st->vel_px_s = st->vel_px_s * 0.35 + inst_v * 0.65;
-    st->last_dx = offset_x;
+    st->last_dx = eff_dx;
     st->last_us = now;
   }
 
-  st->cur_dx = offset_x;
+  st->cur_dx = eff_dx;
   const double w = static_cast<double> (gtk_widget_get_width (st->widget));
-  winome_touch_slide_bin_set_offset (st->widget, offset_x, 0.0);
+  if (st->on_slide_offset) {
+    st->applied_dx = eff_dx;
+    st->on_slide_offset (eff_dx);
+  } else {
+    winome_touch_slide_bin_set_offset (st->widget, eff_dx, 0.0);
+  }
   gtk_widget_set_opacity (st->widget,
-                          compute_touch_swipe_dismiss_opacity (offset_x, w));
+                          compute_touch_swipe_dismiss_opacity (eff_dx, w));
 }
 
 void
@@ -878,8 +905,15 @@ finish_swipe_dismiss (TouchSwipeDismissState *st, bool cancelled)
   if (!cancelled &&
       should_commit_touch_swipe_dismiss (st->cur_dx, st->vel_px_s, w)) {
     st->dismissing = true;
-    const double target_x = (st->cur_dx >= 0.0 ? 1.0 : -1.0) * (w + 48.0);
-    start_swipe_dismiss_anim (st, target_x, 0.0, 140, true);
+    const double dir = (st->cur_dx >= 0.0 ? 1.0 : -1.0);
+    // Floating banners glide smoothly while fading to 0 instead of slamming
+    // into a clip wall; embedded list cards slide clear of their row width.
+    const double target_x =
+        st->on_slide_offset
+            ? dir * std::max (std::fabs (st->cur_dx) + 96.0, w * 0.70)
+            : dir * (w + 48.0);
+    const int dur_ms = st->on_slide_offset ? 180 : 140;
+    start_swipe_dismiss_anim (st, target_x, 0.0, dur_ms, true);
   } else {
     start_swipe_dismiss_anim (st, 0.0, 1.0, 160, false);
   }
@@ -908,7 +942,8 @@ GtkGesture *
 attach_touch_swipe_dismiss (
     GtkWidget *widget,
     std::function<void ()> on_dismiss,
-    std::function<void (bool active)> on_drag_state_changed)
+    std::function<void (bool active)> on_drag_state_changed,
+    std::function<void (double dx)> on_slide_offset)
 {
   if (widget == nullptr || !GTK_IS_WIDGET (widget))
     return nullptr;
@@ -916,6 +951,7 @@ attach_touch_swipe_dismiss (
   st->widget = widget;
   st->on_dismiss = std::move (on_dismiss);
   st->on_drag_state_changed = std::move (on_drag_state_changed);
+  st->on_slide_offset = std::move (on_slide_offset);
   g_object_add_weak_pointer (G_OBJECT (widget),
                              reinterpret_cast<gpointer *> (&st->widget));
 
