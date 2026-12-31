@@ -269,5 +269,10 @@ void start_volume_monitor();
 void stop_volume_monitor();
 void add_volume_listener(VolumeChangedCallback cb, void* user_data);
 void remove_volume_listener(VolumeChangedCallback cb, void* user_data);
+// Distinguish genuine endpoint volume/mute changes (IAudioEndpointVolumeCallback)
+// from audio device topology events (IMMNotificationClient plug/unplug/default
+// switch) so monitor HDMI audio disconnects update icons silently without OSD.
+bool consume_volume_endpoint_notify_flag();
+bool consume_audio_device_change_flag();
 
 }  // namespace winome

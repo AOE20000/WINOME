@@ -6688,6 +6688,21 @@ on_panel_leave (GtkEventControllerMotion *ctrl G_GNUC_UNUSED,
 }
 
 static void
+on_panel_scale_bin_changed (GtkWidget *bin G_GNUC_UNUSED,
+                            double new_scale,
+                            gpointer user_data)
+{
+  GtkWidget *panel = GTK_WIDGET (user_data);
+  if (panel == nullptr || !GTK_IS_WINDOW (panel))
+    return;
+  const int want_log_h =
+      std::max (16, static_cast<int> (std::lround (panel_height () * new_scale)));
+  gtk_window_set_default_size (GTK_WINDOW (panel), -1, want_log_h);
+  gtk_widget_queue_resize (panel);
+  gtk_widget_queue_draw (panel);
+}
+
+static void
 sync_single_panel_scale (GtkWidget *panel)
 {
   if (panel == nullptr)
@@ -6696,7 +6711,11 @@ sync_single_panel_scale (GtkWidget *panel)
       g_object_get_data (G_OBJECT (panel), "panel-scale-bin"));
   if (sbin == nullptr)
     return;
-  HMONITOR mon = widget_monitor_handle (panel);
+  PanelStatus *st = static_cast<PanelStatus *> (
+      g_object_get_data (G_OBJECT (panel), "panel-status"));
+  HMONITOR mon = (st != nullptr && st->is_primary)
+                     ? winome::monitor_manager_os_primary_monitor ()
+                     : widget_monitor_handle (panel);
   if (mon == nullptr)
     mon = winome::monitor_manager_primary_monitor ();
   const double resid = winome::winome_ui_scale_bin_sync_for_monitor (sbin, mon);
@@ -6779,6 +6798,9 @@ build_shell_panel (bool primary)
   layout = GTK_WIDGET (g_object_new (winome_panel_layout_get_type (), NULL));
   g_object_set_data (G_OBJECT (panel), "panel-layout", layout);
   GtkWidget *scale_bin = winome::winome_ui_scale_bin_new (layout);
+  winome::winome_ui_scale_bin_set_track_primary (scale_bin, primary);
+  winome::winome_ui_scale_bin_set_change_callback (
+      scale_bin, on_panel_scale_bin_changed, panel);
   g_object_set_data (G_OBJECT (panel), "panel-scale-bin", scale_bin);
   gtk_window_set_child (GTK_WINDOW (panel), scale_bin);
 

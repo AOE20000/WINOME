@@ -45,6 +45,8 @@ struct MonitorRuntimeCallbacks {
   void (*on_shell_primary_changed)(HMONITOR new_primary) = nullptr;
   void (*on_os_primary_display_changed)() = nullptr;
   void (*on_os_primary_settle)() = nullptr;
+  void (*on_topology_pre_hide_disconnected)(
+      const std::vector<HMONITOR>& live_monitors) = nullptr;
 };
 
 struct DisplayPositionSpec {
@@ -98,6 +100,46 @@ RECT compute_panel_work_area(const RECT& monitor_rect, int panel_height);
 // Compare two monitor topologies for geometry/DPI/primary changes.
 bool same_monitor_topology(const std::vector<MonitorDescriptor>& a,
                            const std::vector<MonitorDescriptor>& b);
+
+// Pure helper (unit-tested in winome-tests): returns true when two consecutive
+// topology probes (monitor handles, device names, geometry, DPI, refresh rate,
+// primary flags, and tablet/slate mode) are identical, signaling that a
+// hot-plug / display-change transition has settled.
+inline bool monitor_topology_converged(
+    const std::vector<MonitorDescriptor>& a,
+    const std::vector<MonitorDescriptor>& b,
+    bool tablet_a,
+    bool tablet_b) {
+  if (tablet_a != tablet_b || a.size() != b.size())
+    return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    if (a[i].hmonitor != b[i].hmonitor ||
+        a[i].is_primary != b[i].is_primary ||
+        a[i].dpi_x != b[i].dpi_x || a[i].dpi_y != b[i].dpi_y ||
+        a[i].device_name != b[i].device_name ||
+        a[i].monitor_rect.left != b[i].monitor_rect.left ||
+        a[i].monitor_rect.top != b[i].monitor_rect.top ||
+        a[i].monitor_rect.right != b[i].monitor_rect.right ||
+        a[i].monitor_rect.bottom != b[i].monitor_rect.bottom) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Monotonic display-topology generation counter (bumped immediately on
+// WM_DISPLAYCHANGE, WM_DPICHANGED, tablet-mode switches, and OS primary shifts)
+// so in-flight async wallpaper/probe tasks from a stale topology can be dropped.
+uint64_t monitor_manager_topology_generation();
+
+// Monotonic timestamp (g_get_monotonic_time() microseconds) of the most recent
+// display topology transition (0 if none since startup). Used to suppress
+// spurious HDMI/DP audio endpoint volume OSDs during monitor hot-unplug.
+int64_t monitor_manager_last_topology_change_us();
+
+// Notify the monitor manager that a visible shell HWND received WM_DPICHANGED
+// (bumping topology generation and arming the convergence settler).
+void monitor_manager_notify_dpi_changed();
 
 // Pure helper: find index of monitor containing (x, y), or -1 if none.
 inline int select_monitor_index_for_point(const std::vector<RECT>& rects,

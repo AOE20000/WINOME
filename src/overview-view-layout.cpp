@@ -982,6 +982,11 @@ int search_min_h = 0, search_nat_h = 0;
 GtkWidget *search_box =
     m_search_scale_bin != nullptr ? m_search_scale_bin : m_search;
 if (m_search != nullptr) {
+  // Clear any prior pixel size_request applied by position_widgets() so
+  // measuring after a DPI decrease (e.g. 150% -> 100%) or monitor change
+  // never ratchets the search entry at the larger scale's size.
+  if (m_search_scale_bin != nullptr)
+    gtk_widget_set_size_request (m_search_scale_bin, -1, -1);
   gtk_widget_set_size_request (m_search, target_search_w, -1);
   gtk_widget_measure (search_box, GTK_ORIENTATION_HORIZONTAL, -1,
                       &search_min_w, &search_nat_w, nullptr, nullptr);
@@ -990,13 +995,10 @@ if (m_search != nullptr) {
   gtk_widget_measure (search_box, GTK_ORIENTATION_VERTICAL, measure_w,
                       &search_min_h, &search_nat_h, nullptr, nullptr);
 }
-static int s_last_valid_search_h = 0;
-if (search_nat_h > 0)
-  s_last_valid_search_h = search_nat_h;
+const int fallback_search_h =
+    std::max (1, static_cast<int> (std::lround (56.0 * search_resid)));
 int search_w = std::max ({scaled_target_search_w, search_min_w, search_nat_w});
-int search_h = search_nat_h > 0
-                   ? search_nat_h
-                   : (s_last_valid_search_h > 0 ? s_last_valid_search_h : 56);
+int search_h = search_nat_h > 0 ? search_nat_h : fallback_search_h;
 m_placed_scale = scale;
 m_placed_search_h = search_h;
 int search_total = search_h * scale;
@@ -1508,6 +1510,13 @@ set_hover (-1, true, false);
 reset_drag_state (false);
 close_window_slot_context_menu ();
 
+if (m_monitor != nullptr && !is_valid_monitor (m_monitor)) {
+  // This view's monitor disconnected (e.g. secondary display unplugged while
+  // Overview was open); hide cleanly instead of silently migrating onto
+  // another monitor before prune_disconnected_views() tears it down.
+  finish_hide ();
+  return;
+}
 HMONITOR monitor = resolve_monitor ();
 m_monitor = monitor;
 MONITORINFO mi {};

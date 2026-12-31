@@ -252,6 +252,9 @@ overview_subclass_wndproc (HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
       }
     }
   }
+  if (msg == 0x02E0u /* WM_DPICHANGED */) {
+    winome::monitor_manager_notify_dpi_changed ();
+  }
   if (v != nullptr && is_overview_ime_activation_message (msg, wParam) &&
       v->can_auto_focus_overview_search ()) {
     const bool was_dormant =

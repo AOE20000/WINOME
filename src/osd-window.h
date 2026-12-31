@@ -121,6 +121,35 @@ inline bool osd_should_suppress_local_write(int64_t now_us,
   return (now_us - last_local_write_us) < window_us;
 }
 
+// Suppresses spontaneous system-worker Volume/Brightness OSD popups during
+// shell startup (initial WASAPI/WMI endpoint attach) and briefly after a
+// display hot-plug/unplug transition (when removing an HDMI/DP monitor removes
+// its audio endpoint and triggers a transient Windows default-device volume
+// notification). Explicit user actions (panel scroll/click, hotkeys) bypass
+// this helper and still display immediately.
+inline bool osd_should_suppress_spontaneous_event(
+    int64_t now_us,
+    int64_t first_status_us,
+    int64_t last_topology_change_us,
+    int64_t last_audio_dev_change_us = 0,
+    int64_t startup_grace_us = 2500000,
+    int64_t topology_grace_us = 2000000,
+    int64_t audio_dev_grace_us = 2000000) {
+  if (first_status_us <= 0 || now_us < first_status_us ||
+      (now_us - first_status_us) < startup_grace_us) {
+    return true;
+  }
+  if (last_topology_change_us > 0 && now_us >= last_topology_change_us &&
+      (now_us - last_topology_change_us) < topology_grace_us) {
+    return true;
+  }
+  if (last_audio_dev_change_us > 0 && now_us >= last_audio_dev_change_us &&
+      (now_us - last_audio_dev_change_us) < audio_dev_grace_us) {
+    return true;
+  }
+  return false;
+}
+
 // Pure decision helper for workspace-switch OSD tracking:
 // Updates @tracked_index in place and returns true iff the Workspace OSD
 // should be displayed for this transition. Keeping @tracked_index synced to

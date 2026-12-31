@@ -169,4 +169,21 @@ double winome_ui_scale_bin_get_scale(GtkWidget* bin);
 // Returns the applied residual scale.
 double winome_ui_scale_bin_sync_for_monitor(GtkWidget* bin, HMONITOR mon);
 
+// Pin @bin to always follow the Windows OS primary monitor (e.g. primary top
+// bar), preventing transient DPI leakage if a hot-unplug relocates windows.
+void winome_ui_scale_bin_set_track_primary(GtkWidget* bin, bool track_primary);
+
+// Register an optional notification callback invoked whenever @bin's applied
+// residual scale actually changes (via notify::scale-factor, WM_DPICHANGED, or
+// topology convergence).
+void winome_ui_scale_bin_set_change_callback(
+    GtkWidget* bin,
+    void (*cb)(GtkWidget* bin, double new_scale, gpointer user_data),
+    gpointer user_data);
+
+// Re-synchronize every live WinomeUiScaleBin (including hidden Overview views
+// and closed popovers) against its current monitor's live DPI and tablet mode.
+// Returns true if at least one live container changed scale.
+bool ui_scale_sync_all_live_bins();
+
 }  // namespace winome

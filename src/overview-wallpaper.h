@@ -112,6 +112,17 @@ void start_workspace_wallpapers_refresh_async (bool force_decode,
 void schedule_open_wallpaper_validate_async (guint delay_ms);
 void start_wallpaper_prewarm_async (void);
 
+// Pure helper (unit-tested in winome-tests): prevent secondary monitors from
+// overwriting the primary fallback wallpaper asset once a primary fallback
+// exists (avoids flashing Monitor 2's wallpaper on Monitor 1 during hot-unplug).
+inline bool should_update_primary_fallback_wallpaper(
+    bool is_primary, bool has_existing_fallback) {
+  return is_primary || !has_existing_fallback;
+}
+
+void overview_wallpaper_prune_disconnected_monitors (
+    const std::vector<HMONITOR> &live_monitors);
+
 gint64 overview_wallpaper_last_validated_us (void);
 void overview_wallpaper_check_files_stat_changed (void);
 

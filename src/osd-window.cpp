@@ -669,16 +669,25 @@ measure_active_mode_size (int* out_w, int* out_h)
   *out_h = std::max (nat_h, min_h);
 }
 
-void
+bool
 osd_present (bool ensure_visible = true)
 {
   if (g_window == nullptr || g_mode == OsdMode::None)
-    return;
+    return false;
 
   const UnifiedOsdMetrics& m = osd_metrics ();
   HMONITOR mon = g_osd_monitor != nullptr
                      ? g_osd_monitor
                      : monitor_manager_active_monitor ();
+  MONITORINFO mi{};
+  mi.cbSize = sizeof (mi);
+  if (mon == nullptr || !GetMonitorInfoW (mon, &mi)) {
+    mon = monitor_manager_os_primary_monitor ();
+    if (mon == nullptr || !GetMonitorInfoW (mon, &mi))
+      return false;
+    g_osd_monitor = mon;
+  }
+
   const double resid =
       (g_osd_scale_bin != nullptr)
           ? winome_ui_scale_bin_sync_for_monitor (g_osd_scale_bin, mon)
@@ -703,12 +712,7 @@ osd_present (bool ensure_visible = true)
   if (!gtk_widget_get_realized (g_window))
     gtk_widget_realize (g_window);
   if (g_hwnd == nullptr || !IsWindow (g_hwnd))
-    return;
-
-  MONITORINFO mi{};
-  mi.cbSize = sizeof (mi);
-  if (mon == nullptr || !GetMonitorInfoW (mon, &mi))
-    return;
+    return false;
 
   const int scale = std::max (1, gtk_widget_get_scale_factor (g_window));
   const RECT want = compute_osd_hwnd_rect (
@@ -769,6 +773,7 @@ osd_present (bool ensure_visible = true)
         ensure_visible, /*activate=*/false, shell_layer_sub::kL2Osd,
         /*bump_activation=*/ensure_visible);
   }
+  return true;
 }
 
 gboolean
@@ -1102,7 +1107,8 @@ osd_show_media (const char* icon_name,
     animate_level_to (level, already_media);
 
   g_osd_monitor = monitor_manager_active_monitor ();
-  osd_present (false);
+  if (!osd_present (false))
+    return;
   if (!gtk_widget_get_visible (g_window))
     gtk_widget_set_visible (g_window, TRUE);
   osd_present (true);
@@ -1180,7 +1186,8 @@ osd_show_workspace (HMONITOR monitor, int count, int active)
   gtk_widget_set_visible (g_media_box, FALSE);
   gtk_widget_set_visible (g_ws_area, TRUE);
 
-  osd_present (false);
+  if (!osd_present (false))
+    return;
   if (!gtk_widget_get_visible (g_window))
     gtk_widget_set_visible (g_window, TRUE);
   osd_present (true);

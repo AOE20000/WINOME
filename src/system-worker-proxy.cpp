@@ -8,6 +8,7 @@
 #include "system-worker-proxy.h"
 
 #include "i18n.h"
+#include "monitor-manager.h"
 #include "notifications.h"
 #include "osd-window.h"
 #include "perf-metrics.h"
@@ -60,6 +61,8 @@ struct SystemCache {
 
   bool bright_ok = false;
   double bright = 0.5;
+  int64_t first_status_us = 0;
+  int64_t last_audio_dev_change_us = 0;
   int64_t bright_ready_us = 0;
   int64_t last_local_vol_write_us = 0;
   int64_t last_local_bright_write_us = 0;
@@ -280,6 +283,8 @@ void apply_status_event(const std::string& data) {
     const bool first = !c.has_status;
     c.has_status = true;
     const int64_t now_us = g_get_monotonic_time();
+    if (first || c.first_status_us <= 0)
+      c.first_status_us = now_us;
 
     const bool prev_vol_ok = c.vol_ok;
     const double prev_vol = c.vol;
@@ -354,10 +359,14 @@ void apply_status_event(const std::string& data) {
     if (winome::worker_json_get_raw(data, "wifi", &wifi_raw))
       parse_wifi_status_json(wifi_raw, &c.wifi, &c.wifi_ok);
 
-    bool ev_vol = false, ev_wifi = false, ev_bright = false;
+    bool ev_vol = false, ev_audio_dev = false, ev_wifi = false, ev_bright = false;
     (void)winome::worker_json_get_bool(data, "ev_vol", &ev_vol);
+    (void)winome::worker_json_get_bool(data, "ev_audio_dev", &ev_audio_dev);
     (void)winome::worker_json_get_bool(data, "ev_wifi", &ev_wifi);
     (void)winome::worker_json_get_bool(data, "ev_bright", &ev_bright);
+
+    if (ev_audio_dev)
+      c.last_audio_dev_change_us = now_us;
 
     if (!prev_bright_ok && c.bright_ok)
       c.bright_ready_us = now_us;
@@ -367,7 +376,7 @@ void apply_status_event(const std::string& data) {
     const bool bright_changed =
         c.bright_ok && (std::abs(c.bright - prev_bright) > 0.002);
 
-    fire_vol = first || ev_vol || vol_changed;
+    fire_vol = first || ev_vol || ev_audio_dev || vol_changed;
     fire_wifi = first || ev_wifi ||
                 ((c.wifi.connected != FALSE) != prev_wifi_conn) ||
                 ((c.wifi.enabled != FALSE) != prev_wifi_en);
@@ -376,15 +385,27 @@ void apply_status_event(const std::string& data) {
 
     // Pure state-driven Media OSD (no keyboard/HID hooks): trigger on external
     // WASAPI volume/mute events and WMI brightness changes, skipping initial
-    // startup snapshots and brief Quick Settings slider writeback windows.
-    if (!first && prev_vol_ok && c.vol_ok && (vol_changed || ev_vol) &&
+    // startup stabilization, display hot-unplug / audio-endpoint device churn,
+    // and brief Quick Settings slider writeback windows.
+    const bool suppress_vol_spontaneous =
+        ev_audio_dev ||
+        winome::osd_should_suppress_spontaneous_event(
+            now_us, c.first_status_us,
+            winome::monitor_manager_last_topology_change_us(),
+            c.last_audio_dev_change_us);
+    const bool suppress_bright_spontaneous =
+        winome::osd_should_suppress_spontaneous_event(
+            now_us, c.first_status_us,
+            winome::monitor_manager_last_topology_change_us());
+    if (!first && !suppress_vol_spontaneous && prev_vol_ok && c.vol_ok &&
+        (vol_changed || ev_vol) &&
         !winome::osd_should_suppress_local_write(now_us,
                                                  c.last_local_vol_write_us)) {
       show_vol_osd = true;
       vol_osd_level = c.vol;
       vol_osd_muted = c.muted;
     }
-    if (!first && prev_bright_ok && c.bright_ok &&
+    if (!first && !suppress_bright_spontaneous && prev_bright_ok && c.bright_ok &&
         (bright_changed ||
          (ev_bright && (now_us - c.bright_ready_us) > 600000)) &&
         !winome::osd_should_suppress_local_write(

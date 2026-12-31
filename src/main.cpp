@@ -56,6 +56,7 @@
 #include "fullscreen-watcher.h"
 #include "hot-corner.h"
 #include "monitor-manager.h"
+#include "ui-scale.h"
 #include "notifications.h"
 #include "settings-window.h"
 #include "systray.h"
@@ -965,6 +966,9 @@ position_panel (GtkWidget *panel)
       g_primary_monitor = os_mi.rcMonitor;
       save_recovery_workarea (g_primary_monitor);
     }
+    winome::ui_scale_refresh_tablet_mode ();
+    winome::ui_scale_sync_all_live_bins ();
+    winome_shell_panel_sync_scale_all ();
     winome::reset_workarea_assert_guard ();
     winome::reassert_panel_workarea_now ();
     winome::hot_corner_refresh_bounds ();
@@ -990,11 +994,16 @@ position_panel (GtkWidget *panel)
       g_primary_monitor = os_mi.rcMonitor;
       save_recovery_workarea (g_primary_monitor);
     }
+    winome::ui_scale_refresh_tablet_mode ();
+    winome::ui_scale_sync_all_live_bins ();
+    winome_shell_panel_sync_scale_all ();
     winome::reassert_panel_workarea_now ();
     winome::hot_corner_refresh_bounds ();
     winome::evaluate_fullscreen_state ();
     g_timeout_add (250, pin_shell_windows, nullptr);
   };
+  mm_cbs.on_topology_pre_hide_disconnected =
+      winome::overview_hide_disconnected_views_now;
   winome::monitor_manager_init (hwnd, mm_cbs);
   if (g_primary_monitor.right > g_primary_monitor.left)
     save_recovery_workarea (g_primary_monitor);

@@ -2014,6 +2014,34 @@ overview_check_wallpaper_files_stat_changed (void)
 }
 
 void
+overview_hide_disconnected_views_now (
+    const std::vector<HMONITOR> &live_monitors)
+{
+  overview_wallpaper_prune_disconnected_monitors (live_monitors);
+  for (auto &up : g_views) {
+    if (!up)
+      continue;
+    const bool present =
+        std::find (live_monitors.begin (), live_monitors.end (),
+                   up->m_monitor) != live_monitors.end ();
+    if (present)
+      continue;
+    if (HWND dh = up->dcomp_hwnd (); dh != nullptr && IsWindow (dh)) {
+      set_hwnd_cloaked (dh, true);
+      ShowWindow (dh, SW_HIDE);
+    }
+    if (HWND lh = up->live_wp_hwnd (); lh != nullptr && IsWindow (lh)) {
+      set_hwnd_cloaked (lh, true);
+      ShowWindow (lh, SW_HIDE);
+    }
+    if (up->m_hwnd != nullptr && IsWindow (up->m_hwnd)) {
+      set_hwnd_cloaked (up->m_hwnd, true);
+      ShowWindow (up->m_hwnd, SW_HIDE);
+    }
+  }
+}
+
+void
 overview_reposition (void)
 {
   prune_disconnected_views ();

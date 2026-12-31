@@ -2,6 +2,7 @@
 // Copyright (C) 2026 WINOME contributors
 
 #include "test-harness.h"
+#include "overview-wallpaper.h"
 
 namespace winome_test {
 
@@ -3613,6 +3614,110 @@ static void test_media_osd_and_flyouts_inline() {
 
 }
 
+void test_monitor_unplug_topology_and_fallback() {
+  // 1) Topology convergence checks monitor count, HMONITOR identity, DPI,
+  //    geometry, device name, and tablet mode.
+  winome::MonitorDescriptor m1{};
+  m1.hmonitor = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x1001));
+  m1.monitor_rect = RECT{0, 0, 1920, 1080};
+  m1.dpi_x = 96;
+  m1.dpi_y = 96;
+  m1.is_primary = true;
+  m1.device_name = L"\\\\.\\DISPLAY1";
+
+  winome::MonitorDescriptor m2{};
+  m2.hmonitor = reinterpret_cast<HMONITOR>(static_cast<uintptr_t>(0x1002));
+  m2.monitor_rect = RECT{-9, 1080, 1527, 3128};
+  m2.dpi_x = 144;
+  m2.dpi_y = 144;
+  m2.is_primary = false;
+  m2.device_name = L"\\\\.\\DISPLAY2";
+
+  std::vector<winome::MonitorDescriptor> dual = {m1, m2};
+  std::vector<winome::MonitorDescriptor> single = {m1};
+  CHECK(winome::monitor_topology_converged(dual, dual, false, false));
+  CHECK(!winome::monitor_topology_converged(dual, single, false, false));
+  CHECK(!winome::monitor_topology_converged(single, single, true, false));
+
+  // Transient DPI drift (Monitor 1 briefly reporting Monitor 2's 144 DPI) must
+  // NOT report converged against the settled 96 DPI sample.
+  winome::MonitorDescriptor m1_transient = m1;
+  m1_transient.dpi_x = 144;
+  m1_transient.dpi_y = 144;
+  std::vector<winome::MonitorDescriptor> single_transient = {m1_transient};
+  CHECK(!winome::monitor_topology_converged(single_transient, single, false, false));
+
+  // 2) Secondary monitor must NEVER overwrite an existing primary fallback
+  //    wallpaper asset (Item #74).
+  CHECK(winome::should_update_primary_fallback_wallpaper(true, false));
+  CHECK(winome::should_update_primary_fallback_wallpaper(true, true));
+  CHECK(winome::should_update_primary_fallback_wallpaper(false, false));
+  CHECK(!winome::should_update_primary_fallback_wallpaper(false, true));
+
+  // 3) Settled Monitor 1 (96 DPI, desktop mode) must evaluate to exact 1.0x
+  //    residual scale and 32px physical panel height even after unplugging a
+  //    150% DPI external touch display.
+  const winome::MonitorUiScale s1 =
+      winome::compute_monitor_ui_scale(96, 1, false);
+  CHECK(std::fabs(s1.residual_scale - 1.0) < 0.001);
+  CHECK(winome::compute_fractional_panel_height_px(32, s1) == 32);
+
+  // 4) Hot-corner exit hysteresis: staying in corner past cooldown and leaving
+  //    with boundary micro-jitter (5->6->5) must NOT re-trigger until cursor
+  //    exits the wider 32px exit barrier.
+  winome::HotCornerMonitor hc_mons[1] = {
+      {m1.hmonitor, RECT{0, 0, 1920, 1080}},
+  };
+  bool trig = false;
+  int st = winome::hot_corner_step_state(0, 0, hc_mons, 1, -1, 5, 32, &trig);
+  CHECK(st == 0 && trig);
+  // Unclamped negative WH_MOUSE_LL edge overshoot (-2, -1) while resting in
+  // the top-left corner MUST clamp to (0, 0) and stay latched (never reset to
+  // -1 so leaving later via (1, 1) does not re-trigger and close Overview!).
+  st = winome::hot_corner_step_state(-2, -1, hc_mons, 1, st, 5, 32, &trig);
+  CHECK(st == 0 && !trig);
+  st = winome::hot_corner_step_state(1, 1, hc_mons, 1, st, 5, 32, &trig);
+  CHECK(st == 0 && !trig);
+  // Move to (6, 2) -> still inside 32px exit zone, stays latched, no trigger.
+  st = winome::hot_corner_step_state(6, 2, hc_mons, 1, st, 5, 32, &trig);
+  CHECK(st == 0 && !trig);
+  // Bounce back to (4, 3) -> still latched, MUST NOT re-trigger & close Overview!
+  st = winome::hot_corner_step_state(4, 3, hc_mons, 1, st, 5, 32, &trig);
+  CHECK(st == 0 && !trig);
+  // Clearly exit past 32px -> unlatches to -1, no trigger.
+  st = winome::hot_corner_step_state(40, 2, hc_mons, 1, st, 5, 32, &trig);
+  CHECK(st == -1 && !trig);
+  // Deliberate return to (0, 0) -> triggers toggle cleanly.
+  st = winome::hot_corner_step_state(0, 0, hc_mons, 1, st, 5, 32, &trig);
+  CHECK(st == 0 && trig);
+
+  // 5) Spontaneous Volume/Brightness OSD suppression during startup grace,
+  //    display hot-unplug, and audio device topology changes (IMMNotificationClient).
+  const int64_t t0 = 100000000LL;
+  CHECK(winome::osd_should_suppress_spontaneous_event(t0 + 500000, t0, 0, 0));
+  CHECK(!winome::osd_should_suppress_spontaneous_event(t0 + 3000000, t0, 0, 0));
+  CHECK(winome::osd_should_suppress_spontaneous_event(
+      t0 + 5000000, t0, t0 + 4500000, 0));
+  CHECK(!winome::osd_should_suppress_spontaneous_event(
+      t0 + 7500000, t0, t0 + 4500000, 0));
+  CHECK(winome::osd_should_suppress_spontaneous_event(
+      t0 + 9000000, t0, 0, t0 + 8500000));
+  CHECK(!winome::osd_should_suppress_spontaneous_event(
+      t0 + 12000000, t0, 0, t0 + 8500000));
+
+  // 6) Taskbar ABM_SETSTATE(ABS_AUTOHIDE) post-clear edge re-probe guard.
+  CHECK(winome::should_apply_autohide_after_edge_reprobe(
+      false, false, false, false));
+  CHECK(!winome::should_apply_autohide_after_edge_reprobe(
+      true, false, false, false));
+  CHECK(!winome::should_apply_autohide_after_edge_reprobe(
+      false, true, false, false));
+  CHECK(!winome::should_apply_autohide_after_edge_reprobe(
+      false, false, true, false));
+  CHECK(!winome::should_apply_autohide_after_edge_reprobe(
+      false, false, false, true));
+}
+
 void run_shell_and_system_tests() {
   test_wifi_ssid_decoding();
   test_wifi_profile_xml();
@@ -3641,6 +3746,7 @@ void run_shell_and_system_tests() {
   test_independent_per_monitor_workspace_engine();
   test_shell_workarea_and_panel_inline();
   test_media_osd_and_flyouts_inline();
+  test_monitor_unplug_topology_and_fallback();
 }
 
 }  // namespace winome_test

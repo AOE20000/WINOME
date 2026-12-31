@@ -1706,8 +1706,31 @@ void OverviewView::on_desktop_changed (HMONITOR monitor, int count, int active_i
 
 void OverviewView::reposition_view ()
 {
-  if (m_window == nullptr || !gtk_widget_get_visible (m_window))
+  if (m_window == nullptr)
     return;
+  if (!gtk_widget_get_visible (m_window)) {
+    // Keep hidden Overview views synchronized with live monitor DPI/rect so
+    // the very first frame after a monitor hot-unplug never flashes stale scale.
+    HMONITOR mon = (m_monitor != nullptr) ? m_monitor : resolve_monitor ();
+    if (mon != nullptr) {
+      if (m_dash_scale_bin != nullptr)
+        winome::winome_ui_scale_bin_sync_for_monitor (m_dash_scale_bin, mon);
+      if (m_search_scale_bin != nullptr)
+        winome::winome_ui_scale_bin_sync_for_monitor (m_search_scale_bin, mon);
+      if (m_search_view_scale_bin != nullptr) {
+        winome::winome_ui_scale_bin_sync_for_monitor (m_search_view_scale_bin,
+                                                      mon);
+      }
+      MONITORINFO mi{};
+      mi.cbSize = sizeof (mi);
+      if (GetMonitorInfoW (mon, &mi)) {
+        const int panel_h = resolve_panel_inset ();
+        m_panel_height = panel_h;
+        m_want_hwnd_rect = compute_overview_hwnd_rect (mi.rcMonitor, panel_h);
+      }
+    }
+    return;
+  }
   if (!m_placed) {
     if (!overview_active ())
       finish_hide ();

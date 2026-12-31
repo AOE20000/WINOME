@@ -2397,6 +2397,8 @@ struct VolumeMonitorState {
   std::vector<VolumeListenerEntry> listeners;
   std::atomic<bool> notify_queued{false};
   std::atomic<bool> rebind_queued{false};
+  std::atomic<bool> last_change_from_endpoint{false};
+  std::atomic<bool> last_change_from_device{false};
   bool started = false;
   IMMDeviceEnumerator* enumerator = nullptr;
   IAudioEndpointVolume* bound_volume = nullptr;
@@ -2448,6 +2450,7 @@ gboolean idle_rebind_default_endpoint(gpointer G_GNUC_UNUSED data) {
     if (g_vol_mon.started)
       rebind_default_endpoint_locked();
   }
+  g_vol_mon.last_change_from_device.store(true, std::memory_order_release);
   queue_volume_changed_notification();
   return G_SOURCE_REMOVE;
 }
@@ -2485,6 +2488,7 @@ class EndpointVolumeCallbackImpl final : public IAudioEndpointVolumeCallback {
   }
   HRESULT STDMETHODCALLTYPE OnNotify(
       AUDIO_VOLUME_NOTIFICATION_DATA* pNotify G_GNUC_UNUSED) override {
+    g_vol_mon.last_change_from_endpoint.store(true, std::memory_order_release);
     queue_volume_changed_notification();
     return S_OK;
   }
@@ -2518,16 +2522,19 @@ class DeviceNotificationClientImpl final : public IMMNotificationClient {
   HRESULT STDMETHODCALLTYPE OnDeviceStateChanged(
       LPCWSTR pwstrDeviceId G_GNUC_UNUSED,
       DWORD dwNewState G_GNUC_UNUSED) override {
+    g_vol_mon.last_change_from_device.store(true, std::memory_order_release);
     queue_rebind_default_endpoint();
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnDeviceAdded(
       LPCWSTR pwstrDeviceId G_GNUC_UNUSED) override {
+    g_vol_mon.last_change_from_device.store(true, std::memory_order_release);
     queue_volume_changed_notification();
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnDeviceRemoved(
       LPCWSTR pwstrDeviceId G_GNUC_UNUSED) override {
+    g_vol_mon.last_change_from_device.store(true, std::memory_order_release);
     queue_volume_changed_notification();
     return S_OK;
   }
@@ -2535,8 +2542,10 @@ class DeviceNotificationClientImpl final : public IMMNotificationClient {
       EDataFlow flow,
       ERole role,
       LPCWSTR pwstrDeviceId G_GNUC_UNUSED) override {
-    if (flow == eRender && role == eConsole)
+    if (flow == eRender && role == eConsole) {
+      g_vol_mon.last_change_from_device.store(true, std::memory_order_release);
       queue_rebind_default_endpoint();
+    }
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE OnPropertyValueChanged(
@@ -2587,6 +2596,8 @@ void start_volume_monitor() {
   std::lock_guard<std::mutex> lock(g_vol_mon.mu);
   if (g_vol_mon.started)
     return;
+  g_vol_mon.last_change_from_endpoint.store(false, std::memory_order_release);
+  g_vol_mon.last_change_from_device.store(false, std::memory_order_release);
   IMMDeviceEnumerator* enumerator = get_device_enumerator();
   if (enumerator == nullptr)
     return;
@@ -2641,6 +2652,16 @@ void remove_volume_listener(VolumeChangedCallback cb, void* user_data) {
                        return e.cb == cb && e.user_data == user_data;
                      }),
       g_vol_mon.listeners.end());
+}
+
+bool consume_volume_endpoint_notify_flag() {
+  return g_vol_mon.last_change_from_endpoint.exchange(false,
+                                                      std::memory_order_acq_rel);
+}
+
+bool consume_audio_device_change_flag() {
+  return g_vol_mon.last_change_from_device.exchange(false,
+                                                    std::memory_order_acq_rel);
 }
 
 bool trigger_windows_time_resync_async() {

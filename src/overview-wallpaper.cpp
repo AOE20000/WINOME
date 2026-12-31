@@ -1109,33 +1109,38 @@ load_wallpapers_sync_for_monitor (HMONITOR monitor,
         winome::format_guid_braced_upper (guids[i]), mon_id};
     upsert_workspace_wallpaper_slot (wkey, rw, asset);
     if (static_cast<int> (i) == safe_active) {
-      g_fallback_wallpaper_asset = asset;
-      g_fallback_wallpaper_resolved = rw;
-      const bool has_stat = (asset && asset->key.valid);
-      const FILETIME cur_mtime = has_stat ? asset->key.mtime : FILETIME{};
-      const uint64_t cur_size = has_stat ? asset->key.size : 0;
-      const bool wp_diff =
-          !g_has_emitted_wp_baseline ||
-          rw.kind != g_last_emitted_wp_kind ||
-          rw.path != g_last_emitted_wp_path ||
-          rw.color_rgb != g_last_emitted_wp_color ||
-          (has_stat &&
-           (cur_mtime.dwLowDateTime != g_last_emitted_wp_mtime.dwLowDateTime ||
-            cur_mtime.dwHighDateTime != g_last_emitted_wp_mtime.dwHighDateTime ||
-            cur_size != g_last_emitted_wp_size));
-      const bool was_initialized = g_has_emitted_wp_baseline;
-      g_has_emitted_wp_baseline = true;
-      g_last_emitted_wp_kind = rw.kind;
-      g_last_emitted_wp_path = rw.path;
-      g_last_emitted_wp_color = rw.color_rgb;
-      g_last_emitted_wp_mtime = cur_mtime;
-      g_last_emitted_wp_size = cur_size;
-      const std::string wp_utf8 = wide_to_utf8 (rw.path);
-      if (!was_initialized) {
-        winome::plugin_host_set_wallpaper_context (wp_utf8);
-      } else if (wp_diff) {
-        winome::plugin_host_emit_wallpaper_changed (
-            wide_to_utf8 (mon_id), wp_utf8, rw.color_rgb);
+      if (should_update_primary_fallback_wallpaper (
+              is_primary, g_fallback_wallpaper_asset != nullptr)) {
+        g_fallback_wallpaper_asset = asset;
+        g_fallback_wallpaper_resolved = rw;
+      }
+      if (is_primary) {
+        const bool has_stat = (asset && asset->key.valid);
+        const FILETIME cur_mtime = has_stat ? asset->key.mtime : FILETIME{};
+        const uint64_t cur_size = has_stat ? asset->key.size : 0;
+        const bool wp_diff =
+            !g_has_emitted_wp_baseline ||
+            rw.kind != g_last_emitted_wp_kind ||
+            rw.path != g_last_emitted_wp_path ||
+            rw.color_rgb != g_last_emitted_wp_color ||
+            (has_stat &&
+             (cur_mtime.dwLowDateTime != g_last_emitted_wp_mtime.dwLowDateTime ||
+              cur_mtime.dwHighDateTime != g_last_emitted_wp_mtime.dwHighDateTime ||
+              cur_size != g_last_emitted_wp_size));
+        const bool was_initialized = g_has_emitted_wp_baseline;
+        g_has_emitted_wp_baseline = true;
+        g_last_emitted_wp_kind = rw.kind;
+        g_last_emitted_wp_path = rw.path;
+        g_last_emitted_wp_color = rw.color_rgb;
+        g_last_emitted_wp_mtime = cur_mtime;
+        g_last_emitted_wp_size = cur_size;
+        const std::string wp_utf8 = wide_to_utf8 (rw.path);
+        if (!was_initialized) {
+          winome::plugin_host_set_wallpaper_context (wp_utf8);
+        } else if (wp_diff) {
+          winome::plugin_host_emit_wallpaper_changed (
+              wide_to_utf8 (mon_id), wp_utf8, rw.color_rgb);
+        }
       }
     }
   }
@@ -1156,6 +1161,7 @@ struct AsyncMonitorResolvedBatch {
 struct AsyncWallpaperBatchResult {
   std::shared_ptr<std::atomic<bool>> alive;
   uint64_t seq = 0;
+  uint64_t topology_gen = 0;
   bool force_decode = false;
   bool only_if_changed = false;
   std::vector<std::unique_ptr<DecodedWallpaperBytes>> decoded;
@@ -1238,6 +1244,14 @@ on_async_wallpaper_batch_ready (gpointer user_data)
     return G_SOURCE_REMOVE;
   }
   if (alive && wp_is_initialized () &&
+      res->topology_gen != 0 &&
+      res->topology_gen != winome::monitor_manager_topology_generation ()) {
+    // Discard stale wallpaper batch started before a display hot-plug/unplug
+    // so Monitor 2's wallpaper can never leak back onto the new topology.
+    start_workspace_wallpapers_refresh_async (false, false);
+    return G_SOURCE_REMOVE;
+  }
+  if (alive && wp_is_initialized () &&
       res->seq >= g_wallpaper_batch_committed_seq) {
     if (res->seq > g_wallpaper_batch_committed_seq)
       g_wallpaper_batch_committed_seq = res->seq;
@@ -1290,10 +1304,15 @@ on_async_wallpaper_batch_ready (gpointer user_data)
         if (upsert_workspace_wallpaper_slot (wkey, rw, asset))
           any_changed = true;
         if (static_cast<int> (i) == safe_active) {
-          g_fallback_wallpaper_asset = asset;
-          g_fallback_wallpaper_resolved = rw;
-          if (!have_primary_wp ||
-              (primary_mon != nullptr && mb.monitor == primary_mon)) {
+          const bool is_primary_mon =
+              (primary_mon == nullptr || mb.monitor == nullptr ||
+               mb.monitor == primary_mon || res->monitors.size () == 1);
+          if (should_update_primary_fallback_wallpaper (
+                  is_primary_mon, g_fallback_wallpaper_asset != nullptr)) {
+            g_fallback_wallpaper_asset = asset;
+            g_fallback_wallpaper_resolved = rw;
+          }
+          if (!have_primary_wp || is_primary_mon) {
             have_primary_wp = true;
             primary_wp_mon_id = mb.monitor_id;
             primary_wp_resolved = rw;
@@ -1429,11 +1448,13 @@ start_workspace_wallpapers_refresh_async (bool force_decode,
   }
 
   const HMONITOR primary_mon_hint = winome::monitor_manager_primary_monitor ();
+  const uint64_t start_topology_gen =
+      winome::monitor_manager_topology_generation ();
   
   std::thread ([alive, specs = std::move (specs),
                 cached_keys = std::move (cached_keys), primary_mon_hint,
-                target_w, target_h, span_w, span_h, force_decode,
-                only_if_changed] () mutable {
+                start_topology_gen, target_w, target_h, span_w, span_h,
+                force_decode, only_if_changed] () mutable {
     struct RefreshResetGuard {
       ~RefreshResetGuard () {
         g_wallpaper_refresh_in_flight.store (false, std::memory_order_release);
@@ -1448,6 +1469,7 @@ start_workspace_wallpapers_refresh_async (bool force_decode,
     auto batch = std::make_unique<AsyncWallpaperBatchResult> ();
     batch->alive = alive;
     batch->seq = g_wallpaper_batch_next_seq.fetch_add (1, std::memory_order_acq_rel) + 1;
+    batch->topology_gen = start_topology_gen;
     batch->force_decode = force_decode;
     batch->only_if_changed = only_if_changed;
 
@@ -1595,6 +1617,21 @@ overview_fallback_wallpaper_resolved (void)
 }
 
 void
+overview_wallpaper_prune_disconnected_monitors (
+    const std::vector<HMONITOR> &live_monitors)
+{
+  for (auto it = g_monitor_ids.begin (); it != g_monitor_ids.end ();) {
+    const bool keep =
+        std::find (live_monitors.begin (), live_monitors.end (), it->first) !=
+        live_monitors.end ();
+    if (!keep)
+      it = g_monitor_ids.erase (it);
+    else
+      ++it;
+  }
+}
+
+void
 overview_wallpaper_check_files_stat_changed (void)
 {
   if (!wp_alive_token () || !wp_is_initialized () || wp_any_view_animating () ||
@@ -1602,28 +1639,34 @@ overview_wallpaper_check_files_stat_changed (void)
     return;
   }
 
+  static std::wstring s_themes_base;
   static std::wstring s_transcoded_main;
   static std::wstring s_transcoded_000;
   static std::wstring s_cached_image;
+  static int s_cached_sw = 0;
+  static int s_cached_sh = 0;
   static bool s_paths_init = false;
   if (!s_paths_init) {
     s_paths_init = true;
     wchar_t appdata[MAX_PATH] = {};
     const DWORD len = GetEnvironmentVariableW (L"APPDATA", appdata, MAX_PATH);
     if (len > 0 && len < MAX_PATH - 48) {
-      std::wstring base =
+      s_themes_base =
           std::wstring (appdata) + L"\\Microsoft\\Windows\\Themes\\";
-      s_transcoded_main = base + L"TranscodedWallpaper";
-      s_transcoded_000 = base + L"Transcoded_000";
-      const int sw = GetSystemMetrics (SM_CXSCREEN);
-      const int sh = GetSystemMetrics (SM_CYSCREEN);
-      if (sw > 0 && sh > 0) {
-        wchar_t ci[96]{};
-        std::swprintf (ci, sizeof (ci) / sizeof (ci[0]),
-                       L"CachedFiles\\CachedImage_%d_%d_POS4.jpg", sw, sh);
-        s_cached_image = base + ci;
-      }
+      s_transcoded_main = s_themes_base + L"TranscodedWallpaper";
+      s_transcoded_000 = s_themes_base + L"Transcoded_000";
     }
+  }
+  const int cur_sw = GetSystemMetrics (SM_CXSCREEN);
+  const int cur_sh = GetSystemMetrics (SM_CYSCREEN);
+  if (!s_themes_base.empty () && cur_sw > 0 && cur_sh > 0 &&
+      (cur_sw != s_cached_sw || cur_sh != s_cached_sh)) {
+    s_cached_sw = cur_sw;
+    s_cached_sh = cur_sh;
+    wchar_t ci[96]{};
+    std::swprintf (ci, sizeof (ci) / sizeof (ci[0]),
+                   L"CachedFiles\\CachedImage_%d_%d_POS4.jpg", cur_sw, cur_sh);
+    s_cached_image = s_themes_base + ci;
   }
 
   const WallpaperStatSnap main_snap = stat_file_snap (s_transcoded_main);

@@ -788,6 +788,9 @@ LRESULT CALLBACK panel_subclass_wndproc(HWND hwnd, UINT msg, WPARAM wParam,
     }
   } else if (msg == WM_SHOWWINDOW && wParam == TRUE) {
     winome_shell_panel_queue_redraw_all();
+  } else if (msg == 0x02E0u /* WM_DPICHANGED */) {
+    monitor_manager_notify_dpi_changed();
+    winome_shell_panel_queue_redraw_all();
   } else if (msg == WM_DISPLAYCHANGE || msg == WM_DWMCOMPOSITIONCHANGED) {
     winome_shell_panel_queue_redraw_all();
   } else if (msg == WM_NCDESTROY) {

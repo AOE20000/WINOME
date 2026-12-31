@@ -68,6 +68,10 @@ struct MonitorManagerState {
   HPOWERNOTIFY display_power_notify = nullptr;
   DWORD last_display_power_state = 1;  // 0=off, 1=on, 2=dimmed
   guint display_debounce_id = 0;
+  guint settle_timer_id = 0;
+  int settle_step = 0;
+  std::vector<MonitorDescriptor> last_settled_monitors;
+  bool last_settled_tablet_mode = false;
   guint workarea_idle_id = 0;
   guint wallpaper_debounce_id = 0;
   guint theme_idle_id = 0;
@@ -611,31 +615,133 @@ gboolean idle_handle_session_lock(gpointer data) {
   return G_SOURCE_REMOVE;
 }
 
-gboolean debounce_display_change(gpointer G_GNUC_UNUSED data) {
-  g_mm.display_debounce_id = 0;
-  monitor_manager_sync();
-  if (g_mm.cbs.on_wallpaper_changed != nullptr)
-    g_mm.cbs.on_wallpaper_changed();
-  return G_SOURCE_REMOVE;
-}
-
 std::mutex g_mon_cache_mu;
 std::vector<MonitorDescriptor> g_mon_cache;
 gint64 g_mon_cache_ts_us = 0;
+std::atomic<uint64_t> g_topology_gen{1};
+std::atomic<int64_t> g_last_topology_change_us{0};
 
 void invalidate_monitor_cache() {
   std::lock_guard<std::mutex> lock(g_mon_cache_mu);
   g_mon_cache_ts_us = 0;
 }
 
+void hide_disconnected_secondary_panels_now(
+    const std::vector<MonitorDescriptor>& live) {
+  std::vector<HMONITOR> live_h;
+  live_h.reserve(live.size());
+  for (const auto& m : live)
+    live_h.push_back(m.hmonitor);
+  HMONITOR os_pri = live.empty() ? nullptr : live.front().hmonitor;
+  for (auto& slot : g_mm.secondary_panels) {
+    bool still_secondary = false;
+    if (slot.hmonitor != nullptr && slot.hmonitor != os_pri) {
+      for (size_t i = 1; i < live.size(); ++i) {
+        if (live[i].hmonitor == slot.hmonitor) {
+          still_secondary = true;
+          break;
+        }
+      }
+    }
+    if (!still_secondary && slot.hwnd != nullptr && IsWindow(slot.hwnd)) {
+      BOOL cloak = TRUE;
+      DwmSetWindowAttribute(slot.hwnd, DWMWA_CLOAK, &cloak, sizeof(cloak));
+      ShowWindow(slot.hwnd, SW_HIDE);
+    }
+  }
+  if (g_mm.cbs.on_topology_pre_hide_disconnected != nullptr)
+    g_mm.cbs.on_topology_pre_hide_disconnected(live_h);
+}
+
+gboolean topology_settle_tick_cb(gpointer G_GNUC_UNUSED data) {
+  g_mm.settle_timer_id = 0;
+  if (!g_mm.initialized)
+    return G_SOURCE_REMOVE;
+
+  invalidate_monitor_cache();
+  const bool tablet_changed = ui_scale_refresh_tablet_mode();
+  const bool cur_tablet = ui_scale_is_tablet_mode();
+  const std::vector<MonitorDescriptor> cur_mons = enumerate_monitors();
+  const bool converged = monitor_topology_converged(
+      g_mm.last_settled_monitors, cur_mons, g_mm.last_settled_tablet_mode,
+      cur_tablet);
+  const bool bins_changed = ui_scale_sync_all_live_bins();
+
+  if (!converged || tablet_changed || bins_changed) {
+    g_topology_gen.fetch_add(1, std::memory_order_acq_rel);
+    g_mm.last_settled_monitors = cur_mons;
+    g_mm.last_settled_tablet_mode = cur_tablet;
+    monitor_manager_sync();
+    if (!converged && g_mm.cbs.on_wallpaper_changed != nullptr)
+      g_mm.cbs.on_wallpaper_changed();
+    if (g_mm.settle_step < 3) {
+      ++g_mm.settle_step;
+      g_mm.settle_timer_id = g_timeout_add(400, topology_settle_tick_cb, nullptr);
+      return G_SOURCE_REMOVE;
+    }
+  } else if (g_mm.settle_step < 2) {
+    ++g_mm.settle_step;
+    g_mm.settle_timer_id = g_timeout_add(450, topology_settle_tick_cb, nullptr);
+    return G_SOURCE_REMOVE;
+  }
+
+  if (!cur_mons.empty()) {
+    const auto& pri = cur_mons.front();
+    g_print("[mon] topology converged (mons=%zu primary=%ldx%ld@%uDPI tablet=%d)\n",
+            cur_mons.size(), pri.monitor_rect.right - pri.monitor_rect.left,
+            pri.monitor_rect.bottom - pri.monitor_rect.top, pri.dpi_y,
+            cur_tablet ? 1 : 0);
+  }
+  g_mm.settle_step = 0;
+  return G_SOURCE_REMOVE;
+}
+
+gboolean debounce_display_change(gpointer G_GNUC_UNUSED data) {
+  g_mm.display_debounce_id = 0;
+  if (!g_mm.initialized)
+    return G_SOURCE_REMOVE;
+  invalidate_monitor_cache();
+  ui_scale_refresh_tablet_mode();
+  monitor_manager_sync();
+  g_mm.last_settled_monitors = enumerate_monitors();
+  g_mm.last_settled_tablet_mode = ui_scale_is_tablet_mode();
+  if (g_mm.cbs.on_wallpaper_changed != nullptr)
+    g_mm.cbs.on_wallpaper_changed();
+  if (g_mm.settle_timer_id != 0) {
+    g_source_remove(g_mm.settle_timer_id);
+    g_mm.settle_timer_id = 0;
+  }
+  g_mm.settle_step = 1;
+  g_mm.settle_timer_id = g_timeout_add(320, topology_settle_tick_cb, nullptr);
+  return G_SOURCE_REMOVE;
+}
+
+void trigger_topology_transition() {
+  if (!g_mm.initialized)
+    return;
+  g_topology_gen.fetch_add(1, std::memory_order_acq_rel);
+  g_last_topology_change_us.store(g_get_monotonic_time(),
+                                  std::memory_order_release);
+  invalidate_monitor_cache();
+  ui_scale_refresh_tablet_mode();
+  const std::vector<MonitorDescriptor> live = enumerate_monitors();
+  hide_disconnected_secondary_panels_now(live);
+  if (g_mm.settle_timer_id != 0) {
+    g_source_remove(g_mm.settle_timer_id);
+    g_mm.settle_timer_id = 0;
+  }
+  g_mm.settle_step = 0;
+  if (g_mm.display_debounce_id != 0)
+    g_source_remove(g_mm.display_debounce_id);
+  g_mm.display_debounce_id =
+      g_timeout_add(120, debounce_display_change, nullptr);
+}
+
 LRESULT CALLBACK watcher_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   switch (msg) {
     case WM_DISPLAYCHANGE:
     case WM_DPICHANGED:
-      invalidate_monitor_cache();
-      if (g_mm.display_debounce_id != 0)
-        g_source_remove(g_mm.display_debounce_id);
-      g_mm.display_debounce_id = g_timeout_add(120, debounce_display_change, nullptr);
+      trigger_topology_transition();
       return 0;
 
     case WM_SETTINGCHANGE: {
@@ -663,15 +769,13 @@ LRESULT CALLBACK watcher_wnd_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         const guint delay_ms = static_cast<guint>(std::max(100, raw_delay));
         g_mm.workarea_idle_id =
             g_timeout_add(delay_ms, idle_handle_workarea_change, nullptr);
+      } else if (wParam == 0x009Fu /* SPI_SETLOGICALDPIOVERRIDE */) {
+        monitor_manager_notify_dpi_changed();
       } else if (area != nullptr &&
                  (_wcsicmp(area, L"ConvertibleSlateMode") == 0 ||
                   _wcsicmp(area, L"UserInteractionMode") == 0)) {
         if (ui_scale_refresh_tablet_mode()) {
-          invalidate_monitor_cache();
-          if (g_mm.display_debounce_id != 0)
-            g_source_remove(g_mm.display_debounce_id);
-          g_mm.display_debounce_id =
-              g_timeout_add(120, debounce_display_change, nullptr);
+          trigger_topology_transition();
         }
       } else if (area != nullptr &&
                  (_wcsicmp(area, L"ImmersiveColorSet") == 0 ||
@@ -789,6 +893,44 @@ bool same_monitor_topology(const std::vector<MonitorDescriptor>& a,
     }
   }
   return true;
+}
+
+uint64_t monitor_manager_topology_generation() {
+  return g_topology_gen.load(std::memory_order_acquire);
+}
+
+int64_t monitor_manager_last_topology_change_us() {
+  return g_last_topology_change_us.load(std::memory_order_acquire);
+}
+
+void monitor_manager_notify_dpi_changed() {
+  if (!g_mm.initialized)
+    return;
+  g_idle_add(
+      +[](gpointer G_GNUC_UNUSED) -> gboolean {
+        if (!g_mm.initialized)
+          return G_SOURCE_REMOVE;
+        invalidate_monitor_cache();
+        const bool tablet_changed = ui_scale_refresh_tablet_mode();
+        const bool cur_tablet = ui_scale_is_tablet_mode();
+        const std::vector<MonitorDescriptor> cur_mons = enumerate_monitors();
+        const bool topology_same =
+            !g_mm.last_settled_monitors.empty() &&
+            monitor_topology_converged(g_mm.last_settled_monitors, cur_mons,
+                                       g_mm.last_settled_tablet_mode,
+                                       cur_tablet);
+        if (!topology_same || tablet_changed) {
+          trigger_topology_transition();
+        } else {
+          // A single window crossing monitors (e.g. initial placement of a
+          // secondary Overview or panel) fires WM_DPICHANGED without any
+          // global display DPI change; sync scale bins without triggering a
+          // 3-pass global topology rebuild.
+          ui_scale_sync_all_live_bins();
+        }
+        return G_SOURCE_REMOVE;
+      },
+      nullptr);
 }
 
 double monitor_manager_refresh_rate_hz(HMONITOR mon) {
@@ -960,6 +1102,7 @@ bool monitor_manager_set_shell_primary_monitor(HMONITOR mon,
   bool did_os_primary_sync = false;
   if (want_os_sync && sync_windows_os_primary_display(target_dev)) {
     did_os_primary_sync = true;
+    g_topology_gen.fetch_add(1, std::memory_order_acq_rel);
     mon = monitor_manager_primary_monitor();
     // Suppress on_display_changed inside sync here because
     // on_os_primary_display_changed() immediately below runs the full
@@ -1060,9 +1203,46 @@ void monitor_manager_sync_impl(bool emit_display_changed) {
     return;
 
   const int panel_h = resolved_panel_height();
+  const MonitorDescriptor& primary = monitors.front();
+
+  // Collect desired secondary monitors and tear down vanished (or promoted)
+  // secondary panels FIRST so Windows-relocated secondary bars (carrying the
+  // unplugged monitor's DPI/scale) are gone BEFORE primary panel/scale sync.
+  std::vector<MonitorDescriptor> secondaries;
+  for (size_t i = 1; i < monitors.size(); ++i)
+    secondaries.push_back(monitors[i]);
+
+  if (!get_config().multi_monitor_panels ||
+      g_mm.cbs.create_secondary_panel == nullptr) {
+    destroy_all_secondary_panels(/*broadcast_change=*/false);
+    secondaries.clear();
+  } else {
+    for (size_t i = 0; i < g_mm.secondary_panels.size();) {
+      bool still_present = false;
+      if (g_mm.secondary_panels[i].window != nullptr &&
+          g_mm.secondary_panels[i].hmonitor != primary.hmonitor) {
+        for (const auto& m : secondaries) {
+          if (m.hmonitor == g_mm.secondary_panels[i].hmonitor) {
+            still_present = true;
+            break;
+          }
+        }
+      }
+      if (!still_present) {
+        destroy_secondary_slot(&g_mm.secondary_panels[i]);
+        g_mm.secondary_panels.erase(g_mm.secondary_panels.begin() +
+                                    static_cast<ptrdiff_t>(i));
+      } else {
+        ++i;
+      }
+    }
+  }
+
+  // Synchronize existing scale bins BEFORE resizing HWNDs so shrinking a
+  // panel (e.g. 150% -> 100% DPI) updates GTK minimum height first.
+  ui_scale_sync_all_live_bins();
 
   // Re-position primary panel and primary monitor work area.
-  const MonitorDescriptor& primary = monitors.front();
   const int primary_phys_h =
       resolved_physical_panel_height(primary.hmonitor, primary.monitor_rect);
   if (g_mm.primary_panel != nullptr && IsWindow(g_mm.primary_panel)) {
@@ -1073,42 +1253,6 @@ void monitor_manager_sync_impl(bool emit_display_changed) {
     } else {
       RECT work = compute_panel_work_area(primary.monitor_rect, primary_phys_h);
       SystemParametersInfoW(SPI_SETWORKAREA, 0, &work, 0);
-    }
-  }
-  if (emit_display_changed && g_mm.cbs.on_display_changed != nullptr)
-    g_mm.cbs.on_display_changed(primary.monitor_rect);
-
-  if (!get_config().multi_monitor_panels ||
-      g_mm.cbs.create_secondary_panel == nullptr) {
-    const bool had_secondary = !g_mm.secondary_panels.empty();
-    destroy_all_secondary_panels(/*broadcast_change=*/false);
-    if (had_secondary && g_mm.cbs.on_workarea_changed != nullptr)
-      g_mm.cbs.on_workarea_changed();
-    return;
-  }
-
-  // Collect desired secondary monitors.
-  std::vector<MonitorDescriptor> secondaries;
-  for (size_t i = 1; i < monitors.size(); ++i)
-    secondaries.push_back(monitors[i]);
-
-  // Remove panels whose monitor vanished or whose window was destroyed externally.
-  for (size_t i = 0; i < g_mm.secondary_panels.size();) {
-    bool still_present = false;
-    if (g_mm.secondary_panels[i].window != nullptr) {
-      for (const auto& m : secondaries) {
-        if (m.hmonitor == g_mm.secondary_panels[i].hmonitor) {
-          still_present = true;
-          break;
-        }
-      }
-    }
-    if (!still_present) {
-      destroy_secondary_slot(&g_mm.secondary_panels[i]);
-      g_mm.secondary_panels.erase(g_mm.secondary_panels.begin() +
-                                  static_cast<ptrdiff_t>(i));
-    } else {
-      ++i;
     }
   }
 
@@ -1166,6 +1310,15 @@ void monitor_manager_sync_impl(bool emit_display_changed) {
   monitor_manager_apply_secondary_workareas();
   if (g_mm.cbs.on_workarea_changed != nullptr)
     g_mm.cbs.on_workarea_changed();
+  // Synchronize all live WinomeUiScaleBins after every panel sits on its
+  // settled monitor, seed baseline topology if needed, then emit on_display_changed.
+  if (g_mm.last_settled_monitors.empty()) {
+    g_mm.last_settled_monitors = monitors;
+    g_mm.last_settled_tablet_mode = ui_scale_is_tablet_mode();
+  }
+  ui_scale_sync_all_live_bins();
+  if (emit_display_changed && g_mm.cbs.on_display_changed != nullptr)
+    g_mm.cbs.on_display_changed(primary.monitor_rect);
 }
 
 }  // namespace
@@ -1665,6 +1818,12 @@ void monitor_manager_shutdown() {
     g_source_remove(g_mm.display_debounce_id);
     g_mm.display_debounce_id = 0;
   }
+  if (g_mm.settle_timer_id != 0) {
+    g_source_remove(g_mm.settle_timer_id);
+    g_mm.settle_timer_id = 0;
+  }
+  g_mm.settle_step = 0;
+  g_mm.last_settled_monitors.clear();
   if (g_mm.workarea_idle_id != 0) {
     g_source_remove(g_mm.workarea_idle_id);
     g_mm.workarea_idle_id = 0;

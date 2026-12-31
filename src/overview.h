@@ -13,6 +13,8 @@
 
 #include <windows.h>
 
+#include <vector>
+
 namespace winome {
 
 // Create the overview subsystem (once, main thread). @panel_hwnd is the primary
@@ -138,6 +140,12 @@ void overview_validate_wallpaper_async();
 // Spotlight wallpaper changes in %APPDATA%\Microsoft\Windows\Themes; triggers
 // overview_validate_wallpaper_async() only when file mtime/size actually changed.
 void overview_check_wallpaper_files_stat_changed();
+
+// Immediately hide & cloak any OverviewView / DComp wallpaper overlays whose
+// monitor has vanished (called synchronously at WM_DISPLAYCHANGE t=0ms so
+// Windows cannot relocate a disconnected monitor's Overview onto Monitor 1).
+void overview_hide_disconnected_views_now(
+    const std::vector<HMONITOR> &live_monitors);
 
 // Reflow overview geometry and window bounds after display/DPI changes.
 void overview_reposition();

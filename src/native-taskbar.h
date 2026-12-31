@@ -65,6 +65,21 @@ inline bool should_send_taskbar_autohide_state(
          !already_autohide && !edge_occupied_by_other;
 }
 
+// Pure helper: after attempting to unregister any stale Explorer secondary
+// taskbar auto-hide bar slots, ABM_SETSTATE(ABS_AUTOHIDE) may ONLY be sent if
+// a fresh edge re-probe confirms ZERO remaining occupants (no third-party bar,
+// no stale destroyed-HWND ghost slot, no still-registered primary/secondary
+// bar). Otherwise Explorer pops up its modal warning dialog:
+// "There is already an auto-hide toolbar on this side of your screen."
+inline bool should_apply_autohide_after_edge_reprobe(
+    bool other_occupied,
+    bool stale_dead_owner,
+    bool self_registered,
+    bool secondary_bars_remaining) {
+  return !other_occupied && !stale_dead_owner && !self_registered &&
+         !secondary_bars_remaining;
+}
+
 // Pure helper: during restore(), when the user wants a non-autohide taskbar
 // but Explorer already reports ABS_AUTOHIDE == 0, ABM_SETSTATE(ABS_ALWAYSONTOP)
 // is a no-op inside CTray. A brief ABS_AUTOHIDE -> target_state transition

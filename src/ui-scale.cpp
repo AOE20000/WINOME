@@ -8,7 +8,9 @@
 
 #include <gdk/win32/gdkwin32.h>
 
+#include <algorithm>
 #include <atomic>
+#include <vector>
 
 namespace winome {
 namespace {
@@ -52,7 +54,53 @@ struct WinomeUiScaleBin {
   GtkWidget parent_instance;
   GtkWidget* child;
   double scale;
+  bool track_os_primary;
+  HMONITOR pinned_monitor;
+  void (*on_scale_changed)(GtkWidget* bin, double new_scale, gpointer ud);
+  gpointer on_scale_changed_ud;
 };
+
+namespace {
+
+std::vector<WinomeUiScaleBin*> g_live_scale_bins;
+
+bool sync_scale_bin_live(WinomeUiScaleBin* self) {
+  if (self == nullptr)
+    return false;
+  GtkWidget* w = GTK_WIDGET(self);
+  if (!GTK_IS_WIDGET(w))
+    return false;
+  HMONITOR mon = nullptr;
+  if (self->track_os_primary) {
+    mon = monitor_manager_os_primary_monitor();
+  } else if (self->pinned_monitor != nullptr) {
+    MONITORINFO mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(self->pinned_monitor, &mi)) {
+      mon = self->pinned_monitor;
+    } else {
+      self->pinned_monitor = nullptr;
+      mon = monitor_manager_monitor_for_widget(w);
+    }
+  } else {
+    mon = monitor_manager_monitor_for_widget(w);
+  }
+  const int gdk_scale = gtk_widget_get_scale_factor(w);
+  const MonitorUiScale s = ui_scale_for_monitor(mon, gdk_scale);
+  const double prev = self->scale;
+  winome_ui_scale_bin_set_scale(w, s.residual_scale);
+  return std::fabs(self->scale - prev) >= 0.002;
+}
+
+void on_scale_bin_gdk_scale_notify(GObject* obj,
+                                   GParamSpec* pspec G_GNUC_UNUSED,
+                                   gpointer ud G_GNUC_UNUSED) {
+  if (obj == nullptr)
+    return;
+  sync_scale_bin_live(reinterpret_cast<WinomeUiScaleBin*>(obj));
+}
+
+}  // namespace
 
 struct WinomeUiScaleBinClass {
   GtkWidgetClass parent_class;
@@ -129,6 +177,11 @@ static void winome_ui_scale_bin_size_allocate(GtkWidget* widget,
 
 static void winome_ui_scale_bin_dispose(GObject* object) {
   WinomeUiScaleBin* self = WINOME_UI_SCALE_BIN(object);
+  g_live_scale_bins.erase(
+      std::remove(g_live_scale_bins.begin(), g_live_scale_bins.end(), self),
+      g_live_scale_bins.end());
+  self->on_scale_changed = nullptr;
+  self->on_scale_changed_ud = nullptr;
   g_clear_pointer(&self->child, gtk_widget_unparent);
   G_OBJECT_CLASS(winome_ui_scale_bin_parent_class)->dispose(object);
 }
@@ -136,6 +189,13 @@ static void winome_ui_scale_bin_dispose(GObject* object) {
 static void winome_ui_scale_bin_init(WinomeUiScaleBin* self) {
   self->child = nullptr;
   self->scale = 1.0;
+  self->track_os_primary = false;
+  self->pinned_monitor = nullptr;
+  self->on_scale_changed = nullptr;
+  self->on_scale_changed_ud = nullptr;
+  g_live_scale_bins.push_back(self);
+  g_signal_connect(self, "notify::scale-factor",
+                   G_CALLBACK(on_scale_bin_gdk_scale_notify), nullptr);
 }
 
 static void winome_ui_scale_bin_class_init(WinomeUiScaleBinClass* klass) {
@@ -217,6 +277,8 @@ void winome_ui_scale_bin_set_scale(GtkWidget* bin, double scale) {
   self->scale = clamped;
   gtk_widget_queue_resize(bin);
   gtk_widget_queue_draw(bin);
+  if (self->on_scale_changed != nullptr)
+    self->on_scale_changed(bin, clamped, self->on_scale_changed_ud);
 }
 
 double winome_ui_scale_bin_get_scale(GtkWidget* bin) {
@@ -228,10 +290,50 @@ double winome_ui_scale_bin_get_scale(GtkWidget* bin) {
 double winome_ui_scale_bin_sync_for_monitor(GtkWidget* bin, HMONITOR mon) {
   if (bin == nullptr || !G_TYPE_CHECK_INSTANCE_TYPE(bin, WINOME_TYPE_UI_SCALE_BIN))
     return 1.0;
+  WinomeUiScaleBin* self = WINOME_UI_SCALE_BIN(bin);
+  if (self->track_os_primary) {
+    mon = monitor_manager_os_primary_monitor();
+  } else if (mon != nullptr) {
+    self->pinned_monitor = mon;
+  }
   const int gdk_scale = gtk_widget_get_scale_factor(bin);
   const MonitorUiScale s = ui_scale_for_monitor(mon, gdk_scale);
   winome_ui_scale_bin_set_scale(bin, s.residual_scale);
   return s.residual_scale;
+}
+
+void winome_ui_scale_bin_set_track_primary(GtkWidget* bin, bool track_primary) {
+  if (bin == nullptr || !G_TYPE_CHECK_INSTANCE_TYPE(bin, WINOME_TYPE_UI_SCALE_BIN))
+    return;
+  WINOME_UI_SCALE_BIN(bin)->track_os_primary = track_primary;
+}
+
+void winome_ui_scale_bin_set_change_callback(
+    GtkWidget* bin,
+    void (*cb)(GtkWidget* bin, double new_scale, gpointer user_data),
+    gpointer user_data) {
+  if (bin == nullptr || !G_TYPE_CHECK_INSTANCE_TYPE(bin, WINOME_TYPE_UI_SCALE_BIN))
+    return;
+  WinomeUiScaleBin* self = WINOME_UI_SCALE_BIN(bin);
+  self->on_scale_changed = cb;
+  self->on_scale_changed_ud = user_data;
+}
+
+bool ui_scale_sync_all_live_bins() {
+  if (g_live_scale_bins.empty())
+    return false;
+  // Snapshot pointers because scale-change callbacks may resize/re-enter.
+  std::vector<WinomeUiScaleBin*> snap = g_live_scale_bins;
+  bool any_changed = false;
+  for (WinomeUiScaleBin* bin : snap) {
+    if (std::find(g_live_scale_bins.begin(), g_live_scale_bins.end(), bin) ==
+        g_live_scale_bins.end()) {
+      continue;
+    }
+    if (sync_scale_bin_live(bin))
+      any_changed = true;
+  }
+  return any_changed;
 }
 
 }  // namespace winome

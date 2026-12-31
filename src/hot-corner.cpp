@@ -24,6 +24,7 @@ namespace winome {
 namespace {
 
 constexpr int kCornerSize = 5;
+constexpr int kCornerExitSize = 32;
 constexpr size_t kMaxHotCornerMonitors = 16;
 constexpr UINT kMsgSyncHookState = WM_APP + 41;
 
@@ -135,18 +136,20 @@ void refresh_cached_bounds() {
 
 void process_hot_corner_point(int x, int y) {
   const HotCornerSnapshot snap = load_cached_monitors();
-  const int hit_idx = hot_corner_hit_test_monitors(
-      x, y, snap.monitors.data(), snap.count, kCornerSize);
-  const int cur_idx = g_hc.in_corner_idx.load(std::memory_order_relaxed);
-  if (hit_idx == cur_idx)
+  const int cur_idx = g_hc.in_corner_idx.load(std::memory_order_acquire);
+  bool should_trigger = false;
+  const int next_idx = hot_corner_step_state(
+      x, y, snap.monitors.data(), snap.count, cur_idx, kCornerSize,
+      kCornerExitSize, &should_trigger);
+  if (next_idx == cur_idx)
     return;
   const int prev_idx =
-      g_hc.in_corner_idx.exchange(hit_idx, std::memory_order_acq_rel);
-  if (hit_idx != prev_idx) {
-    g_hc.in_corner_since_tick.store(hit_idx >= 0 ? GetTickCount64() : 0,
+      g_hc.in_corner_idx.exchange(next_idx, std::memory_order_acq_rel);
+  if (next_idx != prev_idx) {
+    g_hc.in_corner_since_tick.store(next_idx >= 0 ? GetTickCount64() : 0,
                                     std::memory_order_release);
   }
-  if (hit_idx >= 0 && hit_idx != prev_idx &&
+  if (should_trigger && next_idx >= 0 && next_idx != prev_idx &&
       g_hc.enabled.load(std::memory_order_relaxed) &&
       !g_hc.suppressed.load(std::memory_order_relaxed)) {
     const gint64 now_ms = g_get_monotonic_time() / 1000;
@@ -157,7 +160,7 @@ void process_hot_corner_point(int x, int y) {
               prev_ms, now_ms, std::memory_order_acq_rel,
               std::memory_order_relaxed)) {
         g_hc.pending_monitor.store(
-            snap.monitors[static_cast<size_t>(hit_idx)].hmonitor,
+            snap.monitors[static_cast<size_t>(next_idx)].hmonitor,
             std::memory_order_release);
         // Never call GLib g_idle_add_full inside WH_MOUSE_LL: GMainContext
         // lock contention during Overview animations stalls the hook past
@@ -279,7 +282,7 @@ void sync_hook_install_on_hook_thread(bool force_reinstall = false) {
         if (since != 0 && (GetTickCount64() - since) >= 1500 &&
             GetCursorPos(&pt) &&
             hot_corner_hit_test_monitors(pt.x, pt.y, snap.monitors.data(),
-                                         snap.count, kCornerSize) < 0) {
+                                         snap.count, kCornerExitSize) < 0) {
           g_hc.in_corner_idx.store(-1, std::memory_order_relaxed);
           g_hc.in_corner_since_tick.store(0, std::memory_order_relaxed);
         }

@@ -471,9 +471,15 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
  private:
   static void on_volume_cb(void* ud) {
     auto* self = static_cast<SystemDomainHandler*>(ud);
-    if (self != nullptr)
-      self->request_status_push(false, /*volume_evt=*/true, /*wifi_evt=*/false,
-                                /*bright_evt=*/false);
+    if (self != nullptr) {
+      const bool from_endpoint = consume_volume_endpoint_notify_flag();
+      const bool from_device = consume_audio_device_change_flag();
+      self->request_status_push(false,
+                                /*volume_evt=*/(from_endpoint && !from_device),
+                                /*wifi_evt=*/false,
+                                /*bright_evt=*/false,
+                                /*audio_dev_evt=*/from_device);
+    }
   }
 
   static void on_wifi_cb(gpointer ud) {
@@ -492,7 +498,8 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
   void request_status_push(bool force,
                            bool volume_evt = false,
                            bool wifi_evt = false,
-                           bool bright_evt = false) {
+                           bool bright_evt = false,
+                           bool audio_dev_evt = false) {
     {
       std::lock_guard<std::mutex> lk(mu_);
       status_dirty_ = true;
@@ -500,6 +507,7 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
       if (volume_evt) volume_event_pending_ = true;
       if (wifi_evt) wifi_event_pending_ = true;
       if (bright_evt) bright_event_pending_ = true;
+      if (audio_dev_evt) audio_dev_event_pending_ = true;
     }
     cv_.notify_one();
   }
@@ -522,7 +530,8 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
 
   std::string sample_status_json(bool volume_evt,
                                  bool wifi_evt,
-                                 bool bright_evt) {
+                                 bool bright_evt,
+                                 bool audio_dev_evt = false) {
     BatteryStatus bat{};
     const bool bat_ok = get_battery_status(&bat);
 
@@ -584,7 +593,7 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
         "\"night_ok\":%s,\"night\":%s,\"dnd_ok\":%s,\"dnd\":%s,"
         "\"air_ok\":%s,\"air\":%s,\"kbd_bl\":%s,"
         "\"pending_updates\":%s,\"hibernate_allowed\":%s,"
-        "\"ev_vol\":%s,\"ev_wifi\":%s,\"ev_bright\":%s",
+        "\"ev_vol\":%s,\"ev_audio_dev\":%s,\"ev_wifi\":%s,\"ev_bright\":%s",
         bat_ok ? "true" : "false", bat.present ? "true" : "false",
         bat.charging ? "true" : "false", bat.percentage,
         vol_ok ? "true" : "false", vol, mute_ok ? "true" : "false",
@@ -600,8 +609,8 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
         dnd_on ? "true" : "false", air_ok ? "true" : "false",
         air_on ? "true" : "false", kbd_bl ? "true" : "false",
         pending_updates ? "true" : "false", hibernate_ok ? "true" : "false",
-        volume_evt ? "true" : "false", wifi_evt ? "true" : "false",
-        bright_evt ? "true" : "false");
+        volume_evt ? "true" : "false", audio_dev_evt ? "true" : "false",
+        wifi_evt ? "true" : "false", bright_evt ? "true" : "false");
 
     std::string out(buf);
     out += ",\"net_name\":" + worker_json_escape(net_name);
@@ -623,6 +632,7 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
     while (!stop_flag_.load(std::memory_order_acquire)) {
       bool force = false;
       bool vol_evt = false;
+      bool audio_dev_evt = false;
       bool wifi_evt = false;
       bool bright_evt = false;
       {
@@ -637,6 +647,8 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
         status_force_ = false;
         vol_evt = volume_event_pending_;
         volume_event_pending_ = false;
+        audio_dev_evt = audio_dev_event_pending_;
+        audio_dev_event_pending_ = false;
         wifi_evt = wifi_event_pending_;
         wifi_event_pending_ = false;
         bright_evt = bright_event_pending_;
@@ -644,11 +656,11 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
       }
 
       const std::string data =
-          sample_status_json(vol_evt, wifi_evt, bright_evt);
+          sample_status_json(vol_evt, wifi_evt, bright_evt, audio_dev_evt);
       // Compare without transient event-trigger flags so unchanged periodic
       // ticks produce zero pipe traffic.
-      const std::string canonical = sample_status_json(false, false, false);
-      if (force || vol_evt || wifi_evt || bright_evt ||
+      const std::string canonical = sample_status_json(false, false, false, false);
+      if (force || vol_evt || audio_dev_evt || wifi_evt || bright_evt ||
           canonical != last_canonical) {
         last_canonical = canonical;
         if (pipe_ != nullptr && pipe_->is_open()) {
@@ -721,6 +733,7 @@ class SystemDomainHandler final : public IWorkerDomainHandler {
   bool status_dirty_ = false;
   bool status_force_ = false;
   bool volume_event_pending_ = false;
+  bool audio_dev_event_pending_ = false;
   bool wifi_event_pending_ = false;
   bool bright_event_pending_ = false;
   std::thread poller_thread_;
